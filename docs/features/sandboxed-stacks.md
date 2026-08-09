@@ -161,7 +161,7 @@ plan  environment=fix/outbox-dedup  workspace=platform
 What happens, each step recorded in the append-only job ledger (`crates/repobox-core/src/jobs.rs`) so a failure is resumable with `repobox job resume`:
 
 1. **Branch.** Create a Xata copy-on-write branch of preprod named deterministically from `(project_id, environment)` — the operation `scripts/branch_smoke.sh` already performs, measured at 63.7 s for a full create→migrate→boot→test→destroy cycle. Mint a role; store the credential in the OS keyring under `database.{project_id}.{provider_branch}.{service}`. Write the **branch identity stamp** (`_repobox_identity` row) — invariant 4 in the phase plan.
-2. **Preflight.** Shell out to the repo's own `scripts/db_preflight.py --quick` against the branch. It already checks the three session-state proofs and the FORCE-RLS role. repobox does not reimplement this.
+2. **Preflight.** Shell out to the repo's own `scripts/db_preflight.py --mode quick` against the branch. It already checks the three session-state proofs and the FORCE-RLS role. repobox does not reimplement this.
 3. **Temporal guard.** `worker` is in scope, so temporal is forced to `local`. A local worker pointed at preprod's Temporal namespace would poll preprod's task queues and steal preprod's work — the sharpest correctness trap in this whole problem. repobox starts `temporalio/temporal:latest` on `:17233` and repoints `NEURA_TEMPORAL_HOST` for both api and worker, clearing `NEURA_TEMPORAL_API_KEY`. Override is `--shared temporal --yes`, and the reason is printed.
 4. **Redis.** Never shared — preprod Redis is passwordless and lives on Railway's internal network, unreachable from a laptop, and must stay that way. A per-sandbox `redis:8-alpine redis-server --maxmemory-policy allkeys-lru` container; the eviction policy matters because the app rejects `noeviction` at boot (`apps/api/src/app/core/rate_limit.py`).
 5. **Env.** `DATABASE_URL` and `ALEMBIC_DATABASE_URL` both point at the branch — migrations are legal **here and only here**. `BILLING_DEK_MASTER_KEY` is minted (stable per environment) because `APISettings` validates it at import time regardless of `BILLING_PROVIDER`, exactly the trap `pr-preview.yml` works around with `openssl rand -base64 32`.
@@ -345,7 +345,7 @@ state:
       DATABASE_URL:         pooled
       ALEMBIC_DATABASE_URL: { direct: true, refuse_when_shared: true }
       NEURA_DB_URL:      direct
-    preflight: [python, scripts/db_preflight.py, --quick]
+    preflight: [python, scripts/db_preflight.py, --mode, quick]
 
   redis:
     default_mode: local
@@ -428,7 +428,7 @@ Preprod Postgres is on **Xata** (cutover executed 2026-08-05, `docs/runbooks/db-
 | Mode | Mechanism |
 |---|---|
 | **`shared`** (default) | Connect directly to the Xata preprod branch over TLS with a **read-only credential**. No proxy, no tunnel, nothing created or torn down — the Railway TCP-proxy ceremony in `docs/runbooks/local-preprod-e2e-testing.md` described the pre-cutover world and that runbook should be marked stale (its frontend peer `docs/testing-e2e.md:619` too). `--write` escalates to the app role behind a confirmation. `ALEMBIC_DATABASE_URL` is refused at both privilege levels. Connection budget: preprod's own pools plan ~85 of `max_connections=100` (`neura.config.deploy.yaml:33`), so the sandbox pool is small and `stack down` closes it. |
-| **`branch`** | Fork preprod on Xata — copy-on-write, proven at 63.7 s for a full create→migrate→boot→274-tests→destroy cycle (`branch_smoke.sh`). Name is `provider_branch_name(project_id, environment)` — a pure function, no network, no local state — so a developer and their agent on the same git branch converge on the same data branch automatically. Role minted, credential in the OS keyring, `_repobox_identity` stamp written, then `scripts/db_preflight.py --quick` gates the connection. `repobox stack data reset` re-forks using the existing forward-only `planned → staged → credentialed → old_deleted → swapped → complete` state machine. |
+| **`branch`** | Fork preprod on Xata — copy-on-write, proven at 63.7 s for a full create→migrate→boot→274-tests→destroy cycle (`branch_smoke.sh`). Name is `provider_branch_name(project_id, environment)` — a pure function, no network, no local state — so a developer and their agent on the same git branch converge on the same data branch automatically. Role minted, credential in the OS keyring, `_repobox_identity` stamp written, then `scripts/db_preflight.py --mode quick` gates the connection. `repobox stack data reset` re-forks using the existing forward-only `planned → staged → credentialed → old_deleted → swapped → complete` state machine. |
 | **`local`** | `pgvector/pgvector:pg18` on `:16432`, seeded via the existing `bootstrap.mode: import`. |
 
 **The branch identity stamp is what makes this safe.** repobox writes `_repobox_identity` on every branch it creates and verifies it *before* injecting any `DATABASE_URL` under `branch` mode and *before* running any migration. A stamp reading `preprod` or `prod` is a hard refusal. This matters because refusing at repobox's own boundary is not enough — a developer who exports `ALEMBIC_DATABASE_URL` by hand, or runs the api container's entrypoint (`app/db/migrate.py` under `pg_advisory_lock(839271)`) instead of bare uvicorn, bypasses a boundary check but not a stamp check.
