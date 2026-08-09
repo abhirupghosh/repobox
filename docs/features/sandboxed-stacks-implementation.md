@@ -1,0 +1,105 @@
+# Sandboxed stacks — implementation plan
+
+**Status:** ready for dispatch, pending the decisions in §4
+**Date:** 2026-08-09
+**Design:** [`sandboxed-stacks.md`](sandboxed-stacks.md) (adversarially verified)
+**Binding package definitions:** [`sandboxed-stacks-packages.json`](sandboxed-stacks-packages.json) — 56 work packages; each package's `corrections[]` entries **override** its drafted text.
+
+This plan was produced by 7 planning agents (one per track) and then adversarially reviewed by 3 independent verifiers (codebase grounding, agent-executability, scope/sizing) against the live checkouts. The reviewers' 29 blocker and 46 major findings are folded in: every dependency edge now resolves, every contested file has exactly one owner, sizes are honest, and acceptance commands were repaired where they could never pass (inverted `grep -qv .` idioms, `cargo run` outside a fixture workspace, line-wrapped grep targets).
+
+---
+
+## 1. Built for AI-agent execution
+
+Every package in the ledger is a self-contained brief for a fresh Devin / Claude Code / Codex session:
+
+- **READ FIRST** — exact files with a one-line why. No tribal knowledge.
+- **CHANGES** — exact files with `create|edit|delete` and fenced scope.
+- **ACCEPTANCE** — shell commands with observable results (exit codes, jq assertions, named tests). "Done" is a command's exit code, not a judgment call.
+- **OUT OF SCOPE** — an explicit file fence so parallel agents cannot collide.
+- **STOP CONDITIONS** — credential-gated packages say when to stop and report instead of improvising.
+
+The protocol itself is delivered by the first two packages:
+
+- **AX-1** commits `docs/features/sandboxed-stacks-tasks.md` (the human-facing checkbox ledger, seeded from the JSON) and `.github/pull_request_template.md` (acceptance-evidence + contract-impact checklists). Rules: **one package = one branch = one PR**; branch `agent/stack-<package-id>-<slug>`; PR title starts with the package id; the implementing agent flips its own ledger checkbox in the same PR.
+- **AX-2** commits `scripts/verify-package.sh` — the eight CI quality gates, character-for-character, as one command — plus a drift test (`verify_package_gates_match_ci`) that fails if the script and `.github/workflows/ci.yml` ever diverge. A reviewing agent runs it plus the package's acceptance commands and pastes exit codes into the PR before any human looks.
+
+Product-side agent-friendliness is enforced per package: `--json/--dry-run/--yes/--no-input` on every new verb, additive `schema_version: 1` envelopes, schemas committed under `docs/schemas/` and CI-diffed, stable error codes with `suggestion` fields, and an `agent-context --json` that always describes the current command surface.
+
+## 2. Track and phase overview
+
+| Track | Packages | Repo(s) | Delivers |
+|---|---|---|---|
+| **P0** — spike + prerequisites | P0-1…P0-8 | platform, frontend | Xata org key + read-only role, ADR, 263-commit-branch reconciliation, stale-doc fixes, verified manifest, throwaway shell spike, Phase-1 input contract |
+| **P1A** — config + CLI | P1A-1…P1A-7 | repobox | `WorkspaceConfig` (`workspace.rs`), `repobox stack` grammar (incl. `logs`/`restart` and all later flags), `namespace_prefix`, detection fixes |
+| **P1B** — resolver + secrets | P1B-1…P1B-9 | repobox | Binding resolver + guards, preprod bundle via `SecretRedactor`, HKDF stable secrets, tier rewrites, env merge into exec path, **down/status/url** |
+| **P2** — branchable data | P2-1…P2-8 | repobox, platform | `DatabaseProvider` widening, `repobox-provider-xata`, provider factory, `_repobox_identity` stamp, preflight hook, prune + nightly reaper |
+| **P3** — containers | P3-1…P3-8 | repobox | Transform parity on stop/restart/logs/status, supervision extraction, `repobox-runtime-native`, N-instance supervisor, multi-member compose, TUI panes |
+| **P4** — hosted + images | P4-1…P4-8 | all three | `repobox-runtime-railway` (`--hosted`), WorkOS wildcard, GHCR publishing, `image:` binding mode. **Deferrable**; D10/D11 gated |
+| **AX** — agent experience + protocol | AX-1…AX-7 | repobox | Ledger + PR template, `verify-package.sh`, wire types + schemas, error-code catalog, agent-context workspace block, golden files, docs refresh |
+| **Gate** | P1-EXIT | platform | Deletes the spike, repoints SETUP.md, dates the ADR |
+
+**Phase gates:**
+
+- **Gate 0 → 1:** P0-1 (credentials exist), P0-3 (ADR merged, D2 settled), P0-8 (spike validated the manifest; Phase-1 input contract written).
+- **Gate 1 → done-for-daily-use:** all three design flows work via exec recipes against shared preprod — `up`, `exec`, **`down`/`status`/`url`** (P1B-9, added in review: the drafts could start a stack but not stop one). P1-EXIT deletes the spike.
+- **Gate 2:** `--branch postgres` forks preprod on Xata with stamp + preflight; nightly reaper live.
+- **Gates 3/4:** containerized local bindings; hosted/pinned-image modes (explicitly deferrable).
+
+**Critical path to the end of Phase 1:**
+`AX-1 → AX-3 → P1A-5 → P1A-6 → P1B-1 → P1B-2 → P1B-3 → P1B-7 → P1B-9 → AX-6 → AX-7 → P1-EXIT`, with P0 (credentials, manifest, spike), P1A-1/2/3/4, P1B-4/5/6, and AX-2/4/5 running in parallel alongside it. Everything on the critical path is size S/M; the only L-sized packages (P2-2, P2-4, P3-3, P3-5, P3-6) sit in later phases and carry split instructions in their `corrections[]`.
+
+## 3. Single-owner rules for hot files
+
+The reviewers' biggest structural finding: three tracks drafted independently had `stack.rs` created twice, `namespace_prefix` implemented twice, the `agent_context()` workspace block written three times, and the schema-generator loop edited by three packages. Resolved ownership (binding; full table in the JSON `hot_files`):
+
+| Surface | Owner |
+|---|---|
+| `crates/repobox/src/cli.rs` stack grammar (incl. `--remote/--older-than/--hosted/--image`, `logs`, `restart`) | **P1A-5** — later packages edit help text only |
+| `crates/repobox/src/stack.rs` | Created by **P1A-5**; serialized edit chain enforced by `depends_on` |
+| Wire types (`BindingMode`, `ModeSource`, `GuardCode`, `StackPlan`, `StackStatus`) in `crates/repobox-core/src/stack.rs` | **AX-3** — everyone else imports |
+| `namespace_prefix` in `identity.rs` | **P1A-2** |
+| `WorkspaceConfig` home | **P1A-3** — `crates/repobox-core/src/workspace.rs` (ratified; not `config.rs`) |
+| `agent_context()` workspace block | **AX-5** |
+| `generate-schemas.sh` loop + `contract_schemas()` | **AX-3** extends once; additions append behind it |
+| Golden files | **AX-6** (single system; P1B-3's duplicate deleted) |
+| Committed workspace-manifest fixture | **P1A-3** (one copy; consumers reference it) |
+| `agent-contract.md` error-code table | Append-only; **AX-4** owns format + drift test |
+| `Cargo.toml` members + `release.yml` crate arrays | Serialized P2-2 → P3-5 → P4-2 |
+
+## 4. Decisions required before dispatch
+
+| # | Decision | Blocks | Recommendation |
+|---|---|---|---|
+| D1 | Package-state store | AX-1 | In-repo ledger (diffable, greppable, no GitHub token needed by agents) |
+| D2 | Branch/namespace prefix `sbx-` vs existing `rbx-` | P1A-2, P1B-1, P2-7 | Settle in the P0-3 ADR: `sbx-` for stack-created branches; `rbx-` listed read-only, never reaped |
+| D3 | Schema-compat ruling: relaxing required `compose_service` in committed `config-v1.json` | P1A-1 | Allow, with an explicit Compatibility-section entry (widens writer acceptance) |
+| D4 | Master-key distribution (design requires cross-machine-identical derived secrets) | P1B-5, P1B-7 | Master key in Infisical (machine identity); OS keyring as cache |
+| D5 | Home for ops runbooks | — | **Applied**: `platform/docs/runbooks/` with `.html` pairs |
+| D6 | SemVer/CHANGELOG for the `DatabaseProvider` trait break (published crate) | P2-1 | Pre-1.0 minor with documented break + CHANGELOG entry |
+| D7 | tokio + unix-only nix into published `repobox-core` | P3-3 | Feature-flag it, or keep supervision in the bin crate |
+| D8 | `stack_status` schema: separate file vs `stack_plan` variant | AX-3 | Separate `stack-status-v1.json` |
+| D9 | Hosted runtime `stop()` semantics | P4-2 | **Applied**: no-op success; deletion is explicit |
+| D10 | Registry for image publishing | P4-6, P4-7 | GHCR, org-scoped |
+| D11 | Repo visibility before AX-7 indexes the internal design doc in `llms.txt` | AX-7 | Stays private (since 2026-08-09); split the doc if ever re-published |
+
+**Deferred by design, recorded here so nothing silently owns them:** blob read-through (`S3_KEY_PREFIX_FALLBACK`, design §7 Q4) and per-sandbox Temporal namespaces (§7 Q5).
+
+## 5. What adversarial review changed
+
+For the record (details in each package's `corrections[]`):
+
+1. **15 dangling dependency IDs** (`P1A-workspace-config`, `P1-resolver`, `P3-runtime-dispatch`, …) rewritten to real ids; the DAG now machine-validates (Kahn's algorithm, no cycles).
+2. **Seven multi-owner collisions** resolved to the single-owner table in §3.
+3. **Missing Phase-1 work added**: P1B-9 (`down`/`status`/`url` — the drafts could start a stack but never stop it) and P1-EXIT (nobody owned deleting the spike).
+4. **Acceptance repairs**: inverted `grep -qv .` (fails exactly when correct) → `! … | grep -q .`; `cargo run` assertions moved into fixture workspaces (the repo root has no `.repobox.yml`, so they exited 3 before emitting the asserted JSON); pinned commit-count and line-wrapped grep targets fixed.
+5. **Grounding fixes**: `Branch.created_at` is already required (P2-1's `Option` change dropped — it would have been a non-additive break); `mod stamp;`/`mod preflight;` registrations added; new crates added to the two hardcoded `release.yml` arrays; the design doc's `--quick` corrected to `--mode quick` everywhere.
+6. **Honest sizing**: five packages re-marked L with split instructions; three bumped S→M.
+7. **Safety edges**: P1B-4/P1B-7 now depend on P0-1 (shared mode refuses a credential it cannot prove read-only); credential-gated packages carry STOP CONDITIONS.
+
+## 6. How to start
+
+1. Ratify D1–D4 (five minutes each; recommendations above). D2 lands inside the P0-3 ADR.
+2. Dispatch **AX-1, AX-2** (repobox) and **P0-2, P0-4, P0-5, P0-6** (platform/frontend, all independent) — six agents in parallel, none blocked on anything.
+3. A human (or an agent with org-owner rights) executes **P0-1**. It is the only package no automation can start without help, and two Phase-1 packages wait on it.
+4. From there, scheduling is mechanical: dispatch any package whose `depends_on` are all checked off in the ledger and whose `primary files` don't overlap an in-flight package. The handoff prompt is generated from the package's JSON entry (AX-1's template) — including its `corrections[]`, which override the drafted brief wherever they conflict.
