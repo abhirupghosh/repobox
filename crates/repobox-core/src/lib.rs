@@ -10,5 +10,6 @@ pub mod provider;
 pub mod redaction;
 pub mod runtime;
 pub mod state;
+pub mod workspace;
 
 pub use error::{ErrorKind, RepoboxError, Result};
