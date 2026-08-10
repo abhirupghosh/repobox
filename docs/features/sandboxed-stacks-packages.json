@@ -143,7 +143,7 @@
     },
     {
      "check": "the key is stored in Infisical, not a laptop",
-     "command": "infisical secrets get XATA_ORG_API_KEY --env=preprod --path=/backend --plain >/dev/null"
+     "command": "infisical secrets get XATA_ORG_API_KEY --env=preprod --path=/api --plain >/dev/null"
     },
     {
      "check": "the read-only role can read preprod",
@@ -166,11 +166,12 @@
     "Editing platform application code"
    ],
    "size": "S",
-   "agent_brief": "Two credentials block every later phase. First, mint an org-level Xata API key (`xata keys organization list` is currently empty \u2014 interactive `xata auth login` cannot serve a nightly reaper) and store it in Infisical at `/backend` in the preprod env, project slug `neura-k-evu`. Second, create a NOBYPASSRLS read-only role on the Xata preprod branch; this is the default credential for repobox's `shared` postgres mode, so without it the whole feature ships with no seatbelt. Prove the role with the repo's own gate: `scripts/db_preflight.py --mode quick --check-role` (note: `--mode quick`, not `--quick`). Write a runbook recording names, owners, rotation, and redacted verification output. Never put a secret value in a file or in argv.",
+   "agent_brief": "Two credentials block every later phase. First, mint an org-level Xata API key (`xata keys organization list` is currently empty \u2014 interactive `xata auth login` cannot serve a nightly reaper) and store it in Infisical at `/api` in the preprod env, project slug `neura-k-evu`. Second, create a NOBYPASSRLS read-only role on the Xata preprod branch; this is the default credential for repobox's `shared` postgres mode, so without it the whole feature ships with no seatbelt. Prove the role with the repo's own gate: `scripts/db_preflight.py --mode quick --check-role` (note: `--mode quick`, not `--quick`). Write a runbook recording names, owners, rotation, and redacted verification output. Never put a secret value in a file or in argv.",
    "corrections": [
     "Re-homed from nonexistent 'ops' repo: runbook lives at platform docs/runbooks/xata-sandbox-credentials.md with the .html pair docs-pair-check.yml enforces.",
     "Define $XATA_PREPROD_RO_URL provenance (Infisical path) in the runbook; wrap the write-refusal probe in BEGIN/ROLLBACK so no repobox_probe table can persist; run db_preflight.py from the platform checkout root.",
-    "STOP CONDITIONS: if Xata org-owner rights are unavailable or the key cannot be minted, stop and report; do not improvise credentials."
+    "STOP CONDITIONS: if Xata org-owner rights are unavailable or the key cannot be minted, stop and report; do not improvise credentials.",
+    "PATH CORRECTION (2026-08-10, verified against branch_smoke.sh/SETUP.md): the backend Infisical path is /api, NOT /backend. Store the three new secrets in a NEW dedicated folder /repobox (same project neura-k-evu, env preprod) \u2014 NOT /api \u2014 so the org-level key and master key are never injected into app processes by infisical run --path=/api."
    ]
   },
   {
@@ -536,7 +537,7 @@
     "Inventing service entries beyond api/worker/web and the five stateful kinds"
    ],
    "size": "S",
-   "agent_brief": "Write `repobox.workspace.yml` at the root of `abhirupghosh/platform` following the shape in the design doc \u00a73.4, but re-verify every literal against the checkouts rather than copying: `api` shared URL `https://api.staging.example.com` with health `/health`; `web` shared `https://app.staging.example.com` with health `/api/health` (`src/app/api/health/route.ts` exists); web local port 3517 and exec `bun run serve --backend {api.url} --dev-login`; Infisical project slug `neura-k-evu`, paths `/backend` and `/frontend`; redis `redis:8-alpine` with `--maxmemory-policy allkeys-lru` (the app rejects `noeviction` at boot); blob default `off` with `tier_override storage: platform`. One known error to fix: the design writes the postgres preflight hook as `--quick`, but `scripts/db_preflight.py` accepts `--mode quick` \u2014 use the real form. Add a header comment citing file:line for each verified value.",
+   "agent_brief": "Write `repobox.workspace.yml` at the root of `abhirupghosh/platform` following the shape in the design doc \u00a73.4, but re-verify every literal against the checkouts rather than copying: `api` shared URL `https://api.staging.example.com` with health `/health`; `web` shared `https://app.staging.example.com` with health `/api/health` (`src/app/api/health/route.ts` exists); web local port 3517 and exec `bun run serve --backend {api.url} --dev-login`; Infisical project slug `neura-k-evu`, paths `/api` and `/frontend`; redis `redis:8-alpine` with `--maxmemory-policy allkeys-lru` (the app rejects `noeviction` at boot); blob default `off` with `tier_override storage: platform`. One known error to fix: the design writes the postgres preflight hook as `--quick`, but `scripts/db_preflight.py` accepts `--mode quick` \u2014 use the real form. Add a header comment citing file:line for each verified value.",
    "corrections": [
     "Move the two live curl probes to P0-7; P0-6 acceptance is offline-only (YAML validity, structure). State the PyYAML dependency.",
     "This package also fixes the design doc's preflight flag: the manifest must read [python, scripts/db_preflight.py, --mode, quick] (real flag is --mode quick, not --quick)."
@@ -1766,7 +1767,8 @@
    "size": "M",
    "agent_brief": "Create crates/repobox/src/secrets.rs, the L1 layer: the ~100-var preprod bundle fetched wholesale from Infisical (preferred, per-path scoped) or Railway (fallback, broader token scope). Shell out with tokio::process, parse NUL-separated `env -0` output for Infisical and JSON for Railway, keep everything in a BTreeMap in memory, and register every value with repobox_core::redaction::SecretRedactor exactly as app.rs's runtime_redactor does before any diagnostic is emitted. Nothing may be written to disk or inside either repository. Model the source behind a trait with a fake implementation so the tests need no network or CLI. Error codes must be stable, carry suggestions, and map to the documented exit codes (missing tool = not found, rejected credential = authentication).",
    "corrections": [
-    "Depends on P0-1: shared-mode URLs must be provably the read-only credential; refuse shared mode if the credential cannot be verified read-only."
+    "Depends on P0-1: shared-mode URLs must be provably the read-only credential; refuse shared mode if the credential cannot be verified read-only.",
+    "PATH CORRECTION: backend bundle path is /api (not /backend); repobox tooling secrets live at /repobox."
    ]
   },
   {
