@@ -220,6 +220,23 @@ fn rejects_duplicate_workspace_member() {
 }
 
 #[test]
+fn rejects_binding_name_shared_by_code_and_state() {
+    let mut config = base_config();
+    let state = config.state["postgres"].clone();
+    config.state.insert("api".to_owned(), state);
+
+    let error = config
+        .validate()
+        .expect_err("code and state bindings share one namespace");
+    assert_eq!(error.code, "duplicate_workspace_binding");
+    assert_eq!(error.kind, ErrorKind::Usage);
+    assert_eq!(
+        error.suggestion.as_deref(),
+        Some("Rename one entry so every binding name is unique across bindings and state.")
+    );
+}
+
+#[test]
 fn rejects_invalid_binding_env_name() {
     let manifest = BASE_MANIFEST.replace(
         "    publishes: { PEPPER_API_URL: '{url}' }\n",
