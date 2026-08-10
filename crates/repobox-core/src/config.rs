@@ -9,6 +9,10 @@ use uuid::Uuid;
 
 use crate::{ErrorKind, RepoboxError, Result};
 
+// Re-exported so `repobox_core::config::WorkspaceConfig` resolves; the type
+// itself lives in `crate::workspace` (ratified single owner).
+pub use crate::workspace::WorkspaceConfig;
+
 pub const CONFIG_FILE_NAME: &str = ".repobox.yml";
 pub const CONFIG_VERSION: u32 = 1;
 
@@ -377,7 +381,7 @@ fn validate_name(kind: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_env_name(value: &str) -> Result<()> {
+pub(crate) fn validate_env_name(value: &str) -> Result<()> {
     let mut characters = value.chars();
     let Some(first) = characters.next() else {
         return Err(RepoboxError::new(
