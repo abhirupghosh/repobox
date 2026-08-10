@@ -30,12 +30,16 @@ fi
 
 for gate in "${gates[@]}"; do
   echo "==> $gate" >&2
+  # Capture $? inside the `else` branch: there it is the exit status of the
+  # failed `eval`. After a completed `if ... fi` whose condition is false and
+  # which has no `else`, $? is 0, which would silently swallow the failure.
   if eval "$gate"; then
     continue
+  else
+    status=$?
+    echo "FAILED: $gate" >&2
+    exit "$status"
   fi
-  status=$?
-  echo "FAILED: $gate" >&2
-  exit "$status"
 done
 
 echo "All package gates passed."
