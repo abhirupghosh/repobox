@@ -95,7 +95,7 @@ impl StackErrorCode {
                 "Add `repobox.workspace.yml` at the workspace root, or re-run with `--repo PATH` pointing to a workspace."
             }
             Self::WorkspaceManifestInvalid => {
-                "Run `repobox config schema --workspace --json` and update `repobox.workspace.yml` to match the schema."
+                "Read the validation message, run `repobox help stack --json` for manifest rules, fix `repobox.workspace.yml`, and retry."
             }
             Self::UnknownBinding => {
                 "Run `repobox agent-context --json` to list workspace bindings, then retry with one of those names."
@@ -226,5 +226,13 @@ mod tests {
         assert_eq!(error.kind, code.kind());
         assert_eq!(error.code, code.code());
         assert_eq!(error.suggestion.as_deref(), Some(code.suggestion()));
+    }
+
+    #[test]
+    fn workspace_manifest_recovery_uses_help_available_on_this_stack() {
+        let suggestion = StackErrorCode::WorkspaceManifestInvalid.suggestion();
+
+        assert!(suggestion.contains("`repobox help stack --json`"));
+        assert!(!suggestion.contains("config schema --workspace"));
     }
 }
