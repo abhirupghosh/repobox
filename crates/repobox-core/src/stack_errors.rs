@@ -132,7 +132,7 @@ impl StackErrorCode {
                 "Run `infisical login` or `railway login` for the configured secret source, then retry `repobox stack up`."
             }
             Self::BaseEnvironmentAttachOnly => {
-                "Switch to a non-base Git branch, or run `repobox stack up` without a branch-mode flag."
+                "Run `unset REPOBOX_BRANCH REPOBOX_ENV`; then attach with `repobox stack up --shared postgres`, or select a non-base environment with `repobox stack up --environment NON_BASE --branch postgres`."
             }
             Self::StackNotRunning => {
                 "Run `repobox stack up` for this workspace and environment, then retry the command."
@@ -234,5 +234,14 @@ mod tests {
 
         assert!(suggestion.contains("`repobox help stack --json`"));
         assert!(!suggestion.contains("config schema --workspace"));
+    }
+
+    #[test]
+    fn base_environment_recovery_changes_env_selection_or_mode() {
+        let suggestion = StackErrorCode::BaseEnvironmentAttachOnly.suggestion();
+
+        assert!(suggestion.contains("`unset REPOBOX_BRANCH REPOBOX_ENV`"));
+        assert!(suggestion.contains("`repobox stack up --shared postgres`"));
+        assert!(suggestion.contains("--environment NON_BASE --branch postgres"));
     }
 }
