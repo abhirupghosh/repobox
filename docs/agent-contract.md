@@ -56,7 +56,7 @@ repobox
 └── help
 ```
 
-All help pages include concrete examples. Long prose is available through `repobox help setup|agents|data|connections|environment|environments|formatting|config|exit-codes`.
+All help pages include concrete examples. Long prose is available through `repobox help setup|agents|data|connections|environment|environments|formatting|config|exit-codes|stack`.
 
 ## Global controls
 
@@ -254,6 +254,30 @@ A native command that deliberately daemonizes or creates a new session owns that
 detached child's cleanup. It must trap Repobox's graceful interrupt and wait for
 the child before exiting; agents should verify expected listening ports after
 stopping such a runtime.
+
+## Stack error codes
+
+Every stack error carries a non-empty `suggestion` with a concrete recovery command or flag.
+A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.code` using the same identifier, so an agent sees one string whether the guard was applied or the refusal was fatal.
+
+| Error code | Exit | Meaning | Agent action |
+|---|---:|---|---|
+| `workspace_manifest_not_found` | 3 | No `repobox.workspace.yml` could be discovered. | Add `repobox.workspace.yml` at the workspace root, or re-run with `--repo PATH` pointing to a workspace. |
+| `workspace_manifest_invalid` | 2 | The workspace manifest does not satisfy the versioned contract. | Run `repobox config schema --workspace --json` and update `repobox.workspace.yml` to match the schema. |
+| `unknown_binding` | 3 | A mode flag or command named no workspace binding. | Run `repobox agent-context --json` to list workspace bindings, then retry with one of those names. |
+| `illegal_mode_for_kind` | 2 | The selected mode is not legal for the binding's code or state kind. | Run `repobox agent-context --json` to inspect the binding's legal modes, then choose a listed mode flag. |
+| `conflicting_mode_flags` | 2 | More than one explicit mode was selected for a binding. | Choose only one of `--shared`, `--local`, `--branch`, `--hosted`, or `--off` for the binding and retry. |
+| `shared_temporal_refused` | 5 | A local queue consumer would poll shared preprod Temporal. | Re-run with `--shared temporal --yes` to accept preprod task-queue polling, or drop `--local worker`. |
+| `migration_against_shared_data_refused` | 5 | A migration was requested while Postgres is shared. | Run `repobox stack up --branch postgres`, then re-run the migration with `repobox stack exec`. |
+| `redis_never_shared` | 5 | Shared preprod Redis is not safely reachable from a sandbox. | Re-run with `--local redis`, or use `--off redis` when the selected services do not need Redis. |
+| `nats_required_for_outbox` | 5 | A local outbox process requires local NATS. | Re-run with `--local nats`, or drop `--local outbox`. |
+| `shared_frontend_is_shared` | 2 | A shared frontend cannot be repointed at one developer's local API. | Add `--local web` to exercise the local API through the UI, or drop `--local api`. |
+| `write_escalation_requires_approval` | 2 | Shared-data write access was requested without approval. | Review the stack plan, then re-run with `--write --yes` to approve shared-data writes. |
+| `build_arg_change_requires_rebuild` | 5 | A build-time environment value changed after the service was built. | Run `repobox stack down`, then re-run `repobox stack up` so the service is rebuilt with the new build argument. |
+| `local_port_unavailable` | 5 | A local binding's configured port is already occupied. | Stop the process using the port, or change the binding's local port in `repobox.workspace.yml`, then re-run `repobox stack up`. |
+| `secrets_bundle_unavailable` | 1 | The configured preprod secret bundle could not be materialized. | Run `infisical login` for an Infisical-backed workspace, then retry `repobox stack up`. |
+| `base_environment_attach_only` | 5 | The base environment may be attached to but never provider-branched. | Switch to a non-base Git branch, or run `repobox stack up` without a branch-mode flag. |
+| `stack_not_running` | 3 | No supervised stack exists for the selected workspace and environment. | Run `repobox stack up` for this workspace and environment, then retry the command. |
 
 ## Compatibility
 
