@@ -5,10 +5,17 @@ See docs/features/sandboxed-stacks-protocol.md for the branch/PR rules, CI gates
 
 ## Package
 
-<!-- The package id and a link to its tracking issue (the package-state store). -->
+<!--
+The package id and its tracking issue (the package-state store). The tracking issue always lives
+in abhirupghosh/repobox; look <n> up with:
+  jq -r '.packages["<ID>"]' docs/features/sandboxed-stacks-issues.json
+If this PR is in repobox, use the bare `Closes #<n>` below (auto-closes on merge). If this PR is
+in platform or neura-frontend, use `Closes abhirupghosh/repobox#<n>` AND close the issue
+manually on merge — cross-repo keywords do not auto-close. See sandboxed-stacks-protocol.md.
+-->
 
 - Package: `AX-?`
-- Issue: Closes #<n>
+- Issue: Closes #<n>   <!-- cross-repo PR: Closes abhirupghosh/repobox#<n> + manual close on merge -->
 
 ## Acceptance evidence
 
