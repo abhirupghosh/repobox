@@ -37,15 +37,27 @@ pub fn validate_environment_name(value: &str) -> Result<()> {
 }
 
 pub fn provider_branch_name(project_id: Uuid, environment: &str) -> Result<String> {
+    scoped_identity("rbx", project_id, environment)
+}
+
+/// D2 (P0-3 ADR): sandbox namespaces reuse the `rbx-` prefix rather than
+/// minting a separate `sbx-` one, so `namespace_prefix` and
+/// `provider_branch_name` are provably the same identity for the same
+/// `(project_id, environment)` pair.
+pub fn namespace_prefix(project_id: Uuid, environment: &str) -> Result<String> {
+    scoped_identity("rbx", project_id, environment)
+}
+
+fn scoped_identity(prefix: &str, project_id: Uuid, environment: &str) -> Result<String> {
     validate_environment_name(environment)?;
     let digest = Sha256::digest(format!("{project_id}:{environment}").as_bytes());
     let hash = hex::encode(&digest[..4]);
     let project = &project_id.simple().to_string()[..8];
     let slug = slugify(environment);
-    let fixed_len = "rbx-- -".len() + project.len() + hash.len();
+    let fixed_len = prefix.len() + "-- -".len() + project.len() + hash.len();
     let slug_len = MAX_PROVIDER_BRANCH_LEN.saturating_sub(fixed_len);
     let slug = slug.chars().take(slug_len).collect::<String>();
-    Ok(format!("rbx-{project}-{slug}-{hash}"))
+    Ok(format!("{prefix}-{project}-{slug}-{hash}"))
 }
 
 fn slugify(value: &str) -> String {
@@ -102,5 +114,35 @@ mod tests {
             );
         }
         validate_environment_name("feature/demo-1.2+agent@local").unwrap();
+    }
+
+    #[test]
+    fn namespace_prefix_is_deterministic() {
+        let id = Uuid::parse_str("3f5430e0-ee14-48cf-aa6c-633343533e5f").unwrap();
+        let first = namespace_prefix(id, "feature/My-Fine-Branch").unwrap();
+        let second = namespace_prefix(id, "feature/My-Fine-Branch").unwrap();
+        assert_eq!(first, second);
+        assert!(first.starts_with("rbx-3f5430e0-feature-my-fine-branch-"));
+        assert!(first.len() <= MAX_PROVIDER_BRANCH_LEN);
+    }
+
+    #[test]
+    fn namespace_prefix_rejects_invalid_environment_names() {
+        let id = Uuid::new_v4();
+        for value in ["feature name", "feature;rm", "-flag", "feature/", "a..b"] {
+            assert!(namespace_prefix(id, value).is_err(), "accepted {value}");
+        }
+    }
+
+    #[test]
+    fn namespace_prefix_matches_provider_branch_name_identity() {
+        // D2 (P0-3 ADR): namespace_prefix reuses the existing rbx- prefix
+        // rather than a distinct sbx- one, so the two functions are
+        // provably the same identity for the same inputs.
+        let id = Uuid::new_v4();
+        assert_eq!(
+            namespace_prefix(id, "feature/a").unwrap(),
+            provider_branch_name(id, "feature/a").unwrap()
+        );
     }
 }
