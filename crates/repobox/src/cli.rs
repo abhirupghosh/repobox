@@ -320,16 +320,16 @@ pub struct StackUpArgs {
     #[command(flatten)]
     pub environment: EnvironmentSelector,
 
-    /// Run SERVICE from local source. Repeatable; defaults to `REPOBOX_LOCAL`.
-    #[arg(long, value_name = "BINDING", env = "REPOBOX_LOCAL", value_delimiter = ',', action = ArgAction::Append)]
+    /// Run SERVICE from local source. Repeatable.
+    #[arg(long, value_name = "BINDING", value_delimiter = ',', action = ArgAction::Append)]
     pub local: Vec<String>,
 
     /// Bind SERVICE to the shared preprod deployment. Repeatable.
     #[arg(long, value_name = "BINDING", action = ArgAction::Append)]
     pub shared: Vec<String>,
 
-    /// Branch SERVICE's data for this sandbox. Repeatable; defaults to `REPOBOX_BRANCH`.
-    #[arg(long, value_name = "BINDING", env = "REPOBOX_BRANCH", value_delimiter = ',', action = ArgAction::Append)]
+    /// Branch SERVICE's data for this sandbox. Repeatable.
+    #[arg(long, value_name = "BINDING", value_delimiter = ',', action = ArgAction::Append)]
     pub branch: Vec<String>,
 
     /// Run SERVICE as a hosted sandbox. Repeatable.
@@ -697,7 +697,6 @@ pub struct HelpArgs {
 mod tests {
     use super::*;
     use clap::CommandFactory;
-    use std::ffi::OsStr;
 
     fn stack_command(args: &[&str]) -> StackCommand {
         match Cli::try_parse_from(args)
@@ -746,8 +745,6 @@ mod tests {
 
     #[test]
     fn stack_up_local_and_branch_split_on_commas() {
-        // The comma delimiter is the exact mechanism the REPOBOX_LOCAL / REPOBOX_BRANCH
-        // env defaults use to expand into multiple bindings.
         let args = up_args(&[
             "repobox",
             "stack",
@@ -762,17 +759,14 @@ mod tests {
     }
 
     #[test]
-    fn stack_up_local_is_env_backed_and_comma_split() {
+    fn stack_up_mode_flags_are_not_clap_env_backed() {
         let local = stack_up_arg("local");
-        assert_eq!(local.get_env(), Some(OsStr::new("REPOBOX_LOCAL")));
+        assert_eq!(local.get_env(), None);
         assert_eq!(local.get_value_delimiter(), Some(','));
         assert!(matches!(local.get_action(), ArgAction::Append));
-    }
 
-    #[test]
-    fn stack_up_branch_is_env_backed_and_comma_split() {
         let branch = stack_up_arg("branch");
-        assert_eq!(branch.get_env(), Some(OsStr::new("REPOBOX_BRANCH")));
+        assert_eq!(branch.get_env(), None);
         assert_eq!(branch.get_value_delimiter(), Some(','));
         assert!(matches!(branch.get_action(), ArgAction::Append));
     }
