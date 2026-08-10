@@ -64,6 +64,7 @@ The reviewers' biggest structural finding: three tracks drafted independently ha
 | `generate-schemas.sh` loop + `contract_schemas()` | **AX-3** extends once; additions append behind it |
 | Golden files | **AX-6** (single system; P1B-3's duplicate deleted) |
 | Committed workspace-manifest fixture | **P1A-3** (one copy; consumers reference it) |
+| `repobox help stack` | **AX-4** creates the topic and not-found wiring; **P1A-7** only appends workspace/configuration guidance after AX-4 |
 | `agent-contract.md` error-code table | Append-only; **AX-4** owns format + drift test |
 | `Cargo.toml` members + `release.yml` crate arrays | Serialized P2-2 → P3-5 → P4-2 |
 
@@ -75,17 +76,24 @@ P1B-1's `BindingTable` is `pub(crate)` internal resolver state containing `Resol
 Each row wraps one AX-3 `StackBinding` plus only the non-secret committed-manifest descriptors needed
 by guards and expansion: role, consumes, publish templates, attachment configuration, and build-arg
 names. It never contains resolved secret values and is never serialized, schema-registered, or
-persisted. P1B-1 explicitly maps P1A-3 `workspace::BindingMode` defaults into AX-3
+persisted. P1B-3 returns exactly one private, non-serializable `AttachmentPlan` partitioned into
+literal `values`, expanded `templates`, `build_arg_names`, and unresolved generated-secret
+descriptors; P1B-7 consumes that shape without inventing another attachment model. P1B-3 and P1B-9
+depend directly on AX-4 for `unknown_template_reference`, `binding_cycle_detected`, and
+`stack_state_invalid`; AX-4 PR #85 must carry those exhaustive-catalog amendments before either
+package dispatches. P1B-1 explicitly maps P1A-3 `workspace::BindingMode` defaults into AX-3
 `stack::BindingMode`; P1B-8 maps internal rows into AX-3 `StackStatus`, the sole public
 resolver-output schema. P1B-9 durably stores only a secret-free `PersistedStackState` containing
-that `StackStatus` snapshot plus PID, process-group, start-identity, and start-time metadata.
+that `StackStatus` snapshot plus PID, process-group, start-identity, and start-time metadata. Process
+identity is Linux `/proc/<pid>/stat` starttime or macOS `proc_pidinfo` BSD start time and must match
+before signalling; persisted HTTP(S) URLs contain no userinfo, query, or fragment.
 
 ## 4. Decisions required before dispatch
 
 | # | Decision | Blocks | Recommendation |
 |---|---|---|---|
 | D1 | Package-state store | AX-1 | **Resolved 2026-08-09 (user): GitHub issues** on `abhirupghosh/repobox` — one issue per package, track epics as parents, assignee = owner, PRs close via `Closes #N`. AX-1 re-scoped: protocol doc + PR template, no checkbox ledger |
-| D2 | Branch/namespace prefix `sbx-` vs existing `rbx-` | P1A-2, P1B-1, P2-7 | Settle in the P0-3 ADR: `sbx-` for stack-created branches; `rbx-` listed read-only, never reaped |
+| D2 | Branch/namespace prefix | P1A-2, P1B-1, P2-7 | **Resolved: reuse `rbx-`** for stack-created branches; reap eligibility requires the `_repobox_identity` stamp plus age, never prefix alone; do not introduce `sbx-` |
 | D3 | Schema-compat ruling: relaxing required `compose_service` in committed `config-v1.json` | P1A-1 | Allow, with an explicit Compatibility-section entry (widens writer acceptance) |
 | D4 | Master-key distribution (design requires cross-machine-identical derived secrets) | P1B-5, P1B-7 | Master key in Infisical (machine identity); OS keyring as cache |
 | D5 | Home for ops runbooks | — | **Applied**: `platform/docs/runbooks/` with `.html` pairs |
