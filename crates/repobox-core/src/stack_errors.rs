@@ -1,0 +1,309 @@
+//! Stable, machine-readable errors for the `repobox stack` command family.
+
+use crate::error::{ErrorKind, RepoboxError};
+
+/// Every refusal exposed by the stack resolver and runtime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StackErrorCode {
+    WorkspaceManifestNotFound,
+    WorkspaceManifestInvalid,
+    UnknownBinding,
+    IllegalModeForKind,
+    ConflictingModeFlags,
+    SharedTemporalRefused,
+    MigrationAgainstSharedDataRefused,
+    RedisNeverShared,
+    NatsRequiredForOutbox,
+    SharedFrontendIsShared,
+    WriteEscalationRequiresApproval,
+    BuildArgChangeRequiresRebuild,
+    LocalPortUnavailable,
+    SecretsBundleUnavailable,
+    BaseEnvironmentAttachOnly,
+    StackNotRunning,
+    UnknownTemplateReference,
+    BindingCycleDetected,
+    StackStateInvalid,
+    ProviderBranchListingUnavailable,
+}
+
+impl StackErrorCode {
+    /// The complete stable catalog, in documentation order.
+    pub const ALL: &'static [Self] = &[
+        Self::WorkspaceManifestNotFound,
+        Self::WorkspaceManifestInvalid,
+        Self::UnknownBinding,
+        Self::IllegalModeForKind,
+        Self::ConflictingModeFlags,
+        Self::SharedTemporalRefused,
+        Self::MigrationAgainstSharedDataRefused,
+        Self::RedisNeverShared,
+        Self::NatsRequiredForOutbox,
+        Self::SharedFrontendIsShared,
+        Self::WriteEscalationRequiresApproval,
+        Self::BuildArgChangeRequiresRebuild,
+        Self::LocalPortUnavailable,
+        Self::SecretsBundleUnavailable,
+        Self::BaseEnvironmentAttachOnly,
+        Self::StackNotRunning,
+        Self::UnknownTemplateReference,
+        Self::BindingCycleDetected,
+        Self::StackStateInvalid,
+        Self::ProviderBranchListingUnavailable,
+    ];
+
+    /// The stable `snake_case` value carried in a JSON error envelope.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::WorkspaceManifestNotFound => "workspace_manifest_not_found",
+            Self::WorkspaceManifestInvalid => "workspace_manifest_invalid",
+            Self::UnknownBinding => "unknown_binding",
+            Self::IllegalModeForKind => "illegal_mode_for_kind",
+            Self::ConflictingModeFlags => "conflicting_mode_flags",
+            Self::SharedTemporalRefused => "shared_temporal_refused",
+            Self::MigrationAgainstSharedDataRefused => "migration_against_shared_data_refused",
+            Self::RedisNeverShared => "redis_never_shared",
+            Self::NatsRequiredForOutbox => "nats_required_for_outbox",
+            Self::SharedFrontendIsShared => "shared_frontend_is_shared",
+            Self::WriteEscalationRequiresApproval => "write_escalation_requires_approval",
+            Self::BuildArgChangeRequiresRebuild => "build_arg_change_requires_rebuild",
+            Self::LocalPortUnavailable => "local_port_unavailable",
+            Self::SecretsBundleUnavailable => "secrets_bundle_unavailable",
+            Self::BaseEnvironmentAttachOnly => "base_environment_attach_only",
+            Self::StackNotRunning => "stack_not_running",
+            Self::UnknownTemplateReference => "unknown_template_reference",
+            Self::BindingCycleDetected => "binding_cycle_detected",
+            Self::StackStateInvalid => "stack_state_invalid",
+            Self::ProviderBranchListingUnavailable => "provider_branch_listing_unavailable",
+        }
+    }
+
+    /// The frozen error kind, and therefore exit code, for this refusal.
+    pub const fn kind(self) -> ErrorKind {
+        match self {
+            Self::WorkspaceManifestNotFound | Self::UnknownBinding | Self::StackNotRunning => {
+                ErrorKind::NotFound
+            }
+            Self::WorkspaceManifestInvalid
+            | Self::IllegalModeForKind
+            | Self::ConflictingModeFlags
+            | Self::SharedFrontendIsShared
+            | Self::WriteEscalationRequiresApproval
+            | Self::UnknownTemplateReference
+            | Self::BindingCycleDetected => ErrorKind::Usage,
+            Self::SharedTemporalRefused
+            | Self::MigrationAgainstSharedDataRefused
+            | Self::RedisNeverShared
+            | Self::NatsRequiredForOutbox
+            | Self::BuildArgChangeRequiresRebuild
+            | Self::LocalPortUnavailable
+            | Self::BaseEnvironmentAttachOnly
+            | Self::StackStateInvalid => ErrorKind::Conflict,
+            Self::SecretsBundleUnavailable | Self::ProviderBranchListingUnavailable => {
+                ErrorKind::Runtime
+            }
+        }
+    }
+
+    /// Concrete recovery guidance included with every catalog error.
+    pub const fn suggestion(self) -> &'static str {
+        match self {
+            Self::WorkspaceManifestNotFound => {
+                "Add `repobox.workspace.yml` at the workspace root, or re-run with `--repo PATH` pointing to a workspace."
+            }
+            Self::WorkspaceManifestInvalid => {
+                "Read the validation message, run `repobox help stack --json` for manifest rules, fix `repobox.workspace.yml`, and retry."
+            }
+            Self::UnknownBinding => {
+                "Run `repobox agent-context --json` to list workspace bindings, then retry with one of those names."
+            }
+            Self::IllegalModeForKind => {
+                "Run `repobox agent-context --json` to inspect the binding's legal modes, then choose a listed mode flag."
+            }
+            Self::ConflictingModeFlags => {
+                "Choose only one of `--shared`, `--local`, `--branch`, `--hosted`, or `--off` for the binding and retry."
+            }
+            Self::SharedTemporalRefused => {
+                "Re-run with `--shared temporal --yes` to accept preprod task-queue polling, or drop `--local worker`."
+            }
+            Self::MigrationAgainstSharedDataRefused => {
+                "Run `repobox stack up --branch postgres`, then re-run the migration with `repobox stack exec`."
+            }
+            Self::RedisNeverShared => {
+                "Re-run with `--local redis`, or use `--off redis` when the selected services do not need Redis."
+            }
+            Self::NatsRequiredForOutbox => "Re-run with `--local nats`, or drop `--local outbox`.",
+            Self::SharedFrontendIsShared => {
+                "Add `--local web` to exercise the local API through the UI, or drop `--local api`."
+            }
+            Self::WriteEscalationRequiresApproval => {
+                "Review the stack plan, then re-run with `--write --yes` to approve shared-data writes."
+            }
+            Self::BuildArgChangeRequiresRebuild => {
+                "Run `repobox stack down`, then re-run `repobox stack up` so the service is rebuilt with the new build argument."
+            }
+            Self::LocalPortUnavailable => {
+                "Stop the process using the port, or change the binding's local port in `repobox.workspace.yml`, then re-run `repobox stack up`."
+            }
+            Self::SecretsBundleUnavailable => {
+                "Run `infisical login` or `railway login` for the configured secret source, then retry `repobox stack up`."
+            }
+            Self::BaseEnvironmentAttachOnly => {
+                "Run `unset REPOBOX_BRANCH REPOBOX_ENV`; then attach with `repobox stack up --shared postgres`, or select a non-base environment with `repobox stack up --environment NON_BASE --branch postgres`."
+            }
+            Self::StackNotRunning => {
+                "Run `repobox stack up` for this workspace and environment, then retry the command."
+            }
+            Self::UnknownTemplateReference => {
+                "Run `repobox help stack --json`, replace the unknown template reference in `repobox.workspace.yml`, and retry."
+            }
+            Self::BindingCycleDetected => {
+                "Inspect `repobox.workspace.yml`, remove the reported publishes/consumes cycle, and retry `repobox stack up`."
+            }
+            Self::StackStateInvalid => {
+                "Do not signal processes or delete state blindly; inspect `repobox stack status --json` and repair the reported state or process identity before retrying."
+            }
+            Self::ProviderBranchListingUnavailable => {
+                "Retry `repobox stack list --remote --json` and confirm complete provider timestamps before running prune."
+            }
+        }
+    }
+
+    /// Build the standard Repobox error envelope payload for this code.
+    pub fn error(self, message: impl Into<String>) -> RepoboxError {
+        RepoboxError::new(self.kind(), self.code(), message).with_suggestion(self.suggestion())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use regex::Regex;
+
+    use super::{ErrorKind, StackErrorCode};
+    use crate::stack::GuardCode;
+
+    #[test]
+    fn catalog_contract_is_stable_and_actionable() {
+        let snake_case = Regex::new(r"^[a-z][a-z0-9_]*$").unwrap();
+        let codes = StackErrorCode::ALL
+            .iter()
+            .map(|code| code.code())
+            .collect::<Vec<_>>();
+        let unique = codes.iter().copied().collect::<BTreeSet<_>>();
+
+        assert_eq!(
+            unique.len(),
+            codes.len(),
+            "stack error codes must be unique"
+        );
+        for code in StackErrorCode::ALL {
+            assert!(
+                snake_case.is_match(code.code()),
+                "{} is not snake_case",
+                code.code()
+            );
+            assert!(
+                !code.suggestion().trim().is_empty(),
+                "{} has no suggestion",
+                code.code()
+            );
+            assert!(
+                (1..=6).contains(&code.kind().exit_code()),
+                "{} has an invalid exit code",
+                code.code()
+            );
+        }
+    }
+
+    #[test]
+    fn guard_error_codes_match_stack_plan_guard_codes() {
+        let pairs = [
+            (
+                StackErrorCode::SharedTemporalRefused,
+                GuardCode::SharedTemporalRefused,
+            ),
+            (
+                StackErrorCode::MigrationAgainstSharedDataRefused,
+                GuardCode::MigrationAgainstSharedDataRefused,
+            ),
+            (
+                StackErrorCode::RedisNeverShared,
+                GuardCode::RedisNeverShared,
+            ),
+            (
+                StackErrorCode::NatsRequiredForOutbox,
+                GuardCode::NatsRequiredForOutbox,
+            ),
+            (
+                StackErrorCode::SharedFrontendIsShared,
+                GuardCode::SharedFrontendIsShared,
+            ),
+        ];
+
+        for (error, guard) in pairs {
+            assert_eq!(error.code(), guard.as_str());
+        }
+    }
+
+    #[test]
+    fn error_uses_catalog_kind_code_and_suggestion() {
+        let code = StackErrorCode::StackNotRunning;
+        let error = code.error("no supervised process was found");
+
+        assert_eq!(error.kind, code.kind());
+        assert_eq!(error.code, code.code());
+        assert_eq!(error.suggestion.as_deref(), Some(code.suggestion()));
+    }
+
+    #[test]
+    fn workspace_manifest_recovery_uses_help_available_on_this_stack() {
+        let suggestion = StackErrorCode::WorkspaceManifestInvalid.suggestion();
+
+        assert!(suggestion.contains("`repobox help stack --json`"));
+        assert!(!suggestion.contains("config schema --workspace"));
+    }
+
+    #[test]
+    fn base_environment_recovery_changes_env_selection_or_mode() {
+        let suggestion = StackErrorCode::BaseEnvironmentAttachOnly.suggestion();
+
+        assert!(suggestion.contains("`unset REPOBOX_BRANCH REPOBOX_ENV`"));
+        assert!(suggestion.contains("`repobox stack up --shared postgres`"));
+        assert!(suggestion.contains("--environment NON_BASE --branch postgres"));
+    }
+
+    #[test]
+    fn downstream_contract_codes_have_frozen_kinds_and_actionable_suggestions() {
+        let cases = [
+            (StackErrorCode::UnknownTemplateReference, ErrorKind::Usage),
+            (StackErrorCode::BindingCycleDetected, ErrorKind::Usage),
+            (StackErrorCode::StackStateInvalid, ErrorKind::Conflict),
+            (
+                StackErrorCode::ProviderBranchListingUnavailable,
+                ErrorKind::Runtime,
+            ),
+        ];
+
+        for (code, kind) in cases {
+            assert_eq!(code.kind(), kind, "{} changed kind", code.code());
+            assert!(!code.suggestion().trim().is_empty());
+        }
+        assert!(
+            StackErrorCode::StackStateInvalid
+                .suggestion()
+                .contains("Do not signal processes or delete state blindly")
+        );
+        assert!(
+            StackErrorCode::StackStateInvalid
+                .suggestion()
+                .contains("`repobox stack status --json`")
+        );
+        assert!(
+            StackErrorCode::ProviderBranchListingUnavailable
+                .suggestion()
+                .contains("`repobox stack list --remote --json`")
+        );
+    }
+}
