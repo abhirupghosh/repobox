@@ -149,13 +149,13 @@ plan  environment=fix/outbox-dedup  workspace=platform
                requires a Railway variable write plus restart.
                Add --local web to exercise your api through a UI.
 
-  postgres   branch   xata  sbx-3f9a1c22-fix-outbox-dedup-9b41   (source: --branch)
+  postgres   branch   xata  rbx-3f9a1c22-fix-outbox-dedup-9b41   (source: --branch)
   redis      local    redis://127.0.0.1:16379/0        (source: guard: never shared)
   temporal   local    127.0.0.1:17233                  (source: guard: local worker in scope)
   nats       off      NEURA_NATS_URL=""             (source: default)
   blob       skipped  storage.tier=platform            (source: default)
 
-  isolation  namespace=sbx-3f9a1c22-fix-outbox-dedup-9b41
+  isolation  namespace=rbx-3f9a1c22-fix-outbox-dedup-9b41
 ```
 
 What happens, each step recorded in the append-only job ledger (`crates/repobox-core/src/jobs.rs`) so a failure is resumable with `repobox job resume`:
@@ -214,7 +214,7 @@ repobox stack list --remote --json    # every live sandbox org-wide, from the pr
 repobox stack prune --older-than 72h --yes --json
 ```
 
-No registry service, no daemon. The provider's branch list *is* the registry: every branch repobox creates carries the deterministic `sbx-<project8>-` prefix and a creation timestamp. A nightly GitHub Action runs `repobox stack prune`. This satisfies the phase plan's D16 "reaper, phase-1-mandatory" and its "registry lives outside the product DB" constraint (invariant 5 — the constraint the unmerged branch's implementation violated) without introducing new infrastructure. **Prerequisite:** the non-interactive CLI and the reaper both need an org-level Xata API key, which does not exist yet (`.brainstorm/phase0a/coordination-notes.md:92` logs it as a Phase-1 blocker) — minting it is a hard prerequisite, not a follow-up.
+No registry service, no daemon. The provider's branch list *is* the registry: every branch repobox creates carries the deterministic `rbx-<project8>-` prefix (D2, resolved: reuse the existing `rbx-` prefix rather than a new `sbx-` one) and a creation timestamp. A nightly GitHub Action runs `repobox stack prune`. This satisfies the phase plan's D16 "reaper, phase-1-mandatory" and its "registry lives outside the product DB" constraint (invariant 5 — the constraint the unmerged branch's implementation violated) without introducing new infrastructure. **Prerequisite:** the non-interactive CLI and the reaper both need an org-level Xata API key, which does not exist yet (`.brainstorm/phase0a/coordination-notes.md:92` logs it as a Phase-1 blocker) — minting it is a hard prerequisite, not a follow-up.
 
 ---
 
@@ -249,7 +249,7 @@ For every stateful service declaring a `namespace_env`, repobox sets it from one
 
 ```
 namespace = namespace_prefix(project_id, environment)
-          = "sbx-" + project_id[..8] + "-" + slug(environment) + "-" + sha256(project_id:environment)[..4]
+          = "rbx-" + project_id[..8] + "-" + slug(environment) + "-" + sha256(project_id:environment)[..4]
 ```
 
 This is a thin wrapper over the identical SHA-256 that `provider_branch_name` (`crates/repobox-core/src/identity.rs:39`) already computes, so a keyspace prefix, an S3 prefix, a Temporal namespace, a trace environment tag and a data branch name are provably the same identity. Unconditional application is the property that makes `shared` mode safe by construction rather than by convention.
@@ -500,7 +500,7 @@ Scoped deliberately to **exec recipes only** — no container builds, no new pro
 - Provider selection driven by the `RemoteServiceConfig` tagged enum, replacing the hardcoded `PlanetScaleClient` at the ~8 wiring sites in `crates/repobox/src/app.rs`.
 - `_repobox_identity` stamp write + verify; migration refusal keyed off the stamp.
 - `preflight:` hook shelling to `scripts/db_preflight.py` before a branch is handed to any process.
-- `repobox stack list --remote` and `prune --older-than`, reaping Xata branches by the `sbx-` prefix. Nightly GitHub Action calling the same binary with a service token.
+- `repobox stack list --remote` and `prune --older-than`, reaping Xata branches by the `rbx-` prefix. Nightly GitHub Action calling the same binary with a service token.
 
 ### Phase 3 — containerized local bindings (+2–3 weeks)
 
@@ -557,7 +557,7 @@ The last one deserves a sentence: `alien dev` is `Platform::Local`-only, deliber
 
 **Shared preprod Postgres reachable from every laptop.** Post-cutover this is a direct TLS connection to Xata, not a public proxy — better than the pre-cutover world, but the exposure is now credential hygiene plus connection budget. The seatbelts: the default credential is **read-only** (must be created before rollout, or this ships with no seatbelt at all — hard prerequisite), sandbox pools are small against Xata's `max_connections=100` of which preprod's own services plan ~85, and `stack down` closes the pool.
 
-**Sandbox data-sharing semantics conflict with the phase plan's naming.** repobox derives branch names deterministically from `(project_id, environment)`, so two developers — or a developer and their agent — on the same git branch converge on the *same* branch. `.brainstorm/04-phase-plan.md` specifies `sbx-{owner}-{slug}`, which gives every owner a *different* branch. The task brief says data should be shared across sandboxes by default, which favours the deterministic form; the phase plan favours owner isolation. **This needs an explicit decision before Phase 2**, and the derivation should be made configurable either way.
+**Sandbox data-sharing semantics conflict with the phase plan's naming.** repobox derives branch names deterministically from `(project_id, environment)`, so two developers — or a developer and their agent — on the same git branch converge on the *same* branch. `.brainstorm/04-phase-plan.md` specifies `sbx-{owner}-{slug}`, which gives every owner a *different* branch. (The letters themselves are settled — D2 resolved to reuse the existing `rbx-` prefix, and that's what shipped in P1A-2; the conflict below is about the *shape* of the name, owner-scoped vs. deterministic, not the prefix string.) The task brief says data should be shared across sandboxes by default, which favours the deterministic form; the phase plan favours owner isolation. **This needs an explicit decision before Phase 2**, and the derivation should be made configurable either way.
 
 **`shared` means preprod's live deployment, not a pinned artifact.** A preprod redeploy mid-session changes your sandbox's behaviour under you; offline work is impossible; you cannot combine pinned code with branched data. Image publishing plus the `image:` binding mode (Phase 4) is the fix, and it is deliberately deferred — no repo pushes images anywhere today.
 
