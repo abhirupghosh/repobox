@@ -194,3 +194,58 @@ fn rejects_missing_local_recipe() {
     config.bindings.get_mut("api").unwrap().local = None;
     assert_eq!(config.validate().unwrap_err().code, "missing_local_recipe");
 }
+
+/// The nested untagged enum must still honor `deny_unknown_fields`: a bogus key
+/// inside a `{ direct, refuse_when_shared }` detail map matches neither variant
+/// and is rejected at parse time (untagged enums are the classic silent-accept
+/// hazard — prove it does not happen here).
+#[test]
+fn rejects_bogus_key_in_state_env_binding() {
+    let manifest = BASE_MANIFEST.replace(
+        "    local: { image: img, port: 5432 }\n",
+        "    local: { image: img, port: 5432 }\n    env:\n      DATABASE_URL: { direct: true, bogus_detail: 1 }\n",
+    );
+    assert_parse_rejected(&manifest);
+}
+
+#[test]
+fn rejects_duplicate_workspace_member() {
+    let manifest = BASE_MANIFEST.replace(
+        "  - { name: backend, repo: org/repo, path: ., git: { base_branch: main } }\n",
+        "  - { name: backend, repo: org/repo, path: ., git: { base_branch: main } }\n  - { name: backend, repo: org/other, path: ./other }\n",
+    );
+    let error = WorkspaceConfig::from_yaml(&manifest).expect_err("duplicate member rejected");
+    assert_eq!(error.code, "duplicate_workspace_member");
+    assert_eq!(error.kind, ErrorKind::Usage);
+}
+
+#[test]
+fn rejects_invalid_binding_env_name() {
+    let manifest = BASE_MANIFEST.replace(
+        "    publishes: { PEPPER_API_URL: '{url}' }\n",
+        "    publishes: { PEPPER_API_URL: '{url}' }\n    env:\n      \"1BAD\": { value: x }\n",
+    );
+    let error = WorkspaceConfig::from_yaml(&manifest).expect_err("invalid env name rejected");
+    assert_eq!(error.code, "invalid_environment_variable");
+}
+
+#[test]
+fn rejects_conflicting_env_value() {
+    let manifest = BASE_MANIFEST.replace(
+        "    publishes: { PEPPER_API_URL: '{url}' }\n",
+        "    publishes: { PEPPER_API_URL: '{url}' }\n    env:\n      BOTH: { value: x, generated: { bytes: 16 } }\n",
+    );
+    let error =
+        WorkspaceConfig::from_yaml(&manifest).expect_err("conflicting value source rejected");
+    assert_eq!(error.code, "conflicting_env_value");
+}
+
+#[test]
+fn rejects_invalid_state_env_name() {
+    let manifest = BASE_MANIFEST.replace(
+        "    local: { image: img, port: 5432 }\n",
+        "    local: { image: img, port: 5432 }\n    env: { \"2BAD\": url }\n",
+    );
+    let error = WorkspaceConfig::from_yaml(&manifest).expect_err("invalid state env name rejected");
+    assert_eq!(error.code, "invalid_environment_variable");
+}

@@ -359,11 +359,19 @@ impl WorkspaceConfig {
             .with_suggestion("Give the workspace a short, non-empty name."));
         }
 
-        let member_names: BTreeSet<&str> = self
-            .members
-            .iter()
-            .map(|member| member.name.as_str())
-            .collect();
+        let mut member_names: BTreeSet<&str> = BTreeSet::new();
+        for member in &self.members {
+            if !member_names.insert(member.name.as_str()) {
+                return Err(RepoboxError::new(
+                    ErrorKind::Usage,
+                    "duplicate_workspace_member",
+                    format!("member name `{}` is declared more than once", member.name),
+                )
+                .with_suggestion(
+                    "Give each member a unique name; name-based resolution must be unambiguous.",
+                ));
+            }
+        }
         let binding_names: BTreeSet<&str> = self.bindings.keys().map(String::as_str).collect();
 
         let mut published_env: BTreeSet<&str> = BTreeSet::new();
@@ -412,6 +420,21 @@ impl WorkspaceConfig {
                     .with_suggestion("Publish each environment variable from exactly one binding."));
                 }
             }
+            for (env_name, value) in &binding.env {
+                config::validate_env_name(env_name)?;
+                if value.value.is_some() && value.generated.is_some() {
+                    return Err(RepoboxError::new(
+                        ErrorKind::Usage,
+                        "conflicting_env_value",
+                        format!(
+                            "binding `{name}` env `{env_name}` sets both `value` and `generated`"
+                        ),
+                    )
+                    .with_suggestion(
+                        "Give an env entry at most one value source: `value` or `generated`.",
+                    ));
+                }
+            }
         }
 
         for (name, service) in &self.state {
@@ -430,6 +453,9 @@ impl WorkspaceConfig {
                     format!("state service `{name}` defaults to local but declares no local block"),
                 )
                 .with_suggestion("Add a `local` image/port block for the service."));
+            }
+            for env_name in service.env.keys() {
+                config::validate_env_name(env_name)?;
             }
         }
         Ok(())
