@@ -14,29 +14,20 @@
   {
    "id": "D2",
    "decision": "Sandbox namespace/branch prefix: sbx- (design) vs rbx- (existing provider_branch_name, identity.rs:47)",
-   "blocks": [
-    "P1A-2",
-    "P1B-1",
-    "P2-7"
-   ],
-   "recommendation": "record in P0-3 ADR; sbx- for stack-created branches, rbx- listed read-only and never reaped"
+   "blocks": [],
+   "recommendation": "RESOLVED 2026-08-10 (user): rbx- everywhere \u2014 reuse the existing prefix. Reaper safety therefore moves entirely to the _repobox_identity stamp: a branch is reap-eligible ONLY if stamped as a stack sandbox AND past TTL; unstamped rbx- branches (v0.1 env branches) are listed read-only and never reaped. Data-branch naming: deterministic shared-per-git-branch (dev + agent converge); --environment is the isolation escape hatch."
   },
   {
    "id": "D3",
    "decision": "Schema-compat ruling: relaxing required compose_service in committed config-v1.json under additive-only schema_version 1",
-   "blocks": [
-    "P1A-1"
-   ],
-   "recommendation": "allow with explicit Compatibility-section entry (widening writer acceptance; readers unchanged), else add optional sibling field"
+   "blocks": [],
+   "recommendation": "RESOLVED 2026-08-10 (user): allow the relaxation; record the ruling as precedent in agent-contract.md Compatibility (widening writer acceptance is backward-compatible)."
   },
   {
    "id": "D4",
    "decision": "Workspace master-key distribution for cross-machine-identical derived secrets",
-   "blocks": [
-    "P1B-5",
-    "P1B-7"
-   ],
-   "recommendation": "master key in Infisical (machine identity), OS keyring as cache"
+   "blocks": [],
+   "recommendation": "RESOLVED 2026-08-10 (user): workspace master key stored in Infisical as REPOBOX_WORKSPACE_MASTER_KEY (machine identity); OS keyring is a cache only."
   },
   {
    "id": "D5",
@@ -47,26 +38,20 @@
   {
    "id": "D6",
    "decision": "SemVer/CHANGELOG handling for the source-breaking DatabaseProvider trait widening on a published crate",
-   "blocks": [
-    "P2-1"
-   ],
-   "recommendation": "minor-with-documented-break pre-1.0 + CHANGELOG entry; release-plz reviewed"
+   "blocks": [],
+   "recommendation": "RESOLVED 2026-08-10 (user, after clarification): trait STAYS PUBLIC and externally implementable \u2014 sealed-trait rejected. Ship the widening as a pre-1.0 minor with an explicit breaking-change CHANGELOG entry reviewed in the release-plz PR."
   },
   {
    "id": "D7",
    "decision": "Add tokio + unix-only nix to repobox-core (published) for process supervision",
-   "blocks": [
-    "P3-3"
-   ],
-   "recommendation": "accept behind a feature flag, or keep supervision in the bin crate"
+   "blocks": [],
+   "recommendation": "RESOLVED 2026-08-10 (user): new small repobox-process workspace crate; repobox-core stays dependency-light; add crate to release.yml arrays + architecture.md."
   },
   {
    "id": "D8",
    "decision": "stack_status as its own committed schema vs a stack_plan variant",
-   "blocks": [
-    "AX-3"
-   ],
-   "recommendation": "separate stack-status-v1.json"
+   "blocks": [],
+   "recommendation": "RESOLVED 2026-08-10 (synthesis, conventional default): separate stack-status-v1.json."
   },
   {
    "id": "D9",
@@ -88,10 +73,8 @@
   {
    "id": "D11",
    "decision": "Repo visibility: confirm repobox stays private before AX-7 adds the internal design doc to llms.txt",
-   "blocks": [
-    "AX-7"
-   ],
-   "recommendation": "stays private for now (made private 2026-08-09); split doc if re-published"
+   "blocks": [],
+   "recommendation": "RESOLVED 2026-08-10: repo stays private; AX-7 may index the doc in llms.txt; split-before-republication rule stands."
   }
  ],
  "deferred_by_design": [
@@ -871,7 +854,8 @@
    "agent_brief": "Two small fixes that unblock Phase 1. First, extend COMPOSE_NAMES in crates/repobox-runtime-compose/src/detect.rs with docker-compose.services.yml/.yaml, and make ComposeRuntime::detect in driver.rs use its already-stored self.files/self.profiles via detect_configuration when files are configured, falling back to detect_repository otherwise. Second, change LocalServiceConfig.compose_service in crates/repobox-core/src/config.rs to Option<String> so a native-runtime project can declare a Postgres service, and enforce it in validate() only under RuntimeConfig::Compose with the new Usage error code compose_service_required. Update the four call sites (initialize.rs, app.rs remote_services, environment.rs bootstrap import), regenerate docs/schemas/config-v1.json, and finish on fmt, clippy, test, and the schema diff gate.",
    "corrections": [
     "BLOCKED ON DECISION D3: relaxing LocalServiceConfig.compose_service removes a required entry from committed config-v1.json (schema_version 1 additive-only rule). Get the ruling recorded in agent-contract.md Compatibility first, or add an optional sibling field instead.",
-    "P2-3 now depends on this package; coordinate the config.rs/environment.rs fence."
+    "P2-3 now depends on this package; coordinate the config.rs/environment.rs fence.",
+    "D3 RESOLVED: relaxation allowed; add the compatibility ruling to agent-contract.md Compatibility section in this PR."
    ]
   },
   {
@@ -943,7 +927,8 @@
    ],
    "agent_brief": "In crates/repobox-core/src/identity.rs, factor the body of provider_branch_name into a private helper parameterized by a short prefix, then add pub fn namespace_prefix(project_id: Uuid, environment: &str) -> Result<String> that produces \"sbx-{project8}-{slug}-{hash4}\" from the identical SHA-256 of \"{project_id}:{environment}\" and the identical slugify/63-char truncation. provider_branch_name must keep producing byte-identical output: the existing test asserting the rbx-3f5430e0-feature-my-fine-branch- prefix must still pass unmodified. Add tests for determinism, the length bound, invalid-environment rejection, and prefix-only difference between the two functions. Do not wire the function into any caller; P1B consumes it.",
    "corrections": [
-    "Sole owner of crates/repobox-core/src/identity.rs namespace_prefix; P1B-1's duplicate implementation is deleted. Prefix constant comes from D2 (P0-3 ADR)."
+    "Sole owner of crates/repobox-core/src/identity.rs namespace_prefix; P1B-1's duplicate implementation is deleted. Prefix constant comes from D2 (P0-3 ADR).",
+    "D2 RESOLVED: namespace_prefix emits rbx- (reuse the existing prefix; no sbx- anywhere). Deterministic shared-per-git-branch derivation confirmed."
    ]
   },
   {
@@ -1556,7 +1541,8 @@
    "agent_brief": "Create the pure core of repobox's binding resolver. First add namespace_prefix to crates/repobox-core/src/identity.rs as a thin wrapper over the same SHA-256 identity provider_branch_name already computes, so a keyspace prefix and a data branch name are provably the same identity; reuse the existing slugify, validate_environment_name and 63-character bound. Then create crates/repobox/src/stack.rs with the mode/mode_source/binding types and a pure resolve_modes function implementing precedence flag > env > (guard slot, filled in P1B-2) > manifest default_mode, plus kind legality. Errors use RepoboxError::new(ErrorKind::Usage, \"illegal_binding_mode\", ..).with_suggestion(..). No I/O, no network. repobox is bin-only, so tests go in an in-file #[cfg(test)] mod tests.",
    "corrections": [
     "Does NOT touch identity.rs (P1A-2 owns namespace_prefix) and does NOT create stack.rs (edits P1A-5's file). Consumes BindingMode/ModeSource/GuardCode from repobox_core::stack (AX-3); defines only the resolver logic.",
-    "resolve_modes() is the single mode-precedence implementation (flags > env > guard > manifest default); P1A-6's selection() is deleted."
+    "resolve_modes() is the single mode-precedence implementation (flags > env > guard > manifest default); P1A-6's selection() is deleted.",
+    "D2 RESOLVED: prefix is rbx-; deterministic shared-per-git-branch naming confirmed (agent + dev converge on one data branch; --environment isolates)."
    ]
   },
   {
@@ -1864,7 +1850,8 @@
    "size": "M",
    "agent_brief": "Extend crates/repobox/src/credentials.rs so the four generated_stable secrets are stable per environment and reproducible: a rotating NEXT_SERVER_ACTIONS_ENCRYPTION_KEY breaks every open tab, and BILLING_DEK_MASTER_KEY is validated at import time by the backend regardless of billing provider. Add a workspace master key stored through the existing CredentialStore (OS keyring with the 0600 file fallback already implemented), keyed workspace.{workspace_id}.master, then derive each secret with HKDF-SHA256 over (master, salt=workspace_id, info=environment+name). Verify the hkdf crate version actually resolves against the pinned sha2 0.11 before adding it; if it does not, implement RFC 5869 extract/expand in-crate and prove it with the published test vectors. Minting the master key is a durable local mutation: honour --yes/--no-input.",
    "corrections": [
-    "BLOCKED ON DECISION D4 (master-key distribution). Recommended: workspace master key stored in Infisical (machine identity) with the OS keyring as cache, satisfying 'identical across machines'; per-machine keyring alone ships the divergence the package exists to prevent."
+    "BLOCKED ON DECISION D4 (master-key distribution). Recommended: workspace master key stored in Infisical (machine identity) with the OS keyring as cache, satisfying 'identical across machines'; per-machine keyring alone ships the divergence the package exists to prevent.",
+    "D4 RESOLVED: master key = REPOBOX_WORKSPACE_MASTER_KEY in Infisical (machine identity), keyring caches; provisioning of the secret itself happens in the P0-1 runbook."
    ]
   },
   {
@@ -2034,7 +2021,8 @@
    "agent_brief": "Join every piece of P1B into the runnable environment. Merge in strict order: L1 the preprod bundle from secrets.rs, L2 the namespace vars applied unconditionally for every stateful binding regardless of mode (this is what makes shared mode safe by construction rather than by convention), L3 per-mode attachment from the resolver, then the manifest's forced safety overrides and the HKDF-derived stable secrets. Record which layer set each variable so status --json can report it. Then run each local binding's exec recipe through the same native pattern app.rs already uses at lines 402-470: TokioCommand, member working directory, .envs(&variables), kill_on_drop, stream_log_child with a redactor seeded from every bundle and derived value. Respect --dry-run, --json, --yes and --no-input exactly as the agent contract specifies; the dry-run plan must contain names and layers, never values.",
    "corrections": [
     "Consume repobox_core::process primitives if P3-3 has landed; otherwise reuse app.rs:402-470 spawn shape \u2014 P3-3 now depends on this package, so land this first and let P3-3 move the code under it.",
-    "Depends on P0-1 (read-only shared-mode credential)."
+    "Depends on P0-1 (read-only shared-mode credential).",
+    "D4 RESOLVED: derive from the Infisical-stored master key (see P1B-5)."
    ]
   },
   {
@@ -2243,7 +2231,8 @@
    "agent_brief": "repobox's `DatabaseProvider` trait (crates/repobox-core/src/provider.rs) is shaped around PlanetScale: organizations, cluster sizes, backups, and control-plane roles. Xata has none of those (its runtime role is set by SQL, and its listing is project-scoped), and `Branch` has no timestamp, which a prune-by-age reaper requires. Widen the trait so a partial provider is expressible: add `created_at: Option<DateTime<Utc>>` to `Branch`, give the nine PlanetScale-only methods default bodies that return a new stable `provider_operation_unsupported` error (ErrorKind::Usage, with a suggestion), and promote `connection_urls` to a trait method whose default delegates to the existing free function. PlanetScale must keep overriding everything so its behaviour is unchanged. Document the capability matrix in docs/architecture.md and the new code in docs/agent-contract.md. Additive only \u2014 no field removals, no code renames.",
    "corrections": [
     "Drop the created_at change entirely \u2014 provider.rs:54 already has required created_at: DateTime<Utc>; making it Option would be a non-additive break. Keep defaulted-method widening + connection_urls trait promotion.",
-    "Published-crate API break: add CHANGELOG breaking-change entry and version-bump decision (D6); replace the vacuous grep acceptance with a real test."
+    "Published-crate API break: add CHANGELOG breaking-change entry and version-bump decision (D6); replace the vacuous grep acceptance with a real test.",
+    "D6 RESOLVED: DatabaseProvider stays public/implementable (sealed-trait rejected); pre-1.0 minor + breaking-change CHANGELOG entry."
    ]
   },
   {
@@ -2922,7 +2911,8 @@
    "corrections": [
     "cli.rs flags (--remote/--older-than) are declared by P1A-5; this package implements Xata-side listing/reaping behind that grammar and edits help text only.",
     "Reap guard rewritten against the real type: Branch.created_at is non-optional; map a missing wire createdAt in repobox-provider-xata to hard error xata_branch_listing_unavailable \u2014 never reap on listing uncertainty. rbx- branches: list them read-only in stack list --remote, never reap.",
-    "Acceptance runs in the fixture workspace dir, not the repobox repo root. Regenerate docs/cli-audit.{json,md} in the same PR (CLI surface changed)."
+    "Acceptance runs in the fixture workspace dir, not the repobox repo root. Regenerate docs/cli-audit.{json,md} in the same PR (CLI surface changed).",
+    "D2 RESOLVED: prefix filtering is DEAD as a reap guard. Reap eligibility = _repobox_identity stamp identifies a stack sandbox AND age > TTL, verified per branch before delete; unstamped branches are listed read-only and never touched. This supersedes every sbx-/rbx- filter mention in this package."
    ]
   },
   {
@@ -3284,7 +3274,8 @@
    "agent_brief": "The child-process supervision machinery repobox needs for a second runtime driver is currently trapped inside the binary crate. `crates/repobox/src/app.rs` holds `RuntimeChildControl` (~line 48), `native_child_control`/`native_inherits_stdin`/`configure_native_process_group` (70-88), `ManagedRuntimeChild` with its signal/kill/Drop logic (738-848), `stop_interrupted_runtime` (850), `foreground_ctrl_c` (887), `wait_native_runtime_child` (895), and the `native_runtime_cleanup_*` error constructors (971-1017). Both the compose log path (`RuntimeChildControl::Immediate`) and the native run path already share them. Move them verbatim into a new `crates/repobox-core/src/process.rs` and import them back into app.rs. This is a pure refactor: no timeout, signal, or error-code semantics may change, because docs/configuration.md (the 'Native runtimes receive a graceful interrupt and ten seconds\u2026' paragraph) and docs/agent-contract.md (`native_runtime_cleanup_incomplete`) both document the current behavior exactly.\n\nTwo dependency consequences you must handle. First, `OperationCancellation` (crates/repobox/src/environment.rs:68) is a parameter of `wait_native_runtime_child` and `stop_interrupted_runtime`, so it moves to `repobox_core::process` too; leave `pub use repobox_core::process::OperationCancellation;` behind in environment.rs so the ~six `environment::OperationCancellation` references in crates/repobox/src/main.rs and the many in app.rs keep compiling untouched. Second, `repobox-core` has neither `tokio` nor `nix` today \u2014 add `tokio.workspace = true` to its `[dependencies]` and a `[target.'cfg(unix)'.dependencies]` block with `nix.workspace = true`, reusing the workspace pins in the root Cargo.toml. Keep every `#[cfg(unix)]` boundary exactly where it is; the workspace forbids `unsafe_code`, so do not introduce any.\n\nMove the covering unit tests with the code, keeping their names identical (`interactive_native_human_output_stays_in_foreground_process_group`, `native_interruption_io_failure_preserves_cleanup_diagnostic`, `interactive_native_child_inherits_callers_process_group`, `foreground_native_sigint_exit_is_a_clean_interruption`, and the `supports_graceful_interrupt` assertions) so a reviewer can diff them one-to-one. Update the `repobox-core` row of the crate table in docs/architecture.md. Verify with `cargo test -p repobox-core process::`, then `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo test --workspace --all-targets --locked`, `cargo package --workspace --locked --no-verify`, and `scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas`.",
    "size": "L",
    "corrections": [
-    "Size L. BLOCKED ON DECISION D7: moving supervision into repobox-core adds tokio + unix-only nix to a published crate that has neither. Depends on P1B-7 (which reuses the app.rs region this package relocates)."
+    "Size L. BLOCKED ON DECISION D7: moving supervision into repobox-core adds tokio + unix-only nix to a published crate that has neither. Depends on P1B-7 (which reuses the app.rs region this package relocates).",
+    "D7 RESOLVED: extract into a NEW repobox-process crate (not repobox-core, no feature flag); add to release.yml arrays + docs/architecture.md crate table."
    ]
   },
   {
@@ -4851,7 +4842,8 @@
    "size": "M",
    "agent_brief": "You are adding the machine-readable wire contract for `repobox stack` to repobox-core. Read docs/features/sandboxed-stacks.md \u00a72 'Agents', \u00a73.2 and \u00a73.3 first \u2014 they fix the per-binding shape `{name, member, mode, mode_source, url, health, namespace}`, the five modes (shared|local|branch|hosted|off), the four mode sources (flag|env|guard|manifest), the three env layers, and the five named guards. Then read crates/repobox-core/src/output.rs for the derive/serde house style and docs/schemas/dry-run-v1.json for the committed-schema style.\n\nCreate crates/repobox-core/src/stack.rs with the full type set listed in this package's changes, all deriving `Clone, Debug, Deserialize, JsonSchema, Serialize`, enums with `#[serde(rename_all = \"snake_case\")]`. Two rules matter more than the rest and must be stated in a module doc comment. First: optional fields serialize as explicit `null` \u2014 do NOT use `skip_serializing_if` here even though RepoboxError does, because agents and AX-6's golden files depend on a stable key set. Second: `EnvAssignment` carries variable NAMES, layer and provenance only \u2014 never values \u2014 so no stack JSON can leak a secret. Reuse `crate::output::PlannedCall` for `provider_calls`; do not redefine it. Add unit tests for snake_case variant strings, full round-trip, explicit-null serialization, and GuardCode uniqueness.\n\nWire it into the existing contract machinery with three surgical edits: `pub mod stack;` in crates/repobox-core/src/lib.rs; two entries each in `contract_schemas()` (app.rs:2231) and the `output_schema_refs` object (app.rs:2174-2179), touching nothing else in app.rs; and `stack_plan stack_status` appended to the loop on line 20 of scripts/generate-schemas.sh (the existing underscore-to-dash mapping already yields the right filenames). Then run scripts/generate-schemas.sh to produce docs/schemas/stack-plan-v1.json and stack-status-v1.json and commit them exactly as generated \u2014 never hand-edit a schema. Finally add the two `(key, file)` tuples to `committed_schema_snapshots_match_the_binary` in crates/repobox/tests/cli.rs, touching nothing else there. Add no CLI command, flag, resolver, or config type \u2014 P1 owns those. Verify with all nine acceptance commands, ending with `scripts/verify-package.sh`.",
    "corrections": [
-    "Sole owner of the stack wire types (BindingMode/ModeSource/GuardCode/StackPlan/StackStatus) in crates/repobox-core/src/stack.rs AND of the one-time generate-schemas.sh loop + contract_schemas() extension. P1A-6/P1B-1/P1B-8/P2-7 consume repobox_core::stack::*; stack_binding_table is superseded by stack_status."
+    "Sole owner of the stack wire types (BindingMode/ModeSource/GuardCode/StackPlan/StackStatus) in crates/repobox-core/src/stack.rs AND of the one-time generate-schemas.sh loop + contract_schemas() extension. P1A-6/P1B-1/P1B-8/P2-7 consume repobox_core::stack::*; stack_binding_table is superseded by stack_status.",
+    "D8 RESOLVED: separate stack-status-v1.json schema."
    ]
   },
   {
@@ -5286,7 +5278,8 @@
    "size": "M",
    "agent_brief": "You are the documentation-truth pass for the stack surface. Before writing a word, read crates/repobox/src/cli.rs and run `./target/debug/repobox agent-context --json --no-input` \u2014 the shipped `StackCommand` enum and the live command manifest are authoritative, and every subcommand, flag, and environment variable you document must exist there. The expected subcommand set is up/down/status/url/exec/list/prune, but verify rather than assume; if the binary and docs/features/sandboxed-stacks.md disagree, document the binary and note the discrepancy in your PR.\n\nMake five documentation edits. docs/agent-contract.md: insert the `stack` subtree into the fenced command-grammar tree (lines 15-57); add the repeatable mode flags plus `--write`, `REPOBOX_LOCAL` and `REPOBOX_BRANCH`, and the flag > env > guard > manifest precedence to `## Global controls`; add a short `stack_plan` / `stack_status` subsection to `## Output` naming the committed schema paths and the `mode_source` / `guard.code` fields; and add one `## Compatibility` line confirming stack payloads sit inside the same schema_version 1 additive-only boundary. docs/configuration.md: add `## Workspace manifest` between `## Services` and `## Bootstrap modes`, matching the file's example-then-prose style, covering workspace/members/data/bindings/state/secrets, the four-level precedence, the generated artifacts under ~/.local/state/repobox/<workspace-id>/<environment>/, the invariant that nothing is written inside a repository, and the explicit statement that `.repobox.yml` is unchanged with no migration. docs/llms.txt: add the two new feature documents to `## Initiative`. docs/cli-audit.md and docs/cli-audit.json: re-run the quoted commands and paste real output \u2014 the `command_groups` count and the test count both change once `stack` exists \u2014 and extend the pattern-audit evidence cells without downgrading any existing `yes`.\n\nThen add one test to the existing crates/repobox/tests/contract_docs.rs (created by AX-4 \u2014 extend it, do not rewrite it): `documented_command_grammar_matches_the_binary`, which recursively extracts command paths from `agent-context --json` the same way scripts/audit-help.sh does in jq, and asserts bidirectional agreement with the fenced grammar block in docs/agent-contract.md \u2014 every binary command documented, and every documented leaf present in the binary. Touch no crate src/ file; if the CLI is wrong, report it rather than patching it. Verify with all eight acceptance commands, including the `command_groups` count check and `scripts/verify-package.sh`.",
    "corrections": [
-    "Error-code table and docs are append-only; every later package adding codes appends in its own PR (AX-4 owns the format + drift test). Regenerating docs/cli-audit.{json,md} is a per-PR protocol rule for any CLI-surface change, not a one-time AX-7 action."
+    "Error-code table and docs are append-only; every later package adding codes appends in its own PR (AX-4 owns the format + drift test). Regenerating docs/cli-audit.{json,md} is a per-PR protocol rule for any CLI-surface change, not a one-time AX-7 action.",
+    "D11 RESOLVED: repo stays private; llms.txt entry allowed; split-before-republication rule stands."
    ]
   },
   {
@@ -5363,9 +5356,10 @@
    "title": "Phase-1 exit gate: delete the P0 spike and hand over",
    "repo": "platform",
    "depends_on": [
-    "P1B-9",
     "AX-6",
-    "AX-7"
+    "AX-7",
+    "E2E-CERT",
+    "P1B-9"
    ],
    "goal": "The design says the runbooks and spike die when Phase 1 lands. Delete scripts/repobox-stack.sh, point SETUP.md and the (already-corrected) runbooks at repobox stack, and record the Phase-1 completion note in the P0-3 ADR.",
    "context": [
@@ -5408,6 +5402,75 @@
    "agent_brief": "Phase 1 of the sandboxed-stacks plan is complete (repobox stack up/down/status/url/exec work end-to-end against shared preprod). Delete the throwaway scripts/repobox-stack.sh spike, update SETUP.md to document the three repobox stack flows in its place, and append a dated completion note to the repobox-implements-sandbox-phase-1 ADR. Keep the docs .html pairing rule in mind for any doc you touch.",
    "corrections": [
     "Added by synthesis: no package owned deleting the spike (P0-8 explicitly declined; reviewers flagged the orphan)."
+   ]
+  },
+  {
+   "id": "E2E-CERT",
+   "title": "Certification: scripted end-to-end proof against real preprod (Phase-1 gate)",
+   "repo": "platform",
+   "depends_on": [
+    "P0-1",
+    "P1B-9",
+    "AX-6"
+   ],
+   "size": "M",
+   "goal": "The single scripted run that proves the experiment succeeded. scripts/certify-stack.sh executes all three design flows against REAL preprod, then replays them headless as an agent would, asserting isolation, refusal guards, cleanup, agent parity, and time budgets. P1-EXIT depends on this passing.",
+   "context": [
+    {
+     "path": "docs/features/sandboxed-stacks.md (repobox)",
+     "why": "the three flows and guard semantics being certified"
+    },
+    {
+     "path": "scripts/branch_smoke.sh",
+     "why": "existing Xata branch lifecycle + timing harness to reuse"
+    },
+    {
+     "path": "scripts/db_preflight.py",
+     "why": "branch verification gate invoked mid-run"
+    }
+   ],
+   "changes": [
+    {
+     "file": "scripts/certify-stack.sh",
+     "action": "create",
+     "detail": "Bash, set -euo pipefail, trap-based teardown. Sections A/B/C/D below; every assertion is a command with an expected exit code or jq match; emits a timestamped PASS/FAIL summary table and appends a row to .brainstorm/baselines.md."
+    },
+    {
+     "file": "docs/runbooks/stack-certification.md",
+     "action": "create",
+     "detail": "Runbook (with .html pair): preconditions (repobox auth login, infisical login, bun, uv), how to run, how to read the summary, expected wall-clock budgets."
+    }
+   ],
+   "acceptance": [
+    {
+     "check": "A. frontend-only: up --local web healthy in <2min; plan pins api=shared preprod; zero provider jobs; zero containers; known preprod marker ticket renders via dev-login; down leaves no listener on 3517",
+     "command": "scripts/certify-stack.sh --flow frontend"
+    },
+    {
+     "check": "B. backend+branch: Xata branch created+stamped; db_preflight --mode quick passes; alembic head applied ON BRANCH; marker row exists on branch AND absent from preprod (RO psql); preprod row-snapshot unchanged; migration refused in shared mode (migration_against_shared_data_refused); temporal forced local (mode_source=guard); down+prune deletes ONLY the stamped sandbox branch",
+     "command": "scripts/certify-stack.sh --flow backend"
+    },
+    {
+     "check": "C. full-stack: web(3517)->api(8000)->Xata preprod RO; marker ticket renders; API write attempt fails on read-only role",
+     "command": "scripts/certify-stack.sh --flow fullstack"
+    },
+    {
+     "check": "D. agent parity: all three flows replayed with --json --no-input --yes from agent-context discovery alone; stack_plan output golden-matches the interactive runs; exit codes match the 0-6 table",
+     "command": "scripts/certify-stack.sh --flow agent-parity"
+    },
+    {
+     "check": "full run green with budgets: frontend <2min cold, backend branch flow <10min, zero manual steps beyond documented preconditions",
+     "command": "scripts/certify-stack.sh --all --json | jq -e \".pass == true\""
+    }
+   ],
+   "out_of_scope": [
+    "Modifying repobox source",
+    "Phase 3/4 modes (containers, hosted, image)",
+    "branch_smoke.sh/db_preflight.py edits"
+   ],
+   "agent_brief": "Build the certification harness that defines \"the experiment worked\". Reuse branch_smoke.sh patterns (timing rows, teardown traps, Xata lifecycle) rather than reinventing. The marker-row technique: insert a uniquely-named row through the running stack, then prove its presence/absence on each side of the branch boundary with direct psql (RO role for preprod). Every flow must tear down completely on failure (trap), and the final summary must be machine-readable (--json) so a CI wrapper or agent can gate on it.",
+   "corrections": [
+    "Added 2026-08-10 (user decision): gates Phase 1 \u2014 P1-EXIT now depends on this package."
    ]
   }
  ]
