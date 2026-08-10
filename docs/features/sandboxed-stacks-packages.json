@@ -171,7 +171,9 @@
     "Re-homed from nonexistent 'ops' repo: runbook lives at platform docs/runbooks/xata-sandbox-credentials.md with the .html pair docs-pair-check.yml enforces.",
     "Define $XATA_PREPROD_RO_URL provenance (Infisical path) in the runbook; wrap the write-refusal probe in BEGIN/ROLLBACK so no repobox_probe table can persist; run db_preflight.py from the platform checkout root.",
     "STOP CONDITIONS: if Xata org-owner rights are unavailable or the key cannot be minted, stop and report; do not improvise credentials.",
-    "PATH CORRECTION (2026-08-10, verified against branch_smoke.sh/SETUP.md): the backend Infisical path is /api, NOT /backend. Store the three new secrets in a NEW dedicated folder /repobox (same project neura-k-evu, env preprod) \u2014 NOT /api \u2014 so the org-level key and master key are never injected into app processes by infisical run --path=/api."
+    "PATH CORRECTION (2026-08-10, verified against branch_smoke.sh/SETUP.md): the backend Infisical path is /api, NOT /backend. Store the three new secrets in a NEW dedicated folder /repobox (same project neura-k-evu, env preprod) \u2014 NOT /api \u2014 so the org-level key and master key are never injected into app processes by infisical run --path=/api.",
+    "XATA CONNECTIVITY FINDING (verified 2026-08-10 on a dev laptop): psql/libpq HANGS on Xata pgwire's TLS handshake (TCP+SSLRequest succeed, handshake stalls; PGGSSENCMODE=disable does not help). asyncpg with ssl=True connects instantly. Every acceptance check and tooling path that shells to `psql` must instead use the app's asyncpg engine or a python asyncpg probe. Xata control plane over HTTPS 443 (`xata` CLI, org API key) works fine.",
+    "STATUS 2026-08-10: DONE & VERIFIED. Org key `repobox-sandbox` minted (id cttcjv8b6t3j7f8hsq88anhc6s); role `repobox_preprod_ro` created on the Xata preprod branch (read OK, write refused=InsufficientPrivilegeError); secrets XATA_ORG_API_KEY, XATA_PREPROD_RO_URL, REPOBOX_WORKSPACE_MASTER_KEY stored at Infisical preprod:/repobox (project neura-k-evu) and round-trip verified. Remaining: commit docs/runbooks/xata-sandbox-credentials.md (+.html) \u2014 an agent task, not human."
    ]
   },
   {
@@ -2358,7 +2360,8 @@
    "corrections": [
     "Split before dispatch (size L): (a) spike pinning the real Xata REST surface into wiremock fixtures (gated on P0-1's org key), (b) the crate implementation against those fixtures.",
     "Add the crate to BOTH hardcoded lists in .github/workflows/release.yml (artifacts ~line 577, packages ~line 774) and to docs/architecture.md's crate table.",
-    "STOP CONDITIONS: if the org-level Xata key does not exist, stop after (a)'s API-doc research and report."
+    "STOP CONDITIONS: if the org-level Xata key does not exist, stop after (a)'s API-doc research and report.",
+    "XATA CONNECTIVITY FINDING (verified 2026-08-10 on a dev laptop): psql/libpq HANGS on Xata pgwire's TLS handshake (TCP+SSLRequest succeed, handshake stalls; PGGSSENCMODE=disable does not help). asyncpg with ssl=True connects instantly. Every acceptance check and tooling path that shells to `psql` must instead use the app's asyncpg engine or a python asyncpg probe. Xata control plane over HTTPS 443 (`xata` CLI, org API key) works fine."
    ]
   },
   {
@@ -2789,7 +2792,8 @@
    ],
    "agent_brief": "The platform repo ships `scripts/db_preflight.py`, which already encodes hard-won knowledge: the FORCE-RLS role gate, the libpq-vs-asyncpg TLS parameter incompatibility, and the session-state proofs that fail under a transaction pooler. repobox must call it, not reimplement it. Add `crates/repobox/src/preflight.rs` that runs the argv configured in the workspace manifest's `state.postgres.preflight` (P1 delivers that config field), appends `--json`, passes `DATABASE_URL` through the environment only, parses the resulting document, and turns any non-zero exit into a stable `database_preflight_failed` error carrying the failing check names and a suggestion. Every failure mode must fail closed: unparseable output on a zero exit is a failure, not a pass. Wire it as a resumable job-ledger step between the identity stamp and credential handoff, and redact all captured stderr through SecretRedactor with the existing 64 KiB cap.",
    "corrections": [
-    "Add 'mod preflight;' to main.rs. Acceptance runs inside a fixture repository (repo root has no .repobox.yml \u2014 bare cargo run exits 3 before any JSON) or as a cargo test case."
+    "Add 'mod preflight;' to main.rs. Acceptance runs inside a fixture repository (repo root has no .repobox.yml \u2014 bare cargo run exits 3 before any JSON) or as a cargo test case.",
+    "XATA CONNECTIVITY FINDING (verified 2026-08-10 on a dev laptop): psql/libpq HANGS on Xata pgwire's TLS handshake (TCP+SSLRequest succeed, handshake stalls; PGGSSENCMODE=disable does not help). asyncpg with ssl=True connects instantly. Every acceptance check and tooling path that shells to `psql` must instead use the app's asyncpg engine or a python asyncpg probe. Xata control plane over HTTPS 443 (`xata` CLI, org API key) works fine."
    ]
   },
   {
@@ -5472,7 +5476,9 @@
    ],
    "agent_brief": "Build the certification harness that defines \"the experiment worked\". Reuse branch_smoke.sh patterns (timing rows, teardown traps, Xata lifecycle) rather than reinventing. The marker-row technique: insert a uniquely-named row through the running stack, then prove its presence/absence on each side of the branch boundary with direct psql (RO role for preprod). Every flow must tear down completely on failure (trap), and the final summary must be machine-readable (--json) so a CI wrapper or agent can gate on it.",
    "corrections": [
-    "Added 2026-08-10 (user decision): gates Phase 1 \u2014 P1-EXIT now depends on this package."
+    "Added 2026-08-10 (user decision): gates Phase 1 \u2014 P1-EXIT now depends on this package.",
+    "XATA CONNECTIVITY FINDING (verified 2026-08-10 on a dev laptop): psql/libpq HANGS on Xata pgwire's TLS handshake (TCP+SSLRequest succeed, handshake stalls; PGGSSENCMODE=disable does not help). asyncpg with ssl=True connects instantly. Every acceptance check and tooling path that shells to `psql` must instead use the app's asyncpg engine or a python asyncpg probe. Xata control plane over HTTPS 443 (`xata` CLI, org API key) works fine.",
+    "Marker-row isolation checks must use asyncpg (not psql) for the read-only preprod probe \u2014 see the XATA CONNECTIVITY FINDING."
    ]
   }
  ]

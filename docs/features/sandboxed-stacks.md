@@ -422,6 +422,9 @@ For exec bindings (Phase 1), the same env map is passed as process env — the e
 The rule in one sentence: **sharing is the default because L1 is preprod's bundle; branching is a per-service opt-in that only changes L3.** Only one of the five stateful dependencies needs a provider.
 
 ### 4.1 Postgres — the only one that needs a provider
+> [!IMPORTANT]
+> **Xata pgwire is asyncpg-only from a laptop (verified 2026-08-10).** `psql`/libpq completes TCP + the Postgres SSLRequest but then hangs in the TLS handshake against Xata's gateway; `asyncpg` with `ssl=True` (the app's own driver, per `engine.py`) connects instantly, and the Xata control plane over HTTPS (the `xata` CLI + org key) is fine. Any repobox tooling or acceptance check that reaches shared/branch Postgres must use the asyncpg path, never a raw `psql` call. This is the concrete face of the repo's "libpq→asyncpg TLS translation" note.
+
 
 Preprod Postgres is on **Xata** (cutover executed 2026-08-05, `docs/runbooks/db-provider-cutover.md`); production is on **PlanetScale**. Sandboxes only ever touch the Xata side.
 
