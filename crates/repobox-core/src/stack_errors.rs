@@ -129,7 +129,7 @@ impl StackErrorCode {
                 "Stop the process using the port, or change the binding's local port in `repobox.workspace.yml`, then re-run `repobox stack up`."
             }
             Self::SecretsBundleUnavailable => {
-                "Run `infisical login` for an Infisical-backed workspace, then retry `repobox stack up`."
+                "Run `infisical login` or `railway login` for the configured secret source, then retry `repobox stack up`."
             }
             Self::BaseEnvironmentAttachOnly => {
                 "Switch to a non-base Git branch, or run `repobox stack up` without a branch-mode flag."
