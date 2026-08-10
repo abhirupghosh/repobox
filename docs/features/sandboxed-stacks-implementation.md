@@ -47,7 +47,7 @@ Product-side agent-friendliness is enforced per package: `--json/--dry-run/--yes
 - **Gates 3/4:** containerized local bindings; hosted/pinned-image modes (explicitly deferrable).
 
 **Critical path to the end of Phase 1:**
-`AX-1 → AX-3`, then the `AX-4` catalog plus `P1A-3` and `P1A-5` converge at `P1A-6 → P1B-1 → P1B-2 → P1B-3 → P1B-7 → P1B-9 → AX-6 → AX-7 → P1-EXIT`; P0 (credentials, manifest, spike), P1A-1/2/4, P1B-4/5/6, and AX-2/5 run in parallel alongside it. Everything on the critical path is size S/M; the only L-sized packages (P2-2, P2-4, P3-3, P3-5, P3-6) sit in later phases and carry split instructions in their `corrections[]`.
+`AX-1 → AX-3`, then the `AX-4` catalog plus `P1A-3` and `P1A-5` converge at `P1A-6 → P1B-1 → P1B-2 → P1B-3 → P1B-7 → P1B-8 → P1B-9 → AX-6 → AX-7 → P1-EXIT`; P0 (credentials, manifest, spike), P1A-1/2/4, P1B-4/5/6, and AX-2/5 run in parallel alongside it. Everything on the critical path is size S/M; the only L-sized packages (P2-2, P2-4, P3-3, P3-5, P3-6) sit in later phases and carry split instructions in their `corrections[]`.
 
 ## 3. Single-owner rules for hot files
 
@@ -56,7 +56,7 @@ The reviewers' biggest structural finding: three tracks drafted independently ha
 | Surface | Owner |
 |---|---|
 | `crates/repobox/src/cli.rs` stack grammar (incl. `--remote/--older-than/--hosted/--image`, `logs`, `restart`) | **P1A-5** — later packages edit help text only; mode flags are explicit-only Clap inputs, never environment defaults |
-| `crates/repobox/src/stack.rs` | Created by **P1A-5**; serialized edit chain begins **P1A-6 → P1B-1** and is enforced by `depends_on` |
+| `crates/repobox/src/stack.rs` | Created by **P1A-5**; serialized edit chain includes **P1A-6 → P1B-1 → P1B-2 → P1B-3 → P1B-7 → P1B-8 → P1B-9** and is enforced by `depends_on` |
 | Wire types (`BindingMode`, `ModeSource`, `GuardCode`, `StackPlan`, `StackStatus`) in `crates/repobox-core/src/stack.rs` | **AX-3** — everyone else imports |
 | `namespace_prefix` in `identity.rs` | **P1A-2** |
 | `WorkspaceConfig` home | **P1A-3** — `crates/repobox-core/src/workspace.rs` (ratified; not `config.rs`) |
@@ -71,10 +71,14 @@ Mode provenance follows the same ownership boundary: P1A-6 loads `WorkspaceConte
 only explicit CLI mode flags; P1B-1 separately reads `REPOBOX_LOCAL`/`REPOBOX_BRANCH` and is the
 sole implementation of `resolve_modes()` precedence (`flag > env > guard > manifest`). This keeps
 `ModeSource::Flag` distinguishable from `ModeSource::Env` instead of letting Clap merge both inputs.
-P1B-1's `BindingTable` is `pub(crate)` internal resolver state containing AX-3 `StackBinding` rows
-and `IsolationPlan`; it is never serialized or registered as a schema. P1B-1 explicitly maps P1A-3
-`workspace::BindingMode` defaults into AX-3 `stack::BindingMode`, and P1B-8 later maps the internal
-table into AX-3 `StackStatus` for the only public resolver-output schema.
+P1B-1's `BindingTable` is `pub(crate)` internal resolver state containing `ResolvedBinding` rows.
+Each row wraps one AX-3 `StackBinding` plus only the non-secret committed-manifest descriptors needed
+by guards and expansion: role, consumes, publish templates, attachment configuration, and build-arg
+names. It never contains resolved secret values and is never serialized, schema-registered, or
+persisted. P1B-1 explicitly maps P1A-3 `workspace::BindingMode` defaults into AX-3
+`stack::BindingMode`; P1B-8 maps internal rows into AX-3 `StackStatus`, the sole public
+resolver-output schema. P1B-9 durably stores only a secret-free `PersistedStackState` containing
+that `StackStatus` snapshot plus PID, process-group, start-identity, and start-time metadata.
 
 ## 4. Decisions required before dispatch
 

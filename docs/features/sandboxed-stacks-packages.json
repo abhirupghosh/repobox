@@ -83,7 +83,7 @@
  ],
  "hot_files": {
   "crates/repobox/src/cli.rs": "P1A-5 owns the stack grammar including all later flags and keeps mode flags free of Clap env defaults so provenance survives; P2-7/P3-6/P4-4/P4-5/P4-8 edit help text/EXAMPLES only.",
-  "crates/repobox/src/stack.rs": "Created once by P1A-5; serialized edit chain P1A-6 -> P1B-1 -> P1B-2 -> P1B-3 -> P1B-7 -> P1B-9 -> P2-7 -> P3-6 -> P4-4 -> P4-5 -> P4-8 (enforced by depends_on).",
+  "crates/repobox/src/stack.rs": "Created once by P1A-5; serialized edit chain P1A-6 -> P1B-1 -> P1B-2 -> P1B-3 -> P1B-7 -> P1B-8 -> P1B-9 -> P2-7 -> P3-6 -> P4-4 -> P4-5 -> P4-8 (enforced by depends_on).",
   "crates/repobox-core/src/stack.rs": "AX-3 sole owner (wire types).",
   "crates/repobox-core/src/identity.rs": "P1A-2 sole owner.",
   "crates/repobox-core/src/workspace.rs": "P1A-3 creates; P4-4/P4-8 extend additively after it.",
@@ -1146,7 +1146,7 @@
   {
    "id": "P1A-5",
    "title": "repobox stack command grammar",
-   "goal": "Add the Command::Stack(StackCommand) clap surface with all seven subcommands, repeatable mode flags, and a dispatch seam, preserving the global flag and exit-code contract.",
+   "goal": "Add the complete Command::Stack(StackCommand) clap surface with all nine verbs, repeatable explicit-only mode flags including later-phase flags, and a dispatch seam while preserving the global flag and exit-code contract.",
    "repo": "repobox",
    "depends_on": [],
    "size": "M",
@@ -1176,12 +1176,12 @@
     {
      "file": "crates/repobox/src/cli.rs",
      "action": "edit",
-     "detail": "Add Command::Stack(StackCommand) with subcommand attribute and after_long_help EXAMPLES; StackCommand variants Up, Down, Status, Url, Exec, List, Prune, each with its own after_long_help EXAMPLES block."
+     "detail": "Add Command::Stack(StackCommand) with subcommand attribute and after_long_help EXAMPLES; StackCommand variants Up, Down, Status, Url, Exec, List, Prune, Logs, and Restart, each with its own after_long_help EXAMPLES block. P1A-5 is the sole stack-grammar owner; later packages may edit help text only."
     },
     {
      "file": "crates/repobox/src/cli.rs",
      "action": "edit",
-     "detail": "StackUpArgs: flattened EnvironmentSelector; repeatable --local/--shared/--branch/--hosted/--off with value_name=\"BINDING\" and ArgAction::Append; --local and --branch keep value_delimiter ',' for explicit comma-delimited flags but do not use Clap env defaults, preserving flag-vs-environment provenance for P1B-1; plus --write, --detach, --no-tui, --share <MODE>."
+     "detail": "StackUpArgs: flattened EnvironmentSelector; repeatable --local/--shared/--branch/--hosted/--off/--image with value_name=\"BINDING\" and ArgAction::Append; --local and --branch keep value_delimiter ',' for explicit comma-delimited flags but do not use Clap env defaults, preserving flag-vs-environment provenance for P1B-1; plus --write, --detach, --no-tui, --share <MODE>."
     },
     {
      "file": "crates/repobox/src/cli.rs",
@@ -1211,8 +1211,8 @@
    ],
    "acceptance": [
     {
-     "check": "grammar parses and repeatable flags accumulate",
-     "command": "cargo build -p repobox && ./target/debug/repobox stack up --local web --local api --branch postgres --json --no-input; test $? -ne 2"
+     "check": "grammar parses, repeatable flags accumulate, and the dispatch stub returns its exact JSON contract",
+     "command": "cargo build -p repobox && { output=\"$(mktemp)\"; trap 'rm -f \"$output\"' EXIT; set +e; ./target/debug/repobox stack up --local web --local api --branch postgres --json --no-input >\"$output\" 2>&1; rc=$?; set -e; test \"$rc\" -eq 1 && jq -e '.error.code == \"stack_not_implemented\"' \"$output\"; }"
     },
     {
      "check": "mode flags are explicit-only Clap inputs",
@@ -1223,12 +1223,12 @@
      "command": "scripts/audit-help.sh"
     },
     {
-     "check": "exec argv passthrough parses",
-     "command": "./target/debug/repobox stack exec --json --no-input -- echo hi 2>&1 | grep -q stack_not_implemented"
+     "check": "exec argv passthrough is proven at the parser seam without invoking workspace/runtime dispatch",
+     "command": "cargo test -p repobox --all-targets -- stack_exec_captures_trailing_argv_verbatim"
     },
     {
      "check": "unknown flags still exit 2",
-     "command": "./target/debug/repobox stack up --nonsense --json --no-input; test $? -eq 2"
+     "command": "{ set +e; ./target/debug/repobox stack up --nonsense --json --no-input >/dev/null 2>&1; rc=$?; set -e; test \"$rc\" -eq 2; }"
     },
     {
      "check": "lint, format, tests clean",
@@ -1242,11 +1242,11 @@
     "any change to existing subcommands other than adding the Stack arm",
     "TUI work"
    ],
-   "agent_brief": "Add the `repobox stack` command tree to crates/repobox/src/cli.rs following the file's existing conventions exactly: doc comments on every variant, an after_long_help EXAMPLES block on every subcommand (scripts/audit-help.sh fails otherwise), flattened EnvironmentSelector for environment selection, ArgAction::Append for the five repeatable mode flags (--local/--shared/--branch/--hosted/--off), value_delimiter = ',' on --local and --branch without Clap env defaults, and #[arg(last = true)] argv for stack exec copied from InitArgs.command. REPOBOX_LOCAL and REPOBOX_BRANCH are read separately by P1B-1 so the resolver can retain flag-vs-environment provenance. Do not add new global flags; --json/--dry-run/--yes/--no-input/--repo/--color already exist on Cli. Create crates/repobox/src/stack.rs with a dispatch function returning a Runtime error coded stack_not_implemented, declare mod stack in main.rs, and add the single Command::Stack arm in app.rs run().",
+   "agent_brief": "Add the complete nine-verb `repobox stack` command tree to crates/repobox/src/cli.rs following the file's existing conventions exactly: Up/Down/Status/Url/Exec/List/Prune/Logs/Restart, doc comments on every variant, and an after_long_help EXAMPLES block on every subcommand. Use flattened EnvironmentSelector and ArgAction::Append for --local/--shared/--branch/--hosted/--off/--image, with value_delimiter = ',' on explicit --local and --branch values but no Clap env defaults; P1B-1 reads REPOBOX_LOCAL/REPOBOX_BRANCH separately. Include --remote and --older-than behind their later implementations and #[arg(last = true)] argv for stack exec copied from InitArgs.command. Do not add new global flags. Create the stack.rs dispatch stub returning stack_not_implemented, declare mod stack, and add the Command::Stack app arm.",
    "corrections": [
     "Sole owner of the entire stack grammar in cli.rs, now including Logs and Restart verbs (with EXAMPLES blocks \u2014 audit-help.sh enforces them) and the --remote/--older-than/--hosted/--image flags that P2-7/P4-4/P4-5/P4-8 implement behind; those packages only edit help text.",
     "Sole creator of crates/repobox/src/stack.rs (dispatch stub) and the mod stack; line in main.rs; P1B-1 edits, never creates.",
-    "Acceptance: assert exit 1 + error.code stack_not_implemented via jq (not 'test $? -ne 2'); make the exec assertion parse-only so P1A-6's workspace loading does not break it.",
+    "Acceptance arrays are binding: stack up captures the real exit code safely and asserts exit 1 plus error.code=stack_not_implemented; stack exec uses the parser-level trailing-argv test and does not invoke workspace/runtime dispatch.",
     "REPOBOX_LOCAL and REPOBOX_BRANCH are resolver inputs, not Clap defaults: keep comma splitting on explicit --local/--branch values but remove env=... so P1B-1 can distinguish ModeSource::Flag from ModeSource::Env."
    ]
   },
@@ -1503,7 +1503,7 @@
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Define #[derive(Clone, Debug)] pub(crate) struct BindingTable { workspace: String, environment: String, bindings: Vec<repobox_core::stack::StackBinding>, isolation: repobox_core::stack::IsolationPlan } as internal mutable resolver state. It does not derive Serialize or JsonSchema and is never emitted directly; P1B-8 maps it into AX-3 StackStatus for the public wire contract."
+     "detail": "Define non-wire resolver models in stack.rs: #[derive(Clone, Debug)] pub(crate) enum AttachmentConfig { Code(repobox_core::workspace::EnvValueConfig), State(repobox_core::workspace::StateEnvBinding) }; #[derive(Clone, Debug)] pub(crate) struct ResolvedBinding { wire: repobox_core::stack::StackBinding, role: Option<repobox_core::workspace::BindingRole>, consumes: Vec<String>, publish_templates: BTreeMap<String,String>, attachment_env: BTreeMap<String,AttachmentConfig>, build_arg_names: BTreeSet<String> }; and #[derive(Clone, Debug)] pub(crate) struct BindingTable { workspace: String, environment: String, bindings: Vec<ResolvedBinding>, isolation: repobox_core::stack::IsolationPlan }. None derives Serialize or JsonSchema. These retain only committed manifest descriptors and templates needed by guards/expansion; they never contain fetched, derived, or resolved secret values and are never emitted or persisted directly."
     },
     {
      "file": "crates/repobox/src/stack.rs",
@@ -1513,7 +1513,7 @@
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Add pure fn resolve_modes(manifest, ModeSelections{flags, env}) -> Result<BindingTable> applying flag > env > guard slot > manifest default_mode. Map P1A-3 workspace::BindingMode manifest defaults explicitly into AX-3 stack::BindingMode values when constructing StackBinding rows, and consume P1A-2's namespace_prefix; construct unknown_binding and illegal_mode_for_kind refusals through AX-4 StackErrorCode. Explicit flags validated by P1A-6 override environment selections for the same binding."
+     "detail": "Add pure fn resolve_modes(manifest, ModeSelections{flags, env}) -> Result<BindingTable> applying flag > env > guard slot > manifest default_mode. Map P1A-3 workspace::BindingMode manifest defaults explicitly into AX-3 stack::BindingMode values when constructing each ResolvedBinding.wire row; copy only non-secret role/consumes/publish-template/attachment descriptors and build-arg names into the internal metadata. Consume P1A-2's namespace_prefix; construct unknown_binding and illegal_mode_for_kind refusals through AX-4 StackErrorCode. Explicit flags validated by P1A-6 override environment selections for the same binding."
     },
     {
      "file": "crates/repobox/src/stack.rs",
@@ -1551,9 +1551,9 @@
     "docs/schemas regeneration"
    ],
    "size": "M",
-   "agent_brief": "Extend P1A-5/P1A-6's crates/repobox/src/stack.rs with the pure binding resolver. Define one #[derive(Clone, Debug)] pub(crate) BindingTable containing workspace, environment, Vec<repobox_core::stack::StackBinding>, and repobox_core::stack::IsolationPlan; do not derive Serialize/JsonSchema or expose it as a wire contract. Read REPOBOX_LOCAL and REPOBOX_BRANCH separately from Clap and parse their comma-delimited names into an environment input; keep that input distinct from P1A-6-validated explicit flags. resolve_modes() is the only precedence implementation and applies flag > env > guard slot > manifest default while preserving ModeSource, explicitly mapping P1A-3 workspace::BindingMode defaults into AX-3 stack::BindingMode rows. Consume P1A-2's namespace_prefix and AX-4 StackErrorCode; do not edit cli.rs, identity.rs, main.rs, or define duplicate wire types. Cover separate environment parsing, flag-over-env precedence, manifest fallback, and kind legality in the in-file test module.",
+   "agent_brief": "Extend P1A-5/P1A-6's crates/repobox/src/stack.rs with the pure binding resolver. Define internal AttachmentConfig and ResolvedBinding models that pair an AX-3 StackBinding wire row with only the committed manifest metadata guards and template expansion need: optional role, consumes, publish templates, attachment configuration, and build-arg names. BindingTable contains Vec<ResolvedBinding> plus workspace, environment, and AX-3 IsolationPlan. None of these internal types derives Serialize/JsonSchema, is emitted, or holds fetched, derived, or resolved secret values. Read REPOBOX_LOCAL and REPOBOX_BRANCH separately from Clap and keep that input distinct from P1A-6-validated explicit flags. resolve_modes() is the only precedence implementation and applies flag > env > guard slot > manifest default while preserving ModeSource, explicitly mapping P1A-3 workspace::BindingMode defaults into each AX-3 stack::BindingMode wire row. Consume P1A-2's namespace_prefix and AX-4 StackErrorCode; do not edit cli.rs, identity.rs, main.rs, or define duplicate wire types. Cover separate environment parsing, flag-over-env precedence, manifest fallback, metadata retention without resolved secrets, and kind legality in the in-file test module.",
    "corrections": [
-    "Does NOT touch identity.rs (P1A-2 owns namespace_prefix), cli.rs (P1A-5 owns grammar), or main.rs, and does NOT create stack.rs (edits P1A-5's file after P1A-6). Consumes BindingMode/ModeSource/GuardCode/StackBinding/IsolationPlan from repobox_core::stack (AX-3); defines only resolver logic plus one internal non-wire BindingTable over those wire components.",
+    "Does NOT touch identity.rs (P1A-2 owns namespace_prefix), cli.rs (P1A-5 owns grammar), or main.rs, and does NOT create stack.rs (edits P1A-5's file after P1A-6). Consumes BindingMode/ModeSource/GuardCode/StackBinding/IsolationPlan from repobox_core::stack (AX-3); defines only resolver logic plus internal non-wire AttachmentConfig, ResolvedBinding, and BindingTable models. Internal metadata is limited to committed manifest descriptors and never includes resolved secret values.",
     "resolve_modes() is the single mode-precedence implementation (flags > env > guard > manifest default). Read REPOBOX_LOCAL/REPOBOX_BRANCH separately from Clap so explicit flags retain ModeSource::Flag and override environment selections with ModeSource::Env; P1A-6's selection() remains deleted.",
     "Depends on P1A-6 to preserve the serialized stack.rs chain, explicitly maps P1A-3 workspace::BindingMode defaults into AX-3 stack::BindingMode, and uses AX-4 StackErrorCode names, kinds, and suggestions for resolver errors.",
     "D2 RESOLVED: prefix is rbx-; deterministic shared-per-git-branch naming confirmed (agent + dev converge on one data branch; --environment isolates)."
@@ -1585,7 +1585,7 @@
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Add GuardOutcome{guard: &'static str, forced_mode: Option<BindingMode>, reason: String, severity: Force|Warn} and apply_guards(&mut BindingTable) over P1B-1's internal Vec<StackBinding> after mode selection, setting mode_source=Guard on forced bindings."
+     "detail": "Add GuardOutcome{guard: &'static str, forced_mode: Option<BindingMode>, reason: String, severity: Force|Warn} and apply_guards(&mut BindingTable) over P1B-1's internal Vec<ResolvedBinding> after mode selection. Derive guards from ResolvedBinding.role/consumes while mutating only ResolvedBinding.wire.mode, mode_source, and guard fields."
     },
     {
      "file": "crates/repobox/src/stack.rs",
@@ -1629,8 +1629,8 @@
   },
   {
    "id": "P1B-3",
-   "title": "Template expansion, publishes/consumes wiring, and JSON golden fixtures",
-   "goal": "Expand {url}, {namespace} and {binding.url} templates into a deterministic BTreeMap of env vars from each binding's publishes/env maps, and lock the whole resolver behind JSON golden files for the design's three flows.",
+   "title": "Template expansion and publishes/consumes wiring",
+   "goal": "Expand {url}, {namespace}, and {binding.url} templates from the internal ResolvedBinding metadata into deterministic, secret-free attachment plans, with table-driven tests over the one committed workspace fixture.",
    "repo": "repobox",
    "depends_on": [
     "P1B-2"
@@ -1645,58 +1645,62 @@
      "why": "resolver and guards to extend"
     },
     {
-     "path": "crates/repobox/tests/cli.rs",
-     "why": "existing test conventions and fixtures"
+     "path": "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml",
+     "why": "P1A-3's sole committed workspace fixture; reference it without copying or editing"
     }
    ],
    "changes": [
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Add expand_templates(&BindingTable) -> Result<BTreeMap<String,String>> over P1B-1's internal StackBinding rows, resolving {url} and {namespace} against the current binding and {name.url} against another resolved binding; unknown placeholder -> ErrorKind::Usage code unknown_template_reference."
+     "detail": "Add expand_templates(&BindingTable) -> Result<BTreeMap<String,String>> over P1B-1's internal Vec<ResolvedBinding>, resolving {url} and {namespace} against the current wire row and {name.url} against another row; read raw templates only from publish_templates/attachment_env, never from a wire serialization. Unknown placeholders return ErrorKind::Usage code unknown_template_reference."
     },
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Resolve each binding's publishes map and env map only when its mode is not off; mark build_arg:true vars in a separate build_args map so restart-versus-rebuild can be enforced later; detect consumes cycles -> code binding_cycle_detected."
-    },
-    {
-     "file": "crates/repobox/tests/golden/stack/",
-     "action": "create",
-     "detail": "Add three committed golden JSON files (local-web, local-api-worker-branch-postgres, local-web-api) holding the serialized BindingTable plus expanded variable names for the design's flows (a), (b), (c)."
+     "detail": "Resolve publishes and attachment env only when ResolvedBinding.wire.mode is not off; return a secret-free AttachmentPlan containing expanded non-secret values/templates plus build_arg names, while generated-secret descriptors remain unresolved for P1B-5/P1B-7. Detect consumes cycles with code binding_cycle_detected."
     },
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Add golden tests reading the files via env!(\"CARGO_MANIFEST_DIR\"), comparing serde_json::to_value output; refresh gated behind REPOBOX_UPDATE_GOLDEN=1."
+     "detail": "Add table-driven in-module tests for local-web, local-api-worker-branch-postgres, and local-web-api using P1A-3's committed manifest fixture. Assert expanded values, consumes-cycle and unknown-template errors, build_arg names, and that no internal resolver type is serialized."
     }
    ],
    "acceptance": [
     {
-     "check": "golden fixtures match resolver output",
-     "command": "cargo test -p repobox stack::tests::golden"
+     "check": "table-driven template cases over the committed manifest pass",
+     "command": "cargo test -p repobox --all-targets -- stack::tests::template_expansion"
     },
     {
      "check": "unknown placeholders are usage errors",
-     "command": "cargo test -p repobox stack::tests::unknown_template_reference_is_usage_error"
+     "command": "cargo test -p repobox --all-targets -- stack::tests::unknown_template_reference_is_usage_error"
     },
     {
-     "check": "lints clean",
-     "command": "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings"
+     "check": "consumes cycles are rejected",
+     "command": "cargo test -p repobox --all-targets -- stack::tests::binding_cycle_detected"
+    },
+    {
+     "check": "committed fixture drives attachment expansion without internal serialization",
+     "command": "cargo test -p repobox --all-targets -- stack::tests::committed_workspace_fixture_expands_attachments"
+    },
+    {
+     "check": "format, lint, and full tests clean",
+     "command": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && cargo test --workspace --all-targets --locked"
     }
    ],
    "out_of_scope": [
     "secret bundle fetching and generated secrets",
-    "writing any file outside crates/repobox/tests/golden",
+    "all golden files and golden refresh logic (AX-6 sole owner)",
+    "editing or copying the committed workspace fixture (P1A-3 sole owner)",
     "cli.rs and app.rs wiring",
     "container or process spawning",
     "docs/schemas regeneration"
    ],
    "size": "M",
-   "agent_brief": "Finish the pure resolver in crates/repobox/src/stack.rs: turn P1B-1's internal BindingTable over AX-3 StackBinding rows into the deterministic env-var map that L3 attachment will contribute. publishes inverts the wiring (a binding declares the vars by which others reach it), so expansion must resolve {url} and {namespace} for the declaring binding and {api.url}-style cross-references against another already-resolved binding, failing loudly on unknown references or consumes cycles. Vars flagged build_arg:true go into a separate map because they are baked at build time and cannot be changed by restart. Keep table-driven tests in-module; AX-6 owns all golden files. Still no I/O beyond reading P1A-3's committed manifest fixture.",
+   "agent_brief": "Finish the pure resolver in crates/repobox/src/stack.rs by turning P1B-1's internal ResolvedBinding metadata into a deterministic AttachmentPlan. Resolve publish_templates and attachment_env against AX-3 wire-row URL/namespace fields, fail on unknown cross-references and consumes cycles, preserve build_arg names, and leave generated-secret descriptors unresolved for P1B-5/P1B-7. Do not serialize BindingTable/ResolvedBinding, create a schema, or commit golden files. Add table-driven in-module tests for the three design flows by reading P1A-3's one committed manifest fixture; AX-6 alone owns goldens.",
    "corrections": [
-    "Golden fixtures deleted from this package \u2014 AX-6 is the single golden-file owner. Keep table-driven unit tests in-module only. Reference P1A-3's committed manifest fixture.",
-    "P1B-1 BindingTable is internal mutable resolver state over AX-3 StackBinding rows, not a serializable or schema-bearing public type."
+    "Changes, acceptance, and out_of_scope contain no golden ownership: AX-6 is the single golden-file owner. Keep table-driven unit tests in-module and reference P1A-3's committed manifest fixture without editing it.",
+    "P1B-1 BindingTable/ResolvedBinding are internal mutable resolver state, not serializable or schema-bearing public types; template expansion reads their non-secret manifest descriptors."
    ]
   },
   {
@@ -1889,7 +1893,7 @@
     },
     {
      "path": "crates/repobox/src/stack.rs",
-     "why": "BindingTable modes drive rewrites"
+     "why": "ResolvedBinding.wire modes plus non-secret attachment metadata drive rewrites"
     },
     {
      "path": "crates/repobox-core/Cargo.toml",
@@ -1940,7 +1944,7 @@
     "docs/schemas regeneration"
    ],
    "size": "M",
-   "agent_brief": "Implement the generated-artifact half of the design's section 3.5. Add a RepoboxPaths::workspace_state helper next to the existing project_state/jobs/state helpers, then generate a per-environment copy of the workspace member's committed deploy config with per-dependency tier rewrites applied, driven by the resolved BindingTable rather than by flags: the manifest declares tier overrides per state binding per mode (for example storage tier platform when blob is off, which skips S3 validation at boot). Write it 0600 under the XDG state dir, never inside a repository, and export its path through the manifest-declared env var. Under --dry-run, plan only: report the target path and the rewrite list and write nothing."
+   "agent_brief": "Implement the generated-artifact half of the design's section 3.5. Add a RepoboxPaths::workspace_state helper next to the existing project_state/jobs/state helpers, then generate a per-environment copy of the workspace member's committed deploy config with per-dependency tier rewrites applied, driven by ResolvedBinding.wire.mode plus its non-secret manifest descriptors rather than by flags. Never serialize the internal BindingTable or consume resolved secret values. The manifest declares tier overrides per state binding per mode (for example storage tier platform when blob is off, which skips S3 validation at boot). Write the generated config 0600 under the XDG state dir, never inside a repository, and export its path through the manifest-declared env var. Under --dry-run, plan only: report the target path and rewrite names, never values, and write nothing."
   },
   {
    "id": "P1B-7",
@@ -1970,7 +1974,7 @@
     },
     {
      "path": "crates/repobox/src/stack.rs",
-     "why": "P1B-1 internal BindingTable and P1B-3 expanded attachments to consume"
+     "why": "P1B-1 ResolvedBinding rows and P1B-3 secret-free AttachmentPlan to consume; resolved secrets enter only through P1B-4/P1B-5"
     },
     {
      "path": "docs/features/sandboxed-stacks.md",
@@ -2030,7 +2034,7 @@
     "container runtime and compose transform changes",
     "provider/branch creation and Xata work",
     "cli.rs argument grammar (owned by P1A)",
-    "agent-context and docs/schemas (P1B-8)",
+    "agent-context (AX-5) and schema registry/generated schemas (AX-3)",
     "TUI dashboard changes"
    ],
    "size": "M",
@@ -2043,8 +2047,8 @@
   },
   {
    "id": "P1B-8",
-   "title": "BindingTable schema, stack status --json, and agent-context workspace extension",
-   "goal": "Publish the resolver output as a versioned contract: a schemars-generated committed schema diffed in CI, a stack status --json envelope serializing the BindingTable verbatim, and an additive workspace block in agent-context --json.",
+   "title": "Map resolver state to AX-3 stack status JSON",
+   "goal": "Map internal, non-wire resolver state into AX-3 StackStatus and emit stack status --json through the already-registered stack-status-v1 schema without creating another schema or touching agent-context.",
    "repo": "repobox",
    "depends_on": [
     "AX-3",
@@ -2052,91 +2056,75 @@
    ],
    "context": [
     {
-     "path": "crates/repobox/src/app.rs",
-     "why": "contract_schemas and agent_context at 2113"
+     "path": "crates/repobox/src/stack.rs",
+     "why": "P1B-1 internal BindingTable/ResolvedBinding and stack dispatch seam"
     },
     {
-     "path": "scripts/generate-schemas.sh",
-     "why": "schema name loop to extend"
+     "path": "crates/repobox-core/src/stack.rs",
+     "why": "AX-3 StackStatus, StackStatusBinding, BindingHealth, and IsolationPlan wire contract"
     },
     {
-     "path": "docs/agent-contract.md",
-     "why": "envelope and compatibility rules"
+     "path": "docs/schemas/stack-status-v1.json",
+     "why": "existing generated public schema to consume without editing"
     },
     {
-     "path": "docs/schemas/success-v1.json",
-     "why": "existing committed schema format"
-    },
-    {
-     "path": "CONTRIBUTING.md",
-     "why": "required pre-PR contract commands"
+     "path": "crates/repobox/tests/cli.rs",
+     "why": "committed schema drift test and JSON-envelope integration conventions"
     }
    ],
    "changes": [
     {
-     "file": "crates/repobox/src/app.rs",
+     "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "In contract_schemas() add \"stack_binding_table\": schemars::schema_for!(crate::stack::BindingTable) alongside the existing config/success/error/stream/mutation/dry_run entries."
+     "detail": "Add pure stack_status_from_table(table, observations) -> repobox_core::stack::StackStatus. For each internal ResolvedBinding, clone only its AX-3 wire row and combine it with secret-free BindingHealth/pid/detail observations; copy table.isolation. Do not expose role, consumes, attachment descriptors, build-arg metadata, or environment values."
     },
     {
-     "file": "scripts/generate-schemas.sh",
+     "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Add stack_binding_table to the `for name in ...` list so it is emitted as docs/schemas/stack-binding-table-v1.json with the same jq --sort-keys and 0644 install."
+     "detail": "Wire the existing StackCommand::Status dispatch seam to emit output.data(\"stack status\", &status) with AX-3 StackStatus inside the additive schema_version 1 envelope. Until P1B-9 adds persisted liveness, use BindingHealth::Unknown and null pid/detail observations."
     },
     {
-     "file": "docs/schemas/stack-binding-table-v1.json",
-     "action": "create",
-     "detail": "Commit the generated snapshot produced by scripts/generate-schemas.sh; do not hand-edit."
-    },
-    {
-     "file": "crates/repobox/src/app.rs",
+     "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Emit stack status through output.data(\"stack status\", &table) so the envelope stays {schema_version:1,command,data} with bindings carrying name, member, mode, mode_source, url, health, namespace verbatim."
-    },
-    {
-     "file": "crates/repobox/src/app.rs",
-     "action": "edit",
-     "detail": "Extend agent_context() additively: a workspace object (manifest path, id, name, members, binding table, legal --local values), REPOBOX_LOCAL/REPOBOX_BRANCH in environment_variables, stack entries in mutations, and stack_binding_table in output_schema_refs."
-    },
-    {
-     "file": "docs/agent-contract.md",
-     "action": "edit",
-     "detail": "Add the stack subtree to the command grammar block and document mode_source values plus any new stable error codes in the error-code table."
+     "detail": "Add in-module tests proving the mapper preserves mode/mode_source/guard and explicit-null wire fields, strips all internal metadata, and cannot serialize a sentinel environment/secret value. Add a dispatch test asserting data validates against the already-committed AX-3 StackStatus shape."
     }
    ],
    "acceptance": [
     {
-     "check": "schemas regenerate with no drift",
+     "check": "internal resolver state maps to the AX-3 StackStatus shape without metadata leakage",
+     "command": "cargo test -p repobox --all-targets -- stack::tests::stack_status_from_table"
+    },
+    {
+     "check": "stack status uses the existing committed schema contract",
+     "command": "cargo test -p repobox --test cli committed_schema_snapshots_match_the_binary"
+    },
+    {
+     "check": "stack status JSON emits AX-3 wire fields and no internal metadata",
+     "command": "cargo test -p repobox --all-targets -- stack::tests::stack_status_json_uses_ax3_wire_shape"
+    },
+    {
+     "check": "existing generated schemas have no drift",
      "command": "scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas"
     },
     {
-     "check": "binding table schema is published",
-     "command": "cargo run -q -p repobox -- agent-context --schemas --json --no-input | jq -e '.data.schemas.stack_binding_table.properties.bindings'"
-    },
-    {
-     "check": "agent-context exposes the workspace block additively",
-     "command": "cargo run -q -p repobox -- agent-context --json --no-input | jq -e '.data | has(\"workspace\") and .schema_version == 1'"
-    },
-    {
-     "check": "every new help page has examples",
-     "command": "scripts/audit-help.sh"
-    },
-    {
-     "check": "full suite and lints pass",
-     "command": "cargo test --workspace --all-targets --locked && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings"
+     "check": "format, lint, and full tests pass",
+     "command": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && cargo test --workspace --all-targets --locked"
     }
    ],
    "out_of_scope": [
-    "removing or renaming any existing agent-context field",
-    "changing schema_version or the exit-code table",
+    "contract_schemas(), scripts/generate-schemas.sh, and docs/schemas changes (AX-3 owns the existing schema)",
+    "agent_context() or its workspace block (AX-5 sole owner)",
+    "BindingTable/ResolvedBinding serialization or any new public schema",
+    "persisted liveness, process teardown, stack down, and stack url (P1B-9)",
+    "changing schema_version or error-code definitions",
     "cli.rs argument grammar (owned by P1A)",
     "provider or runtime code",
     "site/ and README"
    ],
    "size": "M",
-   "agent_brief": "Turn the resolver output into a versioned public contract. Add BindingTable to contract_schemas() in app.rs and to the name loop in scripts/generate-schemas.sh so CI's `git diff --exit-code -- docs/schemas` gate covers it, then commit the generated snapshot unmodified. Serialize the table verbatim through the existing output.data envelope for stack status --json so an agent sees name, member, mode, mode_source, url, health and namespace, including the guard reason when repobox overrode what it asked for. Extend agent-context --json additively only: schema_version stays 1, no existing field may be removed or reused. Finish by updating docs/agent-contract.md's command grammar and error-code table, then run the full CONTRIBUTING pre-PR sequence including scripts/audit-help.sh.",
+   "agent_brief": "Map P1B-1's internal BindingTable into AX-3 StackStatus in crates/repobox/src/stack.rs. Each internal ResolvedBinding contributes only its AX-3 StackBinding wire row plus secret-free health/pid/detail observations; role, consumes, template/attachment configuration, build-arg metadata, and environment values must never enter JSON. Wire StackCommand::Status to output the existing StackStatus envelope, initially with unknown/null observations until P1B-9 supplies persisted liveness. Do not edit contract_schemas(), generate-schemas.sh, docs/schemas, or agent_context(), and do not serialize BindingTable/ResolvedBinding or invent stack_binding_table. Test the pure mapping, absence of internal/sentinel secret data, existing committed schema drift, and full gates.",
    "corrections": [
-    "stack_binding_table schema deleted \u2014 AX-3's stack_status is the one committed schema for resolver output. P1B-1's BindingTable remains internal non-serializable resolver state; this package maps it into AX-3 StackStatus and wires stack status --json to serialize that public type. Agent-context work belongs to AX-5."
+    "Binding arrays are authoritative: stack_binding_table does not exist. AX-3's stack_status is the sole public resolver-output schema; P1B-1's internal BindingTable/ResolvedBinding are never serialized. This package only maps them to StackStatus and emits that existing type; AX-5 owns agent-context."
    ]
   },
   {
@@ -3522,7 +3510,7 @@
     },
     {
      "path": "crates/repobox/src/stack.rs",
-     "why": "The binding resolver and BindingTable produced by track P1; the supervisor consumes its `local` bindings (name, member, mode, resolved env) to build drivers. Read it to match the actual type names P1 landed rather than guessing."
+     "why": "Track P1's internal BindingTable contains ResolvedBinding rows. Select local instances from ResolvedBinding.wire (name/member/mode) and receive each final environment from P1B-7 StackEnvironment; never serialize or persist internal manifest metadata."
     },
     {
      "path": "crates/repobox/src/cli.rs",
@@ -3556,7 +3544,7 @@
     {
      "file": "crates/repobox/src/app.rs",
      "action": "edit",
-     "detail": "Wire the supervisor into the `stack up`, `stack down`, `stack status`, `stack logs`, and `stack restart` handlers introduced by P1: build one driver per `local` binding (ComposeRuntime for container recipes, NativeRuntime for exec recipes), pass each binding's resolved environment map, and emit the per-instance JSON envelope `{\"schema_version\":1,\"command\":\"stack status\",\"data\":{\"instances\":[{\"name\":..,\"member\":..,\"driver\":..,\"services\":[..]}]}}`. `--dry-run` must list the instances that would start without spawning any process or making a provider call. `stack down` returns an undo command (`repobox stack up ...`); `stack up --detach` returns `repobox stack down` as its undo."
+     "detail": "Wire the supervisor into the `stack up`, `stack down`, `stack status`, `stack logs`, and `stack restart` handlers introduced by P1: build one driver per ResolvedBinding whose wire.mode is local (ComposeRuntime for container recipes, NativeRuntime for exec recipes), and pass only the final P1B-7 StackEnvironment variables into each driver. Do not read environment values from or serialize ResolvedBinding/BindingTable. Emit the per-instance JSON envelope `{\"schema_version\":1,\"command\":\"stack status\",\"data\":{\"instances\":[{\"name\":..,\"member\":..,\"driver\":..,\"services\":[..]}]}}`. `--dry-run` must list the instances that would start without spawning any process or making a provider call. `stack down` returns an undo command (`repobox stack up ...`); `stack up --detach` returns `repobox stack down` as its undo."
     },
     {
      "file": "crates/repobox/src/app.rs",
@@ -3596,7 +3584,7 @@
     }
    ],
    "out_of_scope": [
-    "The binding resolver, manifest parsing, guards, and `stack exec`/`list`/`prune` (track P1/P2 own them) \u2014 consume the resolver output, do not modify it.",
+    "The binding resolver, ResolvedBinding metadata, manifest parsing, guards, and `stack exec`/`list`/`prune` (track P1/P2 own them) \u2014 consume ResolvedBinding.wire plus P1B-7 StackEnvironment, do not modify or serialize resolver internals.",
     "Generating compose YAML for container recipes (P3-7).",
     "The TUI (P3-8) \u2014 in this package the human path may reuse the existing single-pane dashboard fed by merged logs.",
     "Changing `repobox run`'s single-runtime behavior or its JSON events."
@@ -3604,7 +3592,8 @@
    "agent_brief": "This is the package that makes N simultaneous runtimes real. Today `run_project` (crates/repobox/src/app.rs:280) resolves exactly one runtime, and `RuntimeDriver` is never used behind a trait object. Build `crates/repobox/src/supervisor.rs` holding an ordered `Vec<SupervisedInstance>` where each instance pairs a binding name and member with a `Box<dyn RuntimeDriver>` and its own resolved environment map, and give it `start_all`, `stop_all`, `restart`, `status_all`, and `merged_logs`. Ordering and failure semantics are the substance: start in declared order; on a mid-start failure stop the already-started instances in reverse and return the original error annotated with the failing instance; if that rollback itself fails, return `runtime_supervisor_cleanup_incomplete` naming every instance that may still be running \u2014 this mirrors the existing `finish_compose_shutdown` contract (app.rs:624), which turns an interrupted stop into `operation_interrupted_cleanup_incomplete`. Stop is reverse order and best-effort, aggregating into one `runtime_supervisor_stop_failed`. An unknown instance name in `restart` is `runtime_instance_not_found` with `ErrorKind::NotFound` (exit 3).\n\nBefore writing the wiring, read `crates/repobox/src/stack.rs` and `crates/repobox/src/cli.rs` as landed by track P1 and use the actual binding-table type names there \u2014 do not invent them. For each `local` binding, construct a `ComposeRuntime` (container recipe) or a `NativeRuntime` (exec recipe, from the crate added in P3-5) and hand it that binding's resolved env map. Then wire `stack up|down|status|logs|restart` to the supervisor, emitting a per-instance envelope under `data.instances` with `{name, member, driver, services}`. Honor the full global contract from docs/agent-contract.md: `--dry-run` lists the instances that would start with zero processes spawned and zero provider calls; `--json` is a versioned envelope with `schema_version: 1`; `--yes`/`--no-input` gate any confirmation; `stack down` returns `repobox stack up ...` as its undo command and `stack up --detach` returns `repobox stack down`; every error carries a code and a suggestion. Register the three new error codes in the docs/agent-contract.md table and extend `agent_context`'s `runtime_guidance` (app.rs:2166) with `multi_instance: true` and an `instances` array of `{name, member, driver}` \u2014 additive only, keep every existing key.\n\nTest with a `FakeDriver` inside `#[cfg(test)] mod tests` in supervisor.rs (`async-trait` is already a dev-dependency of the repobox crate); assert start order, exactly-reversed stop order, rollback on mid-start failure, the aggregate cleanup-incomplete code, and the not-found code. Then run `cargo test -p repobox supervisor::`, `cargo run -q -p repobox -- agent-context --json --no-input | jq -e '.data.runtime_guidance.multi_instance == true'`, `scripts/audit-help.sh` (every new subcommand needs an EXAMPLES block or this fails), `scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, and `cargo test --workspace --all-targets --locked`.",
    "size": "L",
    "corrections": [
-    "Size L. stack logs/restart verbs now exist in P1A-5's grammar. Hosted bindings: skip drivers reporting stop-unsupported (see P4-2 correction). Regenerate docs/cli-audit.{json,md} in the same PR."
+    "Size L. stack logs/restart verbs now exist in P1A-5's grammar. Hosted bindings: skip drivers reporting stop-unsupported (see P4-2 correction). Regenerate docs/cli-audit.{json,md} in the same PR.",
+    "Resolver boundary: select runtime identity and mode only from ResolvedBinding.wire; obtain final environment values only from P1B-7 StackEnvironment. Never serialize or persist BindingTable/ResolvedBinding or treat manifest descriptors as resolved env values."
    ]
   },
   {
@@ -5306,13 +5295,14 @@
    "title": "Phase-1 stack down / status / url over supervised exec processes",
    "repo": "repobox",
    "depends_on": [
-    "P1B-7"
+    "P1B-7",
+    "P1B-8"
    ],
-   "goal": "Close the Phase-1 exit gap found in review: without this, a started stack cannot be stopped (the first stack down implementation was P3-6, in Phase 3). Track spawned exec children in the XDG state dir; implement stack down (SIGTERM, bounded wait, SIGKILL, clear state), live stack status (process liveness + health-URL poll merged into the BindingTable), and stack url (read the persisted table).",
+   "goal": "Close the Phase-1 lifecycle gap with a secret-free persisted StackStatus snapshot plus verified process identity metadata, enabling safe stack down, live status, and URL lookup without serializing internal resolver state or environment values.",
    "context": [
     {
      "path": "crates/repobox/src/stack.rs",
-     "why": "resolver + dispatch this extends"
+     "why": "P1B-8 StackStatus mapper and stack dispatch this extends"
     },
     {
      "path": "crates/repobox/src/app.rs",
@@ -5331,17 +5321,27 @@
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Persist {pid, binding table, started_at} to state/<project>/stack/<environment>.json on up; implement down/status/url reading it."
+     "detail": "Define #[derive(Clone, Debug, Deserialize, Serialize)] #[serde(deny_unknown_fields)] PersistedProcessState { binding: String, pid: u32, process_group_id: i32, start_identity: String, started_at_unix_ms: u64 } and PersistedStackState { state_version: u32, status: repobox_core::stack::StackStatus, processes: Vec<PersistedProcessState>, recorded_at_unix_ms: u64 }; writers set state_version=1 and readers reject every other version. The snapshot is secret-free: never include BindingTable/ResolvedBinding, role/attachment metadata, argv, environment values, secret material, or credential-bearing URLs."
+    },
+    {
+     "file": "crates/repobox/src/stack.rs",
+     "action": "edit",
+     "detail": "Atomically persist PersistedStackState with a same-directory temp+rename and mode 0600 under state/<project>/stack/<environment>.json after all supervised exec children have recorded pid/process-group/start identity. Load it for down/status/url; corrupt or unsupported state_version returns a stable actionable error rather than partially acting."
+    },
+    {
+     "file": "crates/repobox/src/stack.rs",
+     "action": "edit",
+     "detail": "Implement down against each recorded process group only after pid plus start_identity still match: SIGTERM, bounded wait, SIGKILL escalation, and clear state only after confirmed exit. PID reuse/start mismatch degrades status and refuses to signal the replacement process. Refresh liveness/health into P1B-8's AX-3 StackStatus mapping; stack url reads only sanitized URL fields from the persisted status snapshot."
     },
     {
      "file": "crates/repobox/src/app.rs",
      "action": "edit",
-     "detail": "Wire Down/Status/Url dispatch arms; down emits the result envelope with undo fields per contract."
+     "detail": "Wire Up persistence plus Down/Status/Url dispatch arms to the stack.rs lifecycle helpers. Down emits the result envelope with undo fields; --dry-run performs no signal, state write, rename, or removal."
     },
     {
      "file": "crates/repobox/tests/cli.rs",
      "action": "edit",
-     "detail": "Integration tests: up --detach then down; status --json shape; url --json; stale-pid handling."
+     "detail": "Integration tests: up --detach then down; status --json uses AX-3 shape; url --json; stale pid and reused-pid/start-identity mismatch; atomic 0600 state; corrupt state; and secret-sentinel absence from persisted JSON."
     }
    ],
    "acceptance": [
@@ -5350,24 +5350,43 @@
      "command": "cargo test -p repobox --test cli stack_down_stops_children"
     },
     {
+     "check": "persisted state is the explicit secret-free StackStatus/process metadata shape",
+     "command": "cargo test -p repobox --all-targets -- stack::tests::persisted_stack_state_is_secret_free"
+    },
+    {
      "check": "status --json reports per-binding {name,mode,mode_source,url,health}",
      "command": "cargo test -p repobox --test cli stack_status_shape"
     },
     {
      "check": "stale pid in state file yields status degraded, not a crash",
      "command": "cargo test -p repobox --test cli stack_status_stale_pid"
+    },
+    {
+     "check": "pid reuse/start-identity mismatch is never signalled",
+     "command": "cargo test -p repobox --test cli stack_down_refuses_reused_pid"
+    },
+    {
+     "check": "state write is atomic, mode 0600, and contains no environment-value or secret sentinel",
+     "command": "cargo test -p repobox --test cli stack_state_is_atomic_private_and_secret_free"
+    },
+    {
+     "check": "format, lint, and full tests pass",
+     "command": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && cargo test --workspace --all-targets --locked"
     }
    ],
    "out_of_scope": [
     "Container runtimes (Phase 3)",
     "Hosted bindings (Phase 4)",
     "TUI changes",
-    "provider calls of any kind"
+    "provider calls of any kind",
+    "serializing or persisting BindingTable, ResolvedBinding, AttachmentConfig, raw manifest metadata, argv, or environment values",
+    "new public schemas or edits to AX-3 stack-status-v1.json"
    ],
    "size": "M",
-   "agent_brief": "Implement repobox stack down, stack status, and stack url for Phase-1 exec-based stacks. stack up (P1B-7) spawns exec recipes; persist {pid, resolved BindingTable, started_at} under the XDG state dir (state/repobox/projects/<uuid>/stack/<environment>.json, atomic same-dir tmp+rename like existing state writes). down sends SIGTERM to the recorded process group, waits bounded, escalates to SIGKILL, clears the state file, and emits the standard result envelope with undo fields. status merges liveness (kill -0) and an HTTP health poll (bounded timeout) into the BindingTable JSON; url prints the url map. A stale or reused pid must degrade gracefully. Preserve every agent-contract global (--json/--dry-run/--yes/--no-input), exit codes, and additive schema_version 1.",
+   "agent_brief": "Implement Phase-1 stack down/status/url using an explicit secret-free persistence model, never the internal resolver table. Persist state_version, an AX-3 StackStatus snapshot, and per-binding pid/process-group/start identity/start timestamp under the XDG state dir with a 0600 same-directory temp+rename. Do not persist BindingTable/ResolvedBinding, manifest attachment metadata, argv, environment values, fetched/derived secrets, or credential-bearing URLs. Before signalling, verify pid and start identity still match; then TERM the process group, wait bounded, escalate to KILL, and remove state only after confirmed exit. Stale/reused pid degrades status and must never kill the replacement. Refresh P1B-8's StackStatus with liveness and bounded health observations; url reads only sanitized snapshot URLs. Respect --json/--dry-run/--yes/--no-input and test secret-sentinel absence, corrupt state, atomic permissions, stale/reused identities, and full gates.",
    "corrections": [
-    "Added by synthesis: reviewers found the Phase-1 exit criterion (\"all three developer flows work\") unreachable \u2014 no P1 package implemented down/status/url."
+    "Added by synthesis: reviewers found the Phase-1 exit criterion (\"all three developer flows work\") unreachable \u2014 no P1 package implemented down/status/url.",
+    "PersistedStackState is the only durable lifecycle model: AX-3 StackStatus snapshot plus process identity metadata, never internal resolver state or environment/secret values."
    ]
   },
   {
