@@ -48,6 +48,10 @@ fn stack_help_topic_exists() {
     assert!(output.status.success());
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["data"]["topic"], "stack");
+    let text = value["data"]["text"].as_str().unwrap();
+    assert!(text.contains("repobox.workspace.yml"));
+    assert!(text.contains("version 1"));
+    assert!(text.contains("strict"));
 }
 
 #[test]

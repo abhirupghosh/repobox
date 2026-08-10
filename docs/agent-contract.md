@@ -263,7 +263,7 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 | Error code | Exit | Meaning | Agent action |
 |---|---:|---|---|
 | `workspace_manifest_not_found` | 3 | No `repobox.workspace.yml` could be discovered. | Add `repobox.workspace.yml` at the workspace root, or re-run with `--repo PATH` pointing to a workspace. |
-| `workspace_manifest_invalid` | 2 | The workspace manifest does not satisfy the versioned contract. | Run `repobox config schema --workspace --json` and update `repobox.workspace.yml` to match the schema. |
+| `workspace_manifest_invalid` | 2 | The workspace manifest does not satisfy the versioned contract. | Read the validation message, run `repobox help stack --json` for manifest rules, fix `repobox.workspace.yml`, and retry. |
 | `unknown_binding` | 3 | A mode flag or command named no workspace binding. | Run `repobox agent-context --json` to list workspace bindings, then retry with one of those names. |
 | `illegal_mode_for_kind` | 2 | The selected mode is not legal for the binding's code or state kind. | Run `repobox agent-context --json` to inspect the binding's legal modes, then choose a listed mode flag. |
 | `conflicting_mode_flags` | 2 | More than one explicit mode was selected for a binding. | Choose only one of `--shared`, `--local`, `--branch`, `--hosted`, or `--off` for the binding and retry. |
