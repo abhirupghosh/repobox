@@ -13,6 +13,10 @@ scripts/generate-schemas.sh
 git diff --exit-code -- docs/schemas
 ```
 
+`scripts/verify-package.sh` runs exactly these gates as one command (`scripts/verify-package.sh --list`
+prints the gate list), kept in lockstep with `.github/workflows/ci.yml` by the test
+`verify_package_gates_match_ci`.
+
 Public CLI JSON schemas are versioned contracts. Update their snapshots only
 when the compatibility impact is intentional and documented in the changelog.
 
