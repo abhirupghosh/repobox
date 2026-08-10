@@ -275,7 +275,7 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 | `write_escalation_requires_approval` | 2 | Shared-data write access was requested without approval. | Review the stack plan, then re-run with `--write --yes` to approve shared-data writes. |
 | `build_arg_change_requires_rebuild` | 5 | A build-time environment value changed after the service was built. | Run `repobox stack down`, then re-run `repobox stack up` so the service is rebuilt with the new build argument. |
 | `local_port_unavailable` | 5 | A local binding's configured port is already occupied. | Stop the process using the port, or change the binding's local port in `repobox.workspace.yml`, then re-run `repobox stack up`. |
-| `secrets_bundle_unavailable` | 1 | The configured preprod secret bundle could not be materialized. | Run `infisical login` for an Infisical-backed workspace, then retry `repobox stack up`. |
+| `secrets_bundle_unavailable` | 1 | The configured preprod secret bundle could not be materialized. | Run `infisical login` or `railway login` for the configured secret source, then retry `repobox stack up`. |
 | `base_environment_attach_only` | 5 | The base environment may be attached to but never provider-branched. | Switch to a non-base Git branch, or run `repobox stack up` without a branch-mode flag. |
 | `stack_not_running` | 3 | No supervised stack exists for the selected workspace and environment. | Run `repobox stack up` for this workspace and environment, then retry the command. |
 
