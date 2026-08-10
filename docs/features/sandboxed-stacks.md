@@ -242,7 +242,7 @@ When the resolved environment name equals the base branch, repobox **attaches** 
 Every environment variable a sandbox process sees comes from exactly one of three layers, computed in that order. This is the whole model, and `repobox stack status --json` reports which layer set each value.
 
 **L1 — BASE: the preprod env bundle.**
-Fetched wholesale via `infisical run --env=preprod --path=/backend -- env -0` or `railway variables -s api -e preprod --json`. All ~100 vars: `WORKOS_*`, `STRIPE_*`, `RESEND_*`, `OPENROUTER_API_KEY`, `LANGFUSE_*`, `S3_*`, `NEURA_TEMPORAL_*`. Sharing is the default because L1 is preprod, for free, with no per-dependency modelling. Every value passes through `crates/repobox-core/src/redaction.rs` before any log, TUI, or JSONL emission, and is never written inside a repo.
+Fetched wholesale via `infisical run --env=preprod --path=/api -- env -0` or `railway variables -s api -e preprod --json`. All ~100 vars: `WORKOS_*`, `STRIPE_*`, `RESEND_*`, `OPENROUTER_API_KEY`, `LANGFUSE_*`, `S3_*`, `NEURA_TEMPORAL_*`. Sharing is the default because L1 is preprod, for free, with no per-dependency modelling. Every value passes through `crates/repobox-core/src/redaction.rs` before any log, TUI, or JSONL emission, and is never written inside a repo.
 
 **L2 — ISOLATION: applied unconditionally, regardless of mode.**
 For every stateful service declaring a `namespace_env`, repobox sets it from one derivation:
@@ -374,7 +374,7 @@ state:
 
 secrets:
   source: infisical                # or railway
-  paths:  { backend: /backend, frontend: /frontend }
+  paths:  { backend: /api, frontend: /frontend, tooling: /repobox }
   generated_stable:                # HKDF(workspace_master_key, environment_name)
     - BILLING_DEK_MASTER_KEY
     - SESSION_COOKIE_PASSWORD
