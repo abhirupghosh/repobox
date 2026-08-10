@@ -67,7 +67,7 @@ So the recommendation is: **repobox becomes the implementation of that Phase 1**
 | No hosted/shareable sandbox URL in Phase 1–3 | Phase 4 `--hosted`, wrapping `railway environment new --duplicate preprod` (the mechanism `pr-preview.yml` already uses) |
 | `shared` = preprod's *live* deployment, so a preprod redeploy changes your sandbox mid-session; no offline mode | Phase 4 image publishing + an `image:` binding mode (no registry push exists today in any repo — Railway builds from committed Dockerfiles into its internal store) |
 | Shared preprod Postgres is genuinely shared — a bad write hits everyone | A read-only Xata credential as the default, `--write` behind confirmation, and a hard refusal to inject `ALEMBIC_DATABASE_URL` in shared mode |
-| No live cross-developer registry service | The provider's own branch list, filtered by prefix, plus a nightly GitHub Actions reaper |
+| No live cross-developer registry service | The provider's own branch list, plus a nightly GitHub Actions reaper gated by the `_repobox_identity` stamp + TTL (D2, resolved: `rbx-` is shared with pre-existing unstamped branches, so reap eligibility can no longer key off the prefix alone) |
 
 ---
 
@@ -214,7 +214,7 @@ repobox stack list --remote --json    # every live sandbox org-wide, from the pr
 repobox stack prune --older-than 72h --yes --json
 ```
 
-No registry service, no daemon. The provider's branch list *is* the registry: every branch repobox creates carries the deterministic `rbx-<project8>-` prefix (D2, resolved: reuse the existing `rbx-` prefix rather than a new `sbx-` one) and a creation timestamp. A nightly GitHub Action runs `repobox stack prune`. This satisfies the phase plan's D16 "reaper, phase-1-mandatory" and its "registry lives outside the product DB" constraint (invariant 5 — the constraint the unmerged branch's implementation violated) without introducing new infrastructure. **Prerequisite:** the non-interactive CLI and the reaper both need an org-level Xata API key, which does not exist yet (`.brainstorm/phase0a/coordination-notes.md:92` logs it as a Phase-1 blocker) — minting it is a hard prerequisite, not a follow-up.
+No registry service, no daemon. The provider's branch list *is* the registry: every branch repobox creates carries the deterministic `rbx-<project8>-` prefix (D2, resolved: reuse the existing `rbx-` prefix rather than a new `sbx-` one) and a creation timestamp — enough to enumerate candidates, though reap *eligibility* is gated by the `_repobox_identity` stamp + TTL, not the prefix (see Phase 2 below). A nightly GitHub Action runs `repobox stack prune`. This satisfies the phase plan's D16 "reaper, phase-1-mandatory" and its "registry lives outside the product DB" constraint (invariant 5 — the constraint the unmerged branch's implementation violated) without introducing new infrastructure. **Prerequisite:** the non-interactive CLI and the reaper both need an org-level Xata API key, which does not exist yet (`.brainstorm/phase0a/coordination-notes.md:92` logs it as a Phase-1 blocker) — minting it is a hard prerequisite, not a follow-up.
 
 ---
 
@@ -500,7 +500,7 @@ Scoped deliberately to **exec recipes only** — no container builds, no new pro
 - Provider selection driven by the `RemoteServiceConfig` tagged enum, replacing the hardcoded `PlanetScaleClient` at the ~8 wiring sites in `crates/repobox/src/app.rs`.
 - `_repobox_identity` stamp write + verify; migration refusal keyed off the stamp.
 - `preflight:` hook shelling to `scripts/db_preflight.py` before a branch is handed to any process.
-- `repobox stack list --remote` and `prune --older-than`, reaping Xata branches by the `rbx-` prefix. Nightly GitHub Action calling the same binary with a service token.
+- `repobox stack list --remote` and `prune --older-than`; reap eligibility is the `_repobox_identity` stamp (marks a stack sandbox) plus TTL, not the `rbx-` prefix — unstamped `rbx-` branches are listed read-only and never reaped. Nightly GitHub Action calling the same binary with a service token.
 
 ### Phase 3 — containerized local bindings (+2–3 weeks)
 
