@@ -21,6 +21,10 @@ pub enum StackErrorCode {
     SecretsBundleUnavailable,
     BaseEnvironmentAttachOnly,
     StackNotRunning,
+    UnknownTemplateReference,
+    BindingCycleDetected,
+    StackStateInvalid,
+    ProviderBranchListingUnavailable,
 }
 
 impl StackErrorCode {
@@ -42,6 +46,10 @@ impl StackErrorCode {
         Self::SecretsBundleUnavailable,
         Self::BaseEnvironmentAttachOnly,
         Self::StackNotRunning,
+        Self::UnknownTemplateReference,
+        Self::BindingCycleDetected,
+        Self::StackStateInvalid,
+        Self::ProviderBranchListingUnavailable,
     ];
 
     /// The stable `snake_case` value carried in a JSON error envelope.
@@ -63,6 +71,10 @@ impl StackErrorCode {
             Self::SecretsBundleUnavailable => "secrets_bundle_unavailable",
             Self::BaseEnvironmentAttachOnly => "base_environment_attach_only",
             Self::StackNotRunning => "stack_not_running",
+            Self::UnknownTemplateReference => "unknown_template_reference",
+            Self::BindingCycleDetected => "binding_cycle_detected",
+            Self::StackStateInvalid => "stack_state_invalid",
+            Self::ProviderBranchListingUnavailable => "provider_branch_listing_unavailable",
         }
     }
 
@@ -76,15 +88,20 @@ impl StackErrorCode {
             | Self::IllegalModeForKind
             | Self::ConflictingModeFlags
             | Self::SharedFrontendIsShared
-            | Self::WriteEscalationRequiresApproval => ErrorKind::Usage,
+            | Self::WriteEscalationRequiresApproval
+            | Self::UnknownTemplateReference
+            | Self::BindingCycleDetected => ErrorKind::Usage,
             Self::SharedTemporalRefused
             | Self::MigrationAgainstSharedDataRefused
             | Self::RedisNeverShared
             | Self::NatsRequiredForOutbox
             | Self::BuildArgChangeRequiresRebuild
             | Self::LocalPortUnavailable
-            | Self::BaseEnvironmentAttachOnly => ErrorKind::Conflict,
-            Self::SecretsBundleUnavailable => ErrorKind::Runtime,
+            | Self::BaseEnvironmentAttachOnly
+            | Self::StackStateInvalid => ErrorKind::Conflict,
+            Self::SecretsBundleUnavailable | Self::ProviderBranchListingUnavailable => {
+                ErrorKind::Runtime
+            }
         }
     }
 
@@ -137,6 +154,18 @@ impl StackErrorCode {
             Self::StackNotRunning => {
                 "Run `repobox stack up` for this workspace and environment, then retry the command."
             }
+            Self::UnknownTemplateReference => {
+                "Run `repobox help stack --json`, replace the unknown template reference in `repobox.workspace.yml`, and retry."
+            }
+            Self::BindingCycleDetected => {
+                "Inspect `repobox.workspace.yml`, remove the reported publishes/consumes cycle, and retry `repobox stack up`."
+            }
+            Self::StackStateInvalid => {
+                "Do not signal processes or delete state blindly; inspect `repobox stack status --json` and repair the reported state or process identity before retrying."
+            }
+            Self::ProviderBranchListingUnavailable => {
+                "Retry `repobox stack list --remote --json` and confirm complete provider timestamps before running prune."
+            }
         }
     }
 
@@ -152,7 +181,7 @@ mod tests {
 
     use regex::Regex;
 
-    use super::StackErrorCode;
+    use super::{ErrorKind, StackErrorCode};
     use crate::stack::GuardCode;
 
     #[test]
@@ -243,5 +272,38 @@ mod tests {
         assert!(suggestion.contains("`unset REPOBOX_BRANCH REPOBOX_ENV`"));
         assert!(suggestion.contains("`repobox stack up --shared postgres`"));
         assert!(suggestion.contains("--environment NON_BASE --branch postgres"));
+    }
+
+    #[test]
+    fn downstream_contract_codes_have_frozen_kinds_and_actionable_suggestions() {
+        let cases = [
+            (StackErrorCode::UnknownTemplateReference, ErrorKind::Usage),
+            (StackErrorCode::BindingCycleDetected, ErrorKind::Usage),
+            (StackErrorCode::StackStateInvalid, ErrorKind::Conflict),
+            (
+                StackErrorCode::ProviderBranchListingUnavailable,
+                ErrorKind::Runtime,
+            ),
+        ];
+
+        for (code, kind) in cases {
+            assert_eq!(code.kind(), kind, "{} changed kind", code.code());
+            assert!(!code.suggestion().trim().is_empty());
+        }
+        assert!(
+            StackErrorCode::StackStateInvalid
+                .suggestion()
+                .contains("Do not signal processes or delete state blindly")
+        );
+        assert!(
+            StackErrorCode::StackStateInvalid
+                .suggestion()
+                .contains("`repobox stack status --json`")
+        );
+        assert!(
+            StackErrorCode::ProviderBranchListingUnavailable
+                .suggestion()
+                .contains("`repobox stack list --remote --json`")
+        );
     }
 }
