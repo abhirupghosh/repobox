@@ -3011,7 +3011,8 @@
    ],
    "agent_brief": "Add a nightly reaper workflow to the platform repo that satisfies the phase plan's D16 (\"reaper, phase-1-mandatory\") without introducing any registry service. It runs `repobox stack prune --older-than <ttl> --yes --json --no-input` from the repo root, where `repobox.workspace.yml` lives, using an org-level Xata API key supplied as a repository secret through `env:` \u2014 never argv. Manual `workflow_dispatch` runs default to dry-run so an operator can inspect targets first. Follow the repobox CI conventions: full 40-character SHA pins on every action, `permissions: contents: read`, `REPOBOX_NO_UPDATE_CHECK: \"1\"`. The job must fail loudly on any non-zero exit \u2014 a green run over a control-plane listing failure would report \"all clear\" while live paid branches leak, which is exactly the failure mode branch_smoke.sh was hardened against. Upload the JSON result as an artifact and write a short runbook.",
    "corrections": [
-    "Pair the new platform runbook with its .html (docs-pair-check.yml enforces). STOP CONDITIONS: needs the org-level Xata key (P0-1) as a repo secret; if absent, stop and report."
+    "Pair the new platform runbook with its .html (docs-pair-check.yml enforces). STOP CONDITIONS: needs the org-level Xata key (P0-1) as a repo secret; if absent, stop and report.",
+    "INFISICAL IDENTITY (decided 2026-08-10, user): machine identity `repobox-agents` (Universal Auth) is READ+WRITE on preprod:/api,/frontend,/repobox (also reads /modal). Verified: login OK, reads OK, write allowed by design (reaper/provisioning need it). NOTE this is intentionally NOT read-only \u2014 the data seatbelt is the separate Postgres role repobox_preprod_ro, unaffected. Store the client secret as a CI/deploy secret, never in a repo."
    ]
   },
   {
