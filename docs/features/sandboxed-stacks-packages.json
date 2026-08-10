@@ -82,7 +82,7 @@
   "Per-sandbox Temporal namespaces (design \u00a77 Q5) \u2014 no owning package; local-worker sandboxes use local Temporal until resolved."
  ],
  "hot_files": {
-  "crates/repobox/src/cli.rs": "P1A-5 owns the stack grammar including all later flags; P2-7/P3-6/P4-4/P4-5/P4-8 edit help text/EXAMPLES only.",
+  "crates/repobox/src/cli.rs": "P1A-5 owns the stack grammar including all later flags and keeps mode flags free of Clap env defaults so provenance survives; P2-7/P3-6/P4-4/P4-5/P4-8 edit help text/EXAMPLES only.",
   "crates/repobox/src/stack.rs": "Created once by P1A-5; serialized edit chain P1A-6 -> P1B-1 -> P1B-2 -> P1B-3 -> P1B-7 -> P1B-9 -> P2-7 -> P3-6 -> P4-4 -> P4-5 -> P4-8 (enforced by depends_on).",
   "crates/repobox-core/src/stack.rs": "AX-3 sole owner (wire types).",
   "crates/repobox-core/src/identity.rs": "P1A-2 sole owner.",
@@ -1181,7 +1181,7 @@
     {
      "file": "crates/repobox/src/cli.rs",
      "action": "edit",
-     "detail": "StackUpArgs: flattened EnvironmentSelector; repeatable --local/--shared/--branch/--hosted/--off with value_name=\"BINDING\" and ArgAction::Append; --local reads env REPOBOX_LOCAL and --branch reads REPOBOX_BRANCH with value_delimiter ','; plus --write, --detach, --no-tui, --share <MODE>."
+     "detail": "StackUpArgs: flattened EnvironmentSelector; repeatable --local/--shared/--branch/--hosted/--off with value_name=\"BINDING\" and ArgAction::Append; --local and --branch keep value_delimiter ',' for explicit comma-delimited flags but do not use Clap env defaults, preserving flag-vs-environment provenance for P1B-1; plus --write, --detach, --no-tui, --share <MODE>."
     },
     {
      "file": "crates/repobox/src/cli.rs",
@@ -1215,6 +1215,10 @@
      "command": "cargo build -p repobox && ./target/debug/repobox stack up --local web --local api --branch postgres --json --no-input; test $? -ne 2"
     },
     {
+     "check": "mode flags are explicit-only Clap inputs",
+     "command": "cargo test -p repobox --all-targets -- stack_up_mode_flags_are_not_clap_env_backed"
+    },
+    {
      "check": "every new help page has EXAMPLES",
      "command": "scripts/audit-help.sh"
     },
@@ -1238,20 +1242,22 @@
     "any change to existing subcommands other than adding the Stack arm",
     "TUI work"
    ],
-   "agent_brief": "Add the `repobox stack` command tree to crates/repobox/src/cli.rs following the file's existing conventions exactly: doc comments on every variant, an after_long_help EXAMPLES block on every subcommand (scripts/audit-help.sh fails otherwise), flattened EnvironmentSelector for environment selection, ArgAction::Append for the five repeatable mode flags (--local/--shared/--branch/--hosted/--off), env = REPOBOX_LOCAL and REPOBOX_BRANCH on the two flags the design names, and #[arg(last = true)] argv for stack exec copied from InitArgs.command. Do not add new global flags; --json/--dry-run/--yes/--no-input/--repo/--color already exist on Cli. Create crates/repobox/src/stack.rs with a dispatch function returning a Runtime error coded stack_not_implemented, declare mod stack in main.rs, and add the single Command::Stack arm in app.rs run().",
+   "agent_brief": "Add the `repobox stack` command tree to crates/repobox/src/cli.rs following the file's existing conventions exactly: doc comments on every variant, an after_long_help EXAMPLES block on every subcommand (scripts/audit-help.sh fails otherwise), flattened EnvironmentSelector for environment selection, ArgAction::Append for the five repeatable mode flags (--local/--shared/--branch/--hosted/--off), value_delimiter = ',' on --local and --branch without Clap env defaults, and #[arg(last = true)] argv for stack exec copied from InitArgs.command. REPOBOX_LOCAL and REPOBOX_BRANCH are read separately by P1B-1 so the resolver can retain flag-vs-environment provenance. Do not add new global flags; --json/--dry-run/--yes/--no-input/--repo/--color already exist on Cli. Create crates/repobox/src/stack.rs with a dispatch function returning a Runtime error coded stack_not_implemented, declare mod stack in main.rs, and add the single Command::Stack arm in app.rs run().",
    "corrections": [
     "Sole owner of the entire stack grammar in cli.rs, now including Logs and Restart verbs (with EXAMPLES blocks \u2014 audit-help.sh enforces them) and the --remote/--older-than/--hosted/--image flags that P2-7/P4-4/P4-5/P4-8 implement behind; those packages only edit help text.",
     "Sole creator of crates/repobox/src/stack.rs (dispatch stub) and the mod stack; line in main.rs; P1B-1 edits, never creates.",
-    "Acceptance: assert exit 1 + error.code stack_not_implemented via jq (not 'test $? -ne 2'); make the exec assertion parse-only so P1A-6's workspace loading does not break it."
+    "Acceptance: assert exit 1 + error.code stack_not_implemented via jq (not 'test $? -ne 2'); make the exec assertion parse-only so P1A-6's workspace loading does not break it.",
+    "REPOBOX_LOCAL and REPOBOX_BRANCH are resolver inputs, not Clap defaults: keep comma splitting on explicit --local/--branch values but remove env=... so P1B-1 can distinguish ModeSource::Flag from ModeSource::Env."
    ]
   },
   {
    "id": "P1A-6",
-   "title": "Workspace context loading and stack mode-flag normalization",
-   "goal": "Turn parsed stack flags plus REPOBOX_LOCAL/REPOBOX_BRANCH into a validated per-binding mode selection with mode_source, using stable usage error codes and exit codes.",
+   "title": "Workspace context loading and explicit stack mode-flag validation",
+   "goal": "Load the workspace context and validate explicit stack mode flags before resolution, using the stable AX-4 error catalog while leaving all environment parsing and mode precedence to P1B-1.",
    "repo": "repobox",
    "depends_on": [
     "AX-3",
+    "AX-4",
     "P1A-3",
     "P1A-5"
    ],
@@ -1267,11 +1273,11 @@
     },
     {
      "path": "crates/repobox-core/src/workspace.rs",
-     "why": "WorkspaceConfig, BindingMode, discover"
+     "why": "WorkspaceConfig and upward manifest discovery"
     },
     {
-     "path": "crates/repobox-core/src/error.rs",
-     "why": "ErrorKind to exit-code mapping"
+     "path": "crates/repobox-core/src/stack_errors.rs",
+     "why": "AX-4 StackErrorCode names, kinds, and suggestions"
     },
     {
      "path": "crates/repobox/tests/cli.rs",
@@ -1279,48 +1285,38 @@
     },
     {
      "path": "docs/features/sandboxed-stacks.md",
-     "why": "section 3.3 precedence and mode legality"
+     "why": "section 3.3 explicit modes and kind legality; precedence belongs to P1B-1"
     }
    ],
    "changes": [
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Add WorkspaceContext { workspace_root, manifest_path, config, paths } with load(start) using workspace::discover; missing manifest is ErrorKind::NotFound coded workspace_not_found with a suggestion naming repobox.workspace.yml."
+     "detail": "Add WorkspaceContext { workspace_root, manifest_path, config, paths } with load(start) using workspace::discover; construct missing-manifest failures through StackErrorCode::WorkspaceManifestNotFound (workspace_manifest_not_found, ErrorKind::NotFound, catalog suggestion)."
     },
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Add ModeSource enum (Flag, Env, Guard, Manifest) deriving Serialize/JsonSchema with rename_all snake_case, and StackSelection holding BTreeMap<String, (BindingMode, ModeSource)>."
+     "detail": "Add validate_explicit_mode_flags(config, args) that inspects only the five CLI flag vectors. Reject a binding named by multiple explicit modes through StackErrorCode::ConflictingModeFlags, an absent binding through StackErrorCode::UnknownBinding, and a mode illegal for its BindingKind through StackErrorCode::IllegalModeForKind. Do not read REPOBOX_LOCAL/REPOBOX_BRANCH and do not resolve defaults or precedence."
     },
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Add pub fn selection(config: &WorkspaceConfig, args: &StackUpArgs) -> Result<StackSelection>: flags first, then REPOBOX_LOCAL/REPOBOX_BRANCH names not already set by a flag; leave unlisted bindings unset for P1B to default."
-    },
-    {
-     "file": "crates/repobox/src/stack.rs",
-     "action": "edit",
-     "detail": "Validation errors, all ErrorKind::Usage with suggestions: conflicting_stack_mode (one binding under two mode flags), unknown_stack_binding (name absent from bindings and state), illegal_stack_mode (branch on a code binding, hosted on a state binding)."
-    },
-    {
-     "file": "crates/repobox/src/stack.rs",
-     "action": "edit",
-     "detail": "dispatch() now loads WorkspaceContext and runs selection() before returning the stack_not_implemented Runtime error, so validation failures surface first. Add unit tests for precedence, conflicts, unknown names, and illegal modes."
+     "detail": "dispatch() now loads WorkspaceContext and validates explicit StackUpArgs flags before returning the stack_not_implemented Runtime error, so manifest and explicit-flag failures surface first. Add unit tests for context loading, conflicts, unknown names, and illegal explicit modes; do not add a precedence test."
     },
     {
      "file": "crates/repobox/tests/cli.rs",
      "action": "edit",
-     "detail": "Add a fixture workspace directory helper writing repobox.workspace.yml, plus tests asserting exit 2 with error.code unknown_stack_binding and exit 3 with workspace_not_found outside a workspace."
+     "detail": "Reference P1A-3's committed workspace-manifest fixture and add integration tests for workspace_manifest_not_found (exit 3), unknown_binding (exit 3), illegal_mode_for_kind (exit 2), and conflicting_mode_flags (exit 2)."
     }
    ],
    "acceptance": [
     {
-     "check": "selection unit tests pass",
-     "command": "cargo test -p repobox --all-targets -- stack::"
+     "check": "workspace context and explicit-flag unit tests pass",
+     "command": "cargo test -p repobox --all-targets -- stack::tests::"
     },
     {
-     "check": "unknown binding is a usage error",
+     "check": "unknown binding is a not-found error",
      "command": "cargo test -p repobox --test cli -- stack_rejects_unknown_binding"
     },
     {
@@ -1328,8 +1324,12 @@
      "command": "cargo test -p repobox --test cli -- stack_requires_workspace_manifest"
     },
     {
-     "check": "flag beats environment variable",
-     "command": "cargo test -p repobox --all-targets -- flag_beats_environment_variable"
+     "check": "conflicting explicit flags are a usage error",
+     "command": "cargo test -p repobox --test cli -- stack_rejects_conflicting_mode_flags"
+    },
+    {
+     "check": "illegal explicit mode is a usage error",
+     "command": "cargo test -p repobox --test cli -- stack_rejects_illegal_mode_for_kind"
     },
     {
      "check": "lint, format, tests clean",
@@ -1341,15 +1341,16 @@
     }
    ],
    "out_of_scope": [
-    "guards, default modes, template expansion, BindingTable (P1B)",
+    "REPOBOX_LOCAL/REPOBOX_BRANCH parsing, precedence, guards, default modes, template expansion, BindingTable (P1B)",
     "secrets, env materialization, process launch (P1B)",
     "changes to crates/repobox/src/cli.rs grammar",
     "agent-context and docs (P1A-7)",
     "provider or runtime crates"
    ],
-   "agent_brief": "Fill in crates/repobox/src/stack.rs with everything that can be decided from flags plus the manifest alone. Add a WorkspaceContext mirroring ProjectContext::load in crates/repobox/src/context.rs but using repobox_core::workspace::discover, erroring NotFound/workspace_not_found (exit 3) when no repobox.workspace.yml is found at or above the start directory. Add ModeSource {flag, env, guard, manifest} and a selection() function implementing precedence flags > REPOBOX_LOCAL/REPOBOX_BRANCH, rejecting conflicting_stack_mode, unknown_stack_binding, and illegal_stack_mode as ErrorKind::Usage (exit 2) with suggestion fields. Leave guards, defaults, and template expansion to P1B: dispatch still ends in the stack_not_implemented Runtime error, but only after validation. Cover precedence and each error code with unit tests plus two integration tests in crates/repobox/tests/cli.rs.",
+   "agent_brief": "Fill in crates/repobox/src/stack.rs only with workspace discovery and validation of explicit mode flags. Add a WorkspaceContext mirroring ProjectContext::load in crates/repobox/src/context.rs but using repobox_core::workspace::discover. Construct failures through AX-4's StackErrorCode catalog: WorkspaceManifestNotFound and UnknownBinding are NotFound (exit 3); ConflictingModeFlags and IllegalModeForKind are Usage (exit 2); every error keeps its catalog suggestion. Add validate_explicit_mode_flags(config, args) over the five CLI flag vectors, but do not read REPOBOX_LOCAL/REPOBOX_BRANCH, create mode wire types, implement selection(), or resolve precedence. Dispatch still ends in stack_not_implemented after context and explicit-flag validation. Reference P1A-3's committed fixture and cover context loading plus each of the four catalog errors.",
    "corrections": [
-    "Reduced scope: WorkspaceContext loading + flag validation only. Mode-normalization (selection()) is deleted \u2014 P1B-1's resolve_modes() is the single implementation. Consume BindingMode/ModeSource from repobox_core::stack (AX-3), do not define enums."
+    "Reduced scope: WorkspaceContext loading + explicit flag validation only. Mode-normalization (selection()), environment parsing, and precedence are deleted; P1B-1's resolve_modes() is the single implementation. Do not define mode/provenance enums or populate ModeSource.",
+    "Depend on AX-4 and construct workspace_manifest_not_found, unknown_binding, illegal_mode_for_kind, and conflicting_mode_flags through StackErrorCode so their frozen ErrorKind and suggestion contracts cannot drift."
    ]
   },
   {
@@ -1463,13 +1464,14 @@
   {
    "id": "P1B-1",
    "title": "Binding resolver core: resolve_modes() and mode precedence",
-   "goal": "Add a deterministic sandbox namespace derivation and the pure, table-testable core of the binding resolver: mode enum, mode_source, per-binding record, and the flag > env > guard-slot > manifest precedence chain with kind legality.",
+   "goal": "Add the pure, table-testable binding resolver with separate explicit-flag and environment inputs, preserving mode_source across the flag > env > guard-slot > manifest precedence chain with kind legality.",
    "repo": "repobox",
    "depends_on": [
     "AX-3",
     "P1A-2",
     "P1A-3",
-    "P1A-5"
+    "P1A-5",
+    "P1A-6"
    ],
    "context": [
     {
@@ -1477,52 +1479,55 @@
      "why": "sections 3.2 and 3.3 define modes"
     },
     {
-     "path": "crates/repobox-core/src/identity.rs",
-     "why": "reuse slugify/sha256/validation"
+     "path": "crates/repobox/src/stack.rs",
+     "why": "P1A-6 workspace context and explicit-flag validation; serialized resolver edit seam"
     },
     {
-     "path": "crates/repobox-core/src/error.rs",
-     "why": "error kind/code/suggestion shape"
+     "path": "crates/repobox-core/src/stack.rs",
+     "why": "AX-3 BindingMode, ModeSource, GuardCode, and binding wire types"
     },
     {
-     "path": "crates/repobox/src/main.rs",
-     "why": "module registration list"
+     "path": "crates/repobox-core/src/workspace.rs",
+     "why": "manifest defaults and binding kinds consumed by the resolver"
     },
     {
-     "path": "crates/repobox/Cargo.toml",
-     "why": "bin-only crate, no lib target"
+     "path": "crates/repobox-core/src/stack_errors.rs",
+     "why": "AX-4 StackErrorCode catalog for resolver refusals"
+    },
+    {
+     "path": "crates/repobox/src/cli.rs",
+     "why": "read-only StackUpArgs shape; P1A-5 owns all edits"
     }
    ],
    "changes": [
     {
-     "file": "crates/repobox-core/src/identity.rs",
-     "action": "edit",
-     "detail": "Add pub fn namespace_prefix(project_id: Uuid, environment: &str) -> Result<String> = \"sbx-\" + project8 + \"-\" + slugify + \"-\" + sha256(project_id:environment)[..4], reusing validate_environment_name, slugify and the 63-char bound; unit tests for stability and collision."
-    },
-    {
      "file": "crates/repobox/src/stack.rs",
-     "action": "create",
-     "detail": "New module: BindingMode{Shared,Local,Branch,Hosted,Off}, ModeSource{Flag,Env,Guard,Manifest}, BindingKind{Code,State}, ResolvedBinding{name,member,mode,mode_source,url,health,namespace}, BindingTable{environment,workspace,bindings:Vec}; all serde snake_case + JsonSchema derives."
+     "action": "edit",
+     "detail": "Read REPOBOX_LOCAL and REPOBOX_BRANCH separately from Clap, parse their comma-delimited binding names into environment selections, and pass explicit flags and environment selections as distinct inputs so ModeSource remains Flag or Env."
     },
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Add pure fn resolve_modes(manifest, ModeSelections{flags, env REPOBOX_LOCAL/REPOBOX_BRANCH}) -> Result<BindingTable> applying precedence flag > env > manifest default_mode, leaving a guard slot; illegal kind/mode pairs return ErrorKind::Usage code illegal_binding_mode with a suggestion naming legal modes."
+     "detail": "Add pure fn resolve_modes(manifest, ModeSelections{flags, env}) -> Result<BindingTable> applying flag > env > guard slot > manifest default_mode. Consume AX-3 wire types and P1A-2's namespace_prefix; construct unknown_binding, illegal_mode_for_kind, and conflicting_mode_flags refusals through AX-4 StackErrorCode. Explicit flags validated by P1A-6 override environment selections for the same binding."
     },
     {
-     "file": "crates/repobox/src/main.rs",
+     "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Add `mod stack;` to the module list."
+     "detail": "Extend dispatch after P1A-6 context loading and explicit-flag validation to collect environment selections and call resolve_modes() before the remaining stack_not_implemented seam."
     }
    ],
    "acceptance": [
     {
-     "check": "namespace derivation is stable and bounded",
-     "command": "cargo test -p repobox-core identity::tests"
+     "check": "environment variables are parsed as separate mode inputs",
+     "command": "cargo test -p repobox --all-targets -- environment_variables_are_separate_mode_inputs"
+    },
+    {
+     "check": "explicit flag beats environment variable",
+     "command": "cargo test -p repobox --all-targets -- flag_beats_environment_variable"
     },
     {
      "check": "precedence and legality unit tests pass",
-     "command": "cargo test -p repobox stack::tests"
+     "command": "cargo test -p repobox --all-targets -- stack::tests::resolve_modes"
     },
     {
      "check": "lints clean",
@@ -1541,10 +1546,11 @@
     "docs/schemas regeneration"
    ],
    "size": "M",
-   "agent_brief": "Create the pure core of repobox's binding resolver. First add namespace_prefix to crates/repobox-core/src/identity.rs as a thin wrapper over the same SHA-256 identity provider_branch_name already computes, so a keyspace prefix and a data branch name are provably the same identity; reuse the existing slugify, validate_environment_name and 63-character bound. Then create crates/repobox/src/stack.rs with the mode/mode_source/binding types and a pure resolve_modes function implementing precedence flag > env > (guard slot, filled in P1B-2) > manifest default_mode, plus kind legality. Errors use RepoboxError::new(ErrorKind::Usage, \"illegal_binding_mode\", ..).with_suggestion(..). No I/O, no network. repobox is bin-only, so tests go in an in-file #[cfg(test)] mod tests.",
+   "agent_brief": "Extend P1A-5/P1A-6's crates/repobox/src/stack.rs with the pure binding resolver. Read REPOBOX_LOCAL and REPOBOX_BRANCH separately from Clap and parse their comma-delimited names into an environment input; keep that input distinct from P1A-6-validated explicit flags. resolve_modes() is the only precedence implementation and applies flag > env > guard slot > manifest default while preserving ModeSource. Consume AX-3 wire types, P1A-2's namespace_prefix, and AX-4 StackErrorCode; do not edit cli.rs, identity.rs, main.rs, or define duplicate types. Cover separate environment parsing, flag-over-env precedence, manifest fallback, and kind legality in the in-file test module.",
    "corrections": [
-    "Does NOT touch identity.rs (P1A-2 owns namespace_prefix) and does NOT create stack.rs (edits P1A-5's file). Consumes BindingMode/ModeSource/GuardCode from repobox_core::stack (AX-3); defines only the resolver logic.",
-    "resolve_modes() is the single mode-precedence implementation (flags > env > guard > manifest default); P1A-6's selection() is deleted.",
+    "Does NOT touch identity.rs (P1A-2 owns namespace_prefix), cli.rs (P1A-5 owns grammar), or main.rs, and does NOT create stack.rs (edits P1A-5's file after P1A-6). Consumes BindingMode/ModeSource/GuardCode from repobox_core::stack (AX-3); defines only resolver logic.",
+    "resolve_modes() is the single mode-precedence implementation (flags > env > guard > manifest default). Read REPOBOX_LOCAL/REPOBOX_BRANCH separately from Clap so explicit flags retain ModeSource::Flag and override environment selections with ModeSource::Env; P1A-6's selection() remains deleted.",
+    "Depends on P1A-6 to preserve the serialized stack.rs chain and uses AX-4 StackErrorCode names, kinds, and suggestions for resolver errors.",
     "D2 RESOLVED: prefix is rbx-; deterministic shared-per-git-branch naming confirmed (agent + dev converge on one data branch; --environment isolates)."
    ]
   },
