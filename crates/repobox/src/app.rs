@@ -15,6 +15,7 @@ use repobox_core::paths::RepoboxPaths;
 use repobox_core::provider::DatabaseProvider;
 use repobox_core::runtime::RuntimeDriver;
 use repobox_core::state::EnvironmentStatus;
+use repobox_core::workspace::WorkspaceConfig;
 use repobox_core::{ErrorKind, RepoboxError, Result};
 use repobox_provider_planetscale::{
     PlanetScaleClient, PlanetScaleCredentials, PlanetScaleDeviceAuth,
@@ -1840,7 +1841,14 @@ async fn config(
             let context = ProjectContext::load(repository)?;
             output.data("config view", &context.config)
         }
-        ConfigCommand::Schema => output.data("config schema", &RepoboxConfig::json_schema()),
+        ConfigCommand::Schema(args) => {
+            let schema = if args.workspace {
+                WorkspaceConfig::json_schema()
+            } else {
+                RepoboxConfig::json_schema()
+            };
+            output.data("config schema", &schema)
+        }
         ConfigCommand::Validate(args) => {
             let path = match args.path {
                 Some(path) => path,
@@ -2233,6 +2241,7 @@ fn database_connection_guidance() -> serde_json::Value {
 fn contract_schemas() -> serde_json::Value {
     serde_json::json!({
         "config": RepoboxConfig::json_schema(),
+        "workspace_config": WorkspaceConfig::json_schema(),
         "success": schemars::schema_for!(repobox_core::output::SuccessEnvelope<serde_json::Value>),
         "error": schemars::schema_for!(repobox_core::output::ErrorEnvelope),
         "stream": schemars::schema_for!(repobox_core::output::StreamEvent),

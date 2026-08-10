@@ -445,9 +445,9 @@ pub enum ConfigCommand {
     View,
     /// Print the versioned JSON Schema.
     #[command(
-        after_long_help = "EXAMPLES:\n  repobox config schema --json\n  repobox config schema --json | jq '.data'"
+        after_long_help = "EXAMPLES:\n  repobox config schema --json\n  repobox config schema --workspace --json\n  repobox config schema --json | jq '.data'"
     )]
-    Schema,
+    Schema(ConfigSchemaArgs),
     /// Validate a config file (defaults to discovered .repobox.yml).
     #[command(
         after_long_help = "EXAMPLES:\n  repobox config validate\n  repobox config validate ./fixtures/repobox.yml --json"
@@ -458,6 +458,13 @@ pub enum ConfigCommand {
         after_long_help = "EXAMPLES:\n  repobox config update --patch '{\"agents\":{\"claude\":true}}' --dry-run --json\n  repobox config update --patch '{\"data\":{\"allow_copy\":true}}'"
     )]
     Update(ConfigUpdateArgs),
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct ConfigSchemaArgs {
+    /// Print the workspace manifest schema instead of the repository config schema.
+    #[arg(long)]
+    pub workspace: bool,
 }
 
 #[derive(Clone, Debug, Args)]
