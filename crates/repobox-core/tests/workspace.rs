@@ -1,0 +1,268 @@
+use std::fs;
+
+use repobox_core::ErrorKind;
+use repobox_core::workspace::{self, BindingMode, SecretSource, StateEnvBinding, WorkspaceConfig};
+use tempfile::tempdir;
+use uuid::Uuid;
+
+/// The single committed workspace fixture lives in the `repobox` crate (its
+/// sole owner); every consumer references it rather than copying it.
+const FIXTURE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../repobox/tests/fixtures/neura-workspace/repobox.workspace.yml"
+));
+
+/// A minimal but fully valid manifest used to exercise `validate()` in
+/// isolation by mutating one field at a time.
+const BASE_MANIFEST: &str = r"
+version: 1
+workspace: { id: 018f2c9a-0000-7000-8000-000000000000, name: demo }
+members:
+  - { name: backend, repo: org/repo, path: ., git: { base_branch: main } }
+data: { base_environment: preprod }
+bindings:
+  api:
+    member: backend
+    role: http
+    local: { exec: [run] }
+    publishes: { PEPPER_API_URL: '{url}' }
+state:
+  postgres:
+    default_mode: shared
+    local: { image: img, port: 5432 }
+secrets:
+  source: infisical
+  paths: { backend: /a, frontend: /b, tooling: /c }
+";
+
+fn base_config() -> WorkspaceConfig {
+    WorkspaceConfig::from_yaml(BASE_MANIFEST).expect("base manifest is valid")
+}
+
+#[test]
+fn parses_neura_manifest_fixture() {
+    let config = WorkspaceConfig::from_yaml(FIXTURE).expect("fixture manifest parses");
+
+    assert_eq!(config.version, workspace::WORKSPACE_VERSION);
+    assert_eq!(config.workspace.name, "platform");
+    assert_eq!(config.members.len(), 2);
+    assert_eq!(config.secrets.source, SecretSource::Infisical);
+
+    // The corrected P0-6 values, not the design 3.4 draft.
+    let frontend = config
+        .members
+        .iter()
+        .find(|member| member.name == "frontend")
+        .expect("frontend member exists");
+    assert_eq!(frontend.git.base_branch, "main");
+
+    let postgres = &config.state["postgres"];
+    assert_eq!(postgres.default_mode, BindingMode::Shared);
+    assert_eq!(
+        postgres.preflight.join(" "),
+        "python scripts/db_preflight.py --mode quick"
+    );
+    assert!(matches!(
+        postgres.env.get("ALEMBIC_DATABASE_URL"),
+        Some(StateEnvBinding::Detailed(detail)) if detail.direct && detail.refuse_when_shared
+    ));
+    assert!(matches!(
+        postgres.env.get("DATABASE_URL"),
+        Some(StateEnvBinding::Shorthand(shorthand)) if shorthand == "pooled"
+    ));
+
+    // Both `off` state services parse the quoted-YAML-1.1 sentinel correctly.
+    assert_eq!(config.state["blob"].default_mode, BindingMode::Off);
+    assert_eq!(config.state["nats"].default_mode, BindingMode::Off);
+
+    // Round-trips through to_yaml/from_yaml with no loss.
+    let yaml = config.to_yaml().expect("serializes back to YAML");
+    let reparsed = WorkspaceConfig::from_yaml(&yaml).expect("re-parses");
+    assert_eq!(config, reparsed);
+}
+
+#[test]
+fn rejects_unknown_workspace_field() {
+    // Level 1 — an unknown key at the document root.
+    let root = format!("owner: acme\n{BASE_MANIFEST}");
+    assert_parse_rejected(&root);
+
+    // Level 2 — an unknown key inside a binding.
+    let binding = BASE_MANIFEST.replace(
+        "    role: http\n",
+        "    role: http\n    bogus_binding_field: true\n",
+    );
+    assert_parse_rejected(&binding);
+
+    // Level 3 — an unknown key inside a nested local recipe.
+    let nested = BASE_MANIFEST.replace(
+        "    local: { exec: [run] }\n",
+        "    local: { exec: [run], bogus_recipe_field: 1 }\n",
+    );
+    assert_parse_rejected(&nested);
+}
+
+fn assert_parse_rejected(manifest: &str) {
+    let error = WorkspaceConfig::from_yaml(manifest).expect_err("unknown fields are rejected");
+    assert_eq!(error.code, "workspace_parse_failed");
+    assert_eq!(error.kind, ErrorKind::Usage);
+}
+
+#[test]
+fn discovers_manifest_from_nested_directory() {
+    let dir = tempdir().expect("tempdir");
+    let manifest = dir.path().join(workspace::WORKSPACE_FILE_NAME);
+    fs::write(&manifest, FIXTURE).expect("write manifest");
+
+    let nested = dir.path().join("services").join("api");
+    fs::create_dir_all(&nested).expect("create nested dirs");
+
+    assert_eq!(workspace::discover(&nested), Some(manifest));
+
+    let empty = tempdir().expect("empty tempdir");
+    assert_eq!(workspace::discover(empty.path()), None);
+}
+
+#[test]
+fn rejects_unsupported_workspace_version() {
+    let mut config = base_config();
+    config.version = 2;
+    assert_eq!(
+        config.validate().unwrap_err().code,
+        "unsupported_workspace_version"
+    );
+}
+
+#[test]
+fn rejects_nil_workspace_id() {
+    let mut config = base_config();
+    config.workspace.id = Uuid::nil();
+    assert_eq!(config.validate().unwrap_err().code, "invalid_workspace_id");
+}
+
+#[test]
+fn rejects_empty_workspace_name() {
+    let mut config = base_config();
+    config.workspace.name = "   ".to_owned();
+    assert_eq!(
+        config.validate().unwrap_err().code,
+        "invalid_workspace_name"
+    );
+}
+
+#[test]
+fn rejects_unknown_workspace_member() {
+    let mut config = base_config();
+    config.bindings.get_mut("api").unwrap().member = "ghost".to_owned();
+    assert_eq!(
+        config.validate().unwrap_err().code,
+        "unknown_workspace_member"
+    );
+}
+
+#[test]
+fn rejects_unknown_binding_reference() {
+    let mut config = base_config();
+    config.bindings.get_mut("api").unwrap().consumes = vec!["ghost".to_owned()];
+    assert_eq!(
+        config.validate().unwrap_err().code,
+        "unknown_binding_reference"
+    );
+}
+
+#[test]
+fn rejects_duplicate_workspace_env() {
+    let mut config = base_config();
+    let clone = config.bindings["api"].clone();
+    config.bindings.insert("api_mirror".to_owned(), clone);
+    assert_eq!(
+        config.validate().unwrap_err().code,
+        "duplicate_workspace_env"
+    );
+}
+
+#[test]
+fn rejects_illegal_binding_mode() {
+    let mut config = base_config();
+    config.state.get_mut("postgres").unwrap().default_mode = BindingMode::Hosted;
+    assert_eq!(config.validate().unwrap_err().code, "illegal_binding_mode");
+}
+
+#[test]
+fn rejects_missing_local_recipe() {
+    let mut config = base_config();
+    config.bindings.get_mut("api").unwrap().local = None;
+    assert_eq!(config.validate().unwrap_err().code, "missing_local_recipe");
+}
+
+/// The nested untagged enum must still honor `deny_unknown_fields`: a bogus key
+/// inside a `{ direct, refuse_when_shared }` detail map matches neither variant
+/// and is rejected at parse time (untagged enums are the classic silent-accept
+/// hazard — prove it does not happen here).
+#[test]
+fn rejects_bogus_key_in_state_env_binding() {
+    let manifest = BASE_MANIFEST.replace(
+        "    local: { image: img, port: 5432 }\n",
+        "    local: { image: img, port: 5432 }\n    env:\n      DATABASE_URL: { direct: true, bogus_detail: 1 }\n",
+    );
+    assert_parse_rejected(&manifest);
+}
+
+#[test]
+fn rejects_duplicate_workspace_member() {
+    let manifest = BASE_MANIFEST.replace(
+        "  - { name: backend, repo: org/repo, path: ., git: { base_branch: main } }\n",
+        "  - { name: backend, repo: org/repo, path: ., git: { base_branch: main } }\n  - { name: backend, repo: org/other, path: ./other }\n",
+    );
+    let error = WorkspaceConfig::from_yaml(&manifest).expect_err("duplicate member rejected");
+    assert_eq!(error.code, "duplicate_workspace_member");
+    assert_eq!(error.kind, ErrorKind::Usage);
+}
+
+#[test]
+fn rejects_binding_name_shared_by_code_and_state() {
+    let mut config = base_config();
+    let state = config.state["postgres"].clone();
+    config.state.insert("api".to_owned(), state);
+
+    let error = config
+        .validate()
+        .expect_err("code and state bindings share one namespace");
+    assert_eq!(error.code, "duplicate_workspace_binding");
+    assert_eq!(error.kind, ErrorKind::Usage);
+    assert_eq!(
+        error.suggestion.as_deref(),
+        Some("Rename one entry so every binding name is unique across bindings and state.")
+    );
+}
+
+#[test]
+fn rejects_invalid_binding_env_name() {
+    let manifest = BASE_MANIFEST.replace(
+        "    publishes: { PEPPER_API_URL: '{url}' }\n",
+        "    publishes: { PEPPER_API_URL: '{url}' }\n    env:\n      \"1BAD\": { value: x }\n",
+    );
+    let error = WorkspaceConfig::from_yaml(&manifest).expect_err("invalid env name rejected");
+    assert_eq!(error.code, "invalid_environment_variable");
+}
+
+#[test]
+fn rejects_conflicting_env_value() {
+    let manifest = BASE_MANIFEST.replace(
+        "    publishes: { PEPPER_API_URL: '{url}' }\n",
+        "    publishes: { PEPPER_API_URL: '{url}' }\n    env:\n      BOTH: { value: x, generated: { bytes: 16 } }\n",
+    );
+    let error =
+        WorkspaceConfig::from_yaml(&manifest).expect_err("conflicting value source rejected");
+    assert_eq!(error.code, "conflicting_env_value");
+}
+
+#[test]
+fn rejects_invalid_state_env_name() {
+    let manifest = BASE_MANIFEST.replace(
+        "    local: { image: img, port: 5432 }\n",
+        "    local: { image: img, port: 5432 }\n    env: { \"2BAD\": url }\n",
+    );
+    let error = WorkspaceConfig::from_yaml(&manifest).expect_err("invalid state env name rejected");
+    assert_eq!(error.code, "invalid_environment_variable");
+}
