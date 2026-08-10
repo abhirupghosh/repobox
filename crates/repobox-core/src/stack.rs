@@ -12,17 +12,60 @@
 //!    "Option::is_none"`, the stack rows here intentionally do NOT skip
 //!    absent optionals. Every row exposes a stable key set so agents and
 //!    golden files can rely on `member`, `url`, `health`, `namespace`, and
-//!    `guard` always being present (as `null` when unset).
+//!    `guard` always being present (as `null` when unset). To keep the
+//!    generated JSON schema in agreement with that wire promise, these
+//!    always-present-but-nullable fields carry
+//!    `#[schemars(with = "RequiredNull<T>")]`: schemars would otherwise treat
+//!    a bare `Option<T>` as an omittable (non-`required`) property, letting
+//!    schema-valid payloads drop keys the runtime always emits. `RequiredNull`
+//!    reproduces `Option<T>`'s nullable schema byte-for-byte while listing the
+//!    field in the schema's `required` array.
 //! 2. **`EnvAssignment` carries names, layer, and provenance ONLY — never
 //!    values.** No stack JSON can leak a secret, because the value of an
 //!    environment variable is never part of the wire type.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
 
 use crate::output::PlannedCall;
+
+/// Schema-only marker used via `#[schemars(with = "RequiredNull<T>")]` on the
+/// always-present-but-nullable fields.
+///
+/// Its JSON schema is byte-for-byte identical to `Option<T>`'s (so the wire
+/// value may be the `T` shape or explicit `null`), but because it is not itself
+/// an `Option`, schemars keeps the annotated field in the enclosing object's
+/// `required` array. That is precisely the "stable key set, values may be
+/// `null`" contract these types promise — a bare `Option<T>` would instead be
+/// emitted as an optional (omittable) property, contradicting the runtime
+/// serializer which always writes the key. This type is never constructed; it
+/// exists only to carry a schema.
+struct RequiredNull<T>(PhantomData<T>);
+
+impl<T: JsonSchema> JsonSchema for RequiredNull<T> {
+    fn inline_schema() -> bool {
+        <Option<T> as JsonSchema>::inline_schema()
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        <Option<T> as JsonSchema>::schema_name()
+    }
+
+    fn schema_id() -> Cow<'static, str> {
+        <Option<T> as JsonSchema>::schema_id()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        <Option<T> as JsonSchema>::json_schema(generator)
+    }
+
+    // `_schemars_private_is_option()` deliberately falls back to the trait
+    // default of `false`, which is what makes the field `required`.
+}
 
 /// The resolved mode of a single binding (§3.3).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -91,8 +134,10 @@ impl GuardCode {
 pub struct GuardApplication {
     pub code: GuardCode,
     pub forced_mode: BindingMode,
+    #[schemars(with = "RequiredNull<BindingMode>")]
     pub requested_mode: Option<BindingMode>,
     pub reason: String,
+    #[schemars(with = "RequiredNull<String>")]
     pub override_command: Option<String>,
 }
 
@@ -100,13 +145,18 @@ pub struct GuardApplication {
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct StackBinding {
     pub name: String,
+    #[schemars(with = "RequiredNull<String>")]
     pub member: Option<String>,
     pub kind: BindingKind,
     pub mode: BindingMode,
     pub mode_source: ModeSource,
+    #[schemars(with = "RequiredNull<String>")]
     pub url: Option<String>,
+    #[schemars(with = "RequiredNull<String>")]
     pub health: Option<String>,
+    #[schemars(with = "RequiredNull<String>")]
     pub namespace: Option<String>,
+    #[schemars(with = "RequiredNull<GuardApplication>")]
     pub guard: Option<GuardApplication>,
     pub publishes: BTreeMap<String, String>,
 }
@@ -136,6 +186,7 @@ pub struct IsolationPlan {
 pub struct StackWarning {
     pub code: String,
     pub message: String,
+    #[schemars(with = "RequiredNull<String>")]
     pub suggestion: Option<String>,
 }
 
@@ -171,7 +222,9 @@ pub struct StackStatusBinding {
     #[serde(flatten)]
     pub binding: StackBinding,
     pub health_state: BindingHealth,
+    #[schemars(with = "RequiredNull<u32>")]
     pub pid: Option<u32>,
+    #[schemars(with = "RequiredNull<String>")]
     pub detail: Option<String>,
 }
 
@@ -327,6 +380,78 @@ mod tests {
         for key in ["member", "url", "health", "namespace", "guard"] {
             assert!(object.contains_key(key), "{key} must be present");
             assert!(object[key].is_null(), "{key} must serialize as null");
+        }
+    }
+
+    /// The always-present-but-nullable fields must be listed in the schema's
+    /// `required` array (matching the runtime's stable key set) while still
+    /// accepting `null`, so schema-valid payloads cannot drop keys the
+    /// serializer always emits.
+    #[test]
+    fn nullable_binding_keys_are_required_and_nullable_in_schema() {
+        let schema = schemars::schema_for!(StackBinding);
+        let value = serde_json::to_value(&schema).unwrap();
+
+        let required: Vec<&str> = value["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for key in [
+            "name",
+            "member",
+            "kind",
+            "mode",
+            "mode_source",
+            "url",
+            "health",
+            "namespace",
+            "guard",
+            "publishes",
+        ] {
+            assert!(required.contains(&key), "{key} must be in `required`");
+        }
+
+        // The nullable scalars keep a `["string","null"]` type; `guard` keeps
+        // its `anyOf` with a `null` branch — i.e. required does not strip null.
+        for key in ["member", "url", "health", "namespace"] {
+            let ty = &value["properties"][key]["type"];
+            assert!(
+                ty.as_array().unwrap().iter().any(|v| v == "null"),
+                "{key} must still accept null"
+            );
+        }
+        let guard_any_of = value["properties"]["guard"]["anyOf"].as_array().unwrap();
+        assert!(
+            guard_any_of.iter().any(|s| s["type"] == "null"),
+            "guard must still accept null"
+        );
+    }
+
+    /// `StackStatusBinding` flattens `StackBinding` and adds `pid`/`detail`;
+    /// all nullable keys — flattened and direct — must be required.
+    #[test]
+    fn status_binding_nullable_keys_are_required_in_schema() {
+        let schema = schemars::schema_for!(StackStatusBinding);
+        let value = serde_json::to_value(&schema).unwrap();
+        let required: Vec<&str> = value["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for key in [
+            "member",
+            "url",
+            "health",
+            "namespace",
+            "guard",
+            "health_state",
+            "pid",
+            "detail",
+        ] {
+            assert!(required.contains(&key), "{key} must be in `required`");
         }
     }
 }
