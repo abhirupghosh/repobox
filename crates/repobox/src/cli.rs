@@ -9,7 +9,7 @@ use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
     about = "Persistent, branch-scoped development environments",
     long_about = "Repobox keeps application processes local while moving stateful services into persistent, branch-scoped remote environments. Every command is scriptable; add --json for stable machine-readable output.",
     disable_help_subcommand = true,
-    after_help = "QUICK START:\n  repobox auth login\n  cd <repository>\n  repobox run\n\nAGENT START:\n  repobox agent-context --json\n  repobox config detect --json --no-input\n  repobox run --yes --json --no-input --no-tui\n\n`agent-context` reports whether the configured runtime supports `--detach`.\n\nRun `repobox help <topic>` for workflows: setup, agents, data, connections, environments, config, exit-codes."
+    after_help = "QUICK START:\n  repobox auth login\n  cd <repository>\n  repobox run\n  repobox stack up --local web\n\nAGENT START:\n  repobox agent-context --json\n  repobox config detect --json --no-input\n  repobox run --yes --json --no-input --no-tui\n\n`agent-context` reports whether the configured runtime supports `--detach`.\n\nRun `repobox help <topic>` for workflows: setup, agents, data, connections, environments, config, exit-codes."
 )]
 pub struct Cli {
     /// Emit stable JSON (or JSONL for streaming commands).
@@ -84,6 +84,13 @@ pub enum Command {
         after_long_help = "EXAMPLES:\n  repobox logs --follow\n  repobox logs web --tail 50 --json"
     )]
     Logs(LogsArgs),
+
+    /// Compose a preprod-anchored sandbox stack from per-service bindings.
+    #[command(
+        subcommand,
+        after_long_help = "EXAMPLES:\n  repobox stack up --local web --json\n  repobox stack status --json\n  repobox stack down --yes"
+    )]
+    Stack(StackCommand),
 
     /// Authenticate with infrastructure providers.
     #[command(
@@ -259,6 +266,163 @@ pub struct LogsArgs {
     /// Number of historical lines per service.
     #[arg(long, default_value_t = 200)]
     pub tail: usize,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum StackCommand {
+    /// Resolve bindings and start the sandbox stack.
+    #[command(
+        after_long_help = "EXAMPLES:\n  repobox stack up\n  repobox stack up --local web --local api --branch postgres\n  repobox stack up --shared redis --share tailscale --detach --yes --json --no-input"
+    )]
+    Up(StackUpArgs),
+    /// Stop the sandbox stack and release its bindings.
+    #[command(
+        after_long_help = "EXAMPLES:\n  repobox stack down\n  repobox stack down --environment feature/demo --yes --json"
+    )]
+    Down(EnvironmentSelector),
+    /// Show the resolved binding table and sandbox state.
+    #[command(
+        after_long_help = "EXAMPLES:\n  repobox stack status\n  repobox stack status --environment feature/demo --json"
+    )]
+    Status(EnvironmentSelector),
+    /// Print the resolved URL for a binding.
+    #[command(after_long_help = "EXAMPLES:\n  repobox stack url\n  repobox stack url web --json")]
+    Url(StackUrlArgs),
+    /// Run a command inside the resolved sandbox environment.
+    #[command(
+        after_long_help = "EXAMPLES:\n  repobox stack exec -- pytest\n  repobox stack exec --environment feature/demo --json --no-input -- alembic current"
+    )]
+    Exec(StackExecArgs),
+    /// List sandboxes known to this workspace.
+    #[command(
+        after_long_help = "EXAMPLES:\n  repobox stack list\n  repobox stack list --remote --json"
+    )]
+    List(StackListArgs),
+    /// Delete stale sandboxes.
+    #[command(
+        after_long_help = "EXAMPLES:\n  repobox stack prune --dry-run --json\n  repobox stack prune --older-than 168h --yes"
+    )]
+    Prune(StackPruneArgs),
+    /// Stream logs for sandbox members.
+    #[command(
+        after_long_help = "EXAMPLES:\n  repobox stack logs --follow\n  repobox stack logs web --tail 50 --json"
+    )]
+    Logs(StackLogsArgs),
+    /// Restart a sandbox member.
+    #[command(
+        after_long_help = "EXAMPLES:\n  repobox stack restart web\n  repobox stack restart worker --json"
+    )]
+    Restart(StackRestartArgs),
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct StackUpArgs {
+    #[command(flatten)]
+    pub environment: EnvironmentSelector,
+
+    /// Run SERVICE from local source. Repeatable; defaults to `REPOBOX_LOCAL`.
+    #[arg(long, value_name = "BINDING", env = "REPOBOX_LOCAL", value_delimiter = ',', action = ArgAction::Append)]
+    pub local: Vec<String>,
+
+    /// Bind SERVICE to the shared preprod deployment. Repeatable.
+    #[arg(long, value_name = "BINDING", action = ArgAction::Append)]
+    pub shared: Vec<String>,
+
+    /// Branch SERVICE's data for this sandbox. Repeatable; defaults to `REPOBOX_BRANCH`.
+    #[arg(long, value_name = "BINDING", env = "REPOBOX_BRANCH", value_delimiter = ',', action = ArgAction::Append)]
+    pub branch: Vec<String>,
+
+    /// Run SERVICE as a hosted sandbox. Repeatable.
+    #[arg(long, value_name = "BINDING", action = ArgAction::Append)]
+    pub hosted: Vec<String>,
+
+    /// Leave SERVICE out of the stack. Repeatable.
+    #[arg(long, value_name = "BINDING", action = ArgAction::Append)]
+    pub off: Vec<String>,
+
+    /// Run SERVICE from preprod's pinned image. Repeatable.
+    #[arg(long, value_name = "BINDING", action = ArgAction::Append)]
+    pub image: Vec<String>,
+
+    /// Persist the resolved bindings to the workspace manifest.
+    #[arg(long)]
+    pub write: bool,
+
+    /// Leave sandbox services running after the command exits.
+    #[arg(long)]
+    pub detach: bool,
+
+    /// Disable the full-screen interface and stream plain text.
+    #[arg(long)]
+    pub no_tui: bool,
+
+    /// Expose the sandbox through a sharing backend.
+    #[arg(long, value_name = "MODE")]
+    pub share: Option<ShareMode>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum ShareMode {
+    Tailscale,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct StackUrlArgs {
+    /// Binding to resolve. Omit to print every sandbox URL.
+    pub binding: Option<String>,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct StackExecArgs {
+    #[command(flatten)]
+    pub environment: EnvironmentSelector,
+
+    /// Command argv. Place after `--`.
+    #[arg(last = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct StackListArgs {
+    #[command(flatten)]
+    pub environment: EnvironmentSelector,
+
+    /// Include remote sandbox branches reaped by prefix.
+    #[arg(long)]
+    pub remote: bool,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct StackPruneArgs {
+    /// Only reap sandboxes older than this duration (for example `168h`).
+    #[arg(long, value_name = "DURATION")]
+    pub older_than: Option<String>,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct StackLogsArgs {
+    /// Binding name. Omit to show every sandbox member.
+    pub binding: Option<String>,
+
+    #[command(flatten)]
+    pub environment: EnvironmentSelector,
+
+    /// Continue streaming new log lines.
+    #[arg(long, short = 'f')]
+    pub follow: bool,
+
+    /// Number of historical lines per member.
+    #[arg(long, default_value_t = 200)]
+    pub tail: usize,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct StackRestartArgs {
+    /// Binding to restart.
+    pub binding: String,
+
+    #[command(flatten)]
+    pub environment: EnvironmentSelector,
 }
 
 #[derive(Clone, Debug, Subcommand)]
@@ -527,4 +691,168 @@ pub struct AgentContextArgs {
 pub struct HelpArgs {
     /// setup, agents, data, connections, environment, environments, formatting, config, or exit-codes.
     pub topic: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use std::ffi::OsStr;
+
+    fn stack_command(args: &[&str]) -> StackCommand {
+        match Cli::try_parse_from(args)
+            .expect("stack invocation should parse")
+            .command
+        {
+            Some(Command::Stack(command)) => command,
+            other => panic!("expected a stack command, got {other:?}"),
+        }
+    }
+
+    fn up_args(args: &[&str]) -> StackUpArgs {
+        match stack_command(args) {
+            StackCommand::Up(args) => args,
+            other => panic!("expected `stack up`, got {other:?}"),
+        }
+    }
+
+    fn stack_up_arg(id: &str) -> clap::Arg {
+        Cli::command()
+            .get_subcommands()
+            .find(|command| command.get_name() == "stack")
+            .expect("stack subcommand exists")
+            .get_subcommands()
+            .find(|command| command.get_name() == "up")
+            .expect("stack up subcommand exists")
+            .get_arguments()
+            .find(|arg| arg.get_id() == id)
+            .unwrap_or_else(|| panic!("stack up should declare a `{id}` argument"))
+            .clone()
+    }
+
+    #[test]
+    fn stack_up_repeatable_mode_flags_accumulate() {
+        let args = up_args(&[
+            "repobox", "stack", "up", "--local", "web", "--local", "api", "--branch", "postgres",
+            "--shared", "redis", "--hosted", "search", "--off", "mailer", "--image", "worker",
+        ]);
+        assert_eq!(args.local, ["web", "api"]);
+        assert_eq!(args.branch, ["postgres"]);
+        assert_eq!(args.shared, ["redis"]);
+        assert_eq!(args.hosted, ["search"]);
+        assert_eq!(args.off, ["mailer"]);
+        assert_eq!(args.image, ["worker"]);
+    }
+
+    #[test]
+    fn stack_up_local_and_branch_split_on_commas() {
+        // The comma delimiter is the exact mechanism the REPOBOX_LOCAL / REPOBOX_BRANCH
+        // env defaults use to expand into multiple bindings.
+        let args = up_args(&[
+            "repobox",
+            "stack",
+            "up",
+            "--local",
+            "web,api",
+            "--branch",
+            "postgres,redis",
+        ]);
+        assert_eq!(args.local, ["web", "api"]);
+        assert_eq!(args.branch, ["postgres", "redis"]);
+    }
+
+    #[test]
+    fn stack_up_local_is_env_backed_and_comma_split() {
+        let local = stack_up_arg("local");
+        assert_eq!(local.get_env(), Some(OsStr::new("REPOBOX_LOCAL")));
+        assert_eq!(local.get_value_delimiter(), Some(','));
+        assert!(matches!(local.get_action(), ArgAction::Append));
+    }
+
+    #[test]
+    fn stack_up_branch_is_env_backed_and_comma_split() {
+        let branch = stack_up_arg("branch");
+        assert_eq!(branch.get_env(), Some(OsStr::new("REPOBOX_BRANCH")));
+        assert_eq!(branch.get_value_delimiter(), Some(','));
+        assert!(matches!(branch.get_action(), ArgAction::Append));
+    }
+
+    #[test]
+    fn stack_exec_captures_trailing_argv_verbatim() {
+        // Everything after `--` is captured, including tokens that look like flags.
+        match stack_command(&[
+            "repobox", "stack", "exec", "--", "uv", "run", "pytest", "-k", "smoke",
+        ]) {
+            StackCommand::Exec(args) => {
+                assert_eq!(args.command, ["uv", "run", "pytest", "-k", "smoke"]);
+            }
+            other => panic!("expected `stack exec`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stack_exec_environment_selector_precedes_trailing_argv() {
+        match stack_command(&[
+            "repobox",
+            "stack",
+            "exec",
+            "--environment",
+            "feature/demo",
+            "--",
+            "alembic",
+            "current",
+        ]) {
+            StackCommand::Exec(args) => {
+                assert_eq!(
+                    args.environment.environment.as_deref(),
+                    Some("feature/demo")
+                );
+                assert_eq!(args.command, ["alembic", "current"]);
+            }
+            other => panic!("expected `stack exec`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stack_url_binding_positional_is_optional() {
+        match stack_command(&["repobox", "stack", "url"]) {
+            StackCommand::Url(args) => assert_eq!(args.binding, None),
+            other => panic!("expected `stack url`, got {other:?}"),
+        }
+        match stack_command(&["repobox", "stack", "url", "web"]) {
+            StackCommand::Url(args) => assert_eq!(args.binding.as_deref(), Some("web")),
+            other => panic!("expected `stack url`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stack_list_accepts_remote_flag() {
+        match stack_command(&["repobox", "stack", "list", "--remote"]) {
+            StackCommand::List(args) => assert!(args.remote),
+            other => panic!("expected `stack list`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stack_up_rejects_unknown_flags_with_exit_code_two() {
+        let error = Cli::try_parse_from(["repobox", "stack", "up", "--nonsense"])
+            .expect_err("an unknown flag must be rejected");
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn stack_up_global_flags_do_not_consume_positionals() {
+        // --json is a global on Cli, not a stack-up value; parsing must still succeed.
+        let args = up_args(&[
+            "repobox",
+            "stack",
+            "up",
+            "--local",
+            "web",
+            "--json",
+            "--no-input",
+        ]);
+        assert_eq!(args.local, ["web"]);
+    }
 }
