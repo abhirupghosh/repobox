@@ -92,7 +92,12 @@ fn a_failing_gate_aborts_with_its_exit_status() {
         &script[end..]
     );
 
-    let script_path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("verify-package-failing-gate.sh");
+    // Cargo can run this integration test concurrently from several stacked
+    // worktrees that share one target directory. A fixed executable path lets
+    // one process truncate the script while another is executing it, which
+    // fails on Linux with ETXTBSY. Isolate each process's executable instead.
+    let temp_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let script_path = temp_dir.path().join("verify-package-failing-gate.sh");
     fs::write(&script_path, patched).unwrap();
     let mut perms = fs::metadata(&script_path).unwrap().permissions();
     perms.set_mode(0o755);
