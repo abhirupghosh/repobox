@@ -47,7 +47,7 @@ Product-side agent-friendliness is enforced per package: `--json/--dry-run/--yes
 - **Gates 3/4:** containerized local bindings; hosted/pinned-image modes (explicitly deferrable).
 
 **Critical path to the end of Phase 1:**
-`AX-1 → AX-3 → P1A-5 → P1A-6 → P1B-1 → P1B-2 → P1B-3 → P1B-7 → P1B-9 → AX-6 → AX-7 → P1-EXIT`, with P0 (credentials, manifest, spike), P1A-1/2/3/4, P1B-4/5/6, and AX-2/4/5 running in parallel alongside it. Everything on the critical path is size S/M; the only L-sized packages (P2-2, P2-4, P3-3, P3-5, P3-6) sit in later phases and carry split instructions in their `corrections[]`.
+`AX-1 → AX-3`, then the `AX-4` catalog plus `P1A-3` and `P1A-5` converge at `P1A-6 → P1B-1 → P1B-2 → P1B-3 → P1B-7 → P1B-9 → AX-6 → AX-7 → P1-EXIT`; P0 (credentials, manifest, spike), P1A-1/2/4, P1B-4/5/6, and AX-2/5 run in parallel alongside it. Everything on the critical path is size S/M; the only L-sized packages (P2-2, P2-4, P3-3, P3-5, P3-6) sit in later phases and carry split instructions in their `corrections[]`.
 
 ## 3. Single-owner rules for hot files
 
@@ -55,8 +55,8 @@ The reviewers' biggest structural finding: three tracks drafted independently ha
 
 | Surface | Owner |
 |---|---|
-| `crates/repobox/src/cli.rs` stack grammar (incl. `--remote/--older-than/--hosted/--image`, `logs`, `restart`) | **P1A-5** — later packages edit help text only |
-| `crates/repobox/src/stack.rs` | Created by **P1A-5**; serialized edit chain enforced by `depends_on` |
+| `crates/repobox/src/cli.rs` stack grammar (incl. `--remote/--older-than/--hosted/--image`, `logs`, `restart`) | **P1A-5** — later packages edit help text only; mode flags are explicit-only Clap inputs, never environment defaults |
+| `crates/repobox/src/stack.rs` | Created by **P1A-5**; serialized edit chain begins **P1A-6 → P1B-1** and is enforced by `depends_on` |
 | Wire types (`BindingMode`, `ModeSource`, `GuardCode`, `StackPlan`, `StackStatus`) in `crates/repobox-core/src/stack.rs` | **AX-3** — everyone else imports |
 | `namespace_prefix` in `identity.rs` | **P1A-2** |
 | `WorkspaceConfig` home | **P1A-3** — `crates/repobox-core/src/workspace.rs` (ratified; not `config.rs`) |
@@ -66,6 +66,11 @@ The reviewers' biggest structural finding: three tracks drafted independently ha
 | Committed workspace-manifest fixture | **P1A-3** (one copy; consumers reference it) |
 | `agent-contract.md` error-code table | Append-only; **AX-4** owns format + drift test |
 | `Cargo.toml` members + `release.yml` crate arrays | Serialized P2-2 → P3-5 → P4-2 |
+
+Mode provenance follows the same ownership boundary: P1A-6 loads `WorkspaceContext` and validates
+only explicit CLI mode flags; P1B-1 separately reads `REPOBOX_LOCAL`/`REPOBOX_BRANCH` and is the
+sole implementation of `resolve_modes()` precedence (`flag > env > guard > manifest`). This keeps
+`ModeSource::Flag` distinguishable from `ModeSource::Env` instead of letting Clap merge both inputs.
 
 ## 4. Decisions required before dispatch
 
