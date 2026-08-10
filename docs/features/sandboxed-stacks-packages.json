@@ -7,11 +7,9 @@
  "decisions_required": [
   {
    "id": "D1",
-   "decision": "Ratify in-repo ledger (docs/features/sandboxed-stacks-tasks.md) over GitHub issues as package-state store",
-   "blocks": [
-    "AX-1"
-   ],
-   "recommendation": "in-repo ledger"
+   "decision": "Package-state store",
+   "blocks": [],
+   "recommendation": "RESOLVED 2026-08-09 (user): GitHub issues on abhirupghosh/repobox are the state store. Issue open/closed + assignee is authoritative; PRs close their issue via \"Closes #N\"."
   },
   {
    "id": "D2",
@@ -1476,7 +1474,7 @@
   },
   {
    "id": "P1B-1",
-   "title": "namespace_prefix identity + binding resolver core types and mode precedence",
+   "title": "Binding resolver core: resolve_modes() and mode precedence",
    "goal": "Add a deterministic sandbox namespace derivation and the pure, table-testable core of the binding resolver: mode enum, mode_source, per-binding record, and the flag > env > guard-slot > manifest precedence chain with kind legality.",
    "repo": "repobox",
    "depends_on": [
@@ -4555,7 +4553,7 @@
   },
   {
    "id": "AX-1",
-   "title": "Execution protocol: package ledger, handoff template, PR template",
+   "title": "Execution protocol: protocol doc, handoff template, PR template",
    "goal": "Give every coding agent a single canonical, diffable place that says which package it owns, what it must read, what commands prove it done, and what files it must not touch \u2014 so parallel agents never conflict and a reviewing agent can verify acceptance mechanically before human review.",
    "repo": "repobox",
    "depends_on": [],
@@ -4634,7 +4632,7 @@
    "size": "M",
    "agent_brief": "You are creating the execution protocol for the sandboxed-stacks plan in the repobox repository. Read docs/features/sandboxed-stacks.md (the verified design), then .github/workflows/ci.yml and CONTRIBUTING.md. Your deliverable is two new files and nothing else: docs/features/sandboxed-stacks-tasks.md (the canonical package ledger plus the protocol) and .github/pull_request_template.md. The ledger is the single place where package state lives \u2014 this repo has no work-tracking issue template (only .github/ISSUE_TEMPLATE/bug.yml), so an in-repo, diffable, greppable markdown file is the recommendation, and you must record that recommendation and its rejected alternative (GitHub issues) explicitly in the document.\n\nThe ledger must contain exactly the seven H2 sections listed in this package's changes, and its `## CI gates` section must reproduce, verbatim, the four job names and eight quality-job step names from .github/workflows/ci.yml \u2014 do not paraphrase or invent gate names, because a reviewing agent greps for these exact strings. The `## Handoff template` section is the literal prompt text handed to a Devin/Claude Code/Codex session and must carry the field labels PACKAGE ID, GOAL, REPO + BRANCH, READ FIRST, CHANGES, ACCEPTANCE, OUT OF SCOPE, STOP CONDITIONS. Branch naming is `agent/stack-<lowercased-package-id>-<short-slug>`, matching the existing `agent/`-prefixed history on this repo. The rule is one package = one branch = one PR, with the PR title starting with the package id.\n\nSeed the ledger with the seven AX packages as `- [ ] AX-n \u2014 <title> \u2014 owner: unassigned \u2014 pr: none` checkbox rows plus a dependency/primary-files/size table, and add placeholder `(pending synthesis)` rows for the P0-/P1-/P2-/P3-/P4- tracks. The `## Parallelism and file fences` section must name the known hot files (crates/repobox/src/app.rs, crates/repobox/src/cli.rs, crates/repobox-core/src/config.rs, crates/repobox/tests/cli.rs, docs/agent-contract.md) and state that concurrent packages must have disjoint primary-file sets, with function-level sub-fences where a file is unavoidably shared. Touch no Rust, no workflow, and no other doc \u2014 CONTRIBUTING.md belongs to AX-2 and docs/agent-contract.md belongs to AX-4/AX-7. Verify with the acceptance commands, including `git diff --name-only origin/main...HEAD` showing exactly the two new files.",
    "corrections": [
-    "Seed the ledger from docs/features/sandboxed-stacks-packages.json (committed by synthesis) instead of '(pending synthesis)' placeholders. BLOCKED ON DECISION D1 (ratify in-repo ledger vs GitHub issues)."
+    "D1 RESOLVED (user, 2026-08-09): GitHub issues are the package-state store. Re-scope: DROP the docs/features/sandboxed-stacks-tasks.md checkbox ledger entirely; KEEP .github/pull_request_template.md and move the handoff-template + branch/PR rules + CI-gates + file-fences + acceptance-verification sections into docs/features/sandboxed-stacks-protocol.md. Package state lives in the issues (assignee = owner; \"Closes #N\" in the PR); the ledger acceptance checks for tasks.md are void."
    ]
   },
   {
