@@ -373,6 +373,20 @@ impl WorkspaceConfig {
             }
         }
         let binding_names: BTreeSet<&str> = self.bindings.keys().map(String::as_str).collect();
+        if let Some(name) = self
+            .state
+            .keys()
+            .find(|name| binding_names.contains(name.as_str()))
+        {
+            return Err(RepoboxError::new(
+                ErrorKind::Usage,
+                "duplicate_workspace_binding",
+                format!("binding name `{name}` is declared in both bindings and state"),
+            )
+            .with_suggestion(
+                "Rename one entry so every binding name is unique across bindings and state.",
+            ));
+        }
 
         let mut published_env: BTreeSet<&str> = BTreeSet::new();
         for (name, binding) in &self.bindings {
