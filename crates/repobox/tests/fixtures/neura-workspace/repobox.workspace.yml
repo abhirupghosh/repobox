@@ -1,0 +1,250 @@
+# repobox.workspace.yml — committed to abhirupghosh/platform
+#
+# Phase-0 spike input for `abhirupghosh/repobox`'s sandboxed-stacks design
+# (docs/features/sandboxed-stacks.md §3.4 in the repobox repo). This is the
+# manifest repobox reads to decide what "shared" / "local" / "branch" mean
+# for each service — see that doc for the full model. This file carries NO
+# secret values, only hosts/ports/paths/images/commands.
+#
+# Package: P0-6 (platform#22). Every literal below was re-verified against
+# this checkout and the sibling `neura-frontend` checkout on 2026-08-10
+# (not copied from the design doc's draft) — source citations follow. Two
+# corrections versus the design doc's §3.4 draft are called out explicitly.
+#
+# --- Verified values, with source -------------------------------------------
+#
+# workspace.id            — freshly minted UUIDv4; no prior manifest existed
+#                            to reuse one from.
+#
+# members[backend].git.base_branch = pre-prod
+#   platform/apps/api/railway.toml:11        "Branch: main (prod env) / pre-prod (preprod env)"
+#   platform/apps/worker/railway.toml:16      (same comment)
+#   platform/.github/workflows/deploy-preprod.yml:3-5   `on: push: branches: [pre-prod]`
+#
+# members[frontend].git.base_branch = main   *** CORRECTION vs design draft ***
+#   The design doc's §3.4 draft copied `base_branch: preprod`, but
+#   neura-frontend has no `preprod` branch (checked `git branch -r`) and
+#   its own CLAUDE.md documents the opposite: CLAUDE.md:652 —
+#   "the `neura-frontend` Railway service deploys from
+#    `abhirupghosh/neura-frontend@main`, NOT the stale `preprod` branch."
+#   railway.toml (frontend) has no branch pin either (Railway's GitHub
+#   integration owns it) — `main` is the only value that matches what's
+#   actually in the repo and is deploying preprod today.
+#
+# bindings.api.shared.url    = https://api.preprod.abhirupghosh.com
+# bindings.api.shared.health = /health
+#   neura-frontend/scripts/serve.sh:111   preprod default host
+#   platform/apps/api/railway.toml:14        healthcheckPath = "/health"
+#   platform/apps/api/src/app/api/routes/health.py:43   `@router.get("/health", ...)`
+#   Design doc Appendix A #5 / §5 Phase 0: `preprod.api.abhirupghosh.com` does NOT
+#   resolve (SETUP.md:457 / docs/architecture/environments.md:112 are stale);
+#   `api.preprod.abhirupghosh.com` is the real host.
+#
+# bindings.api.local.exec
+#   platform/SETUP.md:208   `uv run uvicorn app.main:app --port 8000 --app-dir apps/api/src`
+#
+# bindings.api.publishes
+#   PEPPER_API_URL         — neura-frontend/src/lib/api/base-url.ts:21 (the only live seam;
+#                            NEURA_API_URL in the same map has zero callers today)
+#   NEURA_API_BASE_URL  — platform/apps/api/src/app/core/config.py:66  "the CLI's target-API variable"
+#
+# bindings.worker.local.exec
+#   platform/apps/api/pyproject.toml:160   `neura-temporal-worker = "app.workers.temporal:run_worker"`
+#
+# bindings.web.shared.url    = https://app.preprod.abhirupghosh.com
+# bindings.web.shared.health = /api/health
+#   neura-frontend/railway.toml:6           healthcheckPath = "/api/health"
+#   neura-frontend/src/app/api/health/route.ts   exists
+#
+# bindings.web.local.exec + local.url (port 3517)
+#   neura-frontend/scripts/serve.sh:79    `PORT="${PORT:-3517}"`
+#   neura-frontend/scripts/serve.sh:228   `bunx --bun next dev --webpack -p "$PORT"`
+#   neura-frontend/package.json:21        `"serve": "bash scripts/serve.sh"`
+#   neura-frontend/scripts/serve.sh:90    `--backend` flag accepts preprod|local|<URL>
+#   neura-frontend/scripts/serve.sh:133   `--dev-login` flag
+#
+# bindings.web.publishes / env
+#   NEURA_APP_BASE_URL           — platform/apps/api/src/app/api/routes/tenants/claim.py:293
+#   NEXT_PUBLIC_WORKOS_REDIRECT_URI — neura-frontend/scripts/serve.sh:182,
+#                                     neura-frontend/src/lib/auth/workos-actions.ts:89;
+#                                     route is neura-frontend/src/app/(auth)/auth/workos/callback/route.ts
+#                                     NOTE: unlike NEXT_PUBLIC_GMAIL_WRITEBACK_ENABLED and
+#                                     NEXT_PUBLIC_POSTHOG_*, this var has NO matching `ARG` in
+#                                     neura-frontend/Dockerfile today — harmless for Phase 1's
+#                                     `next dev` exec recipe (reads live env), but a real gap for
+#                                     any future container-build binding (Phase 3+); flagging for
+#                                     whichever package lands that, not fixed here (out of scope).
+#   NEXT_PUBLIC_GMAIL_WRITEBACK_ENABLED, NEXT_SERVER_ACTIONS_ENCRYPTION_KEY
+#                                   — neura-frontend/Dockerfile:47,57 (`ARG` declarations)
+#   NODE_ENV=development           — neura-frontend/scripts/serve.sh:119-127 (forced override;
+#                                     Infisical's preprod payload carries NODE_ENV=production)
+#
+# state.postgres
+#   images/ports (pgvector/pgvector:pg18, :16432)  — platform/docker/CLAUDE.md:17,29
+#   env vars (DATABASE_URL, ALEMBIC_DATABASE_URL, NEURA_DB_URL)
+#                                                   — platform/neura.config.deploy.yaml:19 provider block
+#   preflight                                      — *** CORRECTION vs design draft ***
+#     The design doc's §3.4 draft wrote the preflight hook as
+#     `[python, scripts/db_preflight.py, --quick]`. `scripts/db_preflight.py`
+#     has no `--quick` flag; `build_parser()` (scripts/db_preflight.py:2964)
+#     defines `--mode {full,quick}` (scripts/db_preflight.py:2991-3004) and
+#     `--database-url` / `--check-role` (scripts/db_preflight.py:2980,3011) —
+#     not `--database-url`/`--mode`/`--check-role` as a single combined flag.
+#     Real invocation: `python scripts/db_preflight.py --mode quick`.
+#
+# state.redis
+#   image/port/args (redis:8-alpine, :16379, --maxmemory-policy allkeys-lru)
+#                                        — platform/docker/CLAUDE.md:18,30
+#   the app rejects `noeviction` at boot — platform/apps/api/src/app/core/rate_limit.py:77-78,286-386
+#     (`validate_maxmemory_policy` raises on an unsafe policy; comment at
+#     line 77-78: "`noeviction` is unsafe — under memory pressure the cache
+#     stops accepting [writes]")
+#
+# state.blob
+#   image/port (cgr.dev/chainguard/minio:latest, :16900) — platform/docker/CLAUDE.md:19,31
+#   off.tier_override.storage = platform                 — platform/packages/neura-config/src/neura_config/schema.py:11
+#     (`class Tier(str, Enum)`: customer | docker | platform)
+#   S3_KEY_PREFIX default                                — platform/neura.config.deploy.yaml:87
+#     `key_prefix: "${S3_KEY_PREFIX:-pepper-kb}"`
+#   default_mode + `off` key are QUOTED "off"            *** CORRECTION vs design draft ***
+#     The design §3.4 draft writes `default_mode: off` and an `off:` sub-block
+#     key bare. PyYAML uses the YAML 1.1 schema, which coerces a bare `off`
+#     scalar to the boolean False — so PyYAML reads `default_mode: False` and
+#     re-keys the sub-block under the boolean `False`, while the Rust resolver's
+#     serde_yaml (YAML 1.2 core schema, where `off` stays a string) reads the
+#     string "off". The two consumers would DIVERGE on the same file, defeating
+#     this manifest's "one shared input" purpose (and any `== "off"` mode check
+#     in the PyYAML spike silently fails). Quoted to `"off"` — the same guard the
+#     draft already applies to `"null"` on BILLING_PROVIDER below. Applies to
+#     state.blob (both `default_mode` and the `off` sub-block key) and
+#     state.nats `default_mode`. Verified:
+#       yaml.safe_load(...)['state']['blob']['default_mode'] == 'off'  (was False)
+#       'off' in yaml.safe_load(...)['state']['blob']                  (was False key)
+#
+# state.temporal
+#   image/port (temporalio/temporal:latest, :17233)   — platform/docker/CLAUDE.md:20,32
+#   env vars (NEURA_TEMPORAL_HOST/_NAMESPACE/_API_KEY)
+#                                                      — platform/neura.config.deploy.yaml:106-108
+#
+# state.nats
+#   image/port (nats:2.12-alpine, :16222)  — platform/docker/CLAUDE.md:21,33
+#   NEURA_NATS_URL                      — platform/neura.config.deploy.yaml:116
+#
+# secrets
+#   source: infisical, project slug neura-k-evu
+#                              — neura-frontend/scripts/serve.sh:237
+#   paths.backend  = /api      — platform/docs/runbooks/db-provider-cutover.md:158,
+#                                platform/docs/projects/022-gmail-session-handoff.md:80
+#   paths.frontend = /frontend — neura-frontend/scripts/serve.sh:239 `--path=/frontend`
+#   paths.tooling  = /repobox  — platform/docs/runbooks/xata-sandbox-credentials.md:71
+#     (dedicated folder, deliberately not /api, provisioned + verified 2026-08-10
+#     per P0-1; holds XATA_ORG_API_KEY, XATA_PREPROD_RO_URL, REPOBOX_WORKSPACE_MASTER_KEY)
+#   overrides.BILLING_PROVIDER, overrides.NOTIFICATIONS_PROVIDER
+#                              — platform/neura.config.deploy.yaml:138,143
+#
+# Requires PyYAML to parse/validate (see acceptance commands in
+# docs/features/sandboxed-stacks-packages.json, package P0-6) — already a
+# transitive dependency of this project (uv.lock: pulled in by axon-harness)
+# and installed in the environments that will run those checks; not added
+# as a new direct dependency here since nothing under apps/ or scripts/
+# needs to import it to run this manifest.
+#
+# Per P0-6's corrections[]: the two live curl health-probe acceptance checks
+# drafted for this package belong to P0-7 (the throwaway shell spike) — this
+# package's acceptance is offline-only (YAML validity + structure).
+version: 1
+workspace:
+  id: 0a6d2cb9-23ea-4b7f-a74f-70855a32e680
+  name: platform
+
+members:
+  - { name: backend,  repo: abhirupghosh/platform,          path: .,                    git: { base_branch: pre-prod } }
+  - { name: frontend, repo: abhirupghosh/neura-frontend, path: ../neura-frontend, git: { base_branch: main } }
+
+data:
+  base_environment: preprod
+
+bindings:
+  api:
+    member: backend
+    role: http
+    shared: { url: https://api.preprod.abhirupghosh.com, health: /health }
+    local:
+      exec: [uv, run, uvicorn, "app.main:app", --port, "8000", --app-dir, apps/api/src]
+      url: http://127.0.0.1:8000
+      health: /health
+    publishes:
+      PEPPER_API_URL:        "{url}"
+      NEURA_API_BASE_URL: "{url}"
+
+  worker:
+    member: backend
+    role: queue_consumer                      # drives the temporal guard
+    local: { exec: [uv, run, neura-temporal-worker] }
+
+  web:
+    member: frontend
+    role: http
+    shared: { url: https://app.preprod.abhirupghosh.com, health: /api/health }
+    local:
+      exec: [bun, run, serve, --backend, "{api.url}", --dev-login]
+      url: http://127.0.0.1:3517
+      health: /api/health
+    consumes: [api]
+    publishes:
+      NEURA_APP_BASE_URL: "{url}"
+    env:
+      NEXT_PUBLIC_WORKOS_REDIRECT_URI: { value: "{url}/auth/workos/callback", build_arg: true }
+      NEXT_PUBLIC_GMAIL_WRITEBACK_ENABLED: { build_arg: true }
+      NEXT_SERVER_ACTIONS_ENCRYPTION_KEY:  { generated: { stable_per_environment: true, bytes: 32 }, build_arg: true }
+      NODE_ENV: { value: development }
+
+state:
+  postgres:
+    default_mode: shared
+    shared: { provider: xata, database: platform, branch: preprod, role: readonly }
+    branch: { provider: xata, database: platform, base_branch: preprod }
+    local:  { image: "pgvector/pgvector:pg18", port: 16432 }
+    env:
+      DATABASE_URL:         pooled
+      ALEMBIC_DATABASE_URL: { direct: true, refuse_when_shared: true }
+      NEURA_DB_URL:      direct
+    preflight: [python, scripts/db_preflight.py, --mode, quick]
+
+  redis:
+    default_mode: local
+    local: { image: "redis:8-alpine", port: 16379, args: [--maxmemory-policy, allkeys-lru] }
+    env: { REDIS_URL: url }
+    namespace_env: REDIS_KEY_PREFIX
+
+  blob:
+    default_mode: "off"                                  # quoted — see header note; YAML 1.1 (PyYAML) coerces bare off→False
+    "off":  { tier_override: { storage: platform } }      # skips S3 validation at boot
+    shared: { }                                            # preprod bucket, prefixed writes
+    local:  { image: "cgr.dev/chainguard/minio:latest", port: 16900 }
+    env: { S3_ENDPOINT_URL: endpoint, KB_STORAGE_PRESIGN_ENDPOINT: endpoint }
+    namespace_env: S3_KEY_PREFIX
+
+  temporal:
+    default_mode: shared
+    local: { image: "temporalio/temporal:latest", port: 17233 }
+    env: { NEURA_TEMPORAL_HOST: hostport, NEURA_TEMPORAL_API_KEY: clear_when_local }
+    namespace_env: NEURA_TEMPORAL_NAMESPACE
+
+  nats:
+    default_mode: "off"                                  # quoted — see header note; YAML 1.1 (PyYAML) coerces bare off→False
+    local: { image: "nats:2.12-alpine", port: 16222 }
+    env: { NEURA_NATS_URL: url }
+
+secrets:
+  source: infisical                # or railway
+  paths:  { backend: /api, frontend: /frontend, tooling: /repobox }
+  generated_stable:                # HKDF(workspace_master_key, environment_name)
+    - BILLING_DEK_MASTER_KEY
+    - SESSION_COOKIE_PASSWORD
+    - NEXT_SERVER_ACTIONS_ENCRYPTION_KEY
+    - DEV_LOGIN_SECRET
+  overrides:
+    BILLING_PROVIDER:       "null"      # NullBillingAdapter: no SDK, no network, no card
+    NOTIFICATIONS_PROVIDER: console     # no sandbox ever emails a customer
+    LANGFUSE_TRACING_ENVIRONMENT: "{namespace}"
