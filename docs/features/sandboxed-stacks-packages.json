@@ -1503,12 +1503,17 @@
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
+     "detail": "Define #[derive(Clone, Debug)] pub(crate) struct BindingTable { workspace: String, environment: String, bindings: Vec<repobox_core::stack::StackBinding>, isolation: repobox_core::stack::IsolationPlan } as internal mutable resolver state. It does not derive Serialize or JsonSchema and is never emitted directly; P1B-8 maps it into AX-3 StackStatus for the public wire contract."
+    },
+    {
+     "file": "crates/repobox/src/stack.rs",
+     "action": "edit",
      "detail": "Read REPOBOX_LOCAL and REPOBOX_BRANCH separately from Clap, parse their comma-delimited binding names into environment selections, and pass explicit flags and environment selections as distinct inputs so ModeSource remains Flag or Env."
     },
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Add pure fn resolve_modes(manifest, ModeSelections{flags, env}) -> Result<BindingTable> applying flag > env > guard slot > manifest default_mode. Consume AX-3 wire types and P1A-2's namespace_prefix; construct unknown_binding, illegal_mode_for_kind, and conflicting_mode_flags refusals through AX-4 StackErrorCode. Explicit flags validated by P1A-6 override environment selections for the same binding."
+     "detail": "Add pure fn resolve_modes(manifest, ModeSelections{flags, env}) -> Result<BindingTable> applying flag > env > guard slot > manifest default_mode. Map P1A-3 workspace::BindingMode manifest defaults explicitly into AX-3 stack::BindingMode values when constructing StackBinding rows, and consume P1A-2's namespace_prefix; construct unknown_binding and illegal_mode_for_kind refusals through AX-4 StackErrorCode. Explicit flags validated by P1A-6 override environment selections for the same binding."
     },
     {
      "file": "crates/repobox/src/stack.rs",
@@ -1546,11 +1551,11 @@
     "docs/schemas regeneration"
    ],
    "size": "M",
-   "agent_brief": "Extend P1A-5/P1A-6's crates/repobox/src/stack.rs with the pure binding resolver. Read REPOBOX_LOCAL and REPOBOX_BRANCH separately from Clap and parse their comma-delimited names into an environment input; keep that input distinct from P1A-6-validated explicit flags. resolve_modes() is the only precedence implementation and applies flag > env > guard slot > manifest default while preserving ModeSource. Consume AX-3 wire types, P1A-2's namespace_prefix, and AX-4 StackErrorCode; do not edit cli.rs, identity.rs, main.rs, or define duplicate types. Cover separate environment parsing, flag-over-env precedence, manifest fallback, and kind legality in the in-file test module.",
+   "agent_brief": "Extend P1A-5/P1A-6's crates/repobox/src/stack.rs with the pure binding resolver. Define one #[derive(Clone, Debug)] pub(crate) BindingTable containing workspace, environment, Vec<repobox_core::stack::StackBinding>, and repobox_core::stack::IsolationPlan; do not derive Serialize/JsonSchema or expose it as a wire contract. Read REPOBOX_LOCAL and REPOBOX_BRANCH separately from Clap and parse their comma-delimited names into an environment input; keep that input distinct from P1A-6-validated explicit flags. resolve_modes() is the only precedence implementation and applies flag > env > guard slot > manifest default while preserving ModeSource, explicitly mapping P1A-3 workspace::BindingMode defaults into AX-3 stack::BindingMode rows. Consume P1A-2's namespace_prefix and AX-4 StackErrorCode; do not edit cli.rs, identity.rs, main.rs, or define duplicate wire types. Cover separate environment parsing, flag-over-env precedence, manifest fallback, and kind legality in the in-file test module.",
    "corrections": [
-    "Does NOT touch identity.rs (P1A-2 owns namespace_prefix), cli.rs (P1A-5 owns grammar), or main.rs, and does NOT create stack.rs (edits P1A-5's file after P1A-6). Consumes BindingMode/ModeSource/GuardCode from repobox_core::stack (AX-3); defines only resolver logic.",
+    "Does NOT touch identity.rs (P1A-2 owns namespace_prefix), cli.rs (P1A-5 owns grammar), or main.rs, and does NOT create stack.rs (edits P1A-5's file after P1A-6). Consumes BindingMode/ModeSource/GuardCode/StackBinding/IsolationPlan from repobox_core::stack (AX-3); defines only resolver logic plus one internal non-wire BindingTable over those wire components.",
     "resolve_modes() is the single mode-precedence implementation (flags > env > guard > manifest default). Read REPOBOX_LOCAL/REPOBOX_BRANCH separately from Clap so explicit flags retain ModeSource::Flag and override environment selections with ModeSource::Env; P1A-6's selection() remains deleted.",
-    "Depends on P1A-6 to preserve the serialized stack.rs chain and uses AX-4 StackErrorCode names, kinds, and suggestions for resolver errors.",
+    "Depends on P1A-6 to preserve the serialized stack.rs chain, explicitly maps P1A-3 workspace::BindingMode defaults into AX-3 stack::BindingMode, and uses AX-4 StackErrorCode names, kinds, and suggestions for resolver errors.",
     "D2 RESOLVED: prefix is rbx-; deterministic shared-per-git-branch naming confirmed (agent + dev converge on one data branch; --environment isolates)."
    ]
   },
@@ -1580,7 +1585,7 @@
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Add GuardOutcome{guard: &'static str, forced_mode: Option<BindingMode>, reason: String, severity: Force|Warn} and apply_guards(&mut BindingTable) run after mode selection, setting mode_source=Guard on forced bindings."
+     "detail": "Add GuardOutcome{guard: &'static str, forced_mode: Option<BindingMode>, reason: String, severity: Force|Warn} and apply_guards(&mut BindingTable) over P1B-1's internal Vec<StackBinding> after mode selection, setting mode_source=Guard on forced bindings."
     },
     {
      "file": "crates/repobox/src/stack.rs",
@@ -1648,7 +1653,7 @@
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Add expand_templates(&BindingTable) -> Result<BTreeMap<String,String>> resolving {url} and {namespace} against the current binding and {name.url} against another resolved binding; unknown placeholder -> ErrorKind::Usage code unknown_template_reference."
+     "detail": "Add expand_templates(&BindingTable) -> Result<BTreeMap<String,String>> over P1B-1's internal StackBinding rows, resolving {url} and {namespace} against the current binding and {name.url} against another resolved binding; unknown placeholder -> ErrorKind::Usage code unknown_template_reference."
     },
     {
      "file": "crates/repobox/src/stack.rs",
@@ -1688,9 +1693,10 @@
     "docs/schemas regeneration"
    ],
    "size": "M",
-   "agent_brief": "Finish the pure resolver in crates/repobox/src/stack.rs: turn the resolved BindingTable into the deterministic env-var map that L3 attachment will contribute. publishes inverts the wiring (a binding declares the vars by which others reach it), so expansion must resolve {url} and {namespace} for the declaring binding and {api.url}-style cross-references against another already-resolved binding, failing loudly on unknown references or consumes cycles. Vars flagged build_arg:true go into a separate map because they are baked at build time and cannot be changed by restart. Commit three golden JSON fixtures under crates/repobox/tests/golden/stack matching the three developer flows in the design doc and assert against them; provide a REPOBOX_UPDATE_GOLDEN=1 refresh path. Still no I/O beyond reading the fixtures.",
+   "agent_brief": "Finish the pure resolver in crates/repobox/src/stack.rs: turn P1B-1's internal BindingTable over AX-3 StackBinding rows into the deterministic env-var map that L3 attachment will contribute. publishes inverts the wiring (a binding declares the vars by which others reach it), so expansion must resolve {url} and {namespace} for the declaring binding and {api.url}-style cross-references against another already-resolved binding, failing loudly on unknown references or consumes cycles. Vars flagged build_arg:true go into a separate map because they are baked at build time and cannot be changed by restart. Keep table-driven tests in-module; AX-6 owns all golden files. Still no I/O beyond reading P1A-3's committed manifest fixture.",
    "corrections": [
-    "Golden fixtures deleted from this package \u2014 AX-6 is the single golden-file owner. Keep table-driven unit tests in-module only. Reference P1A-3's committed manifest fixture."
+    "Golden fixtures deleted from this package \u2014 AX-6 is the single golden-file owner. Keep table-driven unit tests in-module only. Reference P1A-3's committed manifest fixture.",
+    "P1B-1 BindingTable is internal mutable resolver state over AX-3 StackBinding rows, not a serializable or schema-bearing public type."
    ]
   },
   {
@@ -1964,7 +1970,7 @@
     },
     {
      "path": "crates/repobox/src/stack.rs",
-     "why": "resolver output to consume"
+     "why": "P1B-1 internal BindingTable and P1B-3 expanded attachments to consume"
     },
     {
      "path": "docs/features/sandboxed-stacks.md",
@@ -2130,7 +2136,7 @@
    "size": "M",
    "agent_brief": "Turn the resolver output into a versioned public contract. Add BindingTable to contract_schemas() in app.rs and to the name loop in scripts/generate-schemas.sh so CI's `git diff --exit-code -- docs/schemas` gate covers it, then commit the generated snapshot unmodified. Serialize the table verbatim through the existing output.data envelope for stack status --json so an agent sees name, member, mode, mode_source, url, health and namespace, including the guard reason when repobox overrode what it asked for. Extend agent-context --json additively only: schema_version stays 1, no existing field may be removed or reused. Finish by updating docs/agent-contract.md's command grammar and error-code table, then run the full CONTRIBUTING pre-PR sequence including scripts/audit-help.sh.",
    "corrections": [
-    "stack_binding_table schema deleted \u2014 AX-3's stack_status is the one committed schema for resolver output. This package wires stack status --json to serialize AX-3's types; agent-context work belongs to AX-5."
+    "stack_binding_table schema deleted \u2014 AX-3's stack_status is the one committed schema for resolver output. P1B-1's BindingTable remains internal non-serializable resolver state; this package maps it into AX-3 StackStatus and wires stack status --json to serialize that public type. Agent-context work belongs to AX-5."
    ]
   },
   {
