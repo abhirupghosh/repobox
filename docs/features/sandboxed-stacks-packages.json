@@ -1403,7 +1403,7 @@
    "acceptance": [
     {
      "check": "AX-4's stack help topic now carries workspace guidance",
-     "command": "cargo build -p repobox && ./target/debug/repobox help stack --json --no-input | jq -e '.data.topic == \"stack\" and (.data.content | contains(\"repobox.workspace.yml\")) and (.data.content | contains(\"config schema --workspace\"))'"
+     "command": "cargo build -p repobox && ./target/debug/repobox help stack --json --no-input | jq -e '.data.topic == \"stack\" and (.data.text | contains(\"repobox.workspace.yml\")) and (.data.text | contains(\"config schema --workspace\"))'"
     },
     {
      "check": "contract doc documents the stack tree",
@@ -1430,7 +1430,7 @@
    ],
    "agent_brief": "Close the P1A documentation loop without touching agent-context or the AX-4 error catalog. Extend only AX-4's existing `stack` help-topic content with workspace discovery, mode legality/defaults, and `repobox config schema --workspace --json`; do not create the topic or change the not-found list. Update only HelpArgs/Cli help text in cli.rs and the complete nine-verb command grammar plus workspace-discovery note in docs/agent-contract.md. AX-5 solely owns agent_context() and AX-4 solely owns the error-code table. Do not edit configuration docs or CHANGELOG in this package.",
    "corrections": [
-    "Binding arrays are reduced to help text/topic guidance plus contract/configuration documentation only. AX-5 solely owns agent_context() and AX-4 solely owns topic creation/not-found wiring plus the error catalog/table."
+    "Binding arrays are reduced to help text/topic guidance plus docs/agent-contract.md command-grammar documentation only. docs/configuration.md and CHANGELOG.md are out of scope; AX-5 solely owns agent_context() and AX-4 solely owns topic creation/not-found wiring plus the error catalog/table."
    ]
   },
   {
@@ -2777,6 +2777,7 @@
    "goal": "Make the provider's own branch list the sandbox registry: enumerate live sandboxes org-wide and reap expired ones by age, with a filter that provably cannot delete preprod, an env branch, or another tool's branch.",
    "repo": "repobox",
    "depends_on": [
+    "AX-4",
     "P1A-2",
     "P1A-5",
     "P2-4",
@@ -2829,12 +2830,7 @@
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "The Xata provider maps a missing/invalid wire createdAt or non-array listing to xata_branch_listing_unavailable; prune aborts before identity reads or deletion on listing uncertainty. Branch.created_at is non-optional after provider decoding."
-    },
-    {
-     "file": "crates/repobox/src/stack.rs",
-     "action": "edit",
-     "detail": "An empty or non-array listing surfaces as `provider_branch_listing_unavailable` (exit 1), never as zero candidates."
+     "detail": "Treat every provider listing uncertainty uniformly: missing/invalid created_at, empty/non-array provider responses, or list failures construct AX-4 StackErrorCode::ProviderBranchListingUnavailable (Runtime, exit 1) before identity reads or deletion. P2-2 owns provider-specific Xata wire decoding; P2-7 exposes only the provider-agnostic catalog error."
     },
     {
      "file": "crates/repobox/src/stack.rs",
@@ -2854,7 +2850,7 @@
     {
      "file": "docs/agent-contract.md",
      "action": "edit",
-     "detail": "Add `stack list` and `stack prune` to the command grammar tree and add the `provider_branch_listing_unavailable` error row."
+     "detail": "Add `stack list` and `stack prune` to the command grammar tree. Do not edit the AX-4-owned error-code table."
     }
    ],
    "acceptance": [
@@ -2867,8 +2863,12 @@
      "command": "cargo test -p repobox --all-targets -- stack::tests::prune_requires_verified_identity_stamp"
     },
     {
-     "check": "dry-run emits a versioned envelope and makes no provider call",
-     "command": "cargo run -p repobox -- stack prune --older-than 72h --dry-run --json --no-input | jq -e '.schema_version == 1'"
+     "check": "fixture dry-run permits read-only list/identity verification but performs zero delete mutations",
+     "command": "cargo test -p repobox --all-targets -- stack::tests::prune_dry_run_fixture_reads_metadata_but_never_deletes"
+    },
+    {
+     "check": "listing uncertainty uses the AX-4 stable provider error before mutation",
+     "command": "cargo test -p repobox --all-targets -- stack::tests::provider_branch_listing_unavailable_is_non_mutating"
     },
     {
      "check": "prune without --yes on a non-TTY is a usage error, exit 2",
@@ -2903,8 +2903,8 @@
    "agent_brief": "Implement the remote list/prune behavior behind P1A-5's existing grammar; edit cli.rs help text only. `stack list --remote` shows the resolved-D2 rbx- stack view and whether each branch has a verified P2-5 `_repobox_identity` stamp. Prune first applies exact rbx-/age filtering, then must verify the stamp identifies this project/environment and a stack sandbox before deletion; prefix is never sufficient authority, and unstamped rbx- branches remain read-only. Abort on listing/timestamp uncertainty. Exclude base/preprod/main/prod, emit reasons, require --yes, make dry-run mutation-free, and retain durable EnvironmentPrune checkpoint/cancellation semantics.",
    "corrections": [
     "cli.rs flags (--remote/--older-than) are declared by P1A-5; this package implements Xata-side listing/reaping behind that grammar and edits help text only.",
-    "Reap guard uses the real type: Branch.created_at is non-optional; missing/invalid wire createdAt is xata_branch_listing_unavailable and aborts prune. Unstamped rbx- branches are listed read-only and never reaped.",
-    "Acceptance runs in the fixture workspace dir, not the repobox repo root. Regenerate docs/cli-audit.{json,md} in the same PR (CLI surface changed).",
+    "Reap guard uses the real type: Branch.created_at is non-optional. Any listing/timestamp uncertainty maps to AX-4 provider_branch_listing_unavailable and aborts before stamp reads or deletion; P2-2 owns Xata-specific decoding. Unstamped rbx- branches are read-only.",
+    "Dry-run acceptance is a hermetic committed-fixture test with a fake provider: read-only list and identity-verification calls are permitted and asserted, while delete mutation count must be exactly zero. Regenerate docs/cli-audit.{json,md} in the same PR.",
     "D2 RESOLVED: exact rbx- prefix is a list/prune prefilter, never sufficient destructive authority. Reap eligibility additionally requires P2-5 `_repobox_identity` verification plus age > TTL immediately before delete; unstamped/mismatched branches are read-only. P2-5 is therefore a direct dependency."
    ]
   },
@@ -4889,7 +4889,7 @@
     {
      "file": "crates/repobox-core/src/stack_errors.rs",
      "action": "create",
-     "detail": "The exhaustive catalog also includes UnknownTemplateReference (code unknown_template_reference, ErrorKind::Usage), BindingCycleDetected (code binding_cycle_detected, ErrorKind::Usage), and StackStateInvalid (code stack_state_invalid, ErrorKind::Conflict). StackStateInvalid covers corrupt JSON, an unsupported state_version, or unavailable/unverifiable process start identity; its non-empty suggestion tells the user not to signal or delete state blindly and to inspect `repobox stack status --json`. P1B-3 and P1B-9 construct these errors only through StackErrorCode."
+     "detail": "The exhaustive catalog also includes UnknownTemplateReference (code unknown_template_reference, ErrorKind::Usage), BindingCycleDetected (code binding_cycle_detected, ErrorKind::Usage), StackStateInvalid (code stack_state_invalid, ErrorKind::Conflict), and ProviderBranchListingUnavailable (code provider_branch_listing_unavailable, ErrorKind::Runtime). StackStateInvalid covers corrupt JSON, an unsupported state_version, or unavailable/unverifiable process start identity; its suggestion tells the user not to signal/delete blindly and to inspect `repobox stack status --json`. ProviderBranchListingUnavailable covers provider-agnostic listing/timestamp uncertainty and tells the user to retry `stack list --remote --json` before prune. P1B-3, P1B-9, and P2-7 construct these errors only through StackErrorCode."
     },
     {
      "file": "docs/agent-contract.md",
@@ -4933,8 +4933,8 @@
      "command": "test \"$(sed -n '/## Stack error codes/,/^## /p' docs/agent-contract.md | grep -cE '^\\| `[a-z_]+` \\| [1-6] \\|')\" -ge 16"
     },
     {
-     "check": "Template and persisted-state codes are cataloged with the frozen kinds and suggestions.",
-     "command": "cargo test -p repobox-core stack_errors:: && rg -q 'UnknownTemplateReference' crates/repobox-core/src/stack_errors.rs && rg -q 'BindingCycleDetected' crates/repobox-core/src/stack_errors.rs && rg -q 'StackStateInvalid' crates/repobox-core/src/stack_errors.rs"
+     "check": "Template, persisted-state, and provider-listing codes are cataloged with frozen kinds and suggestions.",
+     "command": "cargo test -p repobox-core stack_errors:: && rg -q 'UnknownTemplateReference' crates/repobox-core/src/stack_errors.rs && rg -q 'BindingCycleDetected' crates/repobox-core/src/stack_errors.rs && rg -q 'StackStateInvalid' crates/repobox-core/src/stack_errors.rs && rg -q 'ProviderBranchListingUnavailable' crates/repobox-core/src/stack_errors.rs"
     },
     {
      "check": "Help surface audit still passes.",
@@ -5082,7 +5082,7 @@
     },
     {
      "path": "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml",
-     "why": "The committed fixture manifest from AX-5 that every golden is generated against. Do not modify it; if a golden needs a binding it lacks, report the conflict rather than editing the shared fixture."
+     "why": "P1A-3's sole committed fixture manifest that every golden is generated against. Reference the actual path and do not modify it; report a conflict rather than editing the shared fixture."
     },
     {
      "path": "crates/repobox-core/src/stack.rs",
@@ -5105,7 +5105,7 @@
     {
      "file": "crates/repobox/tests/golden.rs",
      "action": "create",
-     "detail": "New integration test file, `#![cfg(unix)]`, with locally-defined `command`/`isolated_command` helpers copied from tests/cli.rs. Contains a `normalize(serde_json::Value) -> serde_json::Value` that recursively replaces the value of any key named `timestamp` with `\"<timestamp>\"`, any `version` / `manifest_path` / `config_path` / `repository` value with a placeholder, any absolute path under the test tempdir with `<repo>`, and any uuid-shaped string with `<uuid>`; and an `assert_golden(name, value)` helper comparing normalized, key-sorted JSON against `crates/repobox/tests/golden/<name>.json`, rewriting the file instead of asserting when `REPOBOX_UPDATE_GOLDEN=1` (documented in a file-level comment). Tests, each running the binary with `--dry-run --json --no-input` (or `--json --no-input` for reads) against the AX-5 fixture workspace so no network, keyring, or provider call occurs: `golden_stack_plan_frontend_only` (--local web); `golden_stack_plan_branched_backend` (--local api --local worker --branch postgres; must show temporal forced local with `mode_source: \"guard\"` and `guard.code: \"shared_temporal_refused\"`); `golden_stack_plan_full_stack` (--local web --local api; must show the shared-frontend warning); `golden_stack_status_not_running`; `golden_stack_url`; `golden_agent_context_workspace` (the `.data.workspace` sub-object only); `golden_error_migration_refused` (stderr envelope, exit code 5); `golden_error_illegal_mode` (stderr envelope, exit code 2). Plus `goldens_are_deterministic`, which runs one plan command twice and asserts the normalized outputs are byte-identical."
+     "detail": "New integration test file, `#![cfg(unix)]`, with locally-defined `command`/`isolated_command` helpers copied from tests/cli.rs. Contains a `normalize(serde_json::Value) -> serde_json::Value` that recursively replaces the value of any key named `timestamp` with `\"<timestamp>\"`, any `version` / `manifest_path` / `config_path` / `repository` value with a placeholder, any absolute path under the test tempdir with `<repo>`, and any uuid-shaped string with `<uuid>`; and an `assert_golden(name, value)` helper comparing normalized, key-sorted JSON against `crates/repobox/tests/golden/<name>.json`, rewriting the file instead of asserting when `REPOBOX_UPDATE_GOLDEN=1` (documented in a file-level comment). Tests, each running the binary with `--dry-run --json --no-input` (or `--json --no-input` for reads) against P1A-3's committed fixture workspace so no network, keyring, or provider call occurs: `golden_stack_plan_frontend_only` (--local web); `golden_stack_plan_branched_backend` (--local api --local worker --branch postgres; must show temporal forced local with `mode_source: \"guard\"` and `guard.code: \"shared_temporal_refused\"`); `golden_stack_plan_full_stack` (--local web --local api; must show the shared-frontend warning); `golden_stack_status_not_running`; `golden_stack_url`; `golden_agent_context_workspace` (the `.data.workspace` sub-object only); `golden_error_migration_refused` (stderr envelope, exit code 5); `golden_error_illegal_mode` (stderr envelope, exit code 2). Plus `goldens_are_deterministic`, which runs one plan command twice and asserts the normalized outputs are byte-identical."
     },
     {
      "file": "crates/repobox/tests/golden/",
@@ -5149,7 +5149,7 @@
    ],
    "out_of_scope": [
     "crates/repobox/tests/cli.rs, tests/gates.rs, tests/contract_docs.rs, tests/agent_context.rs \u2014 copy helpers, never edit these files",
-    "crates/repobox/tests/fixtures/ \u2014 AX-5 owns the shared fixture manifest; report a conflict instead of editing it",
+    "crates/repobox/tests/fixtures/ \u2014 P1A-3 owns the sole shared fixture manifest; reference its actual path and report a conflict instead of editing it",
     "Any crate src/ file \u2014 if a golden reveals a shape defect, report it as a finding against the owning package rather than fixing it here",
     "docs/schemas/ \u2014 goldens are examples, not schemas",
     "Any test that performs a network call, provider call, keyring access, or non-dry-run mutation"

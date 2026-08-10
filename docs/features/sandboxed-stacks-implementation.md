@@ -80,8 +80,9 @@ persisted. P1B-3 returns exactly one private, non-serializable `AttachmentPlan` 
 literal `values`, expanded `templates`, `build_arg_names`, and unresolved generated-secret
 descriptors; P1B-7 consumes that shape without inventing another attachment model. P1B-3 and P1B-9
 depend directly on AX-4 for `unknown_template_reference`, `binding_cycle_detected`, and
-`stack_state_invalid`; AX-4 PR #85 must carry those exhaustive-catalog amendments before either
-package dispatches. P1B-1 explicitly maps P1A-3 `workspace::BindingMode` defaults into AX-3
+`stack_state_invalid`; P2-7 likewise depends on AX-4 for provider-agnostic
+`provider_branch_listing_unavailable`. AX-4 PR #85 must carry these exhaustive-catalog amendments
+before those packages dispatch. P1B-1 explicitly maps P1A-3 `workspace::BindingMode` defaults into AX-3
 `stack::BindingMode`; P1B-8 maps internal rows into AX-3 `StackStatus`, the sole public
 resolver-output schema. P1B-9 durably stores only a secret-free `PersistedStackState` containing
 that `StackStatus` snapshot plus PID, process-group, start-identity, and start-time metadata. Process
