@@ -9,7 +9,7 @@ use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
     about = "Persistent, branch-scoped development environments",
     long_about = "Repobox keeps application processes local while moving stateful services into persistent, branch-scoped remote environments. Every command is scriptable; add --json for stable machine-readable output.",
     disable_help_subcommand = true,
-    after_help = "QUICK START:\n  repobox auth login\n  cd <repository>\n  repobox run\n\nAGENT START:\n  repobox agent-context --json\n  repobox config detect --json --no-input\n  repobox run --yes --json --no-input --no-tui\n\n`agent-context` reports whether the configured runtime supports `--detach`.\n\nRun `repobox help <topic>` for workflows: setup, agents, data, connections, environments, config, exit-codes."
+    after_help = "QUICK START:\n  repobox auth login\n  cd <repository>\n  repobox run\n  repobox stack up --local web\n\nAGENT START:\n  repobox agent-context --json\n  repobox config detect --json --no-input\n  repobox run --yes --json --no-input --no-tui\n\n`agent-context` reports whether the configured runtime supports `--detach`.\n\nRun `repobox help <topic>` for workflows: setup, agents, data, connections, environments, config, exit-codes."
 )]
 pub struct Cli {
     /// Emit stable JSON (or JSONL for streaming commands).
@@ -84,6 +84,13 @@ pub enum Command {
         after_long_help = "EXAMPLES:\n  repobox logs --follow\n  repobox logs web --tail 50 --json"
     )]
     Logs(LogsArgs),
+
+    /// Compose a preprod-anchored sandbox stack from per-service bindings.
+    #[command(
+        subcommand,
+        after_long_help = "EXAMPLES:\n  repobox stack up --local web --json\n  repobox stack status --json\n  repobox stack down --yes"
+    )]
+    Stack(StackCommand),
 
     /// Authenticate with infrastructure providers.
     #[command(
@@ -259,6 +266,163 @@ pub struct LogsArgs {
     /// Number of historical lines per service.
     #[arg(long, default_value_t = 200)]
     pub tail: usize,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum StackCommand {
+    /// Resolve bindings and start the sandbox stack.
+    #[command(
+        after_long_help = "EXAMPLES:\n  repobox stack up\n  repobox stack up --local web --local api --branch postgres\n  repobox stack up --shared redis --share tailscale --detach --yes --json --no-input"
+    )]
+    Up(StackUpArgs),
+    /// Stop the sandbox stack and release its bindings.
+    #[command(
+        after_long_help = "EXAMPLES:\n  repobox stack down\n  repobox stack down --environment feature/demo --yes --json"
+    )]
+    Down(EnvironmentSelector),
+    /// Show the resolved binding table and sandbox state.
+    #[command(
+        after_long_help = "EXAMPLES:\n  repobox stack status\n  repobox stack status --environment feature/demo --json"
+    )]
+    Status(EnvironmentSelector),
+    /// Print the resolved URL for a binding.
+    #[command(after_long_help = "EXAMPLES:\n  repobox stack url\n  repobox stack url web --json")]
+    Url(StackUrlArgs),
+    /// Run a command inside the resolved sandbox environment.
+    #[command(
+        after_long_help = "EXAMPLES:\n  repobox stack exec -- pytest\n  repobox stack exec --environment feature/demo --json --no-input -- alembic current"
+    )]
+    Exec(StackExecArgs),
+    /// List sandboxes known to this workspace.
+    #[command(
+        after_long_help = "EXAMPLES:\n  repobox stack list\n  repobox stack list --remote --json"
+    )]
+    List(StackListArgs),
+    /// Delete stale sandboxes.
+    #[command(
+        after_long_help = "EXAMPLES:\n  repobox stack prune --dry-run --json\n  repobox stack prune --older-than 168h --yes"
+    )]
+    Prune(StackPruneArgs),
+    /// Stream logs for sandbox members.
+    #[command(
+        after_long_help = "EXAMPLES:\n  repobox stack logs --follow\n  repobox stack logs web --tail 50 --json"
+    )]
+    Logs(StackLogsArgs),
+    /// Restart a sandbox member.
+    #[command(
+        after_long_help = "EXAMPLES:\n  repobox stack restart web\n  repobox stack restart worker --json"
+    )]
+    Restart(StackRestartArgs),
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct StackUpArgs {
+    #[command(flatten)]
+    pub environment: EnvironmentSelector,
+
+    /// Run SERVICE from local source. Repeatable; defaults to `REPOBOX_LOCAL`.
+    #[arg(long, value_name = "BINDING", env = "REPOBOX_LOCAL", value_delimiter = ',', action = ArgAction::Append)]
+    pub local: Vec<String>,
+
+    /// Bind SERVICE to the shared preprod deployment. Repeatable.
+    #[arg(long, value_name = "BINDING", action = ArgAction::Append)]
+    pub shared: Vec<String>,
+
+    /// Branch SERVICE's data for this sandbox. Repeatable; defaults to `REPOBOX_BRANCH`.
+    #[arg(long, value_name = "BINDING", env = "REPOBOX_BRANCH", value_delimiter = ',', action = ArgAction::Append)]
+    pub branch: Vec<String>,
+
+    /// Run SERVICE as a hosted sandbox. Repeatable.
+    #[arg(long, value_name = "BINDING", action = ArgAction::Append)]
+    pub hosted: Vec<String>,
+
+    /// Leave SERVICE out of the stack. Repeatable.
+    #[arg(long, value_name = "BINDING", action = ArgAction::Append)]
+    pub off: Vec<String>,
+
+    /// Run SERVICE from preprod's pinned image. Repeatable.
+    #[arg(long, value_name = "BINDING", action = ArgAction::Append)]
+    pub image: Vec<String>,
+
+    /// Persist the resolved bindings to the workspace manifest.
+    #[arg(long)]
+    pub write: bool,
+
+    /// Leave sandbox services running after the command exits.
+    #[arg(long)]
+    pub detach: bool,
+
+    /// Disable the full-screen interface and stream plain text.
+    #[arg(long)]
+    pub no_tui: bool,
+
+    /// Expose the sandbox through a sharing backend.
+    #[arg(long, value_name = "MODE")]
+    pub share: Option<ShareMode>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum ShareMode {
+    Tailscale,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct StackUrlArgs {
+    /// Binding to resolve. Omit to print every sandbox URL.
+    pub binding: Option<String>,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct StackExecArgs {
+    #[command(flatten)]
+    pub environment: EnvironmentSelector,
+
+    /// Command argv. Place after `--`.
+    #[arg(last = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct StackListArgs {
+    #[command(flatten)]
+    pub environment: EnvironmentSelector,
+
+    /// Include remote sandbox branches reaped by prefix.
+    #[arg(long)]
+    pub remote: bool,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct StackPruneArgs {
+    /// Only reap sandboxes older than this duration (for example `168h`).
+    #[arg(long, value_name = "DURATION")]
+    pub older_than: Option<String>,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct StackLogsArgs {
+    /// Binding name. Omit to show every sandbox member.
+    pub binding: Option<String>,
+
+    #[command(flatten)]
+    pub environment: EnvironmentSelector,
+
+    /// Continue streaming new log lines.
+    #[arg(long, short = 'f')]
+    pub follow: bool,
+
+    /// Number of historical lines per member.
+    #[arg(long, default_value_t = 200)]
+    pub tail: usize,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct StackRestartArgs {
+    /// Binding to restart.
+    pub binding: String,
+
+    #[command(flatten)]
+    pub environment: EnvironmentSelector,
 }
 
 #[derive(Clone, Debug, Subcommand)]
