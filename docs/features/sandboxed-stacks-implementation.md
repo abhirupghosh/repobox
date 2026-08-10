@@ -71,6 +71,10 @@ Mode provenance follows the same ownership boundary: P1A-6 loads `WorkspaceConte
 only explicit CLI mode flags; P1B-1 separately reads `REPOBOX_LOCAL`/`REPOBOX_BRANCH` and is the
 sole implementation of `resolve_modes()` precedence (`flag > env > guard > manifest`). This keeps
 `ModeSource::Flag` distinguishable from `ModeSource::Env` instead of letting Clap merge both inputs.
+P1B-1's `BindingTable` is `pub(crate)` internal resolver state containing AX-3 `StackBinding` rows
+and `IsolationPlan`; it is never serialized or registered as a schema. P1B-1 explicitly maps P1A-3
+`workspace::BindingMode` defaults into AX-3 `stack::BindingMode`, and P1B-8 later maps the internal
+table into AX-3 `StackStatus` for the only public resolver-output schema.
 
 ## 4. Decisions required before dispatch
 
