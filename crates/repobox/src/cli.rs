@@ -692,3 +692,167 @@ pub struct HelpArgs {
     /// setup, agents, data, connections, environment, environments, formatting, config, or exit-codes.
     pub topic: Option<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use std::ffi::OsStr;
+
+    fn stack_command(args: &[&str]) -> StackCommand {
+        match Cli::try_parse_from(args)
+            .expect("stack invocation should parse")
+            .command
+        {
+            Some(Command::Stack(command)) => command,
+            other => panic!("expected a stack command, got {other:?}"),
+        }
+    }
+
+    fn up_args(args: &[&str]) -> StackUpArgs {
+        match stack_command(args) {
+            StackCommand::Up(args) => args,
+            other => panic!("expected `stack up`, got {other:?}"),
+        }
+    }
+
+    fn stack_up_arg(id: &str) -> clap::Arg {
+        Cli::command()
+            .get_subcommands()
+            .find(|command| command.get_name() == "stack")
+            .expect("stack subcommand exists")
+            .get_subcommands()
+            .find(|command| command.get_name() == "up")
+            .expect("stack up subcommand exists")
+            .get_arguments()
+            .find(|arg| arg.get_id() == id)
+            .unwrap_or_else(|| panic!("stack up should declare a `{id}` argument"))
+            .clone()
+    }
+
+    #[test]
+    fn stack_up_repeatable_mode_flags_accumulate() {
+        let args = up_args(&[
+            "repobox", "stack", "up", "--local", "web", "--local", "api", "--branch", "postgres",
+            "--shared", "redis", "--hosted", "search", "--off", "mailer", "--image", "worker",
+        ]);
+        assert_eq!(args.local, ["web", "api"]);
+        assert_eq!(args.branch, ["postgres"]);
+        assert_eq!(args.shared, ["redis"]);
+        assert_eq!(args.hosted, ["search"]);
+        assert_eq!(args.off, ["mailer"]);
+        assert_eq!(args.image, ["worker"]);
+    }
+
+    #[test]
+    fn stack_up_local_and_branch_split_on_commas() {
+        // The comma delimiter is the exact mechanism the REPOBOX_LOCAL / REPOBOX_BRANCH
+        // env defaults use to expand into multiple bindings.
+        let args = up_args(&[
+            "repobox",
+            "stack",
+            "up",
+            "--local",
+            "web,api",
+            "--branch",
+            "postgres,redis",
+        ]);
+        assert_eq!(args.local, ["web", "api"]);
+        assert_eq!(args.branch, ["postgres", "redis"]);
+    }
+
+    #[test]
+    fn stack_up_local_is_env_backed_and_comma_split() {
+        let local = stack_up_arg("local");
+        assert_eq!(local.get_env(), Some(OsStr::new("REPOBOX_LOCAL")));
+        assert_eq!(local.get_value_delimiter(), Some(','));
+        assert!(matches!(local.get_action(), ArgAction::Append));
+    }
+
+    #[test]
+    fn stack_up_branch_is_env_backed_and_comma_split() {
+        let branch = stack_up_arg("branch");
+        assert_eq!(branch.get_env(), Some(OsStr::new("REPOBOX_BRANCH")));
+        assert_eq!(branch.get_value_delimiter(), Some(','));
+        assert!(matches!(branch.get_action(), ArgAction::Append));
+    }
+
+    #[test]
+    fn stack_exec_captures_trailing_argv_verbatim() {
+        // Everything after `--` is captured, including tokens that look like flags.
+        match stack_command(&[
+            "repobox", "stack", "exec", "--", "uv", "run", "pytest", "-k", "smoke",
+        ]) {
+            StackCommand::Exec(args) => {
+                assert_eq!(args.command, ["uv", "run", "pytest", "-k", "smoke"]);
+            }
+            other => panic!("expected `stack exec`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stack_exec_environment_selector_precedes_trailing_argv() {
+        match stack_command(&[
+            "repobox",
+            "stack",
+            "exec",
+            "--environment",
+            "feature/demo",
+            "--",
+            "alembic",
+            "current",
+        ]) {
+            StackCommand::Exec(args) => {
+                assert_eq!(
+                    args.environment.environment.as_deref(),
+                    Some("feature/demo")
+                );
+                assert_eq!(args.command, ["alembic", "current"]);
+            }
+            other => panic!("expected `stack exec`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stack_url_binding_positional_is_optional() {
+        match stack_command(&["repobox", "stack", "url"]) {
+            StackCommand::Url(args) => assert_eq!(args.binding, None),
+            other => panic!("expected `stack url`, got {other:?}"),
+        }
+        match stack_command(&["repobox", "stack", "url", "web"]) {
+            StackCommand::Url(args) => assert_eq!(args.binding.as_deref(), Some("web")),
+            other => panic!("expected `stack url`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stack_list_accepts_remote_flag() {
+        match stack_command(&["repobox", "stack", "list", "--remote"]) {
+            StackCommand::List(args) => assert!(args.remote),
+            other => panic!("expected `stack list`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stack_up_rejects_unknown_flags_with_exit_code_two() {
+        let error = Cli::try_parse_from(["repobox", "stack", "up", "--nonsense"])
+            .expect_err("an unknown flag must be rejected");
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn stack_up_global_flags_do_not_consume_positionals() {
+        // --json is a global on Cli, not a stack-up value; parsing must still succeed.
+        let args = up_args(&[
+            "repobox",
+            "stack",
+            "up",
+            "--local",
+            "web",
+            "--json",
+            "--no-input",
+        ]);
+        assert_eq!(args.local, ["web"]);
+    }
+}
