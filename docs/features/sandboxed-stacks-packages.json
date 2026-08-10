@@ -13,7 +13,7 @@
   },
   {
    "id": "D2",
-   "decision": "Sandbox namespace/branch prefix: sbx- (design) vs rbx- (existing provider_branch_name, identity.rs:47)",
+   "decision": "Sandbox namespace/branch prefix: resolved to reuse existing rbx- identity naming",
    "blocks": [],
    "recommendation": "RESOLVED 2026-08-10 (user): rbx- everywhere \u2014 reuse the existing prefix. Reaper safety therefore moves entirely to the _repobox_identity stamp: a branch is reap-eligible ONLY if stamped as a stack sandbox AND past TTL; unstamped rbx- branches (v0.1 env branches) are listed read-only and never reaped. Data-branch naming: deterministic shared-per-git-branch (dev + agent converge); --environment is the isolation escape hatch."
   },
@@ -311,7 +311,7 @@
    "agent_brief": "Scaffold and write the ADR that records repobox as the implementation of phase-plan Phase 1. Use `uv run --package neura-cli-admin neura-admin docs new decisions 0052-repobox-implements-sandbox-phase-1` so the md/html pair and frontmatter come from the repo's own generator (check `ls docs/decisions/` first \u2014 0046 is already duplicated, so confirm the next free number). Follow `docs/decisions/0000-template.md`'s MADR shape. The ADR must decide, explicitly and each in its own subsection: (1) does repobox replace `platform sandbox up` or become its engine; (2) Xata for the sandbox branch fleet, PlanetScale stays production-only; (3) where `repobox.workspace.yml` is homed; (4) deterministic-shared vs owner-scoped branch names. Cite `.brainstorm/phase0a/263-branch-reconciliation.md`. Add a cross-reference on D10's row in `.brainstorm/00-index.md`. Do not draft the ADR body from a generic skeleton \u2014 every option needs the evidence already gathered.",
    "corrections": [
     "Do not hardcode ADR number 0052: confirm the next free number first, then use it consistently; acceptance greps by glob [0-9]{4}-repobox-implements-sandbox-phase-1.",
-    "The ADR must also settle decision D2 (sandbox branch/namespace prefix sbx- vs existing rbx- from identity.rs:47) \u2014 P1A-2, P1B-1 and P2-7 key off it."
+    "The ADR must formalize resolved D2: reuse rbx- everywhere, introduce no sbx- namespace, and require `_repobox_identity` plus age before destructive reap; P1A-2, P1B-1 and P2-7 key off it."
    ]
   },
   {
@@ -891,17 +891,17 @@
     {
      "file": "crates/repobox-core/src/identity.rs",
      "action": "edit",
-     "detail": "Add pub fn namespace_prefix(project_id: Uuid, environment: &str) -> Result<String> returning scoped_identity(\"sbx\", ...); it validates the environment name first, exactly like provider_branch_name."
+     "detail": "Add pub fn namespace_prefix(project_id: Uuid, environment: &str) -> Result<String> returning scoped_identity(\"rbx\", ...); it validates the environment name first and intentionally reuses provider_branch_name's resolved D2 prefix and digest."
     },
     {
      "file": "crates/repobox-core/src/identity.rs",
      "action": "edit",
-     "detail": "Add tests: determinism, length bound, rejection of invalid environment names, and that namespace_prefix and provider_branch_name differ only in their leading prefix."
+     "detail": "Add tests: determinism, length bound, rejection of invalid environment names, and byte-identical rbx- output between namespace_prefix and provider_branch_name for the same project/environment input."
     },
     {
      "file": "docs/architecture.md",
      "action": "edit",
-     "detail": "In Environment identity, document that sandbox namespaces reuse the same digest with an sbx- prefix."
+     "detail": "In Environment identity, document D2: sandbox namespaces reuse the existing rbx- prefix and digest; no sbx- namespace is introduced."
     }
    ],
    "acceptance": [
@@ -928,7 +928,7 @@
     "changing provider_branch_name's output format",
     "config or CLI changes"
    ],
-   "agent_brief": "In crates/repobox-core/src/identity.rs, factor the body of provider_branch_name into a private helper parameterized by a short prefix, then add pub fn namespace_prefix(project_id: Uuid, environment: &str) -> Result<String> that produces \"sbx-{project8}-{slug}-{hash4}\" from the identical SHA-256 of \"{project_id}:{environment}\" and the identical slugify/63-char truncation. provider_branch_name must keep producing byte-identical output: the existing test asserting the rbx-3f5430e0-feature-my-fine-branch- prefix must still pass unmodified. Add tests for determinism, the length bound, invalid-environment rejection, and prefix-only difference between the two functions. Do not wire the function into any caller; P1B consumes it.",
+   "agent_brief": "In crates/repobox-core/src/identity.rs, factor the existing provider_branch_name identity calculation without changing its bytes, then add namespace_prefix(project_id, environment) using the same resolved D2 `rbx-` prefix, SHA-256 input, slugification, and 63-character bound. For identical project/environment inputs the two functions are byte-identical. Keep the existing rbx stability test unchanged and add determinism, equality, length, and invalid-name tests. Document that no sbx- namespace is introduced. Do not wire the function into a caller; P1B consumes it.",
    "corrections": [
     "Sole owner of crates/repobox-core/src/identity.rs namespace_prefix; P1B-1's duplicate implementation is deleted. Prefix constant comes from D2 (P0-3 ADR).",
     "D2 RESOLVED: namespace_prefix emits rbx- (reuse the existing prefix; no sbx- anywhere). Deterministic shared-per-git-branch derivation confirmed."
@@ -997,9 +997,9 @@
      "detail": "Add pub mod workspace; keeping the alphabetical module ordering."
     },
     {
-     "file": "crates/repobox-core/tests/fixtures/neura.workspace.yml",
+     "file": "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml",
      "action": "create",
-     "detail": "Copy the manifest from design section 3.4 verbatim (members, data, bindings api/worker/web, state postgres/redis/blob/temporal/nats, secrets)."
+     "detail": "Create the sole committed workspace fixture at the repository-level CLI fixture path. It carries the design's members/data/bindings/state/secrets shape plus P0-6's corrected --mode quick preflight, contains no real credentials, and is referenced without copying by P1B-3, AX-5, and AX-6."
     },
     {
      "file": "crates/repobox-core/tests/workspace.rs",
@@ -1040,7 +1040,7 @@
     "CLI commands and schema snapshots (P1A-4, P1A-5)",
     "docs/schemas regeneration"
    ],
-   "agent_brief": "Create crates/repobox-core/src/workspace.rs holding the whole repobox.workspace.yml surface described in section 3.4 of docs/features/sandboxed-stacks.md, and register it in lib.rs. Model it on crates/repobox-core/src/config.rs: same load/from_yaml/to_yaml/validate/json_schema shape, same serde(deny_unknown_fields) discipline on every struct, same RepoboxError codes with suggestions, and a discover(start) that walks up parent directories exactly like config::discover does for .repobox.yml. Re-export WorkspaceConfig from config.rs so repobox_core::config::WorkspaceConfig resolves. Commit the design's manifest verbatim as a test fixture and prove it round-trips, that unknown keys fail at three nesting levels, and that every validate() error code has a test. Do not implement mode resolution, guards, or secrets.",
+   "agent_brief": "Create crates/repobox-core/src/workspace.rs holding the whole repobox.workspace.yml surface described in section 3.4 of docs/features/sandboxed-stacks.md, and register it in lib.rs. Model it on crates/repobox-core/src/config.rs: same load/from_yaml/to_yaml/validate/json_schema shape, same serde(deny_unknown_fields) discipline on every struct, same RepoboxError codes with suggestions, and a discover(start) that walks up parent directories exactly like config::discover does for .repobox.yml. Re-export WorkspaceConfig from config.rs so repobox_core::config::WorkspaceConfig resolves. Commit the sole fixture at crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml, including P0-6's corrected --mode quick preflight, and prove it round-trips, that unknown keys fail at three nesting levels, and that every validate() error code has a test. Do not implement mode resolution, guards, or secrets.",
    "corrections": [
     "Ratified: WorkspaceConfig lives in crates/repobox-core/src/workspace.rs (re-exported), NOT config.rs \u2014 P4-4/P4-8/AX-5 references updated to match.",
     "Sole owner of the single committed manifest fixture at crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml \u2014 AX-5 and P1B-3 reference it, never copy it. Fixture carries P0-6's corrected --mode quick preflight, not design \u00a73.4 verbatim."
@@ -1355,10 +1355,11 @@
   },
   {
    "id": "P1A-7",
-   "title": "agent-context workspace block, help topic, and contract docs",
-   "goal": "Make the workspace and legal stack modes discoverable by agents without parsing YAML, and update the committed contract documentation.",
+   "title": "Stack workspace help topic and command-contract docs",
+   "goal": "Document the complete stack command grammar and append workspace guidance to the existing AX-4 stack help topic without touching agent-context, the error catalog, configuration docs, or runtime behavior.",
    "repo": "repobox",
    "depends_on": [
+    "AX-4",
     "P1A-3",
     "P1A-4",
     "P1A-6"
@@ -1367,15 +1368,11 @@
    "context": [
     {
      "path": "crates/repobox/src/app.rs",
-     "why": "agent_context() and help() bodies"
+     "why": "AX-4's existing stack help-topic arm; extend only that arm's workspace guidance"
     },
     {
      "path": "docs/agent-contract.md",
-     "why": "command grammar tree and error code table"
-    },
-    {
-     "path": "docs/configuration.md",
-     "why": "configuration reference to extend"
+     "why": "command grammar tree to extend; AX-4 owns the error-code table"
     },
     {
      "path": "crates/repobox/src/stack.rs",
@@ -1390,17 +1387,7 @@
     {
      "file": "crates/repobox/src/app.rs",
      "action": "edit",
-     "detail": "In agent_context(), add an additive \"workspace\" key (null when no manifest) with manifest_path, id, name, base_environment, members[{name,repo,path}], bindings[{name,kind,legal_modes,default_mode}], and legal_local names."
-    },
-    {
-     "file": "crates/repobox/src/app.rs",
-     "action": "edit",
-     "detail": "Add REPOBOX_LOCAL and REPOBOX_BRANCH to the environment_variables array (secret: false) and add \"stack up\", \"stack down\", \"stack prune\" to the mutations array."
-    },
-    {
-     "file": "crates/repobox/src/app.rs",
-     "action": "edit",
-     "detail": "Add a \"stack\" topic to help() describing modes, precedence, and the workspace manifest; add it to the help_topic_not_found suggestion list."
+     "detail": "Extend only the existing AX-4-created \"stack\" arm in help() with workspace-manifest discovery, mode legality/defaults, and `repobox config schema --workspace --json` guidance. Do not create the topic, edit its not-found suggestion, or touch agent_context()."
     },
     {
      "file": "crates/repobox/src/cli.rs",
@@ -1410,35 +1397,17 @@
     {
      "file": "docs/agent-contract.md",
      "action": "edit",
-     "detail": "Add the stack subtree (up/down/status/url/exec/list/prune) to the command grammar tree, list the new stack error codes with agent actions, and mention repobox.workspace.yml discovery."
-    },
-    {
-     "file": "docs/configuration.md",
-     "action": "edit",
-     "detail": "Add a Workspace manifest section: file name, upward discovery, strictness, version 1, mode legality per binding kind, and repobox config schema --workspace --json."
-    },
-    {
-     "file": "CHANGELOG.md",
-     "action": "edit",
-     "detail": "Record the additive agent-context workspace block, the stack help topic, and the stack command surface."
+     "detail": "Add the complete stack subtree (up/down/status/url/exec/list/prune/logs/restart) to the command grammar tree and mention repobox.workspace.yml discovery. Do not edit the AX-4-owned stack error-code table."
     }
    ],
    "acceptance": [
     {
-     "check": "workspace block is present inside a workspace",
-     "command": "cargo build -p repobox && cd $(mktemp -d) && cp -r $OLDPWD/crates/repobox-core/tests/fixtures/neura.workspace.yml ./repobox.workspace.yml && $OLDPWD/target/debug/repobox agent-context --json --no-input | jq -e '.data.workspace.bindings | length > 0'"
-    },
-    {
-     "check": "new agent env vars are advertised",
-     "command": "./target/debug/repobox agent-context --json --no-input | jq -e '[.data.environment_variables[].name] | index(\"REPOBOX_LOCAL\") != null'"
-    },
-    {
-     "check": "stack help topic resolves",
-     "command": "./target/debug/repobox help stack --json --no-input | jq -e '.data.topic == \"stack\"'"
+     "check": "AX-4's stack help topic now carries workspace guidance",
+     "command": "cargo build -p repobox && ./target/debug/repobox help stack --json --no-input | jq -e '.data.topic == \"stack\" and (.data.content | contains(\"repobox.workspace.yml\")) and (.data.content | contains(\"config schema --workspace\"))'"
     },
     {
      "check": "contract doc documents the stack tree",
-     "command": "grep -q '\u2500\u2500 stack' docs/agent-contract.md"
+     "command": "grep -q '\u2500\u2500 stack' docs/agent-contract.md && grep -q 'logs' docs/agent-contract.md && grep -q 'restart' docs/agent-contract.md"
     },
     {
      "check": "help surface and schema gates pass",
@@ -1450,15 +1419,18 @@
     }
    ],
    "out_of_scope": [
+    "agent_context(), its workspace block, environment_variables, mutations, and recommended_sequence (AX-5 sole owner)",
+    "creating the stack help topic or editing the help-topic not-found suggestion (AX-4 owner)",
+    "the stack error-code table and catalog (AX-4 sole owner)",
+    "docs/configuration.md and CHANGELOG.md",
     "the resolved binding table and mode_source values (P1B)",
-    "any removal or rename of existing agent-context fields",
     "docs/features/sandboxed-stacks.md edits",
     "stack runtime behavior",
     "site/ and README marketing copy"
    ],
-   "agent_brief": "Close the P1A loop by making the workspace discoverable through the agent surface. In crates/repobox/src/app.rs, extend agent_context()'s JSON additively with a \"workspace\" object (null when no repobox.workspace.yml is discovered) carrying the manifest path, workspace id/name, base_environment, members, and one entry per binding with its kind, legal modes, and default mode, plus a flat legal_local list; also register REPOBOX_LOCAL and REPOBOX_BRANCH in environment_variables and the stack mutations. Add a \"stack\" help topic in help() and to its not-found suggestion list. Then update docs/agent-contract.md (command tree plus the new stack error codes) and docs/configuration.md (a Workspace manifest section naming config schema --workspace). Remove no existing field: schema_version stays 1 and all changes must be additive.",
+   "agent_brief": "Close the P1A documentation loop without touching agent-context or the AX-4 error catalog. Extend only AX-4's existing `stack` help-topic content with workspace discovery, mode legality/defaults, and `repobox config schema --workspace --json`; do not create the topic or change the not-found list. Update only HelpArgs/Cli help text in cli.rs and the complete nine-verb command grammar plus workspace-discovery note in docs/agent-contract.md. AX-5 solely owns agent_context() and AX-4 solely owns the error-code table. Do not edit configuration docs or CHANGELOG in this package.",
    "corrections": [
-    "Reduced scope: help topic + agent-contract command-grammar docs only. The agent_context() workspace block belongs solely to AX-5; the error-code table format to AX-4 (append-only rule)."
+    "Binding arrays are reduced to help text/topic guidance plus contract/configuration documentation only. AX-5 solely owns agent_context() and AX-4 solely owns topic creation/not-found wiring plus the error catalog/table."
    ]
   },
   {
@@ -1633,6 +1605,7 @@
    "goal": "Expand {url}, {namespace}, and {binding.url} templates from the internal ResolvedBinding metadata into deterministic, secret-free attachment plans, with table-driven tests over the one committed workspace fixture.",
    "repo": "repobox",
    "depends_on": [
+    "AX-4",
     "P1B-2"
    ],
    "context": [
@@ -1653,17 +1626,17 @@
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Add expand_templates(&BindingTable) -> Result<BTreeMap<String,String>> over P1B-1's internal Vec<ResolvedBinding>, resolving {url} and {namespace} against the current wire row and {name.url} against another row; read raw templates only from publish_templates/attachment_env, never from a wire serialization. Unknown placeholders return ErrorKind::Usage code unknown_template_reference."
+     "detail": "Define `#[derive(Clone, Debug)] pub(crate) struct AttachmentPlan { values: BTreeMap<String,String>, templates: BTreeMap<String,String>, build_arg_names: BTreeSet<String>, generated: BTreeMap<String, repobox_core::workspace::GeneratedSecretConfig> }`; it does not derive Serialize/JsonSchema and contains no fetched, derived, or resolved secret. `values` holds literal non-secret attachment values, `templates` holds successfully expanded template-derived values, `build_arg_names` marks the union requiring rebuild semantics, and `generated` carries unresolved descriptors only. Add `expand_templates(&BindingTable) -> Result<AttachmentPlan>`."
     },
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Resolve publishes and attachment env only when ResolvedBinding.wire.mode is not off; return a secret-free AttachmentPlan containing expanded non-secret values/templates plus build_arg names, while generated-secret descriptors remain unresolved for P1B-5/P1B-7. Detect consumes cycles with code binding_cycle_detected."
+     "detail": "Populate the one AttachmentPlan from publish_templates/attachment_env only when ResolvedBinding.wire.mode is not off, resolving {url}/{namespace}/{name.url}; reject key collisions rather than choosing implicitly. Construct unknown placeholders through AX-4 StackErrorCode::UnknownTemplateReference and consumes cycles through StackErrorCode::BindingCycleDetected, retaining their catalog ErrorKind::Usage and suggestions."
     },
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Add table-driven in-module tests for local-web, local-api-worker-branch-postgres, and local-web-api using P1A-3's committed manifest fixture. Assert expanded values, consumes-cycle and unknown-template errors, build_arg names, and that no internal resolver type is serialized."
+     "detail": "Add table-driven in-module tests for local-web, local-api-worker-branch-postgres, and local-web-api using P1A-3's committed manifest fixture. Assert the exact AttachmentPlan values/templates/build_arg_names/generated partitions, catalog errors, collisions, and that no internal resolver type is serialized."
     }
    ],
    "acceptance": [
@@ -1680,8 +1653,8 @@
      "command": "cargo test -p repobox --all-targets -- stack::tests::binding_cycle_detected"
     },
     {
-     "check": "committed fixture drives attachment expansion without internal serialization",
-     "command": "cargo test -p repobox --all-targets -- stack::tests::committed_workspace_fixture_expands_attachments"
+     "check": "committed fixture produces the exact private AttachmentPlan partitions without internal serialization",
+     "command": "cargo test -p repobox --all-targets -- stack::tests::committed_workspace_fixture_produces_attachment_plan"
     },
     {
      "check": "format, lint, and full tests clean",
@@ -1697,10 +1670,11 @@
     "docs/schemas regeneration"
    ],
    "size": "M",
-   "agent_brief": "Finish the pure resolver in crates/repobox/src/stack.rs by turning P1B-1's internal ResolvedBinding metadata into a deterministic AttachmentPlan. Resolve publish_templates and attachment_env against AX-3 wire-row URL/namespace fields, fail on unknown cross-references and consumes cycles, preserve build_arg names, and leave generated-secret descriptors unresolved for P1B-5/P1B-7. Do not serialize BindingTable/ResolvedBinding, create a schema, or commit golden files. Add table-driven in-module tests for the three design flows by reading P1A-3's one committed manifest fixture; AX-6 alone owns goldens.",
+   "agent_brief": "Finish the pure resolver in crates/repobox/src/stack.rs with one exact private return type: `AttachmentPlan { values, templates, build_arg_names, generated }`, where literal non-secret values and expanded template-derived values stay partitioned, build_arg_names is their rebuild marker union, and generated contains only unresolved GeneratedSecretConfig descriptors. `expand_templates(&BindingTable) -> Result<AttachmentPlan>` is the sole expansion signature. Populate it from ResolvedBinding metadata only for non-off bindings, reject collisions, and construct unknown-template/cycle errors through AX-4's catalog. Do not derive Serialize/JsonSchema, resolve a generated secret, serialize BindingTable/ResolvedBinding, create a schema, or commit goldens. Test the exact partitions over P1A-3's fixture; P1B-7 consumes this shape and AX-6 alone owns goldens.",
    "corrections": [
     "Changes, acceptance, and out_of_scope contain no golden ownership: AX-6 is the single golden-file owner. Keep table-driven unit tests in-module and reference P1A-3's committed manifest fixture without editing it.",
-    "P1B-1 BindingTable/ResolvedBinding are internal mutable resolver state, not serializable or schema-bearing public types; template expansion reads their non-secret manifest descriptors."
+    "P1B-1 BindingTable/ResolvedBinding and P1B-3 AttachmentPlan are private non-serializable state. AttachmentPlan has exactly values/templates/build_arg_names/generated; P1B-7 consumes it without inventing another shape.",
+    "Depends directly on AX-4 and constructs unknown_template_reference and binding_cycle_detected through the exhaustive StackErrorCode catalog. AX-4 PR #85 must carry the catalog amendment before this package dispatches."
    ]
   },
   {
@@ -1974,7 +1948,7 @@
     },
     {
      "path": "crates/repobox/src/stack.rs",
-     "why": "P1B-1 ResolvedBinding rows and P1B-3 secret-free AttachmentPlan to consume; resolved secrets enter only through P1B-4/P1B-5"
+     "why": "P1B-1 ResolvedBinding rows and P1B-3's exact private AttachmentPlan {values,templates,build_arg_names,generated}; resolved secret values enter only through P1B-4/P1B-5"
     },
     {
      "path": "docs/features/sandboxed-stacks.md",
@@ -1985,7 +1959,7 @@
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Add resolve_stack_environment(...) -> StackEnvironment{variables: BTreeMap<String,String>, build_args, redactor, layers: BTreeMap<String,&'static str>} merging L1 bundle, then L2 namespace_env for every state binding unconditionally, then L3 attachment values."
+     "detail": "Add resolve_stack_environment(...) -> StackEnvironment{variables: BTreeMap<String,String>, build_args, redactor, layers: BTreeMap<String,&'static str>} merging L1 bundle, then L2 namespace_env for every state binding unconditionally, then L3 from P1B-3 AttachmentPlan.values and AttachmentPlan.templates. Carry AttachmentPlan.build_arg_names into build_args; resolve AttachmentPlan.generated descriptors only through P1B-5 before insertion."
     },
     {
      "file": "crates/repobox/src/stack.rs",
@@ -2038,11 +2012,12 @@
     "TUI dashboard changes"
    ],
    "size": "M",
-   "agent_brief": "Join every piece of P1B into the runnable environment. Merge in strict order: L1 the preprod bundle from secrets.rs, L2 the namespace vars applied unconditionally for every stateful binding regardless of mode (this is what makes shared mode safe by construction rather than by convention), L3 per-mode attachment from the resolver, then the manifest's forced safety overrides and the HKDF-derived stable secrets. Record which layer set each variable so status --json can report it. Then run each local binding's exec recipe through the same native pattern app.rs already uses at lines 402-470: TokioCommand, member working directory, .envs(&variables), kill_on_drop, stream_log_child with a redactor seeded from every bundle and derived value. Respect --dry-run, --json, --yes and --no-input exactly as the agent contract specifies; the dry-run plan must contain names and layers, never values.",
+   "agent_brief": "Join every piece of P1B into the runnable environment. Merge in strict order: L1 the preprod bundle, L2 namespace vars unconditionally, then L3 from P1B-3's exact AttachmentPlan: merge `values` and expanded `templates`, carry `build_arg_names`, and resolve only the unresolved `generated` descriptors through P1B-5. Apply forced overrides last and record winning layers. Never serialize AttachmentPlan or expose its values in dry-run/status. Run each local exec recipe through the existing native spawn shape with the final StackEnvironment and a redactor seeded from every secret value. Respect --dry-run, --json, --yes and --no-input; dry-run contains names/layers only.",
    "corrections": [
     "Consume repobox_core::process primitives if P3-3 has landed; otherwise reuse app.rs:402-470 spawn shape \u2014 P3-3 now depends on this package, so land this first and let P3-3 move the code under it.",
     "Depends on P0-1 (read-only shared-mode credential).",
-    "D4 RESOLVED: derive from the Infisical-stored master key (see P1B-5)."
+    "D4 RESOLVED: derive from the Infisical-stored master key (see P1B-5).",
+    "Consume P1B-3 AttachmentPlan exactly as {values, templates, build_arg_names, generated}; do not introduce a second attachment shape or serialize it."
    ]
   },
   {
@@ -2804,7 +2779,9 @@
    "depends_on": [
     "P1A-2",
     "P1A-5",
-    "P2-4"
+    "P2-4",
+    "P2-5",
+    "P1B-9"
    ],
    "size": "M",
    "context": [
@@ -2837,22 +2814,22 @@
     {
      "file": "crates/repobox/src/cli.rs",
      "action": "edit",
-     "detail": "Add `--remote` to `StackCommand::List` and `--older-than <DURATION>` to `StackCommand::Prune`; both get `EXAMPLES:` blocks in `after_long_help` as audit-help.sh requires."
+     "detail": "P1A-5 already declares `--remote` and `--older-than`; edit only their help/EXAMPLES text to describe remote Xata listing and stamped prune safety. Do not change the Clap grammar."
     },
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "`list_remote` calls `list_branches`, filters by the exact `namespace_prefix` sandbox prefix, and emits `{name, branch_id, created_at, age_seconds, namespace}` rows under schema_version 1."
+     "detail": "`list_remote` calls `list_branches`, applies the resolved-D2 exact `rbx-` namespace-prefix filter for the stack-oriented view, and emits `{name, branch_id, created_at, age_seconds, namespace, repobox_identity_verified}` rows under schema_version 1. Unstamped rbx- branches remain visible read-only and are never prune-eligible."
     },
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Selection guard: never select a branch whose name lacks the sandbox prefix, matches `sbx-smoke-`, equals the configured base_branch, or equals `preprod`/`main`/`prod`. Print why each branch was selected."
+     "detail": "Prune uses two independent gates: first the exact rbx- prefix/age prefilter, then P2-5 verification that `_repobox_identity` names this project/environment and marks the branch as a stack sandbox. Prefix alone is never destructive authority. Never select unstamped/mismatched branches, the configured base_branch, or preprod/main/prod; print a machine-readable selection or rejection reason."
     },
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "A branch with `created_at: None` is never reaped \u2014 unknown age is unknown, not old. Document this in code and in the command help."
+     "detail": "The Xata provider maps a missing/invalid wire createdAt or non-array listing to xata_branch_listing_unavailable; prune aborts before identity reads or deletion on listing uncertainty. Branch.created_at is non-optional after provider decoding."
     },
     {
      "file": "crates/repobox/src/stack.rs",
@@ -2872,7 +2849,7 @@
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Unit tests over a fixture listing: an `rbx-` branch, an `sbx-smoke-` branch, `preprod`, a null-timestamp branch, a fresh sandbox and an expired sandbox \u2014 only the last is selected."
+     "detail": "Unit tests cover an unstamped rbx- branch, a stamped-but-fresh rbx- sandbox, a stamped expired rbx- sandbox, a mismatched stamp, sbx-smoke, preprod/base branches, and listing uncertainty. Only the stamped, identity-matching, expired rbx- sandbox is selected; every other row has an explicit rejection reason."
     },
     {
      "file": "docs/agent-contract.md",
@@ -2886,12 +2863,16 @@
      "command": "cargo test -p repobox --locked -- prune"
     },
     {
+     "check": "prefix-only and unstamped rbx branches are never destructive targets",
+     "command": "cargo test -p repobox --all-targets -- stack::tests::prune_requires_verified_identity_stamp"
+    },
+    {
      "check": "dry-run emits a versioned envelope and makes no provider call",
      "command": "cargo run -p repobox -- stack prune --older-than 72h --dry-run --json --no-input | jq -e '.schema_version == 1'"
     },
     {
      "check": "prune without --yes on a non-TTY is a usage error, exit 2",
-     "command": "cargo run -p repobox -- stack prune --older-than 72h --json --no-input < /dev/null; test $? -eq 2"
+     "command": "{ set +e; cargo run -p repobox -- stack prune --older-than 72h --json --no-input < /dev/null >/dev/null 2>&1; rc=$?; set -e; test \"$rc\" -eq 2; }"
     },
     {
      "check": "every new command path documents examples",
@@ -2902,23 +2883,29 @@
      "command": "scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas"
     },
     {
+     "check": "generated CLI audit reflects help-only surface changes",
+     "command": "scripts/audit-help.sh && git diff --exit-code -- docs/cli-audit.json docs/cli-audit.md"
+    },
+    {
      "check": "lint, format, workspace tests",
      "command": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && cargo test --workspace --all-targets --locked"
     }
    ],
    "out_of_scope": [
+    "changing StackCommand grammar in cli.rs (P1A-5 owns flags; help text only here)",
+    "deleting any branch without both exact rbx- prefilter eligibility and verified P2-5 identity stamp",
     "changing provider_branch_name's existing rbx- prefix",
     "env prune (the Git-merged-branch pruner) behaviour",
     "the GitHub Action workflow (P2-8)",
     "any registry service or daemon",
     "crates/repobox-provider-planetscale/**"
    ],
-   "agent_brief": "There is no sandbox registry service; the provider's branch list is the registry. Add `stack list --remote` and `stack prune --older-than <duration>` filtering on the sandbox prefix that P1's `namespace_prefix` produces (`sbx-<project8>-<slug>-<hash>`). Note the trap: the existing `provider_branch_name` in crates/repobox-core/src/identity.rs:47 emits `rbx-`, a different prefix, and the platform smoke script creates `sbx-smoke-*` throwaways \u2014 neither may ever be reaped, nor may `preprod`, `main`, `prod`, or the configured base branch. Mirror branch_smoke.sh's safety doctrine exactly: an empty or non-array listing is a hard failure rather than \"no candidates\", a branch with an unknown creation time is never selected, and each selection prints why. Prune records an `EnvironmentPrune` job (the kind already exists in jobs.rs), checkpoints per branch, stops between durable targets on cancellation, reruns idempotently, requires `--yes`, and supports `--dry-run --json` listing exact targets with no provider mutation.",
+   "agent_brief": "Implement the remote list/prune behavior behind P1A-5's existing grammar; edit cli.rs help text only. `stack list --remote` shows the resolved-D2 rbx- stack view and whether each branch has a verified P2-5 `_repobox_identity` stamp. Prune first applies exact rbx-/age filtering, then must verify the stamp identifies this project/environment and a stack sandbox before deletion; prefix is never sufficient authority, and unstamped rbx- branches remain read-only. Abort on listing/timestamp uncertainty. Exclude base/preprod/main/prod, emit reasons, require --yes, make dry-run mutation-free, and retain durable EnvironmentPrune checkpoint/cancellation semantics.",
    "corrections": [
     "cli.rs flags (--remote/--older-than) are declared by P1A-5; this package implements Xata-side listing/reaping behind that grammar and edits help text only.",
-    "Reap guard rewritten against the real type: Branch.created_at is non-optional; map a missing wire createdAt in repobox-provider-xata to hard error xata_branch_listing_unavailable \u2014 never reap on listing uncertainty. rbx- branches: list them read-only in stack list --remote, never reap.",
+    "Reap guard uses the real type: Branch.created_at is non-optional; missing/invalid wire createdAt is xata_branch_listing_unavailable and aborts prune. Unstamped rbx- branches are listed read-only and never reaped.",
     "Acceptance runs in the fixture workspace dir, not the repobox repo root. Regenerate docs/cli-audit.{json,md} in the same PR (CLI surface changed).",
-    "D2 RESOLVED: prefix filtering is DEAD as a reap guard. Reap eligibility = _repobox_identity stamp identifies a stack sandbox AND age > TTL, verified per branch before delete; unstamped branches are listed read-only and never touched. This supersedes every sbx-/rbx- filter mention in this package."
+    "D2 RESOLVED: exact rbx- prefix is a list/prune prefilter, never sufficient destructive authority. Reap eligibility additionally requires P2-5 `_repobox_identity` verification plus age > TTL immediately before delete; unstamped/mismatched branches are read-only. P2-5 is therefore a direct dependency."
    ]
   },
   {
@@ -4900,6 +4887,11 @@
      "detail": "Add `pub mod stack_errors;` immediately after `pub mod stack;`. No root re-exports."
     },
     {
+     "file": "crates/repobox-core/src/stack_errors.rs",
+     "action": "create",
+     "detail": "The exhaustive catalog also includes UnknownTemplateReference (code unknown_template_reference, ErrorKind::Usage), BindingCycleDetected (code binding_cycle_detected, ErrorKind::Usage), and StackStateInvalid (code stack_state_invalid, ErrorKind::Conflict). StackStateInvalid covers corrupt JSON, an unsupported state_version, or unavailable/unverifiable process start identity; its non-empty suggestion tells the user not to signal or delete state blindly and to inspect `repobox stack status --json`. P1B-3 and P1B-9 construct these errors only through StackErrorCode."
+    },
+    {
      "file": "docs/agent-contract.md",
      "action": "edit",
      "detail": "Add a new H2 `## Stack error codes` after the `## Jobs and recovery` error table and before `## Compatibility`. One markdown table with columns `| Error code | Exit | Meaning | Agent action |` and exactly one row per `StackErrorCode::ALL` variant, using the literal code string, the numeric exit code from `ErrorKind::exit_code()`, and an agent action naming the concrete flag or command. Above the table, two sentences: every stack error carries a non-empty `suggestion`; and a guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.code` using the same identifier, so an agent sees one string whether the guard was applied or the refusal was fatal. Also update line 59's help-topic list to include `stack`."
@@ -4939,6 +4931,10 @@
     {
      "check": "Every documented stack error row carries an exit code in 1-6.",
      "command": "test \"$(sed -n '/## Stack error codes/,/^## /p' docs/agent-contract.md | grep -cE '^\\| `[a-z_]+` \\| [1-6] \\|')\" -ge 16"
+    },
+    {
+     "check": "Template and persisted-state codes are cataloged with the frozen kinds and suggestions.",
+     "command": "cargo test -p repobox-core stack_errors:: && rg -q 'UnknownTemplateReference' crates/repobox-core/src/stack_errors.rs && rg -q 'BindingCycleDetected' crates/repobox-core/src/stack_errors.rs && rg -q 'StackStateInvalid' crates/repobox-core/src/stack_errors.rs"
     },
     {
      "check": "Help surface audit still passes.",
@@ -4990,8 +4986,12 @@
      "why": "AX-4's catalog \u2014 the workspace block advertises guard codes using `GuardCode::as_str()` / `StackErrorCode::code()` values rather than hand-typed strings."
     },
     {
-     "path": "crates/repobox-core/src/config.rs",
-     "why": "P1's `WorkspaceConfig` type and its discovery function live here, mirroring `RepoboxConfig::discover()` at line 354. Read the actual committed type before writing any serialization \u2014 do not guess field names; if the type is not yet present on your base branch, stop and report the dependency."
+     "path": "crates/repobox-core/src/workspace.rs",
+     "why": "P1A-3's WorkspaceConfig type and discovery function live in workspace.rs; config.rs only re-exports WorkspaceConfig."
+    },
+    {
+     "path": "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml",
+     "why": "P1A-3's sole committed fixture; reference it without creating, copying, or editing it."
     },
     {
      "path": "crates/repobox/tests/cli.rs",
@@ -4999,11 +4999,6 @@
     }
    ],
    "changes": [
-    {
-     "file": "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml",
-     "action": "create",
-     "detail": "A committed fixture manifest, valid against P1's `WorkspaceConfig`, transcribed from docs/features/sandboxed-stacks.md \u00a73.4: version 1; workspace id/name; members backend and frontend; `data.base_environment: preprod`; bindings api (role http, publishes PEPPER_API_URL and NEURA_API_BASE_URL), worker (role queue_consumer), web (role http, consumes api, publishes NEURA_APP_BASE_URL); state postgres/redis/blob/temporal/nats with their default_mode and namespace_env values. Contains no secrets and no real credentials. This fixture is shared \u2014 AX-6's golden tests consume it, so its content is a stable contract that later packages extend additively rather than rewrite."
-    },
     {
      "file": "crates/repobox/src/app.rs",
      "action": "edit",
@@ -5050,7 +5045,8 @@
     }
    ],
    "out_of_scope": [
-    "crates/repobox-core/src/config.rs \u2014 P1 owns WorkspaceConfig; consume it, never modify it",
+    "crates/repobox-core/src/workspace.rs and config.rs \u2014 P1A-3 owns WorkspaceConfig and its re-export; consume them, never modify them",
+    "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml \u2014 P1A-3 owns the sole fixture; reference it, never create/copy/edit it",
     "crates/repobox-core/src/stack.rs and stack_errors.rs (AX-3/AX-4 own them)",
     "crates/repobox/src/stack.rs \u2014 the resolver belongs to P1",
     "crates/repobox/src/cli.rs \u2014 no flag changes here",
@@ -5061,7 +5057,8 @@
    "size": "M",
    "agent_brief": "You are extending `repobox agent-context --json` so an agent can pick a stack composition without parsing YAML. Read crates/repobox/src/app.rs `agent_context()` (line 2113) end to end first, then docs/features/sandboxed-stacks.md \u00a72 'Agents' and \u00a73.4, then crates/repobox-core/src/config.rs to find P1's committed `WorkspaceConfig` type and its discovery function \u2014 read the real field names; if that type is not yet on your base branch, stop and report the dependency rather than inventing it.\n\nAdd exactly one new top-level key, `workspace`, to the `data` object. It is `null` when no repobox.workspace.yml is discovered \u2014 every existing consumer must keep working unchanged, which is what makes this additive under schema_version 1. When present it carries manifest_path, id, name, base_environment, environment, members, bindings (name, member, kind, default_mode, legal_modes, role, namespace_env, publishes), the five `legal_*` arrays derived from binding kind per \u00a73.3, `guards` (code + rule), and `mode_precedence: [\"flag\",\"env\",\"guard\",\"manifest\"]`. Derive every mode and guard string by serializing the AX-3 `BindingMode`/`BindingKind` and `GuardCode::as_str()` values \u2014 never hand-type them, or the vocabulary will drift from stack_plan. Also append REPOBOX_LOCAL and REPOBOX_BRANCH to `environment_variables`, append the three stack mutations to `mutations`, and append `repobox stack up --dry-run --json --no-input` to `recommended_sequence` when a workspace exists so an agent's first stack action is a plan.\n\nHard constraint: the workspace block advertises names, modes and provenance \u2014 never a resolved value, never a credential, never a URL containing a password. One of your tests must prove this by asserting the serialized block contains none of the fixture's variable values and nothing matching `://[^/]*:[^@]*@`. Create the shared fixture crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml transcribed from \u00a73.4 (AX-6's goldens consume it, so treat its content as a contract), and crates/repobox/tests/agent_context.rs with the five listed tests, copying the `command`/`isolated_command` helpers from tests/cli.rs into your file rather than editing that file. Touch nothing in app.rs outside `agent_context()`. Verify with all eight acceptance commands.",
    "corrections": [
-    "Sole owner of the agent_context() workspace block (app.rs:2113) \u2014 P1A-7 and P1B-8 no longer touch it. WorkspaceConfig is read from workspace.rs. References P1A-3's single committed fixture; does not create its own."
+    "Sole owner of the agent_context() workspace block (app.rs:2113) \u2014 P1A-7 and P1B-8 no longer touch it. WorkspaceConfig and discovery are read from workspace.rs; config.rs is only a re-export.",
+    "Binding changes[] create only tests/agent_context.rs and edit agent_context(); P1A-3's single committed fixture is context-only and must not be created, copied, or edited. This correction supersedes the stale fixture-creation language in agent_brief."
    ]
   },
   {
@@ -5295,6 +5292,7 @@
    "title": "Phase-1 stack down / status / url over supervised exec processes",
    "repo": "repobox",
    "depends_on": [
+    "AX-4",
     "P1B-7",
     "P1B-8"
    ],
@@ -5326,12 +5324,12 @@
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Atomically persist PersistedStackState with a same-directory temp+rename and mode 0600 under state/<project>/stack/<environment>.json after all supervised exec children have recorded pid/process-group/start identity. Load it for down/status/url; corrupt or unsupported state_version returns a stable actionable error rather than partially acting."
+     "detail": "Atomically persist PersistedStackState with a same-directory temp+rename and mode 0600 under state/<project>/stack/<environment>.json after all supervised exec children have recorded pid/process-group/start identity. Corrupt JSON, unsupported state_version, or an unavailable identity is StackErrorCode::StackStateInvalid (Conflict, catalog suggestion) and must return before signalling or mutating state. Missing state alone is StackErrorCode::StackNotRunning."
     },
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Implement down against each recorded process group only after pid plus start_identity still match: SIGTERM, bounded wait, SIGKILL escalation, and clear state only after confirmed exit. PID reuse/start mismatch degrades status and refuses to signal the replacement process. Refresh liveness/health into P1B-8's AX-3 StackStatus mapping; stack url reads only sanitized URL fields from the persisted status snapshot."
+     "detail": "Add a cfg-gated process_start_identity(pid) using only existing dependencies: on Linux parse field 22 (starttime ticks) from /proc/<pid>/stat after the final ')' delimiter; on macOS call nix::libc::proc_pidinfo with PROC_PIDTBSDINFO and encode pbi_start_tvsec/pbi_start_tvusec. Other targets and read/parse failures return StackStateInvalid and never permit signalling. Down verifies the freshly derived identity byte-for-byte before SIGTERM/process-group wait/SIGKILL; mismatch degrades status and refuses to signal. Before persistence, sanitize every StackStatus URL with the existing url crate: allow only http/https, reject/set null when username/password exists, and strip query plus fragment. URL lookup reads only this sanitized snapshot."
     },
     {
      "file": "crates/repobox/src/app.rs",
@@ -5341,7 +5339,7 @@
     {
      "file": "crates/repobox/tests/cli.rs",
      "action": "edit",
-     "detail": "Integration tests: up --detach then down; status --json uses AX-3 shape; url --json; stale pid and reused-pid/start-identity mismatch; atomic 0600 state; corrupt state; and secret-sentinel absence from persisted JSON."
+     "detail": "Integration tests: up --detach then down; status --json uses AX-3 shape; url --json; stale pid and reused-pid/start-identity mismatch on Linux/macOS helpers; atomic 0600 state; corrupt and unsupported-version StackStateInvalid errors; and absence of environment, secret, credential-userinfo, query-token, and fragment sentinels from persisted JSON."
     }
    ],
    "acceptance": [
@@ -5366,7 +5364,11 @@
      "command": "cargo test -p repobox --test cli stack_down_refuses_reused_pid"
     },
     {
-     "check": "state write is atomic, mode 0600, and contains no environment-value or secret sentinel",
+     "check": "corrupt and unsupported-version state use the AX-4 conflict code before any mutation",
+     "command": "cargo test -p repobox --test cli stack_state_invalid_is_non_mutating_conflict"
+    },
+    {
+     "check": "state write is atomic/private and strips environment, secret, credential-URL, query-token, and fragment sentinels",
      "command": "cargo test -p repobox --test cli stack_state_is_atomic_private_and_secret_free"
     },
     {
@@ -5383,10 +5385,12 @@
     "new public schemas or edits to AX-3 stack-status-v1.json"
    ],
    "size": "M",
-   "agent_brief": "Implement Phase-1 stack down/status/url using an explicit secret-free persistence model, never the internal resolver table. Persist state_version, an AX-3 StackStatus snapshot, and per-binding pid/process-group/start identity/start timestamp under the XDG state dir with a 0600 same-directory temp+rename. Do not persist BindingTable/ResolvedBinding, manifest attachment metadata, argv, environment values, fetched/derived secrets, or credential-bearing URLs. Before signalling, verify pid and start identity still match; then TERM the process group, wait bounded, escalate to KILL, and remove state only after confirmed exit. Stale/reused pid degrades status and must never kill the replacement. Refresh P1B-8's StackStatus with liveness and bounded health observations; url reads only sanitized snapshot URLs. Respect --json/--dry-run/--yes/--no-input and test secret-sentinel absence, corrupt state, atomic permissions, stale/reused identities, and full gates.",
+   "agent_brief": "Implement Phase-1 stack down/status/url using only PersistedStackState: state_version, an AX-3 StackStatus snapshot, and pid/process-group/start identity/timestamps. Use AX-4 StackStateInvalid for corrupt JSON, unsupported versions, or unavailable identities, and StackNotRunning only for missing state. Derive identity portably within existing dependencies: Linux /proc/<pid>/stat field 22 after the final ')'; macOS nix::libc::proc_pidinfo(PROC_PIDTBSDINFO) start timeval. Verify it byte-for-byte before signalling. Sanitize persisted URLs through the url crate: http/https only, no userinfo, query, or fragment; otherwise null. Never persist internal resolver/attachment/env/secret/argv data. Test non-mutating invalid-state behavior, Linux/macOS identity seams, URL sentinels, atomic 0600 writes, stale/reused PIDs, and full gates.",
    "corrections": [
     "Added by synthesis: reviewers found the Phase-1 exit criterion (\"all three developer flows work\") unreachable \u2014 no P1 package implemented down/status/url.",
-    "PersistedStackState is the only durable lifecycle model: AX-3 StackStatus snapshot plus process identity metadata, never internal resolver state or environment/secret values."
+    "PersistedStackState is the only durable lifecycle model: AX-3 StackStatus snapshot plus process identity metadata, never internal resolver state or environment/secret values.",
+    "Depends directly on AX-4: corrupt/unsupported/unverifiable durable state is StackErrorCode::StackStateInvalid (Conflict); missing state alone is StackNotRunning. AX-4 PR #85 must carry the catalog amendment before dispatch.",
+    "Portable identity and URL contract is binding: Linux proc stat field 22; macOS proc_pidinfo PROC_PIDTBSDINFO start timeval; no signal on unavailable/mismatch. Persist only sanitized http/https URLs without userinfo/query/fragment."
    ]
   },
   {
