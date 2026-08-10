@@ -1,0 +1,332 @@
+//! Wire types for the `repobox stack` command family.
+//!
+//! These types are the machine-readable contract every `repobox stack`
+//! subcommand serializes as the `data` payload of a
+//! [`crate::output::SuccessEnvelope`]. P1's resolver fills them; agents and
+//! AX-6's golden files read them.
+//!
+//! Two serialization rules are deliberate and load-bearing:
+//!
+//! 1. **Optional fields serialize as explicit JSON `null`.** Unlike
+//!    [`crate::RepoboxError`], which uses `skip_serializing_if =
+//!    "Option::is_none"`, the stack rows here intentionally do NOT skip
+//!    absent optionals. Every row exposes a stable key set so agents and
+//!    golden files can rely on `member`, `url`, `health`, `namespace`, and
+//!    `guard` always being present (as `null` when unset).
+//! 2. **`EnvAssignment` carries names, layer, and provenance ONLY — never
+//!    values.** No stack JSON can leak a secret, because the value of an
+//!    environment variable is never part of the wire type.
+
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::output::PlannedCall;
+
+/// The resolved mode of a single binding (§3.3).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingMode {
+    Shared,
+    Local,
+    Branch,
+    Hosted,
+    Off,
+}
+
+/// Where a binding's resolved mode came from (§2 'Agents').
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModeSource {
+    Flag,
+    Env,
+    Guard,
+    Manifest,
+}
+
+/// Whether a binding names a code service or a piece of state.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingKind {
+    Code,
+    State,
+}
+
+/// The three environment layers (§3.2): L1 base, L2 isolation, L3 attachment.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvLayer {
+    Base,
+    Isolation,
+    Attachment,
+}
+
+/// The five named guards (§3.3) that can force a binding's mode.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardCode {
+    SharedTemporalRefused,
+    MigrationAgainstSharedDataRefused,
+    RedisNeverShared,
+    NatsRequiredForOutbox,
+    SharedFrontendIsShared,
+}
+
+impl GuardCode {
+    /// The stable `snake_case` identifier for this guard.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            GuardCode::SharedTemporalRefused => "shared_temporal_refused",
+            GuardCode::MigrationAgainstSharedDataRefused => "migration_against_shared_data_refused",
+            GuardCode::RedisNeverShared => "redis_never_shared",
+            GuardCode::NatsRequiredForOutbox => "nats_required_for_outbox",
+            GuardCode::SharedFrontendIsShared => "shared_frontend_is_shared",
+        }
+    }
+}
+
+/// A guard that fired on a binding, forcing its mode and explaining why.
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct GuardApplication {
+    pub code: GuardCode,
+    pub forced_mode: BindingMode,
+    pub requested_mode: Option<BindingMode>,
+    pub reason: String,
+    pub override_command: Option<String>,
+}
+
+/// A single resolved binding in a stack plan or status.
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct StackBinding {
+    pub name: String,
+    pub member: Option<String>,
+    pub kind: BindingKind,
+    pub mode: BindingMode,
+    pub mode_source: ModeSource,
+    pub url: Option<String>,
+    pub health: Option<String>,
+    pub namespace: Option<String>,
+    pub guard: Option<GuardApplication>,
+    pub publishes: BTreeMap<String, String>,
+}
+
+/// An environment variable assignment: names, layer, and provenance ONLY.
+///
+/// The variable's value is never part of this type, so no stack JSON can
+/// leak a secret.
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct EnvAssignment {
+    pub name: String,
+    pub layer: EnvLayer,
+    pub source: String,
+    pub build_arg: bool,
+    pub secret: bool,
+}
+
+/// The isolation namespace and the env vars that project it (§3.2).
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct IsolationPlan {
+    pub namespace: String,
+    pub namespace_env: BTreeMap<String, String>,
+}
+
+/// A non-fatal warning surfaced while planning a stack.
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct StackWarning {
+    pub code: String,
+    pub message: String,
+    pub suggestion: Option<String>,
+}
+
+/// The full plan a `repobox stack` mutation would execute.
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct StackPlan {
+    pub operation: String,
+    pub workspace: String,
+    pub workspace_id: String,
+    pub environment: String,
+    pub bindings: Vec<StackBinding>,
+    pub isolation: IsolationPlan,
+    pub environment_variables: Vec<EnvAssignment>,
+    pub warnings: Vec<StackWarning>,
+    pub provider_calls: Vec<PlannedCall>,
+    pub generated_artifacts: Vec<String>,
+}
+
+/// The observed health of a binding at status time.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingHealth {
+    Unknown,
+    Starting,
+    Healthy,
+    Unhealthy,
+    NotApplicable,
+}
+
+/// A binding as observed by `repobox stack status`.
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct StackStatusBinding {
+    #[serde(flatten)]
+    pub binding: StackBinding,
+    pub health_state: BindingHealth,
+    pub pid: Option<u32>,
+    pub detail: Option<String>,
+}
+
+/// The live status of a workspace's stack.
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct StackStatus {
+    pub workspace: String,
+    pub environment: String,
+    pub bindings: Vec<StackStatusBinding>,
+    pub isolation: IsolationPlan,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_string<T: Serialize>(value: &T) -> String {
+        serde_json::to_value(value)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn binding_modes_serialize_to_snake_case() {
+        assert_eq!(to_string(&BindingMode::Shared), "shared");
+        assert_eq!(to_string(&BindingMode::Local), "local");
+        assert_eq!(to_string(&BindingMode::Branch), "branch");
+        assert_eq!(to_string(&BindingMode::Hosted), "hosted");
+        assert_eq!(to_string(&BindingMode::Off), "off");
+    }
+
+    #[test]
+    fn mode_sources_serialize_to_snake_case() {
+        assert_eq!(to_string(&ModeSource::Flag), "flag");
+        assert_eq!(to_string(&ModeSource::Env), "env");
+        assert_eq!(to_string(&ModeSource::Guard), "guard");
+        assert_eq!(to_string(&ModeSource::Manifest), "manifest");
+    }
+
+    #[test]
+    fn guard_codes_serialize_to_snake_case() {
+        let cases = [
+            (GuardCode::SharedTemporalRefused, "shared_temporal_refused"),
+            (
+                GuardCode::MigrationAgainstSharedDataRefused,
+                "migration_against_shared_data_refused",
+            ),
+            (GuardCode::RedisNeverShared, "redis_never_shared"),
+            (GuardCode::NatsRequiredForOutbox, "nats_required_for_outbox"),
+            (
+                GuardCode::SharedFrontendIsShared,
+                "shared_frontend_is_shared",
+            ),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(to_string(&code), expected);
+            assert_eq!(code.as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn guard_code_as_str_values_are_unique() {
+        let values = [
+            GuardCode::SharedTemporalRefused.as_str(),
+            GuardCode::MigrationAgainstSharedDataRefused.as_str(),
+            GuardCode::RedisNeverShared.as_str(),
+            GuardCode::NatsRequiredForOutbox.as_str(),
+            GuardCode::SharedFrontendIsShared.as_str(),
+        ];
+        let unique: std::collections::BTreeSet<_> = values.iter().collect();
+        assert_eq!(unique.len(), values.len());
+    }
+
+    fn sample_plan() -> StackPlan {
+        StackPlan {
+            operation: "up".to_string(),
+            workspace: "acme".to_string(),
+            workspace_id: "ws_123".to_string(),
+            environment: "preprod".to_string(),
+            bindings: vec![StackBinding {
+                name: "api".to_string(),
+                member: Some("backend".to_string()),
+                kind: BindingKind::Code,
+                mode: BindingMode::Branch,
+                mode_source: ModeSource::Flag,
+                url: Some("https://api.example".to_string()),
+                health: Some("healthy".to_string()),
+                namespace: Some("acme-branch".to_string()),
+                guard: Some(GuardApplication {
+                    code: GuardCode::RedisNeverShared,
+                    forced_mode: BindingMode::Local,
+                    requested_mode: Some(BindingMode::Shared),
+                    reason: "redis is never shared".to_string(),
+                    override_command: Some("repobox stack up --redis local".to_string()),
+                }),
+                publishes: BTreeMap::from([("API_URL".to_string(), "url".to_string())]),
+            }],
+            isolation: IsolationPlan {
+                namespace: "acme-branch".to_string(),
+                namespace_env: BTreeMap::from([(
+                    "REPOBOX_NAMESPACE".to_string(),
+                    "acme-branch".to_string(),
+                )]),
+            },
+            environment_variables: vec![EnvAssignment {
+                name: "DATABASE_URL".to_string(),
+                layer: EnvLayer::Attachment,
+                source: "manifest".to_string(),
+                build_arg: false,
+                secret: true,
+            }],
+            warnings: vec![StackWarning {
+                code: "slow".to_string(),
+                message: "warming up".to_string(),
+                suggestion: None,
+            }],
+            provider_calls: vec![PlannedCall {
+                provider: "planetscale".to_string(),
+                action: "branch".to_string(),
+                resource: "acme/main".to_string(),
+            }],
+            generated_artifacts: vec![".repobox/stack.env".to_string()],
+        }
+    }
+
+    #[test]
+    fn stack_plan_round_trips_unchanged() {
+        let plan = sample_plan();
+        let json = serde_json::to_value(&plan).unwrap();
+        let back: StackPlan = serde_json::from_value(json.clone()).unwrap();
+        let again = serde_json::to_value(&back).unwrap();
+        assert_eq!(json, again);
+    }
+
+    #[test]
+    fn binding_with_all_optionals_none_serializes_explicit_null() {
+        let binding = StackBinding {
+            name: "worker".to_string(),
+            member: None,
+            kind: BindingKind::State,
+            mode: BindingMode::Off,
+            mode_source: ModeSource::Manifest,
+            url: None,
+            health: None,
+            namespace: None,
+            guard: None,
+            publishes: BTreeMap::new(),
+        };
+        let json = serde_json::to_value(&binding).unwrap();
+        let object = json.as_object().unwrap();
+        for key in ["member", "url", "health", "namespace", "guard"] {
+            assert!(object.contains_key(key), "{key} must be present");
+            assert!(object[key].is_null(), "{key} must serialize as null");
+        }
+    }
+}
