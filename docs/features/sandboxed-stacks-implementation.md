@@ -71,7 +71,7 @@ The reviewers' biggest structural finding: three tracks drafted independently ha
 
 | # | Decision | Blocks | Recommendation |
 |---|---|---|---|
-| D1 | Package-state store | AX-1 | In-repo ledger (diffable, greppable, no GitHub token needed by agents) |
+| D1 | Package-state store | AX-1 | **Resolved 2026-08-09 (user): GitHub issues** on `abhirupghosh/repobox` — one issue per package, track epics as parents, assignee = owner, PRs close via `Closes #N`. AX-1 re-scoped: protocol doc + PR template, no checkbox ledger |
 | D2 | Branch/namespace prefix `sbx-` vs existing `rbx-` | P1A-2, P1B-1, P2-7 | Settle in the P0-3 ADR: `sbx-` for stack-created branches; `rbx-` listed read-only, never reaped |
 | D3 | Schema-compat ruling: relaxing required `compose_service` in committed `config-v1.json` | P1A-1 | Allow, with an explicit Compatibility-section entry (widens writer acceptance) |
 | D4 | Master-key distribution (design requires cross-machine-identical derived secrets) | P1B-5, P1B-7 | Master key in Infisical (machine identity); OS keyring as cache |
