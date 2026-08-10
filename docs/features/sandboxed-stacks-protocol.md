@@ -34,7 +34,20 @@ magnet across parallel agents. The repo also has no work-tracking issue template
 `.github/ISSUE_TEMPLATE/bug.yml`), which was the original argument for a ledger; that argument
 is void now that the issues themselves are the store.
 
-**Epic and package issues** (state is read from these, never from this file):
+**Epic and package issues** (state is read from these, never from this file). The authoritative
+**package-id → issue-number map** is
+[`sandboxed-stacks-issues.json`](sandboxed-stacks-issues.json): its `packages` object maps every
+package id (P0-P4 **and** AX) to its `abhirupghosh/repobox` issue number, and its `epics` object
+maps each track to its epic. Look a package up rather than hand-copying from the reader's-index
+table below (which only spells out the AX row):
+
+```sh
+jq -r '.packages["P2-3"]' docs/features/sandboxed-stacks-issues.json   # -> 46
+jq -r '.epics["P2"]'      docs/features/sandboxed-stacks-issues.json    # -> 14
+```
+
+Every tracking issue lives in `abhirupghosh/repobox`, regardless of which repo the package's
+code PR targets (see **Branch and PR rules** for the cross-repo closing rule).
 
 | Track | Epic | Package issues |
 |---|---|---|
@@ -55,15 +68,24 @@ override anything drafted below.
 
 ```text
 PACKAGE ID
-  <e.g. AX-3> — <one-line title>. GitHub issue: #<n> in abhirupghosh/repobox.
+  <e.g. AX-3> — <one-line title>.
+  Tracking issue: abhirupghosh/repobox#<n>  — look <n> up, do not guess:
+    jq -r '.packages["<ID>"]' docs/features/sandboxed-stacks-issues.json
+  ALL tracking issues live in abhirupghosh/repobox, even when the code PR targets another repo.
 
 GOAL
   <the one paragraph from the package's goal — what "done" buys the plan>.
 
 REPO + BRANCH
-  abhirupghosh/repobox, base main.
+  Code repo: abhirupghosh/<repo from the package row's "repo" field —
+    one of repobox | platform | neura-frontend>, base main.
   Branch: agent/stack-<lowercased-package-id>-<short-slug>
   (e.g. agent/stack-ax-3-stack-wire-types). One package = one branch = one PR.
+  Closing the tracking issue (which is always in repobox) depends on the code repo:
+    - code repo == repobox     -> PR body: Closes #<n>            (auto-closes on merge)
+    - code repo != repobox     -> PR body: Closes abhirupghosh/repobox#<n>
+                                  AND a human closes the issue MANUALLY on merge
+                                  (cross-repo keywords do NOT auto-close). See Branch and PR rules.
 
 READ FIRST   (repo-relative path — why, one per line)
   docs/features/sandboxed-stacks.md            — the verified design being executed.
@@ -98,10 +120,24 @@ STOP CONDITIONS
   `main`. Human review is required.
 - **The PR title starts with the package id** — `AX-1: <title>` — so a reviewer can map a PR to
   a package at a glance.
-- **The PR body contains `Closes #<n>`** for the package's issue, and is written against
+- **The PR body closes the package's tracking issue.** Every tracking issue lives in
+  `abhirupghosh/repobox`, but code PRs may target `abhirupghosh/repobox`, `abhirupghosh/platform`,
+  or `abhirupghosh/neura-frontend` — whichever the package row's `repo` field names. Because
+  GitHub closing keywords do **not** work across repositories, the syntax depends on where the PR
+  lives:
+  - **Same-repo (repobox) packages:** put a bare **`Closes #<n>`** in the PR body. Merging the PR
+    auto-closes the issue.
+  - **Cross-repo packages (platform / neura-frontend):** put the fully-qualified
+    **`Closes abhirupghosh/repobox#<n>`** in the PR body **and** close the issue **manually on
+    merge**. The cross-repo reference only back-links the PR from the issue; it will **not**
+    auto-close it, so a bare `Closes #<n>` here would either do nothing or close an unrelated
+    issue `#<n>` in the code repo. Never rely on auto-close for a cross-repo package.
+
+  Look `<n>` up in [`sandboxed-stacks-issues.json`](sandboxed-stacks-issues.json)
+  (`jq -r '.packages["<ID>"]' docs/features/sandboxed-stacks-issues.json`) — never guess it. The
+  body is written against
   [`.github/pull_request_template.md`](../../.github/pull_request_template.md): package id +
-  ledger/issue link, acceptance evidence, out-of-scope fence checkbox, and the contract-impact
-  checklist.
+  issue link, acceptance evidence, out-of-scope fence checkbox, and the contract-impact checklist.
 
 ## CI gates
 
@@ -180,7 +216,9 @@ package is:
 1. **Claim** — the package's issue is assigned to the owning agent (assignee = owner).
 2. **Start** — the agent posts a start comment on the issue naming its branch.
 3. **Ship** — the agent opens exactly one PR whose title starts with the package id and whose
-   body contains `Closes #<n>`; merging it (by a human) closes the issue and flips the state.
+   body closes the tracking issue per **Branch and PR rules**: a bare `Closes #<n>` for a repobox
+   PR (auto-closes on merge), or `Closes abhirupghosh/repobox#<n>` **plus a manual issue close**
+   for a cross-repo (platform / neura-frontend) PR, since cross-repo keywords do not auto-close.
 4. **Report** — the agent posts a final comment linking the PR and its acceptance exit codes.
 
 Remaining work is read from the issues, not from this repo:
