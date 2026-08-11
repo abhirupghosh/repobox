@@ -773,6 +773,10 @@
     {
      "path": "CONTRIBUTING.md",
      "why": "required pre-PR command list"
+    },
+    {
+     "path": "docs/agent-contract.md",
+     "why": "Compatibility section where the resolved D3 widening ruling must be recorded"
     }
    ],
    "changes": [
@@ -817,6 +821,11 @@
      "detail": "In the Services section, state that compose_service is required only under the compose runtime driver and optional under native."
     },
     {
+     "file": "docs/agent-contract.md",
+     "action": "edit",
+     "detail": "In the Compatibility section only, record resolved D3: making compose_service optional in schema v1 widens writer acceptance and is backward-compatible. Do not edit the AX-4-owned error-code table."
+    },
+    {
      "file": "CHANGELOG.md",
      "action": "edit",
      "detail": "Add an Unreleased entry noting the relaxed config field and the extended compose detection list."
@@ -842,6 +851,10 @@
     {
      "check": "no schema drift after regeneration",
      "command": "scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas"
+    },
+    {
+     "check": "resolved D3 compatibility ruling is recorded",
+     "command": "grep -q 'widening writer acceptance' docs/agent-contract.md && grep -q 'backward-compatible' docs/agent-contract.md"
     },
     {
      "check": "lint clean",
