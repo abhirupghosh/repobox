@@ -1,7 +1,8 @@
 // P1B-4 builds the isolated materialization layer. P1B-7 wires it into stack execution.
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::io;
 
 use repobox_core::redaction::SecretRedactor;
@@ -26,7 +27,8 @@ pub struct InfisicalSource;
 
 impl SecretBundleSource for InfisicalSource {
     async fn fetch(&self, environment: &str, path: &str) -> Result<BTreeMap<String, String>> {
-        let output = Command::new("infisical")
+        let (mut command, passthrough_names) = isolated_infisical_command();
+        let output = command
             .arg("run")
             .arg(format!("--env={environment}"))
             .arg(format!("--path={path}"))
@@ -36,7 +38,9 @@ impl SecretBundleSource for InfisicalSource {
             .map_err(|error| source_unavailable(INFISICAL_SOURCE, &error))?;
 
         ensure_source_succeeded(INFISICAL_SOURCE, output.status, &output.stderr)?;
-        parse_nul_environment(&output.stdout)
+        let mut variables = parse_nul_environment(&output.stdout)?;
+        variables.retain(|name, _| !passthrough_names.contains(name));
+        Ok(variables)
     }
 }
 
@@ -131,6 +135,47 @@ fn parse_railway_json(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
         .map_err(|_| bundle_failed(RAILWAY_SOURCE, "returned an invalid variables JSON object"))
 }
 
+fn isolated_infisical_command() -> (Command, BTreeSet<String>) {
+    let mut command = Command::new("infisical");
+    command.env_clear();
+
+    let passthrough = std::env::vars_os()
+        .filter(|(name, _)| infisical_needs_environment(name))
+        .collect::<Vec<_>>();
+    let names = passthrough
+        .iter()
+        .filter_map(|(name, _)| name.to_str().map(str::to_owned))
+        .collect();
+    command.envs(passthrough);
+    (command, names)
+}
+
+fn infisical_needs_environment(name: &OsStr) -> bool {
+    const RUNTIME_NAMES: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "XDG_CONFIG_HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "SYSTEMROOT",
+        "PATHEXT",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    ];
+    name.to_str()
+        .is_some_and(|name| name.starts_with("INFISICAL_") || RUNTIME_NAMES.contains(&name))
+}
+
 fn ensure_source_succeeded(
     source: &str,
     status: std::process::ExitStatus,
@@ -194,6 +239,8 @@ fn bundle_failed(source: &str, message: &str) -> RepoboxError {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+
     use super::*;
 
     struct FakeSource {
@@ -226,6 +273,18 @@ mod tests {
         assert_eq!(API_BUNDLE_PATH, "/api");
         assert_eq!(FRONTEND_BUNDLE_PATH, "/frontend");
         assert_eq!(TOOLING_BUNDLE_PATH, "/repobox");
+    }
+
+    #[test]
+    fn infisical_subprocess_inherits_only_runtime_and_auth_environment() {
+        assert!(infisical_needs_environment(&OsString::from("PATH")));
+        assert!(infisical_needs_environment(&OsString::from(
+            "INFISICAL_CLIENT_SECRET"
+        )));
+        assert!(!infisical_needs_environment(&OsString::from("GH_TOKEN")));
+        assert!(!infisical_needs_environment(&OsString::from(
+            "UNRELATED_DATABASE_URL"
+        )));
     }
 
     #[tokio::test]
