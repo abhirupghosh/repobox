@@ -46,6 +46,7 @@ pub(crate) struct ResolvedBinding {
     wire: StackBinding,
     role: Option<BindingRole>,
     consumes: Vec<String>,
+    has_local_recipe: bool,
     publish_templates: BTreeMap<String, String>,
     attachment_env: BTreeMap<String, AttachmentConfig>,
     build_arg_names: BTreeSet<String>,
@@ -312,6 +313,7 @@ fn resolve_modes(
             },
             role: Some(binding.role),
             consumes: binding.consumes.clone(),
+            has_local_recipe: binding.local.is_some(),
             publish_templates: binding.publishes.clone(),
             attachment_env,
             build_arg_names,
@@ -343,6 +345,7 @@ fn resolve_modes(
             },
             role: None,
             consumes: Vec::new(),
+            has_local_recipe: binding.local.is_some(),
             publish_templates: BTreeMap::new(),
             attachment_env,
             build_arg_names: BTreeSet::new(),
@@ -563,6 +566,16 @@ fn apply_forcing_guard(
         ModeSource::Flag | ModeSource::Env
     ) {
         return Ok(());
+    }
+
+    if table.bindings[index].wire.kind != BindingKind::State
+        || !table.bindings[index].has_local_recipe
+    {
+        return Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
+            "guard `{}` cannot force `{binding_name}` to `local`: the target must be a state binding with a `local` image/port recipe in {}",
+            guard.as_str(),
+            workspace::WORKSPACE_FILE_NAME,
+        )));
     }
 
     table.bindings[index].wire.mode = forced_mode;
@@ -792,6 +805,34 @@ mod tests {
             serde_yaml_ng::Value::String("consumes".to_owned()),
             serde_yaml_ng::Value::Sequence(vec![serde_yaml_ng::Value::String(consumed.to_owned())]),
         );
+        serde_yaml_ng::to_string(&manifest).expect("serialize modified workspace fixture")
+    }
+
+    fn workspace_yaml_without_state_local(name: &str) -> String {
+        let mut manifest: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(WORKSPACE_FIXTURE).expect("parse workspace fixture as YAML");
+        let state = manifest
+            .as_mapping_mut()
+            .expect("workspace fixture root mapping")
+            .get_mut(serde_yaml_ng::Value::String("state".to_owned()))
+            .and_then(serde_yaml_ng::Value::as_mapping_mut)
+            .expect("workspace fixture state mapping");
+        let target = state
+            .get_mut(serde_yaml_ng::Value::String(name.to_owned()))
+            .and_then(serde_yaml_ng::Value::as_mapping_mut)
+            .unwrap_or_else(|| panic!("workspace fixture must declare state binding {name}"));
+        assert!(
+            target
+                .remove(serde_yaml_ng::Value::String("local".to_owned()))
+                .is_some(),
+            "workspace fixture state binding {name} must declare local"
+        );
+        if name == "redis" {
+            target.insert(
+                serde_yaml_ng::Value::String("default_mode".to_owned()),
+                serde_yaml_ng::Value::String("shared".to_owned()),
+            );
+        }
         serde_yaml_ng::to_string(&manifest).expect("serialize modified workspace fixture")
     }
 
@@ -1267,6 +1308,98 @@ mod tests {
             GuardCode::NatsRequiredForOutbox,
             BindingMode::Off,
             reason,
+        );
+    }
+
+    #[test]
+    fn guard_rejects_forced_local_targets_without_local_recipes() {
+        for case in [
+            GuardCase::SharedTemporal,
+            GuardCase::NatsRequired,
+            GuardCase::RedisNeverShared,
+        ] {
+            let target = match case {
+                GuardCase::SharedTemporal => "temporal",
+                GuardCase::NatsRequired => "nats",
+                GuardCase::RedisNeverShared => "redis",
+                GuardCase::MigrationAgainstSharedData | GuardCase::SharedFrontend => unreachable!(),
+            };
+            let mut yaml = workspace_yaml_without_state_local(target);
+            if matches!(case, GuardCase::NatsRequired) {
+                let mut manifest: serde_yaml_ng::Value =
+                    serde_yaml_ng::from_str(&yaml).expect("parse modified workspace YAML");
+                let bindings = manifest
+                    .as_mapping_mut()
+                    .expect("workspace fixture root mapping")
+                    .get_mut(serde_yaml_ng::Value::String("bindings".to_owned()))
+                    .and_then(serde_yaml_ng::Value::as_mapping_mut)
+                    .expect("workspace fixture bindings mapping");
+                bindings
+                    .get_mut(serde_yaml_ng::Value::String("worker".to_owned()))
+                    .and_then(serde_yaml_ng::Value::as_mapping_mut)
+                    .expect("worker binding")
+                    .insert(
+                        serde_yaml_ng::Value::String("consumes".to_owned()),
+                        serde_yaml_ng::Value::Sequence(vec![serde_yaml_ng::Value::String(
+                            "nats".to_owned(),
+                        )]),
+                    );
+                yaml = serde_yaml_ng::to_string(&manifest)
+                    .expect("serialize NATS manifest without local recipe");
+            }
+            let config = WorkspaceConfig::from_yaml(&yaml)
+                .expect("shared/off state target need not declare a local recipe");
+            let flags = match case {
+                GuardCase::SharedTemporal | GuardCase::NatsRequired => {
+                    BTreeMap::from([("worker".to_owned(), BindingMode::Local)])
+                }
+                GuardCase::RedisNeverShared => BTreeMap::new(),
+                GuardCase::MigrationAgainstSharedData | GuardCase::SharedFrontend => unreachable!(),
+            };
+
+            let error = resolve_modes(
+                &config,
+                "feature/missing-local-recipe",
+                &ModeSelections {
+                    flags,
+                    env: BTreeMap::new(),
+                },
+                false,
+            )
+            .expect_err("guard must not force a target without a local recipe");
+
+            assert_catalog_error(error.clone(), StackErrorCode::WorkspaceManifestInvalid);
+            assert!(error.message.contains(case.code().as_str()));
+            assert!(error.message.contains(&format!("`{target}`")));
+            assert!(error.message.contains("state binding"));
+            assert!(error.message.contains("`local` image/port recipe"));
+        }
+    }
+
+    #[test]
+    fn guard_confirmed_override_preserves_shared_target_without_local_recipe() {
+        let yaml = workspace_yaml_without_state_local("temporal");
+        let config = WorkspaceConfig::from_yaml(&yaml)
+            .expect("shared temporal need not declare a local recipe");
+        let selections = ModeSelections {
+            flags: BTreeMap::from([
+                ("worker".to_owned(), BindingMode::Local),
+                ("temporal".to_owned(), BindingMode::Shared),
+            ]),
+            env: BTreeMap::new(),
+        };
+
+        let table = resolve_modes(&config, "feature/confirmed-override", &selections, true)
+            .expect("confirmed shared override does not use a local recipe");
+
+        let temporal = binding(&table, "temporal");
+        assert_eq!(temporal.wire.mode, BindingMode::Shared);
+        assert_eq!(temporal.wire.mode_source, ModeSource::Flag);
+        assert!(
+            table
+                .overridden_guards
+                .iter()
+                .any(|outcome| outcome.guard == GuardCode::SharedTemporalRefused)
         );
     }
 
