@@ -23,6 +23,12 @@ enum ComposeExecution {
     Output(Output),
 }
 
+#[derive(Clone, Copy)]
+enum UnresolvedInterpolation {
+    Reject,
+    PreserveForLifecycle,
+}
+
 #[derive(Clone, Debug)]
 pub struct ComposeRuntime {
     repository: PathBuf,
@@ -58,6 +64,7 @@ impl ComposeRuntime {
     async fn transformed_yaml(
         &self,
         global_environment: &BTreeMap<String, String>,
+        unresolved_interpolation: UnresolvedInterpolation,
     ) -> Result<String> {
         let absolute_files: Vec<_> = self
             .files
@@ -84,13 +91,14 @@ impl ComposeRuntime {
             &self.environment_by_service,
             &interpolation_environment,
         );
-        serde_yaml_ng::to_string(&project).map_err(|error| {
+        let yaml = serde_yaml_ng::to_string(&project).map_err(|error| {
             RepoboxError::new(
                 ErrorKind::Runtime,
                 "compose_transform_failed",
                 error.to_string(),
             )
-        })
+        })?;
+        Ok(finalize_transformed_yaml(yaml, unresolved_interpolation))
     }
 
     pub fn project_name(&self) -> &str {
@@ -103,7 +111,12 @@ impl ComposeRuntime {
         follow: bool,
         tail: usize,
     ) -> Result<tokio::process::Child> {
-        let yaml = self.transformed_yaml(&BTreeMap::new()).await?;
+        let yaml = self
+            .transformed_yaml(
+                &BTreeMap::new(),
+                UnresolvedInterpolation::PreserveForLifecycle,
+            )
+            .await?;
         let mut command = Command::new("docker");
         command.current_dir(&self.repository).arg("compose");
         self.add_profiles(&mut command);
@@ -146,8 +159,11 @@ impl ComposeRuntime {
         environment: &BTreeMap<String, String>,
         stdio_policy: ComposeStdio,
         error_code: &'static str,
+        unresolved_interpolation: UnresolvedInterpolation,
     ) -> Result<ComposeExecution> {
-        let yaml = self.transformed_yaml(environment).await?;
+        let yaml = self
+            .transformed_yaml(environment, unresolved_interpolation)
+            .await?;
         let mut command = Command::new("docker");
         command.current_dir(&self.repository).arg("compose");
         self.add_profiles(&mut command);
@@ -239,7 +255,13 @@ impl ComposeRuntime {
             ComposeStdio::Inherit
         };
         let ComposeExecution::Status(status) = self
-            .compose_with_stdin(&args, environment, stdio, "compose_start_failed")
+            .compose_with_stdin(
+                &args,
+                environment,
+                stdio,
+                "compose_start_failed",
+                UnresolvedInterpolation::Reject,
+            )
             .await?
         else {
             unreachable!("non-capturing Compose execution returns an exit status")
@@ -262,7 +284,13 @@ impl ComposeRuntime {
             ComposeStdio::Inherit
         };
         let ComposeExecution::Status(status) = self
-            .compose_with_stdin(&["stop"], &BTreeMap::new(), stdio, "compose_stop_failed")
+            .compose_with_stdin(
+                &["stop"],
+                &BTreeMap::new(),
+                stdio,
+                "compose_stop_failed",
+                UnresolvedInterpolation::PreserveForLifecycle,
+            )
             .await?
         else {
             unreachable!("non-capturing Compose execution returns an exit status")
@@ -289,7 +317,13 @@ impl ComposeRuntime {
             ComposeStdio::Inherit
         };
         let ComposeExecution::Status(status) = self
-            .compose_with_stdin(&args, &BTreeMap::new(), stdio, "compose_restart_failed")
+            .compose_with_stdin(
+                &args,
+                &BTreeMap::new(),
+                stdio,
+                "compose_restart_failed",
+                UnresolvedInterpolation::PreserveForLifecycle,
+            )
             .await?
         else {
             unreachable!("non-capturing Compose execution returns an exit status")
@@ -310,6 +344,42 @@ impl ComposeRuntime {
             command.arg("--profile").arg(profile);
         }
     }
+}
+
+fn finalize_transformed_yaml(
+    yaml: String,
+    unresolved_interpolation: UnresolvedInterpolation,
+) -> String {
+    if matches!(
+        unresolved_interpolation,
+        UnresolvedInterpolation::PreserveForLifecycle
+    ) {
+        escape_compose_interpolation(&yaml)
+    } else {
+        yaml
+    }
+}
+
+fn escape_compose_interpolation(yaml: &str) -> String {
+    // `docker compose config` escapes resolved literal dollars as `$$`, while the
+    // `--no-interpolate` fallback leaves unresolved expressions as a single `$`.
+    // The transformed model is parsed by Compose once more, so escape only those
+    // unresolved single dollars and preserve already escaped pairs byte-for-byte.
+    let mut escaped = String::with_capacity(yaml.len());
+    let mut characters = yaml.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character != '$' {
+            escaped.push(character);
+            continue;
+        }
+        escaped.push('$');
+        if characters.peek() == Some(&'$') {
+            escaped.push(characters.next().expect("peeked dollar is available"));
+        } else {
+            escaped.push('$');
+        }
+    }
+    escaped
 }
 
 fn transform_project(
@@ -361,6 +431,7 @@ impl RuntimeDriver for ComposeRuntime {
                 &BTreeMap::new(),
                 ComposeStdio::Capture,
                 "compose_runtime_failed",
+                UnresolvedInterpolation::PreserveForLifecycle,
             )
             .await?
         else {
@@ -487,5 +558,19 @@ mod tests {
         let lines = "{\"Service\":\"web\",\"State\":\"running\"}\n{\"Service\":\"worker\",\"State\":\"exited\"}\n";
         assert_eq!(parse_status_values(array).unwrap().len(), 1);
         assert_eq!(parse_status_values(lines).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn transformed_yaml_cannot_be_interpolated_a_second_time() {
+        let yaml =
+            "required: ${MISSING:?required}\nliteral: $$HOME\nshorthand: $MISSING\n".to_owned();
+        assert_eq!(
+            finalize_transformed_yaml(yaml.clone(), UnresolvedInterpolation::PreserveForLifecycle),
+            "required: $${MISSING:?required}\nliteral: $$HOME\nshorthand: $$MISSING\n"
+        );
+        assert_eq!(
+            finalize_transformed_yaml(yaml.clone(), UnresolvedInterpolation::Reject),
+            yaml
+        );
     }
 }
