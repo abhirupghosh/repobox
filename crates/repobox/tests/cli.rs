@@ -29,6 +29,15 @@ fn fake_repository() -> tempfile::TempDir {
         &docker,
         r#"#!/bin/sh
 if [ "$1" = "compose" ]; then
+  printf '%s\n' "$*" >> "$PWD/docker-argv.log"
+  previous=""
+  for argument in "$@"; do
+    if [ "$previous" = "-f" ] && [ "$argument" = "-" ]; then
+      cat >/dev/null
+      break
+    fi
+    previous="$argument"
+  done
   printf '%s\n' '{"name":"fixture","services":{"db":{"image":"postgres:18","environment":{"POSTGRES_DB":"app"}},"audit":{"image":"postgres:17","environment":{}},"app":{"image":"node:24","depends_on":{"db":{"condition":"service_started"},"audit":{"condition":"service_started"}},"environment":{}}}}'
   exit 0
 fi
@@ -223,6 +232,63 @@ fn json_version_uses_the_stable_envelope() {
     assert_eq!(value["schema_version"], 1);
     assert_eq!(value["command"], "version");
     assert_eq!(value["data"]["version"], env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
+fn compose_lifecycle_commands_use_the_transformed_project() {
+    let repository = fake_repository();
+    let git_status = std::process::Command::new("git")
+        .args(["-c", "init.defaultBranch=main", "init"])
+        .current_dir(repository.path())
+        .status()
+        .unwrap();
+    assert!(git_status.success());
+    isolated_command(repository.path())
+        .args([
+            "init",
+            "--organization",
+            "acme",
+            "--yes",
+            "--no-input",
+            "--json",
+        ])
+        .assert()
+        .success();
+    let argv_log = repository.path().join("docker-argv.log");
+    fs::write(&argv_log, "").unwrap();
+
+    isolated_command(repository.path())
+        .args(["stop", "--json", "--no-input"])
+        .assert()
+        .success();
+    isolated_command(repository.path())
+        .args(["status", "--json", "--no-input"])
+        .assert()
+        .success();
+
+    let invocations = fs::read_to_string(argv_log).unwrap();
+    let lifecycle = invocations
+        .lines()
+        .filter(|line| {
+            line.split_whitespace()
+                .any(|arg| matches!(arg, "stop" | "ps"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        lifecycle.len(),
+        2,
+        "unexpected Docker calls:\n{invocations}"
+    );
+    for invocation in lifecycle {
+        assert!(
+            invocation.contains(" -f - "),
+            "lifecycle call did not use stdin: {invocation}"
+        );
+        assert!(
+            !invocation.contains("compose.yaml"),
+            "lifecycle call named a source file: {invocation}"
+        );
+    }
 }
 
 #[test]

@@ -491,7 +491,7 @@ async fn dashboard(
     cancellation: &OperationCancellation,
 ) -> Result<()> {
     let redactor = runtime_redactor(variables);
-    let mut child = runtime.spawn_logs(None, true, 200)?;
+    let mut child = runtime.spawn_logs(None, true, 200).await?;
     let stdout = child.stdout.take().expect("logs stdout is piped");
     let stderr = child.stderr.take().expect("logs stderr is piped");
     let (sender, receiver) = mpsc::channel(2_000);
@@ -567,7 +567,7 @@ async fn run_compose_json(
         "runtime_started",
         &serde_json::json!({"environment": environment, "runtime": "compose"}),
     )?;
-    let child = runtime.spawn_logs(None, true, 200)?;
+    let child = runtime.spawn_logs(None, true, 200).await?;
     let logs_result = stream_log_child(
         output,
         child,
@@ -601,7 +601,7 @@ async fn run_compose_plain(
     cancellation: &OperationCancellation,
 ) -> Result<()> {
     runtime.start(variables, true).await?;
-    let child = runtime.spawn_logs(None, true, 200)?;
+    let child = runtime.spawn_logs(None, true, 200).await?;
     let logs_result = stream_log_child(
         output,
         child,
@@ -706,7 +706,7 @@ async fn logs(
     let environment = context.environment(environment_name).await?;
     let variables = available_runtime_variables(&context, &environment)?;
     let runtime = compose_runtime(&context, &environment, &BTreeMap::new()).await?;
-    let child = runtime.spawn_logs(service, follow, tail)?;
+    let child = runtime.spawn_logs(service, follow, tail).await?;
     stream_log_child(
         output,
         child,
