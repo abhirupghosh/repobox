@@ -796,20 +796,46 @@ fn expand_template_value(
     let mut remainder = input;
     let mut was_template = false;
 
-    while let Some(open) = remainder.find('{') {
+    loop {
+        let Some(open) = remainder.find('{') else {
+            if remainder.contains('}') {
+                return Err(unknown_template_reference(
+                    current,
+                    env_name,
+                    input,
+                    "unmatched `}`",
+                ));
+            }
+            output.push_str(remainder);
+            break;
+        };
+        if remainder.find('}').is_some_and(|close| close < open) {
+            return Err(unknown_template_reference(
+                current,
+                env_name,
+                input,
+                "unmatched `}`",
+            ));
+        }
+
         let (literal, placeholder_and_rest) = remainder.split_at(open);
         output.push_str(literal);
         if literal.ends_with('$') {
-            output.push('{');
-            remainder = &placeholder_and_rest[1..];
+            let Some(close) = placeholder_and_rest.find('}') else {
+                output.push_str(placeholder_and_rest);
+                break;
+            };
+            output.push_str(&placeholder_and_rest[..=close]);
+            remainder = &placeholder_and_rest[close + 1..];
             continue;
         }
 
         let Some(close) = placeholder_and_rest.find('}') else {
             let reference = &placeholder_and_rest[1..];
-            if !looks_like_template_reference(reference) {
+            if !looks_like_template_reference(reference)
+                && !looks_like_malformed_template_reference(reference)
+            {
                 output.push_str(placeholder_and_rest);
-                remainder = "";
                 break;
             }
             return Err(unknown_template_reference(
@@ -821,9 +847,12 @@ fn expand_template_value(
         };
         let placeholder = &placeholder_and_rest[1..close];
         if placeholder.contains('{') {
-            output.push('{');
-            remainder = &placeholder_and_rest[1..];
-            continue;
+            return Err(unknown_template_reference(
+                current,
+                env_name,
+                input,
+                "nested `{`",
+            ));
         }
 
         let replacement = match placeholder {
@@ -839,7 +868,9 @@ fn expand_template_value(
         };
 
         let Some(replacement) = replacement else {
-            if looks_like_template_reference(placeholder) {
+            if looks_like_template_reference(placeholder)
+                || looks_like_malformed_template_reference(placeholder)
+            {
                 return Err(unknown_template_reference(
                     current,
                     env_name,
@@ -857,7 +888,6 @@ fn expand_template_value(
         remainder = &placeholder_and_rest[close + 1..];
     }
 
-    output.push_str(remainder);
     Ok(ExpandedTemplate {
         value: output,
         was_template,
@@ -875,6 +905,21 @@ fn looks_like_template_reference(reference: &str) -> bool {
                 && characters.all(|character| {
                     character.is_ascii_alphanumeric() || matches!(character, '_' | '-')
                 })
+        })
+}
+
+#[allow(dead_code)]
+fn looks_like_malformed_template_reference(reference: &str) -> bool {
+    reference.is_empty()
+        || reference.contains('{')
+        || reference.contains("..")
+        || reference.starts_with('.')
+        || reference.ends_with('.')
+        || reference.split('.').any(|segment| {
+            segment == "url"
+                || segment == "namespace"
+                || segment.starts_with("url")
+                || segment.starts_with("namespace")
         })
 }
 
@@ -1485,7 +1530,15 @@ mod tests {
 
     #[test]
     fn unknown_template_reference_is_usage_error() {
-        let cases = ["{missing.url}", "{missing}", "{url"];
+        let cases = [
+            "{missing.url}",
+            "{missing}",
+            "{url",
+            "{{url}}",
+            "{url}}",
+            "{api..url}",
+            "{.url}",
+        ];
 
         for template in cases {
             let mut config = workspace_config();
