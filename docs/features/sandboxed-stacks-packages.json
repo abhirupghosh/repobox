@@ -1753,6 +1753,7 @@
    "goal": "Add crates/repobox/src/secrets.rs that materializes the preprod env bundle via `infisical run` or `railway variables --json` entirely in memory, registers every value with SecretRedactor, and never writes a secret to disk or into a repository.",
    "repo": "repobox",
    "depends_on": [
+    "AX-4",
     "P0-1",
     "P1A-3"
    ],
@@ -1829,7 +1830,7 @@
    "size": "M",
    "agent_brief": "Create crates/repobox/src/secrets.rs, the L1 layer: the ~100-var preprod bundle fetched wholesale from Infisical (preferred, per-path scoped) or Railway (fallback, broader token scope). Shell out with tokio::process, parse NUL-separated `env -0` output for Infisical and JSON for Railway, keep everything in a BTreeMap in memory, and register every value with repobox_core::redaction::SecretRedactor exactly as app.rs's runtime_redactor does before any diagnostic is emitted. Nothing may be written to disk or inside either repository. Model the source behind a trait with a fake implementation so the tests need no network or CLI. Error codes must be stable, carry suggestions, and map to the documented exit codes (missing tool = not found, rejected credential = authentication).",
    "corrections": [
-    "Depends on P0-1: shared-mode URLs must be provably the read-only credential; refuse shared mode if the credential cannot be verified read-only.",
+    "Depends on P0-1 for the provisioned tooling bundle, but this package is mode-agnostic: it only materializes and redacts named secrets. P1B-7 owns the shared-mode proof and refusal because only P1B-7 has both the resolved binding mode and the materialized environment. Do not parse a database URL or claim a role proof in secrets.rs.",
     "PATH CORRECTION: backend bundle path is /api (not /backend); repobox tooling secrets live at /repobox."
    ]
   },
@@ -1996,6 +1997,7 @@
    "goal": "Compose L1 bundle, unconditional L2 namespace vars, and L3 per-mode attachment (plus forced safety overrides and derived secrets) into one BTreeMap, and run each local exec recipe with it via the existing native .envs(&variables) path.",
    "repo": "repobox",
    "depends_on": [
+    "AX-4",
     "P0-1",
     "P1A-5",
     "P1B-3",
@@ -2039,7 +2041,7 @@
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Enforce migration_against_shared_data_refused: never insert the direct/migration URL var while postgres mode is shared, and reject migration-shaped stack exec argv with ErrorKind::Usage plus a suggestion naming --branch postgres."
+     "detail": "Enforce the shared-data credential proof by provenance: when postgres resolves to shared, set DATABASE_URL only from the exact P0-1 tooling-bundle key XATA_PREPROD_RO_URL fetched from preprod:/repobox; reject an absent/empty key or any attempt to substitute DATABASE_URL from the /api bundle, manifest overrides, or another layer through StackErrorCode::SharedDatabaseCredentialUnproven. The proof is the named secret's P0-1 provisioning record, not URL parsing. Also enforce migration_against_shared_data_refused: never insert the direct/migration URL var while postgres mode is shared, and reject migration-shaped stack exec argv through StackErrorCode::MigrationAgainstSharedDataRefused so its frozen Conflict/exit-5 mapping and --branch postgres suggestion are preserved."
     },
     {
      "file": "crates/repobox/src/app.rs",
@@ -2060,6 +2062,10 @@
     {
      "check": "migration refusal in shared mode",
      "command": "cargo test -p repobox stack::tests::migration_against_shared_data_refused"
+    },
+    {
+     "check": "shared mode accepts only the provisioned read-only credential provenance and fails closed otherwise",
+     "command": "cargo test -p repobox stack::tests::shared_mode_uses_only_provisioned_readonly_url"
     },
     {
      "check": "dry-run plan carries no secret values",
@@ -2085,7 +2091,7 @@
    "agent_brief": "Join every piece of P1B into the runnable environment. Merge in strict order: L1 the preprod bundle, L2 namespace vars unconditionally, then L3 from P1B-3's exact AttachmentPlan: merge `values` and expanded `templates`, carry `build_arg_names`, and resolve only the unresolved `generated` descriptors through P1B-5. Apply forced overrides last and record winning layers. Never serialize AttachmentPlan or expose its values in dry-run/status. Run each local exec recipe through the existing native spawn shape with the final StackEnvironment and a redactor seeded from every secret value. Respect --dry-run, --json, --yes and --no-input; dry-run contains names/layers only.",
    "corrections": [
     "Consume repobox_core::process primitives if P3-3 has landed; otherwise reuse app.rs:402-470 spawn shape \u2014 P3-3 now depends on this package, so land this first and let P3-3 move the code under it.",
-    "Depends on P0-1 (read-only shared-mode credential).",
+    "Depends on P0-1. P1B-7 is the single enforcement owner for the read-only shared-mode credential because it sees both mode and environment layers: accept only XATA_PREPROD_RO_URL from the preprod:/repobox tooling bundle whose role was proven by P0-1; never infer read-only status by parsing a URL. Missing/empty provenance or any competing shared DATABASE_URL fails closed as shared_database_credential_unproven.",
     "D4 RESOLVED: derive from the Infisical-stored master key (see P1B-5).",
     "Consume P1B-3 AttachmentPlan exactly as {values, templates, build_arg_names, generated}; do not introduce a second attachment shape or serialize it."
    ]
@@ -4959,7 +4965,7 @@
     {
      "file": "crates/repobox-core/src/stack_errors.rs",
      "action": "create",
-     "detail": "The exhaustive catalog also includes UnknownTemplateReference (code unknown_template_reference, ErrorKind::Usage), BindingCycleDetected (code binding_cycle_detected, ErrorKind::Usage), StackStateInvalid (code stack_state_invalid, ErrorKind::Conflict), and ProviderBranchListingUnavailable (code provider_branch_listing_unavailable, ErrorKind::Runtime). StackStateInvalid covers corrupt JSON, an unsupported state_version, or unavailable/unverifiable process start identity; its suggestion tells the user not to signal/delete blindly and to inspect `repobox stack status --json`. ProviderBranchListingUnavailable covers provider-agnostic listing/timestamp uncertainty and tells the user to retry `stack list --remote --json` before prune. P1B-3, P1B-9, and P2-7 construct these errors only through StackErrorCode."
+     "detail": "The exhaustive catalog also includes UnknownTemplateReference (code unknown_template_reference, ErrorKind::Usage), BindingCycleDetected (code binding_cycle_detected, ErrorKind::Usage), StackStateInvalid (code stack_state_invalid, ErrorKind::Conflict), ProviderBranchListingUnavailable (code provider_branch_listing_unavailable, ErrorKind::Runtime), SecretSourceUnavailable (code secret_source_unavailable, ErrorKind::NotFound), SecretBundleFailed (code secret_bundle_failed, ErrorKind::Runtime), SecretSourceUnauthorized (code secret_source_unauthorized, ErrorKind::Authentication), and SharedDatabaseCredentialUnproven (code shared_database_credential_unproven, ErrorKind::Conflict). The four secret/credential suggestions name the concrete Infisical/Railway login or P0-1 provisioning/verification action. StackStateInvalid covers corrupt JSON, an unsupported state_version, or unavailable/unverifiable process start identity; its suggestion tells the user not to signal/delete blindly and to inspect `repobox stack status --json`. ProviderBranchListingUnavailable covers provider-agnostic listing/timestamp uncertainty and tells the user to retry `stack list --remote --json` before prune. P1B-3, P1B-4, P1B-7, P1B-9, and P2-7 construct these errors only through StackErrorCode."
     },
     {
      "file": "docs/agent-contract.md",
@@ -5003,8 +5009,8 @@
      "command": "test \"$(sed -n '/## Stack error codes/,/^## /p' docs/agent-contract.md | grep -cE '^\\| `[a-z_]+` \\| [1-6] \\|')\" -ge 16"
     },
     {
-     "check": "Template, persisted-state, and provider-listing codes are cataloged with frozen kinds and suggestions.",
-     "command": "cargo test -p repobox-core stack_errors:: && rg -q 'UnknownTemplateReference' crates/repobox-core/src/stack_errors.rs && rg -q 'BindingCycleDetected' crates/repobox-core/src/stack_errors.rs && rg -q 'StackStateInvalid' crates/repobox-core/src/stack_errors.rs && rg -q 'ProviderBranchListingUnavailable' crates/repobox-core/src/stack_errors.rs"
+     "check": "Template, persisted-state, provider-listing, secret-source, and shared-credential codes are cataloged with frozen kinds and suggestions.",
+     "command": "cargo test -p repobox-core stack_errors:: && rg -q 'UnknownTemplateReference' crates/repobox-core/src/stack_errors.rs && rg -q 'BindingCycleDetected' crates/repobox-core/src/stack_errors.rs && rg -q 'StackStateInvalid' crates/repobox-core/src/stack_errors.rs && rg -q 'ProviderBranchListingUnavailable' crates/repobox-core/src/stack_errors.rs && rg -q 'SecretSourceUnavailable' crates/repobox-core/src/stack_errors.rs && rg -q 'SecretBundleFailed' crates/repobox-core/src/stack_errors.rs && rg -q 'SecretSourceUnauthorized' crates/repobox-core/src/stack_errors.rs && rg -q 'SharedDatabaseCredentialUnproven' crates/repobox-core/src/stack_errors.rs"
     },
     {
      "check": "Help surface audit still passes.",
