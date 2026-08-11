@@ -522,7 +522,11 @@ fn apply_forcing_guard(
         .iter()
         .position(|binding| binding.wire.name == binding_name)
     else {
-        return Ok(());
+        return Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
+            "guard `{}` requires `{binding_name}` to be declared in {}, but the active guard target is missing: {reason}",
+            guard.as_str(),
+            workspace::WORKSPACE_FILE_NAME,
+        )));
     };
     let requested_mode = table.bindings[index].wire.mode;
     if requested_mode == forced_mode {
@@ -751,6 +755,44 @@ mod tests {
 
     fn workspace_config() -> WorkspaceConfig {
         WorkspaceConfig::from_yaml(WORKSPACE_FIXTURE).expect("parse workspace fixture")
+    }
+
+    fn workspace_yaml_without_state(name: &str) -> String {
+        let mut manifest: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(WORKSPACE_FIXTURE).expect("parse workspace fixture as YAML");
+        let state = manifest
+            .as_mapping_mut()
+            .expect("workspace fixture root mapping")
+            .get_mut(serde_yaml_ng::Value::String("state".to_owned()))
+            .and_then(serde_yaml_ng::Value::as_mapping_mut)
+            .expect("workspace fixture state mapping");
+        assert!(
+            state
+                .remove(serde_yaml_ng::Value::String(name.to_owned()))
+                .is_some(),
+            "workspace fixture must declare state binding {name}"
+        );
+        serde_yaml_ng::to_string(&manifest).expect("serialize modified workspace fixture")
+    }
+
+    fn workspace_yaml_with_binding_consume(binding: &str, consumed: &str) -> String {
+        let mut manifest: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(WORKSPACE_FIXTURE).expect("parse workspace fixture as YAML");
+        let bindings = manifest
+            .as_mapping_mut()
+            .expect("workspace fixture root mapping")
+            .get_mut(serde_yaml_ng::Value::String("bindings".to_owned()))
+            .and_then(serde_yaml_ng::Value::as_mapping_mut)
+            .expect("workspace fixture bindings mapping");
+        let binding = bindings
+            .get_mut(serde_yaml_ng::Value::String(binding.to_owned()))
+            .and_then(serde_yaml_ng::Value::as_mapping_mut)
+            .unwrap_or_else(|| panic!("workspace fixture must declare code binding {binding}"));
+        binding.insert(
+            serde_yaml_ng::Value::String("consumes".to_owned()),
+            serde_yaml_ng::Value::Sequence(vec![serde_yaml_ng::Value::String(consumed.to_owned())]),
+        );
+        serde_yaml_ng::to_string(&manifest).expect("serialize modified workspace fixture")
     }
 
     fn binding<'a>(table: &'a BindingTable, name: &str) -> &'a ResolvedBinding {
@@ -1171,6 +1213,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn guard_rejects_manifest_missing_active_temporal_target() {
+        let directory = tempdir().expect("workspace tempdir");
+        let manifest_path = directory.path().join("repobox.workspace.yml");
+        fs::write(&manifest_path, workspace_yaml_without_state("temporal"))
+            .expect("write workspace fixture without temporal");
+        let context = WorkspaceContext::load(directory.path())
+            .expect("manifest without temporal remains structurally valid");
+        let selections = ModeSelections {
+            flags: BTreeMap::from([("worker".to_owned(), BindingMode::Local)]),
+            env: BTreeMap::new(),
+        };
+
+        let error = resolve_modes(
+            &context.config,
+            "feature/missing-guard-target",
+            &selections,
+            false,
+        )
+        .expect_err("active temporal guard must reject a missing target");
+
+        assert_catalog_error(error.clone(), StackErrorCode::WorkspaceManifestInvalid);
+        assert!(error.message.contains("shared_temporal_refused"));
+        assert!(error.message.contains("`temporal`"));
+        assert!(error.message.contains("repobox.workspace.yml"));
+        assert!(error.message.contains("active guard target is missing"));
+    }
+
+    #[test]
+    fn guard_nats_fires_for_validated_manifest_consumer() {
+        let yaml = workspace_yaml_with_binding_consume("worker", "nats");
+        let config = WorkspaceConfig::from_yaml(&yaml)
+            .expect("queue consumer may consume the declared nats state binding");
+        let selections = ModeSelections {
+            flags: BTreeMap::from([("worker".to_owned(), BindingMode::Local)]),
+            env: BTreeMap::new(),
+        };
+
+        let table = resolve_modes(&config, "feature/nats-guard", &selections, false)
+            .expect("validated manifest resolves");
+        let reason = "local queue consumer(s) `worker` consume `nats`, so `nats` is required in `local` mode";
+
+        assert_eq!(
+            guard_outcome(&table, GuardCode::NatsRequiredForOutbox).reason,
+            reason
+        );
+        assert_forced_guard(
+            &table,
+            "nats",
+            GuardCode::NatsRequiredForOutbox,
+            BindingMode::Off,
+            reason,
+        );
     }
 
     fn assert_forced_guard(
