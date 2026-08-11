@@ -281,11 +281,41 @@
      "action": "edit",
      "detail": "Commit only the ADR Markdown/HTML pair registration produced by the required `neura-admin docs new` scaffold; do not alter or reorder any existing pair."
     },
-    {
-     "file": ".brainstorm/00-index.md",
-     "action": "edit",
-     "detail": "Append a cross-reference to the new ADR on the D10 row so D10 and the phase plan stop being silent about repobox."
-    }
+        {
+          "file": ".brainstorm/00-index.md",
+          "action": "edit",
+          "detail": "Append a cross-reference to the new ADR on the D10 row so D10 and the phase plan stop being silent about repobox."
+        },
+        {
+          "file": "docs/_agent/chunks/docs.decisions.0052-repobox-implements-sandbox-phase-1.jsonl",
+          "action": "create",
+          "detail": "Commit the deterministic ADR chunk produced by `neura-admin docs index build --with-embeddings --no-install-service`; do not hand-edit generated content."
+        },
+        {
+          "file": "docs/_agent/embeddings.v1.jsonl",
+          "action": "edit",
+          "detail": "Regenerate with the repository command after the docs-index baseline is green; the diff must add only the new ADR embedding row."
+        },
+        {
+          "file": "docs/_agent/graph.v1.json",
+          "action": "edit",
+          "detail": "Regenerate with the repository command so the new ADR's governed relationships are indexed."
+        },
+        {
+          "file": "docs/_agent/index.v1.json",
+          "action": "edit",
+          "detail": "Regenerate with the repository command so the new ADR is discoverable."
+        },
+        {
+          "file": "docs/_agent/questions.v1.json",
+          "action": "edit",
+          "detail": "Regenerate with the repository command so deterministic retrieval metadata stays current."
+        },
+        {
+          "file": "docs/_agent/staleness.v1.json",
+          "action": "edit",
+          "detail": "Regenerate with the repository command so the ADR source and pair hashes are current."
+        }
    ],
    "acceptance": [
     {
@@ -300,24 +330,31 @@
      "check": "D10 now cross-references the ADR",
      "command": "grep -q '0052-repobox-implements-sandbox-phase-1' .brainstorm/00-index.md"
     },
-    {
-     "check": "the reconciliation from P0-2 is cited as evidence",
-     "command": "grep -q '263-branch-reconciliation' docs/decisions/0052-repobox-implements-sandbox-phase-1.md"
-    }
+        {
+          "check": "the reconciliation from P0-2 is cited as evidence",
+          "command": "grep -q '263-branch-reconciliation' docs/decisions/0052-repobox-implements-sandbox-phase-1.md"
+        },
+        {
+          "check": "the committed generated docs index is current after adding the ADR",
+          "command": "uv run --package neura-cli-admin neura-admin docs index check --format json"
+        }
    ],
    "out_of_scope": [
     "Editing any other ADR's body",
     "Rewriting .brainstorm/04-phase-plan.md",
-    "Any code change",
-    "The Alien evaluation ADR (separate, out of this track)",
+        "Any code change",
+        "Generated docs chunks for any source other than the new repobox Phase-1 ADR",
+        "Repairing pre-existing docs/_agent staleness (owned by the main-based baseline repair)",
+        "The Alien evaluation ADR (separate, out of this track)",
     "Renumbering the pre-existing duplicate 0046 ADRs"
    ],
    "size": "S",
    "agent_brief": "Scaffold and write the ADR that records repobox as the implementation of phase-plan Phase 1. Use `uv run --package neura-cli-admin neura-admin docs new decisions 0052-repobox-implements-sandbox-phase-1` so the md/html pair and frontmatter come from the repo's own generator (check `ls docs/decisions/` first \u2014 0046 is already duplicated, so confirm the next free number). Follow `docs/decisions/0000-template.md`'s MADR shape. The ADR must decide, explicitly and each in its own subsection: (1) does repobox replace `platform sandbox up` or become its engine; (2) Xata for the sandbox branch fleet, PlanetScale stays production-only; (3) where `repobox.workspace.yml` is homed; (4) deterministic-shared vs owner-scoped branch names. Cite `.brainstorm/phase0a/263-branch-reconciliation.md`. Add a cross-reference on D10's row in `.brainstorm/00-index.md`. Do not draft the ADR body from a generic skeleton \u2014 every option needs the evidence already gathered.",
-   "corrections": [
-    "Do not hardcode ADR number 0052: confirm the next free number first, then use it consistently; acceptance greps by glob [0-9]{4}-repobox-implements-sandbox-phase-1.",
-    "The ADR must formalize resolved D2: reuse rbx- everywhere, introduce no sbx- namespace, and require `_repobox_identity` plus age before destructive reap; P1A-2, P1B-1 and P2-7 key off it."
-   ]
+      "corrections": [
+        "Do not hardcode ADR number 0052: confirm the next free number first, then use it consistently; acceptance greps by glob [0-9]{4}-repobox-implements-sandbox-phase-1.",
+        "The ADR must formalize resolved D2: reuse rbx- everywhere, introduce no sbx- namespace, and require `_repobox_identity` plus age before destructive reap; P1A-2, P1B-1 and P2-7 key off it.",
+        "After stacking on the green main-based docs-index baseline repair, run `neura-admin docs index build --with-embeddings --no-install-service` and commit only the new ADR chunk plus the five shared generated artifacts named in changes[]; generated docs artifacts are mandatory and must never be hand-edited."
+      ]
   },
   {
    "id": "P0-4",
