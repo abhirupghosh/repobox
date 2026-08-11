@@ -1959,7 +1959,7 @@
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Insert NEURA_CONFIG_PATH (env var name taken from the manifest, not hardcoded) into the resolved variable map; under --dry-run report the target path and rewrite list without writing any file."
+     "detail": "Define the frozen Phase-1 service-config protocol constants in stack.rs: source `neura.config.deploy.yaml`, output filename `neura.config.yaml`, and exported env name `NEURA_CONFIG_PATH`. Insert the constant env name into the resolved variable map; under --dry-run report the target path and rewrite list without writing any file."
     },
     {
      "file": "crates/repobox/src/stack.rs",
@@ -1989,7 +1989,11 @@
     "docs/schemas regeneration"
    ],
    "size": "M",
-   "agent_brief": "Implement the generated-artifact half of the design's section 3.5. Add a RepoboxPaths::workspace_state helper next to the existing project_state/jobs/state helpers, then generate a per-environment copy of the workspace member's committed deploy config with per-dependency tier rewrites applied, driven by ResolvedBinding.wire.mode plus its non-secret manifest descriptors rather than by flags. Never serialize the internal BindingTable or consume resolved secret values. The manifest declares tier overrides per state binding per mode (for example storage tier platform when blob is off, which skips S3 validation at boot). Write the generated config 0600 under the XDG state dir, never inside a repository, and export its path through the manifest-declared env var. Under --dry-run, plan only: report the target path and rewrite names, never values, and write nothing."
+   "agent_brief": "Implement the generated-artifact half of the design's section 3.5. Add a RepoboxPaths::workspace_state helper next to the existing project_state/jobs/state helpers, then generate a per-environment copy of the workspace member's committed deploy config with per-dependency tier rewrites applied, driven by ResolvedBinding.wire.mode plus its non-secret manifest descriptors rather than by flags. Never serialize the internal BindingTable or consume resolved secret values. The manifest declares tier overrides per state binding per mode (for example storage tier platform when blob is off, which skips S3 validation at boot). Write the generated config 0600 under the XDG state dir, never inside a repository, and export its path through the manifest-declared env var. Under --dry-run, plan only: report the target path and rewrite names, never values, and write nothing.",
+   "corrections": [
+    "The design freezes this artifact as a Neura Phase-1 protocol, not a generic manifest extension. Define source `neura.config.deploy.yaml`, output `neura.config.yaml`, and env `NEURA_CONFIG_PATH` as named constants in stack.rs. This correction overrides the drafted brief/change wording that said the env name comes from the manifest; WorkspaceConfig and its fixture remain out of scope.",
+    "The state binding's existing tier_override remains manifest-driven. Only the three artifact protocol identifiers are constants; do not hardcode tier names or rewrite values."
+   ]
   },
   {
    "id": "P1B-7",
@@ -2184,6 +2188,7 @@
    "goal": "Make `DatabaseProvider` expressible by a provider that has branches but no organizations API, no cluster-size API, no backups API and no control-plane roles API, and add the `created_at` field the reaper needs \u2014 without changing PlanetScale behaviour or breaking the v1 output contract.",
    "repo": "repobox",
    "depends_on": [
+    "AX-4",
     "AX-1"
    ],
    "size": "M",
@@ -2213,12 +2218,7 @@
     {
      "file": "crates/repobox-core/src/provider.rs",
      "action": "edit",
-     "detail": "Add `created_at: Option<DateTime<Utc>>` to `Branch` (additive, `#[serde(default)]`). PlanetScale client fills it from its branch payload or `None`."
-    },
-    {
-     "file": "crates/repobox-core/src/provider.rs",
-     "action": "edit",
-     "detail": "Give `list_organizations`, `list_cluster_sizes`, `create_database`, `delete_database`, `list_backups`, `create_backup`, `list_roles`, `create_role`, `delete_role` default bodies returning a new `provider_operation_unsupported` error."
+     "detail": "Give `list_organizations`, `list_cluster_sizes`, `create_database`, `delete_database`, `list_backups`, `create_backup`, `list_roles`, `create_role`, `delete_role` default bodies returning StackErrorCode::ProviderOperationUnsupported."
     },
     {
      "file": "crates/repobox-core/src/provider.rs",
@@ -2228,12 +2228,12 @@
     {
      "file": "crates/repobox-core/src/provider.rs",
      "action": "edit",
-     "detail": "Add a `#[test]` proving a stub impl that overrides nothing returns kind Usage and code `provider_operation_unsupported` with a non-empty suggestion for each defaulted method."
+     "detail": "Add tests proving: (1) a stub impl that overrides nothing returns StackErrorCode::ProviderOperationUnsupported (Usage/exit 2, non-empty suggestion) for each defaulted method; and (2) Branch deserialization without created_at fails while a required DateTime<Utc> timestamp round-trips, freezing the existing required timestamp contract."
     },
     {
      "file": "crates/repobox-provider-planetscale/src/client.rs",
      "action": "edit",
-     "detail": "Populate `Branch.created_at`; explicitly keep every method overridden so PlanetScale behaviour is byte-identical."
+     "detail": "Explicitly keep every provider operation overridden and add the connection_urls trait-method override so PlanetScale behavior remains byte-identical; do not change Branch.created_at, which is already required and populated."
     },
     {
      "file": "docs/architecture.md",
@@ -2241,9 +2241,9 @@
      "detail": "Add a `## Database providers` section with a method \u00d7 provider support matrix and the rule that unsupported methods fail with a stable code."
     },
     {
-     "file": "docs/agent-contract.md",
+     "file": "CHANGELOG.md",
      "action": "edit",
-     "detail": "Add a `provider_operation_unsupported` row to the stable error-code table with the agent action."
+     "detail": "Under Unreleased/Changed, document the public DatabaseProvider widening and the D6 decision that it ships in the next pre-1.0 minor 0.2.0. This package records the decision only; do not bump the workspace version or Cargo.lock before the coordinated release package."
     }
    ],
    "acceptance": [
@@ -2268,12 +2268,12 @@
      "command": "scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas"
     },
     {
-     "check": "Branch carries a creation timestamp",
-     "command": "grep -n 'created_at' crates/repobox-core/src/provider.rs"
+     "check": "Branch keeps its existing required creation timestamp contract",
+     "command": "cargo test -p repobox-core provider::tests::branch_creation_timestamp_remains_required"
     },
     {
-     "check": "new error code documented",
-     "command": "grep -q 'provider_operation_unsupported' docs/agent-contract.md"
+     "check": "the D6 next-minor compatibility decision is recorded",
+     "command": "grep -q 'DatabaseProvider' CHANGELOG.md && grep -q '0\\.2\\.0' CHANGELOG.md"
     }
    ],
    "out_of_scope": [
@@ -2281,13 +2281,15 @@
     "crates/repobox-core/src/config.rs",
     "crates/repobox/src/app.rs",
     "crates/repobox/src/cli.rs",
+    "Cargo.toml and Cargo.lock version changes (the coordinated release package performs the 0.2.0 bump)",
     "any CLI flag or command change"
    ],
    "agent_brief": "repobox's `DatabaseProvider` trait (crates/repobox-core/src/provider.rs) is shaped around PlanetScale: organizations, cluster sizes, backups, and control-plane roles. Xata has none of those (its runtime role is set by SQL, and its listing is project-scoped), and `Branch` has no timestamp, which a prune-by-age reaper requires. Widen the trait so a partial provider is expressible: add `created_at: Option<DateTime<Utc>>` to `Branch`, give the nine PlanetScale-only methods default bodies that return a new stable `provider_operation_unsupported` error (ErrorKind::Usage, with a suggestion), and promote `connection_urls` to a trait method whose default delegates to the existing free function. PlanetScale must keep overriding everything so its behaviour is unchanged. Document the capability matrix in docs/architecture.md and the new code in docs/agent-contract.md. Additive only \u2014 no field removals, no code renames.",
    "corrections": [
-    "Drop the created_at change entirely \u2014 provider.rs:54 already has required created_at: DateTime<Utc>; making it Option would be a non-additive break. Keep defaulted-method widening + connection_urls trait promotion.",
-    "Published-crate API break: add CHANGELOG breaking-change entry and version-bump decision (D6); replace the vacuous grep acceptance with a real test.",
-    "D6 RESOLVED: DatabaseProvider stays public/implementable (sealed-trait rejected); pre-1.0 minor + breaking-change CHANGELOG entry."
+    "Drop the drafted created_at change entirely \u2014 provider.rs already has required created_at: DateTime<Utc>; making it Option would be a non-additive wire break. The real regression test must prove missing created_at fails deserialization. Keep defaulted-method widening + connection_urls trait promotion.",
+    "Published-crate API change: add the CHANGELOG compatibility entry and D6 next-version decision. Do not edit the workspace version or Cargo.lock in this package; the coordinated release package performs the actual 0.2.0 bump.",
+    "D6 RESOLVED: DatabaseProvider stays public/implementable (sealed-trait rejected); ship in the next pre-1.0 minor 0.2.0 with the Unreleased breaking-change note.",
+    "AX-4 is the sole error-catalog owner: depend on AX-4 and construct unsupported defaults only through StackErrorCode::ProviderOperationUnsupported. P2-1 must not edit docs/agent-contract.md or stack_errors.rs."
    ]
   },
   {
@@ -4965,7 +4967,7 @@
     {
      "file": "crates/repobox-core/src/stack_errors.rs",
      "action": "create",
-     "detail": "The exhaustive catalog also includes UnknownTemplateReference (code unknown_template_reference, ErrorKind::Usage), BindingCycleDetected (code binding_cycle_detected, ErrorKind::Usage), StackStateInvalid (code stack_state_invalid, ErrorKind::Conflict), ProviderBranchListingUnavailable (code provider_branch_listing_unavailable, ErrorKind::Runtime), SecretSourceUnavailable (code secret_source_unavailable, ErrorKind::NotFound), SecretBundleFailed (code secret_bundle_failed, ErrorKind::Runtime), SecretSourceUnauthorized (code secret_source_unauthorized, ErrorKind::Authentication), and SharedDatabaseCredentialUnproven (code shared_database_credential_unproven, ErrorKind::Conflict). The four secret/credential suggestions name the concrete Infisical/Railway login or P0-1 provisioning/verification action. StackStateInvalid covers corrupt JSON, an unsupported state_version, or unavailable/unverifiable process start identity; its suggestion tells the user not to signal/delete blindly and to inspect `repobox stack status --json`. ProviderBranchListingUnavailable covers provider-agnostic listing/timestamp uncertainty and tells the user to retry `stack list --remote --json` before prune. P1B-3, P1B-4, P1B-7, P1B-9, and P2-7 construct these errors only through StackErrorCode."
+     "detail": "The exhaustive catalog also includes UnknownTemplateReference (code unknown_template_reference, ErrorKind::Usage), BindingCycleDetected (code binding_cycle_detected, ErrorKind::Usage), StackStateInvalid (code stack_state_invalid, ErrorKind::Conflict), ProviderBranchListingUnavailable (code provider_branch_listing_unavailable, ErrorKind::Runtime), ProviderOperationUnsupported (code provider_operation_unsupported, ErrorKind::Usage), SecretSourceUnavailable (code secret_source_unavailable, ErrorKind::NotFound), SecretBundleFailed (code secret_bundle_failed, ErrorKind::Runtime), SecretSourceUnauthorized (code secret_source_unauthorized, ErrorKind::Authentication), and SharedDatabaseCredentialUnproven (code shared_database_credential_unproven, ErrorKind::Conflict). ProviderOperationUnsupported tells the agent to inspect provider capabilities and select a supported provider/operation. The four secret/credential suggestions name the concrete Infisical/Railway login or P0-1 provisioning/verification action. StackStateInvalid covers corrupt JSON, an unsupported state_version, or unavailable/unverifiable process start identity; its suggestion tells the user not to signal/delete blindly and to inspect `repobox stack status --json`. ProviderBranchListingUnavailable covers provider-agnostic listing/timestamp uncertainty and tells the user to retry `stack list --remote --json` before prune. P1B-3, P1B-4, P1B-7, P1B-9, P2-1, and P2-7 construct these errors only through StackErrorCode."
     },
     {
      "file": "docs/agent-contract.md",
@@ -5010,7 +5012,7 @@
     },
     {
      "check": "Template, persisted-state, provider-listing, secret-source, and shared-credential codes are cataloged with frozen kinds and suggestions.",
-     "command": "cargo test -p repobox-core stack_errors:: && rg -q 'UnknownTemplateReference' crates/repobox-core/src/stack_errors.rs && rg -q 'BindingCycleDetected' crates/repobox-core/src/stack_errors.rs && rg -q 'StackStateInvalid' crates/repobox-core/src/stack_errors.rs && rg -q 'ProviderBranchListingUnavailable' crates/repobox-core/src/stack_errors.rs && rg -q 'SecretSourceUnavailable' crates/repobox-core/src/stack_errors.rs && rg -q 'SecretBundleFailed' crates/repobox-core/src/stack_errors.rs && rg -q 'SecretSourceUnauthorized' crates/repobox-core/src/stack_errors.rs && rg -q 'SharedDatabaseCredentialUnproven' crates/repobox-core/src/stack_errors.rs"
+     "command": "cargo test -p repobox-core stack_errors:: && rg -q 'UnknownTemplateReference' crates/repobox-core/src/stack_errors.rs && rg -q 'BindingCycleDetected' crates/repobox-core/src/stack_errors.rs && rg -q 'StackStateInvalid' crates/repobox-core/src/stack_errors.rs && rg -q 'ProviderBranchListingUnavailable' crates/repobox-core/src/stack_errors.rs && rg -q 'ProviderOperationUnsupported' crates/repobox-core/src/stack_errors.rs && rg -q 'SecretSourceUnavailable' crates/repobox-core/src/stack_errors.rs && rg -q 'SecretBundleFailed' crates/repobox-core/src/stack_errors.rs && rg -q 'SecretSourceUnauthorized' crates/repobox-core/src/stack_errors.rs && rg -q 'SharedDatabaseCredentialUnproven' crates/repobox-core/src/stack_errors.rs"
     },
     {
      "check": "Help surface audit still passes.",
