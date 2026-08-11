@@ -262,6 +262,102 @@ fn usage_errors_are_structured_when_json_is_requested() {
     assert_eq!(value["error"]["code"], "cli_usage_error");
 }
 
+fn workspace_fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/neura-workspace")
+}
+
+fn stack_up_error(repository: &Path, mode: &str, binding: &str) -> (i32, serde_json::Value) {
+    let output = isolated_command(repository)
+        .args(["stack", "up", mode, binding, "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(output.stdout.is_empty());
+    (
+        output.status.code().expect("process exited normally"),
+        serde_json::from_slice(&output.stderr).unwrap(),
+    )
+}
+
+fn assert_stack_error(
+    status: i32,
+    envelope: &serde_json::Value,
+    expected_status: i32,
+    code: repobox_core::stack_errors::StackErrorCode,
+) {
+    assert_eq!(status, expected_status);
+    assert_eq!(envelope["schema_version"], 1);
+    assert_eq!(
+        envelope["error"]["kind"],
+        serde_json::to_value(code.kind()).unwrap()
+    );
+    assert_eq!(envelope["error"]["code"], code.code());
+    assert_eq!(envelope["error"]["suggestion"], code.suggestion());
+}
+
+#[test]
+fn stack_requires_workspace_manifest() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = isolated_command(directory.path())
+        .args(["stack", "up", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(output.stdout.is_empty());
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_stack_error(
+        output.status.code().expect("process exited normally"),
+        &error,
+        3,
+        repobox_core::stack_errors::StackErrorCode::WorkspaceManifestNotFound,
+    );
+}
+
+#[test]
+fn stack_rejects_unknown_binding() {
+    let (status, error) = stack_up_error(&workspace_fixture(), "--local", "missing");
+    assert_stack_error(
+        status,
+        &error,
+        3,
+        repobox_core::stack_errors::StackErrorCode::UnknownBinding,
+    );
+}
+
+#[test]
+fn stack_rejects_conflicting_mode_flags() {
+    let output = isolated_command(&workspace_fixture())
+        .args([
+            "stack",
+            "up",
+            "--local",
+            "api",
+            "--shared",
+            "api",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.stdout.is_empty());
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_stack_error(
+        output.status.code().expect("process exited normally"),
+        &error,
+        2,
+        repobox_core::stack_errors::StackErrorCode::ConflictingModeFlags,
+    );
+}
+
+#[test]
+fn stack_rejects_illegal_mode_for_kind() {
+    let (status, error) = stack_up_error(&workspace_fixture(), "--branch", "api");
+    assert_stack_error(
+        status,
+        &error,
+        2,
+        repobox_core::stack_errors::StackErrorCode::IllegalModeForKind,
+    );
+}
+
 #[test]
 fn detect_and_init_cover_every_postgres_service() {
     let repository = fake_repository();
