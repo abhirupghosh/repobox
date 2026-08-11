@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Output, Stdio};
 
 use async_trait::async_trait;
 use repobox_core::runtime::{RuntimeDetection, RuntimeDriver, RuntimeServiceStatus, RuntimeStatus};
@@ -10,6 +10,18 @@ use tokio::process::Command;
 
 use crate::detect::{detect_configuration, detect_repository, resolve_project};
 use crate::model::ComposeProject;
+
+#[derive(Clone, Copy)]
+enum ComposeStdio {
+    Inherit,
+    Null,
+    Capture,
+}
+
+enum ComposeExecution {
+    Status(ExitStatus),
+    Output(Output),
+}
 
 #[derive(Clone, Debug)]
 pub struct ComposeRuntime {
@@ -85,18 +97,18 @@ impl ComposeRuntime {
         &self.project_name
     }
 
-    pub fn spawn_logs(
+    pub async fn spawn_logs(
         &self,
         service: Option<&str>,
         follow: bool,
         tail: usize,
     ) -> Result<tokio::process::Child> {
+        let yaml = self.transformed_yaml(&BTreeMap::new()).await?;
         let mut command = Command::new("docker");
         command.current_dir(&self.repository).arg("compose");
         self.add_profiles(&mut command);
-        self.add_files(&mut command);
         command
-            .args(["-p", &self.project_name, "logs", "--no-color"])
+            .args(["-p", &self.project_name, "-f", "-", "logs", "--no-color"])
             .arg(format!("--tail={tail}"));
         if follow {
             command.arg("--follow");
@@ -106,23 +118,35 @@ impl ComposeRuntime {
         }
         command
             .envs(&self.global_environment)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        command.spawn().map_err(|error| {
+        let mut child = command.spawn().map_err(|error| {
             RepoboxError::new(
                 ErrorKind::Runtime,
                 "compose_logs_failed",
                 format!("could not start Docker Compose logs: {error}"),
             )
-        })
+        })?;
+        let mut stdin = child.stdin.take().expect("piped stdin is available");
+        stdin.write_all(yaml.as_bytes()).await.map_err(|error| {
+            RepoboxError::new(
+                ErrorKind::Runtime,
+                "compose_logs_failed",
+                format!("could not send the transformed project to Docker Compose logs: {error}"),
+            )
+        })?;
+        drop(stdin);
+        Ok(child)
     }
 
     async fn compose_with_stdin(
         &self,
         args: &[&str],
         environment: &BTreeMap<String, String>,
-        quiet: bool,
-    ) -> Result<std::process::ExitStatus> {
+        stdio_policy: ComposeStdio,
+        error_code: &'static str,
+    ) -> Result<ComposeExecution> {
         let yaml = self.transformed_yaml(environment).await?;
         let mut command = Command::new("docker");
         command.current_dir(&self.repository).arg("compose");
@@ -133,25 +157,57 @@ impl ComposeRuntime {
             .envs(&self.global_environment)
             .envs(environment)
             .stdin(Stdio::piped());
-        if quiet {
-            command.stdout(Stdio::null()).stderr(Stdio::null());
-        } else {
-            command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        match stdio_policy {
+            ComposeStdio::Inherit => {
+                command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+            }
+            ComposeStdio::Null => {
+                command.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+            ComposeStdio::Capture => {
+                command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            }
         }
         let mut child = command.spawn().map_err(|error| {
             RepoboxError::new(
                 ErrorKind::Runtime,
-                "compose_start_failed",
+                error_code,
                 format!("could not start Docker Compose: {error}"),
             )
         })?;
-        child
-            .stdin
-            .take()
-            .expect("piped stdin is available")
-            .write_all(yaml.as_bytes())
-            .await?;
-        child.wait().await.map_err(Into::into)
+        let mut stdin = child.stdin.take().expect("piped stdin is available");
+        stdin.write_all(yaml.as_bytes()).await.map_err(|error| {
+            RepoboxError::new(
+                ErrorKind::Runtime,
+                error_code,
+                format!("could not send the transformed project to Docker Compose: {error}"),
+            )
+        })?;
+        drop(stdin);
+        match stdio_policy {
+            ComposeStdio::Capture => child
+                .wait_with_output()
+                .await
+                .map(ComposeExecution::Output)
+                .map_err(|error| {
+                    RepoboxError::new(
+                        ErrorKind::Runtime,
+                        error_code,
+                        format!("could not wait for Docker Compose: {error}"),
+                    )
+                }),
+            ComposeStdio::Inherit | ComposeStdio::Null => child
+                .wait()
+                .await
+                .map(ComposeExecution::Status)
+                .map_err(|error| {
+                    RepoboxError::new(
+                        ErrorKind::Runtime,
+                        error_code,
+                        format!("could not wait for Docker Compose: {error}"),
+                    )
+                }),
+        }
     }
 
     pub async fn start_quiet(&self, environment: &BTreeMap<String, String>) -> Result<()> {
@@ -177,7 +233,17 @@ impl ComposeRuntime {
         } else {
             vec!["up", "--remove-orphans"]
         };
-        let status = self.compose_with_stdin(&args, environment, quiet).await?;
+        let stdio = if quiet {
+            ComposeStdio::Null
+        } else {
+            ComposeStdio::Inherit
+        };
+        let ComposeExecution::Status(status) = self
+            .compose_with_stdin(&args, environment, stdio, "compose_start_failed")
+            .await?
+        else {
+            unreachable!("non-capturing Compose execution returns an exit status")
+        };
         if status.success() {
             Ok(())
         } else {
@@ -190,17 +256,17 @@ impl ComposeRuntime {
     }
 
     async fn stop_internal(&self, quiet: bool) -> Result<()> {
-        let mut command = Command::new("docker");
-        command.current_dir(&self.repository).arg("compose");
-        self.add_profiles(&mut command);
-        self.add_files(&mut command);
-        command
-            .args(["-p", &self.project_name, "stop"])
-            .envs(&self.global_environment);
-        if quiet {
-            command.stdout(Stdio::null()).stderr(Stdio::null());
-        }
-        let status = command.status().await?;
+        let stdio = if quiet {
+            ComposeStdio::Null
+        } else {
+            ComposeStdio::Inherit
+        };
+        let ComposeExecution::Status(status) = self
+            .compose_with_stdin(&["stop"], &BTreeMap::new(), stdio, "compose_stop_failed")
+            .await?
+        else {
+            unreachable!("non-capturing Compose execution returns an exit status")
+        };
         if status.success() {
             Ok(())
         } else {
@@ -213,20 +279,21 @@ impl ComposeRuntime {
     }
 
     async fn restart_internal(&self, service: Option<&str>, quiet: bool) -> Result<()> {
-        let mut command = Command::new("docker");
-        command.current_dir(&self.repository).arg("compose");
-        self.add_profiles(&mut command);
-        self.add_files(&mut command);
-        command
-            .args(["-p", &self.project_name, "restart"])
-            .envs(&self.global_environment);
+        let mut args = vec!["restart"];
         if let Some(service) = service {
-            command.arg(service);
+            args.push(service);
         }
-        if quiet {
-            command.stdout(Stdio::null()).stderr(Stdio::null());
-        }
-        let status = command.status().await?;
+        let stdio = if quiet {
+            ComposeStdio::Null
+        } else {
+            ComposeStdio::Inherit
+        };
+        let ComposeExecution::Status(status) = self
+            .compose_with_stdin(&args, &BTreeMap::new(), stdio, "compose_restart_failed")
+            .await?
+        else {
+            unreachable!("non-capturing Compose execution returns an exit status")
+        };
         if status.success() {
             Ok(())
         } else {
@@ -241,12 +308,6 @@ impl ComposeRuntime {
     fn add_profiles(&self, command: &mut Command) {
         for profile in &self.profiles {
             command.arg("--profile").arg(profile);
-        }
-    }
-
-    fn add_files(&self, command: &mut Command) {
-        for file in &self.files {
-            command.arg("-f").arg(file);
         }
     }
 }
@@ -294,15 +355,17 @@ impl RuntimeDriver for ComposeRuntime {
     }
 
     async fn status(&self) -> Result<RuntimeStatus> {
-        let mut command = Command::new("docker");
-        command.current_dir(&self.repository).arg("compose");
-        self.add_profiles(&mut command);
-        self.add_files(&mut command);
-        let output = command
-            .args(["-p", &self.project_name, "ps", "--format", "json", "--all"])
-            .envs(&self.global_environment)
-            .output()
-            .await?;
+        let ComposeExecution::Output(output) = self
+            .compose_with_stdin(
+                &["ps", "--format", "json", "--all"],
+                &BTreeMap::new(),
+                ComposeStdio::Capture,
+                "compose_runtime_failed",
+            )
+            .await?
+        else {
+            unreachable!("capturing Compose execution returns output")
+        };
         if !output.status.success() {
             return Ok(RuntimeStatus {
                 running: false,
