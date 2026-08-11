@@ -387,6 +387,11 @@ impl WorkspaceConfig {
                 "Rename one entry so every binding name is unique across bindings and state.",
             ));
         }
+        let known_binding_names = binding_names
+            .iter()
+            .copied()
+            .chain(self.state.keys().map(String::as_str))
+            .collect::<BTreeSet<_>>();
 
         let mut published_env: BTreeSet<&str> = BTreeSet::new();
         for (name, binding) in &self.bindings {
@@ -412,7 +417,7 @@ impl WorkspaceConfig {
                 .with_suggestion("Add a `local.exec` argv for the binding."));
             }
             for consumed in &binding.consumes {
-                if !binding_names.contains(consumed.as_str()) {
+                if !known_binding_names.contains(consumed.as_str()) {
                     return Err(RepoboxError::new(
                         ErrorKind::Usage,
                         "unknown_binding_reference",
