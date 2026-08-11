@@ -241,11 +241,23 @@ impl CredentialStore {
         keyring: &B,
     ) -> Result<String> {
         if let Some(master) = environment_master {
-            self.store_value_with(
-                &Self::workspace_secret_key(workspace_id),
-                master.to_owned(),
-                keyring,
-            )?;
+            let key = Self::workspace_secret_key(workspace_id);
+            if let Err(refresh_error) = self.store_value_with(&key, master.to_owned(), keyring) {
+                if let Err(invalidation_error) = self.invalidate_cached_value(&key) {
+                    return Err(RepoboxError::new(
+                        refresh_error.kind,
+                        refresh_error.code.clone(),
+                        format!(
+                            "{}; the stale workspace-master-key cache could not be invalidated: {}",
+                            refresh_error.message, invalidation_error.message
+                        ),
+                    )
+                    .with_suggestion(
+                        "Restore secure credential-file access, then retry with REPOBOX_WORKSPACE_MASTER_KEY supplied by Infisical.",
+                    ));
+                }
+                return Err(refresh_error);
+            }
             return Ok(master.to_owned());
         }
 
@@ -435,6 +447,18 @@ impl CredentialStore {
         file.removed_items.remove(key);
         self.write_file(file)?;
         Ok(CredentialSource::PermissionLockedFile)
+    }
+
+    /// Blocks reads of a cached value without requiring access to the backing keyring entry.
+    ///
+    /// A later successful store clears this tombstone through the normal metadata update path.
+    fn invalidate_cached_value(&self, key: &str) -> Result<()> {
+        let mut file = self.read_file()?;
+        file.schema_version = schema_version();
+        file.items.remove(key);
+        file.keyring_items.remove(key);
+        file.removed_items.insert(key.to_owned());
+        self.write_file(&file)
     }
 
     fn remove_stored_value_with<B: KeyringBackend>(&self, key: &str, keyring: &B) -> Result<()> {
@@ -978,6 +1002,46 @@ mod tests {
             .workspace_master_key_with(workspace_id, true, None, &keyring)
             .unwrap();
         assert_eq!(cached, "infisical-canonical");
+    }
+
+    #[test]
+    fn failed_canonical_refresh_tombstones_stale_cache_until_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(temp.path().join("credentials.json"));
+        let workspace_id = Uuid::parse_str("a13a9414-4a68-4c7d-ab8a-46ec90220e5c").unwrap();
+        let key = CredentialStore::workspace_secret_key(workspace_id);
+        seed_secret_file(&store, &key, None, true);
+        let keyring = FakeKeyring::with_value("stale-cache");
+        keyring.set_failure.set(Some(FakeFailure::Unavailable));
+
+        let refresh_error = store
+            .workspace_master_key_with(workspace_id, true, Some("rotated-canonical"), &keyring)
+            .unwrap_err();
+
+        assert_eq!(refresh_error.code, "credential_store_failed");
+        assert_eq!(keyring.value.borrow().as_deref(), Some("stale-cache"));
+        let file = store.read_file().unwrap();
+        assert!(!file.items.contains_key(&key));
+        assert!(!file.keyring_items.contains(&key));
+        assert!(file.removed_items.contains(&key));
+
+        keyring.set_failure.set(None);
+        let offline_error = store
+            .workspace_master_key_with(workspace_id, true, None, &keyring)
+            .unwrap_err();
+        assert_eq!(offline_error.code, "workspace_master_key_missing");
+
+        let refreshed = store
+            .workspace_master_key_with(workspace_id, true, Some("rotated-canonical"), &keyring)
+            .unwrap();
+        assert_eq!(refreshed, "rotated-canonical");
+        assert_eq!(keyring.value.borrow().as_deref(), Some("rotated-canonical"));
+        assert!(!store.read_file().unwrap().removed_items.contains(&key));
+
+        let cached = store
+            .workspace_master_key_with(workspace_id, true, None, &keyring)
+            .unwrap();
+        assert_eq!(cached, "rotated-canonical");
     }
 
     #[test]
