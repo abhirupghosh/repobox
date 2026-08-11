@@ -782,23 +782,36 @@ fn expand_template_value(
     namespace: &str,
     env_name: &str,
 ) -> Result<ExpandedTemplate> {
+    let trimmed = input.trim_start();
+    if matches!(trimmed.as_bytes().first(), Some(b'{' | b'['))
+        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+    {
+        return Ok(ExpandedTemplate {
+            value: input.to_owned(),
+            was_template: false,
+        });
+    }
+
     let mut output = String::with_capacity(input.len());
     let mut remainder = input;
     let mut was_template = false;
 
     while let Some(open) = remainder.find('{') {
         let (literal, placeholder_and_rest) = remainder.split_at(open);
-        if literal.contains('}') {
-            return Err(unknown_template_reference(
-                current,
-                env_name,
-                input,
-                "unmatched `}`",
-            ));
-        }
         output.push_str(literal);
+        if literal.ends_with('$') {
+            output.push('{');
+            remainder = &placeholder_and_rest[1..];
+            continue;
+        }
 
         let Some(close) = placeholder_and_rest.find('}') else {
+            let reference = &placeholder_and_rest[1..];
+            if !looks_like_template_reference(reference) {
+                output.push_str(placeholder_and_rest);
+                remainder = "";
+                break;
+            }
             return Err(unknown_template_reference(
                 current,
                 env_name,
@@ -807,13 +820,10 @@ fn expand_template_value(
             ));
         };
         let placeholder = &placeholder_and_rest[1..close];
-        if placeholder.is_empty() || placeholder.contains('{') {
-            return Err(unknown_template_reference(
-                current,
-                env_name,
-                input,
-                placeholder,
-            ));
+        if placeholder.contains('{') {
+            output.push('{');
+            remainder = &placeholder_and_rest[1..];
+            continue;
         }
 
         let replacement = match placeholder {
@@ -826,27 +836,46 @@ fn expand_template_value(
                     .filter(|binding| binding.wire.mode != BindingMode::Off)
                     .and_then(|binding| binding.wire.url.as_deref())
             }),
-        }
-        .ok_or_else(|| unknown_template_reference(current, env_name, input, placeholder))?;
+        };
+
+        let Some(replacement) = replacement else {
+            if looks_like_template_reference(placeholder) {
+                return Err(unknown_template_reference(
+                    current,
+                    env_name,
+                    input,
+                    placeholder,
+                ));
+            }
+            output.push_str(&placeholder_and_rest[..=close]);
+            remainder = &placeholder_and_rest[close + 1..];
+            continue;
+        };
 
         output.push_str(replacement);
         was_template = true;
         remainder = &placeholder_and_rest[close + 1..];
     }
 
-    if remainder.contains('}') {
-        return Err(unknown_template_reference(
-            current,
-            env_name,
-            input,
-            "unmatched `}`",
-        ));
-    }
     output.push_str(remainder);
     Ok(ExpandedTemplate {
         value: output,
         was_template,
     })
+}
+
+#[allow(dead_code)]
+fn looks_like_template_reference(reference: &str) -> bool {
+    !reference.is_empty()
+        && reference.split('.').all(|segment| {
+            let mut characters = segment.chars();
+            characters
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+                && characters.all(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '_' | '-')
+                })
+        })
 }
 
 #[allow(dead_code)]
@@ -1480,6 +1509,38 @@ mod tests {
             assert_catalog_error(error.clone(), StackErrorCode::UnknownTemplateReference);
             assert!(error.message.contains("NODE_ENV"));
             assert!(error.message.contains(template));
+        }
+    }
+
+    #[test]
+    fn literal_braces_are_preserved() {
+        let cases = [
+            r#"{"key":"value"}"#,
+            r#"{"nested":{"template":"{missing}"}}"#,
+            r"item-[0-9]{2,4}",
+            "${HOME}/bin",
+        ];
+
+        for value in cases {
+            let mut config = workspace_config();
+            config
+                .bindings
+                .get_mut("web")
+                .expect("web binding")
+                .env
+                .get_mut("NODE_ENV")
+                .expect("NODE_ENV descriptor")
+                .value = Some(value.to_owned());
+            let table = resolve_modes(
+                &config,
+                "feature/literal-braces",
+                &ModeSelections::default(),
+                false,
+            )
+            .expect("fixture resolves");
+
+            let plan = expand_templates(&table).expect("literal braces must remain valid");
+            assert_eq!(plan.values.get("NODE_ENV").map(String::as_str), Some(value));
         }
     }
 
