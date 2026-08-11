@@ -332,8 +332,8 @@
      "command": "grep -qE 'replace|engine' docs/decisions/0052-repobox-implements-sandbox-phase-1.md && grep -q 'Xata' docs/decisions/0052-repobox-implements-sandbox-phase-1.md"
     },
     {
-     "check": "the ADR records the phase-plan supersession in structured metadata",
-     "command": "grep -q '^  supersedes:$' docs/decisions/0052-repobox-implements-sandbox-phase-1.md && grep -q '^  - \\.brainstorm/04-phase-plan\\.md$' docs/decisions/0052-repobox-implements-sandbox-phase-1.md"
+     "check": "the ADR links the phase plan in structured metadata without claiming whole-document supersession",
+     "command": "grep -q '^  supersedes: \\[\\]$' docs/decisions/0052-repobox-implements-sandbox-phase-1.md && grep -q '^  related_to:$' docs/decisions/0052-repobox-implements-sandbox-phase-1.md && grep -q '^  - \\.brainstorm/04-phase-plan\\.md$' docs/decisions/0052-repobox-implements-sandbox-phase-1.md"
     },
     {
      "check": "D10 now cross-references the ADR",
@@ -366,7 +366,7 @@
    "corrections": [
     "ADR number 0052 has been confirmed free for this package and is now frozen in changes[] and acceptance[]. If a collision appears before merge, STOP and amend this binding before renumbering; do not create paths outside the file fence.",
     "The ADR must formalize resolved D2: reuse rbx- everywhere, introduce no sbx- namespace, and require `_repobox_identity` plus age before destructive reap; P1A-2, P1B-1 and P2-7 key off it.",
-    "The prose supersession must also be machine-readable: set `related_docs.supersedes` to the exact source path `.brainstorm/04-phase-plan.md`, then regenerate the fenced docs-index artifacts.",
+    "The override is scoped to three choices, not the whole phase-plan document: keep `related_docs.supersedes` empty, put the exact source path `.brainstorm/04-phase-plan.md` in `related_docs.related_to`, retain the scoped supersession wording in the ADR/source plan, then regenerate the fenced docs-index artifacts.",
     "The source Phase-1 plan must not continue to present `platform sandbox up`, `sbx-{owner}-{slug}`, or extending the existing Neura user CLI as active after this ADR. The only permitted phase-plan edit is replacing those three stale instructions with the repobox/`rbx-` contract and adding the ADR-0052 supersession pointer.",
     "After stacking on the green main-based docs-index baseline repair, run `neura-admin docs index build --with-embeddings --no-install-service` and commit only the new ADR chunk plus the five shared generated artifacts named in changes[]; generated docs artifacts are mandatory and must never be hand-edited."
    ]
