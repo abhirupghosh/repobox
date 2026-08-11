@@ -7,6 +7,7 @@ mod environment;
 mod git;
 mod initialize;
 mod output;
+mod secrets;
 mod tui;
 
 use std::future::Future;
