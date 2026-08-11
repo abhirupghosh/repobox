@@ -117,7 +117,7 @@ For the record (details in each package's `corrections[]`):
 4. **Acceptance repairs**: inverted `grep -qv .` (fails exactly when correct) → `! … | grep -q .`; `cargo run` assertions moved into fixture workspaces (the repo root has no `.repobox.yml`, so they exited 3 before emitting the asserted JSON); pinned commit-count and line-wrapped grep targets fixed.
 5. **Grounding fixes**: `Branch.created_at` is already required (P2-1's `Option` change dropped — it would have been a non-additive break); `mod stamp;`/`mod preflight;` registrations added; new crates added to the two hardcoded `release.yml` arrays; the design doc's `--quick` corrected to `--mode quick` everywhere.
 6. **Honest sizing**: five packages re-marked L with split instructions; three bumped S→M.
-7. **Safety edges**: P1B-4/P1B-7 now depend on P0-1 (shared mode refuses a credential it cannot prove read-only); credential-gated packages carry STOP CONDITIONS.
+7. **Safety edges**: P1B-4/P1B-7 now depend on P0-1. P1B-4 only materializes the provisioned tooling bundle; P1B-7, where resolved mode and environment layers meet, refuses shared mode unless `DATABASE_URL` comes exclusively from P0-1's proven `XATA_PREPROD_RO_URL` at `preprod:/repobox`. Credential-gated packages carry STOP CONDITIONS.
 
 ## 6. How to start
 
