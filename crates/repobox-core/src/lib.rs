@@ -9,6 +9,8 @@ pub mod paths;
 pub mod provider;
 pub mod redaction;
 pub mod runtime;
+pub mod stack;
+pub mod stack_errors;
 pub mod state;
 pub mod workspace;
 

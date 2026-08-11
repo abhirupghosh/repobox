@@ -2175,7 +2175,9 @@ async fn agent_context(output: &Output, repository: &Path, schemas: bool) -> Res
             "success": "docs/schemas/success-v1.json",
             "error": "docs/schemas/error-v1.json",
             "stream": "docs/schemas/stream-v1.json",
-            "mutation": "docs/schemas/mutation-v1.json"
+            "mutation": "docs/schemas/mutation-v1.json",
+            "stack_plan": "docs/schemas/stack-plan-v1.json",
+            "stack_status": "docs/schemas/stack-status-v1.json"
         },
         "environment_variables": [
             {"name": "REPOBOX_ENV", "secret": false, "purpose": "select the data environment"},
@@ -2236,6 +2238,8 @@ fn contract_schemas() -> serde_json::Value {
         "stream": schemars::schema_for!(repobox_core::output::StreamEvent),
         "mutation": schemars::schema_for!(repobox_core::output::MutationReceipt<serde_json::Value>),
         "dry_run": schemars::schema_for!(repobox_core::output::DryRunPlan),
+        "stack_plan": schemars::schema_for!(repobox_core::stack::StackPlan),
+        "stack_status": schemars::schema_for!(repobox_core::stack::StackStatus),
     })
 }
 
@@ -2311,6 +2315,10 @@ fn help(output: &Output, args: &HelpArgs) -> Result<()> {
             "exit-codes",
             "1 runtime, 2 usage, 3 not found, 4 authentication, 5 conflict, 6 permission. JSON errors use `{schema_version,error:{kind,code,message,suggestion}}`.",
         ),
+        "stack" => (
+            "stack",
+            "`repobox.workspace.yml` is discovered upward from `--repo PATH`, must declare version 1, and is strict: remove unknown fields named by a validation error. Workspace bindings use shared, local, branch, hosted, or off mode: code bindings allow shared/local/hosted/off, while state bindings allow shared/local/branch/off. Resolution precedence is flag > env > guard > manifest; REPOBOX_LOCAL and REPOBOX_BRANCH supply env selections. `repobox stack status --json` reports each binding's mode_source and guard.code. Migrations are refused while postgres is shared. `repobox stack up --dry-run --json` emits the resolved plan and exits without mutation.",
+        ),
         unknown => {
             return Err(RepoboxError::new(
                 ErrorKind::NotFound,
@@ -2318,7 +2326,7 @@ fn help(output: &Output, args: &HelpArgs) -> Result<()> {
                 format!("unknown help topic `{unknown}`"),
             )
             .with_suggestion(
-                "Available topics: setup, agents, data, connections, environment, environments, formatting, config, exit-codes.",
+                "Available topics: setup, agents, data, connections, environment, environments, formatting, config, exit-codes, stack.",
             ));
         }
     };
