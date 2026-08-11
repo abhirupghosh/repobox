@@ -241,6 +241,11 @@ impl CredentialStore {
         keyring: &B,
     ) -> Result<String> {
         if let Some(master) = environment_master {
+            self.store_value_with(
+                &Self::workspace_secret_key(workspace_id),
+                master.to_owned(),
+                keyring,
+            )?;
             return Ok(master.to_owned());
         }
 
@@ -933,7 +938,26 @@ mod tests {
     }
 
     #[test]
-    fn canonical_workspace_master_key_overrides_cache() {
+    fn canonical_workspace_master_key_populates_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(temp.path().join("credentials.json"));
+        let keyring = FakeKeyring::default();
+        let workspace_id = Uuid::parse_str("a13a9414-4a68-4c7d-ab8a-46ec90220e5c").unwrap();
+
+        let master = store
+            .workspace_master_key_with(workspace_id, true, Some("infisical-canonical"), &keyring)
+            .unwrap();
+
+        assert_eq!(master, "infisical-canonical");
+        assert_eq!(
+            keyring.value.borrow().as_deref(),
+            Some("infisical-canonical")
+        );
+        assert_eq!(keyring.set_calls.get(), 1);
+    }
+
+    #[test]
+    fn canonical_workspace_master_key_refreshes_stale_cache() {
         let temp = tempfile::tempdir().unwrap();
         let store = CredentialStore::new(temp.path().join("credentials.json"));
         let keyring = FakeKeyring::with_value("stale-cache");
@@ -944,8 +968,16 @@ mod tests {
             .unwrap();
 
         assert_eq!(master, "infisical-canonical");
-        assert_eq!(keyring.get_calls.get(), 0);
-        assert_eq!(keyring.set_calls.get(), 0);
+        assert_eq!(
+            keyring.value.borrow().as_deref(),
+            Some("infisical-canonical")
+        );
+        assert_eq!(keyring.set_calls.get(), 1);
+
+        let cached = store
+            .workspace_master_key_with(workspace_id, true, None, &keyring)
+            .unwrap();
+        assert_eq!(cached, "infisical-canonical");
     }
 
     #[test]
@@ -960,6 +992,26 @@ mod tests {
             .unwrap();
 
         assert_eq!(master, "cached-master");
+    }
+
+    #[test]
+    fn canonical_workspace_master_key_uses_file_cache_when_keyring_is_unavailable() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(temp.path().join("credentials.json"));
+        let keyring = FakeKeyring::default();
+        keyring.get_failure.set(Some(FakeFailure::Unavailable));
+        let workspace_id = Uuid::parse_str("a13a9414-4a68-4c7d-ab8a-46ec90220e5c").unwrap();
+
+        let master = store
+            .workspace_master_key_with(workspace_id, true, Some("infisical-canonical"), &keyring)
+            .unwrap();
+        assert_eq!(master, "infisical-canonical");
+        assert_eq!(keyring.set_calls.get(), 0);
+
+        let cached = store
+            .workspace_master_key_with(workspace_id, true, None, &keyring)
+            .unwrap();
+        assert_eq!(cached, "infisical-canonical");
     }
 
     #[test]
