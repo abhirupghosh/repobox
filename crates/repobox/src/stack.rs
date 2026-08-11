@@ -84,6 +84,21 @@ pub(crate) struct BindingTable {
     overridden_guards: Vec<GuardOutcome>,
 }
 
+/// Secret-free values contributed by the resolved workspace bindings.
+///
+/// Generated secrets remain as committed descriptors until P1B-7 resolves
+/// them through the dedicated stable-secret implementation. This internal
+/// type is deliberately not serializable: status and dry-run output use the
+/// public AX-3 wire types instead.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct AttachmentPlan {
+    values: BTreeMap<String, String>,
+    templates: BTreeMap<String, String>,
+    build_arg_names: BTreeSet<String>,
+    generated: BTreeMap<String, repobox_core::workspace::GeneratedSecretConfig>,
+}
+
 /// Inputs at the two user-controlled precedence levels. Keeping these maps
 /// separate is what preserves `ModeSource::Flag` versus `ModeSource::Env`.
 #[derive(Clone, Debug, Default)]
@@ -648,6 +663,255 @@ const fn workspace_mode_to_wire(mode: workspace::BindingMode) -> BindingMode {
     }
 }
 
+/// Expand the committed, non-secret attachment descriptors for active bindings.
+///
+/// Provider-backed state values and fetched secret-bundle values intentionally
+/// remain unresolved here. This package only contributes literal manifest
+/// values, expanded templates, build-argument markers, and generated-secret
+/// descriptors.
+#[allow(dead_code)]
+fn expand_templates(table: &BindingTable) -> Result<AttachmentPlan> {
+    validate_consumes_acyclic(table)?;
+
+    let bindings_by_name = table
+        .bindings
+        .iter()
+        .map(|binding| (binding.wire.name.as_str(), binding))
+        .collect::<BTreeMap<_, _>>();
+    let mut values = BTreeMap::new();
+    let mut templates = BTreeMap::new();
+    let mut build_arg_names = BTreeSet::new();
+    let mut generated = BTreeMap::new();
+    let mut claimed_names = BTreeMap::<String, String>::new();
+
+    for binding in table
+        .bindings
+        .iter()
+        .filter(|binding| binding.wire.mode != BindingMode::Off)
+    {
+        let source = format!("binding `{}`", binding.wire.name);
+
+        for (name, template) in &binding.publish_templates {
+            claim_attachment_name(&mut claimed_names, name, &format!("{source} publishes"))?;
+            let expanded = expand_template_value(
+                template,
+                binding,
+                &bindings_by_name,
+                &table.isolation.namespace,
+                name,
+            )?;
+            insert_expanded_value(&mut values, &mut templates, name, expanded);
+        }
+
+        for (name, config) in &binding.attachment_env {
+            claim_attachment_name(&mut claimed_names, name, &format!("{source} env"))?;
+            if binding.build_arg_names.contains(name) {
+                build_arg_names.insert(name.clone());
+            }
+
+            match config {
+                AttachmentConfig::Code(config) => {
+                    if let Some(value) = &config.value {
+                        let expanded = expand_template_value(
+                            value,
+                            binding,
+                            &bindings_by_name,
+                            &table.isolation.namespace,
+                            name,
+                        )?;
+                        insert_expanded_value(&mut values, &mut templates, name, expanded);
+                    } else if let Some(descriptor) = &config.generated {
+                        generated.insert(name.clone(), descriptor.clone());
+                    }
+                }
+                // These describe how a provider result will be attached; they
+                // are not literal values and resolving them belongs to the
+                // provider/environment packages.
+                AttachmentConfig::State(_) => {}
+            }
+        }
+    }
+
+    Ok(AttachmentPlan {
+        values,
+        templates,
+        build_arg_names,
+        generated,
+    })
+}
+
+#[allow(dead_code)]
+fn claim_attachment_name(
+    claimed_names: &mut BTreeMap<String, String>,
+    name: &str,
+    source: &str,
+) -> Result<()> {
+    if let Some(previous) = claimed_names.insert(name.to_owned(), source.to_owned()) {
+        return Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
+            "environment variable `{name}` is produced by both {previous} and {source}"
+        )));
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn insert_expanded_value(
+    values: &mut BTreeMap<String, String>,
+    templates: &mut BTreeMap<String, String>,
+    name: &str,
+    expanded: ExpandedTemplate,
+) {
+    if expanded.was_template {
+        templates.insert(name.to_owned(), expanded.value);
+    } else {
+        values.insert(name.to_owned(), expanded.value);
+    }
+}
+
+#[allow(dead_code)]
+struct ExpandedTemplate {
+    value: String,
+    was_template: bool,
+}
+
+#[allow(dead_code)]
+fn expand_template_value(
+    input: &str,
+    current: &ResolvedBinding,
+    bindings_by_name: &BTreeMap<&str, &ResolvedBinding>,
+    namespace: &str,
+    env_name: &str,
+) -> Result<ExpandedTemplate> {
+    let mut output = String::with_capacity(input.len());
+    let mut remainder = input;
+    let mut was_template = false;
+
+    while let Some(open) = remainder.find('{') {
+        let (literal, placeholder_and_rest) = remainder.split_at(open);
+        if literal.contains('}') {
+            return Err(unknown_template_reference(
+                current,
+                env_name,
+                input,
+                "unmatched `}`",
+            ));
+        }
+        output.push_str(literal);
+
+        let Some(close) = placeholder_and_rest.find('}') else {
+            return Err(unknown_template_reference(
+                current,
+                env_name,
+                input,
+                "unmatched `{`",
+            ));
+        };
+        let placeholder = &placeholder_and_rest[1..close];
+        if placeholder.is_empty() || placeholder.contains('{') {
+            return Err(unknown_template_reference(
+                current,
+                env_name,
+                input,
+                placeholder,
+            ));
+        }
+
+        let replacement = match placeholder {
+            "url" => current.wire.url.as_deref(),
+            "namespace" => Some(namespace),
+            reference => reference.strip_suffix(".url").and_then(|binding_name| {
+                (!binding_name.is_empty())
+                    .then(|| bindings_by_name.get(binding_name).copied())
+                    .flatten()
+                    .filter(|binding| binding.wire.mode != BindingMode::Off)
+                    .and_then(|binding| binding.wire.url.as_deref())
+            }),
+        }
+        .ok_or_else(|| unknown_template_reference(current, env_name, input, placeholder))?;
+
+        output.push_str(replacement);
+        was_template = true;
+        remainder = &placeholder_and_rest[close + 1..];
+    }
+
+    if remainder.contains('}') {
+        return Err(unknown_template_reference(
+            current,
+            env_name,
+            input,
+            "unmatched `}`",
+        ));
+    }
+    output.push_str(remainder);
+    Ok(ExpandedTemplate {
+        value: output,
+        was_template,
+    })
+}
+
+#[allow(dead_code)]
+fn unknown_template_reference(
+    binding: &ResolvedBinding,
+    env_name: &str,
+    template: &str,
+    reference: &str,
+) -> RepoboxError {
+    StackErrorCode::UnknownTemplateReference.error(format!(
+        "binding `{}` env `{env_name}` template `{template}` cannot resolve `{{{reference}}}`",
+        binding.wire.name
+    ))
+}
+
+#[allow(dead_code)]
+fn validate_consumes_acyclic(table: &BindingTable) -> Result<()> {
+    let bindings = table
+        .bindings
+        .iter()
+        .map(|binding| (binding.wire.name.as_str(), binding))
+        .collect::<BTreeMap<_, _>>();
+    let mut states = BTreeMap::<&str, u8>::new();
+    let mut path = Vec::<&str>::new();
+
+    for name in bindings.keys().copied() {
+        visit_consumes(name, &bindings, &mut states, &mut path)?;
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn visit_consumes<'a>(
+    name: &'a str,
+    bindings: &BTreeMap<&'a str, &'a ResolvedBinding>,
+    states: &mut BTreeMap<&'a str, u8>,
+    path: &mut Vec<&'a str>,
+) -> Result<()> {
+    match states.get(name) {
+        Some(2) => return Ok(()),
+        Some(1) => {
+            let start = path.iter().position(|entry| *entry == name).unwrap_or(0);
+            let mut cycle = path[start..].to_vec();
+            cycle.push(name);
+            return Err(StackErrorCode::BindingCycleDetected.error(format!(
+                "workspace bindings form a consumes cycle: {}",
+                cycle.join(" -> ")
+            )));
+        }
+        _ => {}
+    }
+
+    states.insert(name, 1);
+    path.push(name);
+    let binding = bindings.get(name).expect("binding is indexed");
+    for consumed in &binding.consumes {
+        if bindings.contains_key(consumed.as_str()) {
+            visit_consumes(consumed, bindings, states, path)?;
+        }
+    }
+    path.pop();
+    states.insert(name, 2);
+    Ok(())
+}
+
 /// Dispatch a `repobox stack` subcommand.
 ///
 /// This is the seam that the sandboxed-stacks rollout fills in: P1A-6 adds
@@ -719,14 +983,15 @@ mod tests {
     use repobox_core::stack::{BindingMode, GuardCode, ModeSource};
     use repobox_core::stack_errors::StackErrorCode;
     use repobox_core::workspace::{
-        BindingMode as WorkspaceBindingMode, StateEnvBinding, WorkspaceConfig,
+        BindingMode as WorkspaceBindingMode, EnvValueConfig, GeneratedSecretConfig,
+        StateEnvBinding, WorkspaceConfig,
     };
     use tempfile::tempdir;
 
     use super::{
         AttachmentConfig, BindingTable, GuardOutcome, GuardSeverity, ModeSelections,
-        ResolvedBinding, WorkspaceContext, environment_mode_selections, explicit_mode_selections,
-        resolve_modes, validate_explicit_mode_flags,
+        ResolvedBinding, WorkspaceContext, environment_mode_selections, expand_templates,
+        explicit_mode_selections, resolve_modes, validate_explicit_mode_flags,
     };
     use crate::cli::{EnvironmentSelector, StackUpArgs};
 
@@ -1075,6 +1340,270 @@ mod tests {
                 assert!(config.refuse_when_shared);
             }
             _ => panic!("alembic env must retain its detailed state descriptor"),
+        }
+    }
+
+    #[test]
+    fn template_expansion_table_cases() {
+        struct Case {
+            name: &'static str,
+            flags: &'static [(&'static str, BindingMode)],
+            api_url: &'static str,
+            web_url: &'static str,
+        }
+
+        let cases = [
+            Case {
+                name: "local-web",
+                flags: &[("web", BindingMode::Local)],
+                api_url: "https://api.preprod.abhirupghosh.com",
+                web_url: "http://127.0.0.1:3517",
+            },
+            Case {
+                name: "local-api-worker-branch-postgres",
+                flags: &[
+                    ("api", BindingMode::Local),
+                    ("worker", BindingMode::Local),
+                    ("postgres", BindingMode::Branch),
+                ],
+                api_url: "http://127.0.0.1:8000",
+                web_url: "https://app.preprod.abhirupghosh.com",
+            },
+            Case {
+                name: "local-web-api",
+                flags: &[("web", BindingMode::Local), ("api", BindingMode::Local)],
+                api_url: "http://127.0.0.1:8000",
+                web_url: "http://127.0.0.1:3517",
+            },
+        ];
+
+        for case in cases {
+            let mut config = workspace_config();
+            let web_env = &mut config.bindings.get_mut("web").expect("web binding").env;
+            web_env.insert(
+                "API_REFERENCE".to_owned(),
+                EnvValueConfig {
+                    value: Some("{api.url}/v1".to_owned()),
+                    generated: None,
+                    build_arg: false,
+                },
+            );
+            web_env.insert(
+                "WORKSPACE_NAMESPACE".to_owned(),
+                EnvValueConfig {
+                    value: Some("{namespace}".to_owned()),
+                    generated: None,
+                    build_arg: false,
+                },
+            );
+            let selections = ModeSelections {
+                flags: case
+                    .flags
+                    .iter()
+                    .map(|(name, mode)| ((*name).to_owned(), *mode))
+                    .collect(),
+                env: BTreeMap::new(),
+            };
+            let environment = format!("feature/{}", case.name);
+            let table = resolve_modes(&config, &environment, &selections, false)
+                .unwrap_or_else(|error| panic!("{} did not resolve: {error}", case.name));
+            let plan = expand_templates(&table)
+                .unwrap_or_else(|error| panic!("{} did not expand: {error}", case.name));
+
+            assert_eq!(
+                plan.values,
+                BTreeMap::from([("NODE_ENV".to_owned(), "development".to_owned())]),
+                "{} literal values",
+                case.name
+            );
+            assert_eq!(
+                plan.templates,
+                BTreeMap::from([
+                    ("API_REFERENCE".to_owned(), format!("{}/v1", case.api_url),),
+                    ("PEPPER_API_URL".to_owned(), case.api_url.to_owned()),
+                    ("NEURA_API_BASE_URL".to_owned(), case.api_url.to_owned(),),
+                    ("NEURA_APP_BASE_URL".to_owned(), case.web_url.to_owned(),),
+                    (
+                        "NEXT_PUBLIC_WORKOS_REDIRECT_URI".to_owned(),
+                        format!("{}/auth/workos/callback", case.web_url),
+                    ),
+                    (
+                        "WORKSPACE_NAMESPACE".to_owned(),
+                        table.isolation.namespace.clone(),
+                    ),
+                ]),
+                "{} expanded templates",
+                case.name
+            );
+            assert_eq!(
+                plan.build_arg_names,
+                BTreeSet::from([
+                    "NEXT_PUBLIC_GMAIL_WRITEBACK_ENABLED".to_owned(),
+                    "NEXT_PUBLIC_WORKOS_REDIRECT_URI".to_owned(),
+                    "NEXT_SERVER_ACTIONS_ENCRYPTION_KEY".to_owned(),
+                ]),
+                "{} build args",
+                case.name
+            );
+            assert_eq!(
+                plan.generated.keys().cloned().collect::<BTreeSet<_>>(),
+                BTreeSet::from(["NEXT_SERVER_ACTIONS_ENCRYPTION_KEY".to_owned()]),
+                "{} generated descriptors",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_template_reference_is_usage_error() {
+        let cases = ["{missing.url}", "{missing}", "{url"];
+
+        for template in cases {
+            let mut config = workspace_config();
+            config
+                .bindings
+                .get_mut("web")
+                .expect("web binding")
+                .env
+                .get_mut("NODE_ENV")
+                .expect("NODE_ENV descriptor")
+                .value = Some(template.to_owned());
+            let table = resolve_modes(
+                &config,
+                "feature/unknown-template",
+                &ModeSelections::default(),
+                false,
+            )
+            .expect("fixture resolves");
+
+            let error = expand_templates(&table).expect_err("unknown template must fail");
+            assert_catalog_error(error.clone(), StackErrorCode::UnknownTemplateReference);
+            assert!(error.message.contains("NODE_ENV"));
+            assert!(error.message.contains(template));
+        }
+    }
+
+    #[test]
+    fn binding_cycle_detected() {
+        let yaml = workspace_yaml_with_binding_consume("api", "web");
+        let config = WorkspaceConfig::from_yaml(&yaml).expect("cycle is otherwise valid YAML");
+        let table = resolve_modes(
+            &config,
+            "feature/consumes-cycle",
+            &ModeSelections::default(),
+            false,
+        )
+        .expect("modes resolve before expansion");
+
+        let error = expand_templates(&table).expect_err("api -> web -> api must fail");
+        assert_catalog_error(error.clone(), StackErrorCode::BindingCycleDetected);
+        assert!(error.message.contains("api -> web -> api"));
+    }
+
+    #[test]
+    fn template_expansion_rejects_key_collisions() {
+        let mut config = workspace_config();
+        config
+            .bindings
+            .get_mut("web")
+            .expect("web binding")
+            .env
+            .insert(
+                "PEPPER_API_URL".to_owned(),
+                EnvValueConfig {
+                    value: Some("literal collision".to_owned()),
+                    generated: None,
+                    build_arg: false,
+                },
+            );
+        let table = resolve_modes(
+            &config,
+            "feature/attachment-collision",
+            &ModeSelections::default(),
+            false,
+        )
+        .expect("fixture resolves");
+
+        let error = expand_templates(&table).expect_err("collision must be rejected");
+        assert_catalog_error(error, StackErrorCode::WorkspaceManifestInvalid);
+    }
+
+    #[test]
+    fn committed_workspace_fixture_produces_attachment_plan() {
+        let config = workspace_config();
+        let table = resolve_modes(
+            &config,
+            "feature/committed-fixture",
+            &ModeSelections::default(),
+            false,
+        )
+        .expect("resolve committed fixture");
+        let plan = expand_templates(&table).expect("expand committed fixture");
+
+        assert_eq!(
+            plan.values,
+            BTreeMap::from([("NODE_ENV".to_owned(), "development".to_owned())])
+        );
+        assert_eq!(
+            plan.templates,
+            BTreeMap::from([
+                (
+                    "NEXT_PUBLIC_WORKOS_REDIRECT_URI".to_owned(),
+                    "https://app.preprod.abhirupghosh.com/auth/workos/callback".to_owned(),
+                ),
+                (
+                    "PEPPER_API_URL".to_owned(),
+                    "https://api.preprod.abhirupghosh.com".to_owned(),
+                ),
+                (
+                    "NEURA_API_BASE_URL".to_owned(),
+                    "https://api.preprod.abhirupghosh.com".to_owned(),
+                ),
+                (
+                    "NEURA_APP_BASE_URL".to_owned(),
+                    "https://app.preprod.abhirupghosh.com".to_owned(),
+                ),
+            ])
+        );
+        assert_eq!(
+            plan.build_arg_names,
+            BTreeSet::from([
+                "NEXT_PUBLIC_GMAIL_WRITEBACK_ENABLED".to_owned(),
+                "NEXT_PUBLIC_WORKOS_REDIRECT_URI".to_owned(),
+                "NEXT_SERVER_ACTIONS_ENCRYPTION_KEY".to_owned(),
+            ])
+        );
+        assert_eq!(
+            plan.generated,
+            BTreeMap::from([(
+                "NEXT_SERVER_ACTIONS_ENCRYPTION_KEY".to_owned(),
+                GeneratedSecretConfig {
+                    stable_per_environment: true,
+                    bytes: 32,
+                },
+            )])
+        );
+
+        let source = include_str!("stack.rs");
+        for declaration in [
+            "pub(crate) struct BindingTable",
+            "pub(crate) struct ResolvedBinding",
+            "pub(crate) struct AttachmentPlan",
+        ] {
+            let declaration_offset = source.find(declaration).expect("resolver declaration");
+            let derive_offset = source[..declaration_offset]
+                .rfind("#[derive(")
+                .expect("resolver derive");
+            let derive_end = source[derive_offset..]
+                .find(")]")
+                .map(|offset| derive_offset + offset + 2)
+                .expect("complete derive");
+            let derive = &source[derive_offset..derive_end];
+            assert!(
+                !derive.contains("Serialize"),
+                "{declaration} is serializable"
+            );
+            assert!(!derive.contains("JsonSchema"), "{declaration} has a schema");
         }
     }
 
