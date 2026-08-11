@@ -19,6 +19,9 @@ All notable changes to Repobox will be documented here.
 
 ### Changed
 
+- Made `local.compose_service` optional for native runtimes while retaining its
+  requirement for Compose, honored explicitly configured Compose files during
+  detection, and detected `docker-compose.services.yml` and `.yaml` by default.
 - Moved canonical GitHub source and Homebrew distribution ownership to the
   `abhirupghosh` organization.
 - Extended provider readiness budgets to tolerate observed PlanetScale

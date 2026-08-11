@@ -2445,7 +2445,7 @@ async fn compose_runtime(
         .config
         .services
         .values()
-        .map(|service| service.local.compose_service.clone())
+        .filter_map(|service| service.local.compose_service.clone())
         .collect::<BTreeSet<_>>();
     let mappings = detection
         .services
