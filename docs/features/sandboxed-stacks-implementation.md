@@ -3,7 +3,7 @@
 **Status:** ready for dispatch, pending the decisions in §4
 **Date:** 2026-08-09
 **Design:** [`sandboxed-stacks.md`](sandboxed-stacks.md) (adversarially verified)
-**Binding package definitions:** [`sandboxed-stacks-packages.json`](sandboxed-stacks-packages.json) — 56 work packages; each package's `corrections[]` entries **override** its drafted text.
+**Binding package definitions:** [`sandboxed-stacks-packages.json`](sandboxed-stacks-packages.json) — 57 work packages; each package's `corrections[]` entries **override** its drafted text.
 
 This plan was produced by 7 planning agents (one per track) and then adversarially reviewed by 3 independent verifiers (codebase grounding, agent-executability, scope/sizing) against the live checkouts. The reviewers' 29 blocker and 46 major findings are folded in: every dependency edge now resolves, every contested file has exactly one owner, sizes are honest, and acceptance commands were repaired where they could never pass (inverted `grep -qv .` idioms, `cargo run` outside a fixture workspace, line-wrapped grep targets).
 
@@ -47,7 +47,7 @@ Product-side agent-friendliness is enforced per package: `--json/--dry-run/--yes
 - **Gates 3/4:** containerized local bindings; hosted/pinned-image modes (explicitly deferrable).
 
 **Critical path to the end of Phase 1:**
-`AX-1 → AX-3 → P1A-5 → P1A-6 → P1B-1 → P1B-2 → P1B-3 → P1B-7 → P1B-9 → AX-6 → AX-7 → P1-EXIT`, with P0 (credentials, manifest, spike), P1A-1/2/3/4, P1B-4/5/6, and AX-2/4/5 running in parallel alongside it. Everything on the critical path is size S/M; the only L-sized packages (P2-2, P2-4, P3-3, P3-5, P3-6) sit in later phases and carry split instructions in their `corrections[]`.
+`AX-1 → AX-3`, then the `AX-4` catalog plus `P1A-3` and `P1A-5` converge at `P1A-6 → P1B-1 → P1B-2 → P1B-3 → P1B-7 → P1B-8 → P1B-9 → AX-6`. From there, `AX-6 → AX-7`, while `P0-1`, `P1B-9`, and `AX-6` converge at `E2E-CERT`; `AX-7`, `E2E-CERT`, and `P1B-9` then converge at `P1-EXIT`. P0 (credentials, manifest, spike), P1A-1/2/4, P1B-4/5/6, and AX-2/5 run in parallel alongside it. Everything on the critical path is size S/M; the only L-sized packages (P2-2, P2-4, P3-3, P3-5, P3-6) sit in later phases and carry split instructions in their `corrections[]`.
 
 ## 3. Single-owner rules for hot files
 
@@ -55,8 +55,8 @@ The reviewers' biggest structural finding: three tracks drafted independently ha
 
 | Surface | Owner |
 |---|---|
-| `crates/repobox/src/cli.rs` stack grammar (incl. `--remote/--older-than/--hosted/--image`, `logs`, `restart`) | **P1A-5** — later packages edit help text only |
-| `crates/repobox/src/stack.rs` | Created by **P1A-5**; serialized edit chain enforced by `depends_on` |
+| `crates/repobox/src/cli.rs` stack grammar (incl. `--remote/--older-than/--hosted/--image`, `logs`, `restart`) | **P1A-5** — later packages edit help text only; mode flags are explicit-only Clap inputs, never environment defaults |
+| `crates/repobox/src/stack.rs` | Created by **P1A-5**; serialized edit chain includes **P1A-6 → P1B-1 → P1B-2 → P1B-3 → P1B-7 → P1B-8 → P1B-9** and is enforced by `depends_on` |
 | Wire types (`BindingMode`, `ModeSource`, `GuardCode`, `StackPlan`, `StackStatus`) in `crates/repobox-core/src/stack.rs` | **AX-3** — everyone else imports |
 | `namespace_prefix` in `identity.rs` | **P1A-2** |
 | `WorkspaceConfig` home | **P1A-3** — `crates/repobox-core/src/workspace.rs` (ratified; not `config.rs`) |
@@ -64,15 +64,37 @@ The reviewers' biggest structural finding: three tracks drafted independently ha
 | `generate-schemas.sh` loop + `contract_schemas()` | **AX-3** extends once; additions append behind it |
 | Golden files | **AX-6** (single system; P1B-3's duplicate deleted) |
 | Committed workspace-manifest fixture | **P1A-3** (one copy; consumers reference it) |
+| `repobox help stack` | **AX-4** creates the topic and not-found wiring; **P1A-7** only appends workspace/configuration guidance after AX-4 |
 | `agent-contract.md` error-code table | Append-only; **AX-4** owns format + drift test |
 | `Cargo.toml` members + `release.yml` crate arrays | Serialized P2-2 → P3-5 → P4-2 |
+
+Mode provenance follows the same ownership boundary: P1A-6 loads `WorkspaceContext` and validates
+only explicit CLI mode flags; P1B-1 separately reads `REPOBOX_LOCAL`/`REPOBOX_BRANCH` and is the
+sole implementation of `resolve_modes()` precedence (`flag > env > guard > manifest`). This keeps
+`ModeSource::Flag` distinguishable from `ModeSource::Env` instead of letting Clap merge both inputs.
+P1B-1's `BindingTable` is `pub(crate)` internal resolver state containing `ResolvedBinding` rows.
+Each row wraps one AX-3 `StackBinding` plus only the non-secret committed-manifest descriptors needed
+by guards and expansion: role, consumes, publish templates, attachment configuration, and build-arg
+names. It never contains resolved secret values and is never serialized, schema-registered, or
+persisted. P1B-3 returns exactly one private, non-serializable `AttachmentPlan` partitioned into
+literal `values`, expanded `templates`, `build_arg_names`, and unresolved generated-secret
+descriptors; P1B-7 consumes that shape without inventing another attachment model. P1B-3 and P1B-9
+depend directly on AX-4 for `unknown_template_reference`, `binding_cycle_detected`, and
+`stack_state_invalid`; P2-7 likewise depends on AX-4 for provider-agnostic
+`provider_branch_listing_unavailable`. AX-4 PR #85 must carry these exhaustive-catalog amendments
+before those packages dispatch. P1B-1 explicitly maps P1A-3 `workspace::BindingMode` defaults into AX-3
+`stack::BindingMode`; P1B-8 maps internal rows into AX-3 `StackStatus`, the sole public
+resolver-output schema. P1B-9 durably stores only a secret-free `PersistedStackState` containing
+that `StackStatus` snapshot plus PID, process-group, start-identity, and start-time metadata. Process
+identity is Linux `/proc/<pid>/stat` starttime or macOS `proc_pidinfo` BSD start time and must match
+before signalling; persisted HTTP(S) URLs contain no userinfo, query, or fragment.
 
 ## 4. Decisions required before dispatch
 
 | # | Decision | Blocks | Recommendation |
 |---|---|---|---|
 | D1 | Package-state store | AX-1 | **Resolved 2026-08-09 (user): GitHub issues** on `abhirupghosh/repobox` — one issue per package, track epics as parents, assignee = owner, PRs close via `Closes #N`. AX-1 re-scoped: protocol doc + PR template, no checkbox ledger |
-| D2 | Branch/namespace prefix `sbx-` vs existing `rbx-` | P1A-2, P1B-1, P2-7 | Settle in the P0-3 ADR: `sbx-` for stack-created branches; `rbx-` listed read-only, never reaped |
+| D2 | Branch/namespace prefix | P1A-2, P1B-1, P2-7 | **Resolved: reuse `rbx-`** for stack-created branches; reap eligibility requires the `_repobox_identity` stamp plus age, never prefix alone; do not introduce `sbx-` |
 | D3 | Schema-compat ruling: relaxing required `compose_service` in committed `config-v1.json` | P1A-1 | Allow, with an explicit Compatibility-section entry (widens writer acceptance) |
 | D4 | Master-key distribution (design requires cross-machine-identical derived secrets) | P1B-5, P1B-7 | Master key in Infisical (machine identity); OS keyring as cache |
 | D5 | Home for ops runbooks | — | **Applied**: `platform/docs/runbooks/` with `.html` pairs |
@@ -95,7 +117,7 @@ For the record (details in each package's `corrections[]`):
 4. **Acceptance repairs**: inverted `grep -qv .` (fails exactly when correct) → `! … | grep -q .`; `cargo run` assertions moved into fixture workspaces (the repo root has no `.repobox.yml`, so they exited 3 before emitting the asserted JSON); pinned commit-count and line-wrapped grep targets fixed.
 5. **Grounding fixes**: `Branch.created_at` is already required (P2-1's `Option` change dropped — it would have been a non-additive break); `mod stamp;`/`mod preflight;` registrations added; new crates added to the two hardcoded `release.yml` arrays; the design doc's `--quick` corrected to `--mode quick` everywhere.
 6. **Honest sizing**: five packages re-marked L with split instructions; three bumped S→M.
-7. **Safety edges**: P1B-4/P1B-7 now depend on P0-1 (shared mode refuses a credential it cannot prove read-only); credential-gated packages carry STOP CONDITIONS.
+7. **Safety edges**: P1B-4/P1B-7 now depend on P0-1. P1B-4 only materializes the provisioned tooling bundle; P1B-7, where resolved mode and environment layers meet, refuses shared mode unless `DATABASE_URL` comes exclusively from P0-1's proven `XATA_PREPROD_RO_URL` at `preprod:/repobox`. Credential-gated packages carry STOP CONDITIONS.
 
 ## 6. How to start
 
