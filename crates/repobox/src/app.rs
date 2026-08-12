@@ -108,6 +108,7 @@ pub async fn run(cli: Cli, output: &Output, cancellation: &OperationCancellation
             )
             .await
         }
+        Command::Stack(command) => crate::stack::dispatch(&cli, output, &repository, command).await,
         Command::Auth(command) => auth(&cli, output, command).await,
         Command::Env(command) => {
             environment(&cli, output, &repository, command, cancellation).await
