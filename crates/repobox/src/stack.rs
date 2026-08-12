@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use repobox_core::identity::{namespace_prefix, validate_environment_name};
 use repobox_core::paths::RepoboxPaths;
-use repobox_core::stack::{BindingKind, BindingMode, IsolationPlan, ModeSource, StackBinding};
+use repobox_core::stack::{
+    BindingKind, BindingMode, GuardApplication, GuardCode, IsolationPlan, ModeSource, StackBinding,
+};
 use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::workspace::{
     self, BindingRole, EnvValueConfig, StateEnvBinding, WorkspaceConfig,
@@ -44,9 +46,29 @@ pub(crate) struct ResolvedBinding {
     wire: StackBinding,
     role: Option<BindingRole>,
     consumes: Vec<String>,
+    has_local_recipe: bool,
     publish_templates: BTreeMap<String, String>,
     attachment_env: BTreeMap<String, AttachmentConfig>,
     build_arg_names: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GuardSeverity {
+    Force,
+    Warn,
+}
+
+/// A private guard result retained for later status and execution packages.
+///
+/// `GuardCode` is the AX-3-owned wire identifier. Keeping it here instead of a
+/// second string enum makes the internal resolver and public stack JSON agree
+/// by construction.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct GuardOutcome {
+    guard: GuardCode,
+    forced_mode: Option<BindingMode>,
+    reason: String,
+    severity: GuardSeverity,
 }
 
 /// The private binding resolver result. Public JSON is produced from AX-3
@@ -58,6 +80,8 @@ pub(crate) struct BindingTable {
     environment: String,
     bindings: Vec<ResolvedBinding>,
     isolation: IsolationPlan,
+    guard_outcomes: Vec<GuardOutcome>,
+    overridden_guards: Vec<GuardOutcome>,
 }
 
 /// Inputs at the two user-controlled precedence levels. Keeping these maps
@@ -233,6 +257,7 @@ fn resolve_modes(
     manifest: &WorkspaceConfig,
     environment: &str,
     selections: &ModeSelections,
+    confirmed: bool,
 ) -> Result<BindingTable> {
     validate_environment_name(environment)?;
     validate_selection_names(manifest, selections)?;
@@ -294,6 +319,7 @@ fn resolve_modes(
             },
             role: Some(binding.role),
             consumes: binding.consumes.clone(),
+            has_local_recipe: binding.local.is_some(),
             publish_templates: binding.publishes.clone(),
             attachment_env,
             build_arg_names,
@@ -325,6 +351,7 @@ fn resolve_modes(
             },
             role: None,
             consumes: Vec::new(),
+            has_local_recipe: binding.local.is_some(),
             publish_templates: BTreeMap::new(),
             attachment_env,
             build_arg_names: BTreeSet::new(),
@@ -332,12 +359,251 @@ fn resolve_modes(
     }
 
     bindings.sort_by(|left, right| left.wire.name.cmp(&right.wire.name));
-    Ok(BindingTable {
+    let mut table = BindingTable {
         workspace: manifest.workspace.name.clone(),
         environment: environment.to_owned(),
         bindings,
         isolation,
-    })
+        guard_outcomes: Vec::new(),
+        overridden_guards: Vec::new(),
+    };
+    apply_guards(&mut table, selections, confirmed)?;
+    Ok(table)
+}
+
+/// Apply the role- and dependency-derived guard layer after mode selection.
+///
+/// Flags and environment selections keep their documented precedence over
+/// guards. An explicit guarded `--shared` selection is the sole escalation:
+/// it is refused until the caller also supplies the global `--yes` flag.
+fn apply_guards(
+    table: &mut BindingTable,
+    selections: &ModeSelections,
+    confirmed: bool,
+) -> Result<()> {
+    let local_queue_consumers = table
+        .bindings
+        .iter()
+        .filter(|binding| {
+            binding.role == Some(BindingRole::QueueConsumer)
+                && binding.wire.mode == BindingMode::Local
+        })
+        .map(|binding| (binding.wire.name.clone(), binding.consumes.clone()))
+        .collect::<Vec<_>>();
+
+    if !local_queue_consumers.is_empty() {
+        let consumers = local_queue_consumers
+            .iter()
+            .map(|(name, _)| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        apply_forcing_guard(
+            table,
+            selections,
+            confirmed,
+            "temporal",
+            GuardCode::SharedTemporalRefused,
+            BindingMode::Local,
+            format!(
+                "local queue consumer(s) {consumers} require `temporal` to be `local` to avoid polling shared preprod task queues"
+            ),
+        )?;
+    }
+
+    let shared_migration_bindings = table
+        .bindings
+        .iter()
+        .filter(|binding| {
+            binding.wire.kind == BindingKind::State
+                && binding.wire.mode == BindingMode::Shared
+                && binding.attachment_env.values().any(|config| {
+                    matches!(
+                        config,
+                        AttachmentConfig::State(StateEnvBinding::Detailed(details))
+                            if details.refuse_when_shared
+                    )
+                })
+        })
+        .map(|binding| binding.wire.name.clone())
+        .collect::<Vec<_>>();
+    for name in shared_migration_bindings {
+        table.guard_outcomes.push(GuardOutcome {
+            guard: GuardCode::MigrationAgainstSharedDataRefused,
+            forced_mode: None,
+            reason: format!(
+                "`{name}` is `shared`, so migration-only environment variables are withheld and migration-shaped commands must be refused"
+            ),
+            severity: GuardSeverity::Force,
+        });
+    }
+
+    if table
+        .bindings
+        .iter()
+        .any(|binding| binding.wire.name == "redis" && binding.wire.mode == BindingMode::Shared)
+    {
+        apply_forcing_guard(
+            table,
+            selections,
+            confirmed,
+            "redis",
+            GuardCode::RedisNeverShared,
+            BindingMode::Local,
+            "`redis` must be `local` because shared preprod Redis is passwordless and inaccessible outside its private network".to_owned(),
+        )?;
+    }
+
+    let local_nats_consumers = local_queue_consumers
+        .iter()
+        .filter(|(_, consumes)| consumes.iter().any(|name| name == "nats"))
+        .map(|(name, _)| format!("`{name}`"))
+        .collect::<Vec<_>>();
+    if !local_nats_consumers.is_empty() {
+        apply_forcing_guard(
+            table,
+            selections,
+            confirmed,
+            "nats",
+            GuardCode::NatsRequiredForOutbox,
+            BindingMode::Local,
+            format!(
+                "local queue consumer(s) {} consume `nats`, so `nats` is required in `local` mode",
+                local_nats_consumers.join(", ")
+            ),
+        )?;
+    }
+
+    let local_code_bindings = table
+        .bindings
+        .iter()
+        .filter(|binding| {
+            binding.wire.kind == BindingKind::Code && binding.wire.mode == BindingMode::Local
+        })
+        .map(|binding| binding.wire.name.clone())
+        .collect::<BTreeSet<_>>();
+    let shared_consumers = table
+        .bindings
+        .iter()
+        .filter(|binding| {
+            binding.role == Some(BindingRole::Http)
+                && binding.wire.mode == BindingMode::Shared
+                && binding
+                    .consumes
+                    .iter()
+                    .any(|name| local_code_bindings.contains(name))
+        })
+        .map(|binding| {
+            let local_dependencies = binding
+                .consumes
+                .iter()
+                .filter(|name| local_code_bindings.contains(*name))
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (binding.wire.name.clone(), local_dependencies)
+        })
+        .collect::<Vec<_>>();
+    for (consumer, dependencies) in shared_consumers {
+        table.guard_outcomes.push(GuardOutcome {
+            guard: GuardCode::SharedFrontendIsShared,
+            forced_mode: None,
+            reason: format!(
+                "shared HTTP binding `{consumer}` consumes local binding(s) {dependencies}; add `--local {consumer}` because shared deployments cannot be repointed per sandbox"
+            ),
+            severity: GuardSeverity::Warn,
+        });
+    }
+
+    Ok(())
+}
+
+fn apply_forcing_guard(
+    table: &mut BindingTable,
+    selections: &ModeSelections,
+    confirmed: bool,
+    binding_name: &str,
+    guard: GuardCode,
+    forced_mode: BindingMode,
+    reason: String,
+) -> Result<()> {
+    let Some(index) = table
+        .bindings
+        .iter()
+        .position(|binding| binding.wire.name == binding_name)
+    else {
+        return Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
+            "guard `{}` requires `{binding_name}` to be declared in {}, but the active guard target is missing: {reason}",
+            guard.as_str(),
+            workspace::WORKSPACE_FILE_NAME,
+        )));
+    };
+    let requested_mode = table.bindings[index].wire.mode;
+    if requested_mode == forced_mode {
+        validate_forced_local_target(&table.bindings[index], binding_name, guard)?;
+        return Ok(());
+    }
+
+    let outcome = GuardOutcome {
+        guard,
+        forced_mode: Some(forced_mode),
+        reason: reason.clone(),
+        severity: GuardSeverity::Force,
+    };
+    let explicitly_shared = selections.flags.get(binding_name) == Some(&BindingMode::Shared);
+    if explicitly_shared {
+        if !confirmed {
+            return Err(RepoboxError::new(
+                ErrorKind::Usage,
+                "confirmation_required",
+                format!(
+                    "guard `{}` refuses `--shared {binding_name}` without explicit confirmation: {reason}",
+                    guard.as_str()
+                ),
+            )
+            .with_suggestion(format!(
+                "Review the risk, then re-run with `--shared {binding_name} --yes` to override this guard."
+            )));
+        }
+        table.overridden_guards.push(outcome);
+        return Ok(());
+    }
+
+    if matches!(
+        table.bindings[index].wire.mode_source,
+        ModeSource::Flag | ModeSource::Env
+    ) {
+        return Ok(());
+    }
+
+    validate_forced_local_target(&table.bindings[index], binding_name, guard)?;
+
+    table.bindings[index].wire.mode = forced_mode;
+    table.bindings[index].wire.mode_source = ModeSource::Guard;
+    table.bindings[index].wire.guard = Some(GuardApplication {
+        code: guard,
+        forced_mode,
+        requested_mode: Some(requested_mode),
+        reason,
+        override_command: Some(format!("repobox stack up --shared {binding_name} --yes")),
+    });
+    table.guard_outcomes.push(outcome);
+    Ok(())
+}
+
+fn validate_forced_local_target(
+    binding: &ResolvedBinding,
+    binding_name: &str,
+    guard: GuardCode,
+) -> Result<()> {
+    if binding.wire.kind == BindingKind::State && binding.has_local_recipe {
+        return Ok(());
+    }
+
+    Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
+        "guard `{}` cannot force `{binding_name}` to `local`: the target must be a state binding with a `local` image/port recipe in {}",
+        guard.as_str(),
+        workspace::WORKSPACE_FILE_NAME,
+    )))
 }
 
 fn validate_selection_names(manifest: &WorkspaceConfig, selections: &ModeSelections) -> Result<()> {
@@ -407,7 +673,7 @@ const fn workspace_mode_to_wire(mode: workspace::BindingMode) -> BindingMode {
 // The `async` signature is the seam P1A-6 and P1B fill with awaited work.
 #[allow(clippy::unused_async)]
 pub async fn dispatch(
-    _cli: &Cli,
+    cli: &Cli,
     _output: &Output,
     repository: &Path,
     command: StackCommand,
@@ -437,6 +703,7 @@ pub async fn dispatch(
                     flags,
                     env: environment_selections,
                 },
+                cli.yes,
             )?;
             "up"
         }
@@ -464,15 +731,17 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
 
-    use repobox_core::stack::{BindingMode, ModeSource};
+    use repobox_core::stack::{BindingMode, GuardCode, ModeSource};
     use repobox_core::stack_errors::StackErrorCode;
-    use repobox_core::workspace::{StateEnvBinding, WorkspaceConfig};
+    use repobox_core::workspace::{
+        BindingMode as WorkspaceBindingMode, StateEnvBinding, WorkspaceConfig,
+    };
     use tempfile::tempdir;
 
     use super::{
-        AttachmentConfig, BindingTable, ModeSelections, ResolvedBinding, WorkspaceContext,
-        environment_mode_selections, explicit_mode_selections, resolve_modes,
-        validate_explicit_mode_flags,
+        AttachmentConfig, BindingTable, GuardOutcome, GuardSeverity, ModeSelections,
+        ResolvedBinding, WorkspaceContext, environment_mode_selections, explicit_mode_selections,
+        resolve_modes, validate_explicit_mode_flags,
     };
     use crate::cli::{EnvironmentSelector, StackUpArgs};
 
@@ -514,6 +783,72 @@ mod tests {
 
     fn workspace_config() -> WorkspaceConfig {
         WorkspaceConfig::from_yaml(WORKSPACE_FIXTURE).expect("parse workspace fixture")
+    }
+
+    fn workspace_yaml_without_state(name: &str) -> String {
+        let mut manifest: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(WORKSPACE_FIXTURE).expect("parse workspace fixture as YAML");
+        let state = manifest
+            .as_mapping_mut()
+            .expect("workspace fixture root mapping")
+            .get_mut(serde_yaml_ng::Value::String("state".to_owned()))
+            .and_then(serde_yaml_ng::Value::as_mapping_mut)
+            .expect("workspace fixture state mapping");
+        assert!(
+            state
+                .remove(serde_yaml_ng::Value::String(name.to_owned()))
+                .is_some(),
+            "workspace fixture must declare state binding {name}"
+        );
+        serde_yaml_ng::to_string(&manifest).expect("serialize modified workspace fixture")
+    }
+
+    fn workspace_yaml_with_binding_consume(binding: &str, consumed: &str) -> String {
+        let mut manifest: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(WORKSPACE_FIXTURE).expect("parse workspace fixture as YAML");
+        let bindings = manifest
+            .as_mapping_mut()
+            .expect("workspace fixture root mapping")
+            .get_mut(serde_yaml_ng::Value::String("bindings".to_owned()))
+            .and_then(serde_yaml_ng::Value::as_mapping_mut)
+            .expect("workspace fixture bindings mapping");
+        let binding = bindings
+            .get_mut(serde_yaml_ng::Value::String(binding.to_owned()))
+            .and_then(serde_yaml_ng::Value::as_mapping_mut)
+            .unwrap_or_else(|| panic!("workspace fixture must declare code binding {binding}"));
+        binding.insert(
+            serde_yaml_ng::Value::String("consumes".to_owned()),
+            serde_yaml_ng::Value::Sequence(vec![serde_yaml_ng::Value::String(consumed.to_owned())]),
+        );
+        serde_yaml_ng::to_string(&manifest).expect("serialize modified workspace fixture")
+    }
+
+    fn workspace_yaml_without_state_local(name: &str) -> String {
+        let mut manifest: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(WORKSPACE_FIXTURE).expect("parse workspace fixture as YAML");
+        let state = manifest
+            .as_mapping_mut()
+            .expect("workspace fixture root mapping")
+            .get_mut(serde_yaml_ng::Value::String("state".to_owned()))
+            .and_then(serde_yaml_ng::Value::as_mapping_mut)
+            .expect("workspace fixture state mapping");
+        let target = state
+            .get_mut(serde_yaml_ng::Value::String(name.to_owned()))
+            .and_then(serde_yaml_ng::Value::as_mapping_mut)
+            .unwrap_or_else(|| panic!("workspace fixture must declare state binding {name}"));
+        assert!(
+            target
+                .remove(serde_yaml_ng::Value::String("local".to_owned()))
+                .is_some(),
+            "workspace fixture state binding {name} must declare local"
+        );
+        if name == "redis" {
+            target.insert(
+                serde_yaml_ng::Value::String("default_mode".to_owned()),
+                serde_yaml_ng::Value::String("shared".to_owned()),
+            );
+        }
+        serde_yaml_ng::to_string(&manifest).expect("serialize modified workspace fixture")
     }
 
     fn binding<'a>(table: &'a BindingTable, name: &str) -> &'a ResolvedBinding {
@@ -649,8 +984,8 @@ mod tests {
             env: BTreeMap::from([("api".to_owned(), BindingMode::Local)]),
         };
 
-        let table =
-            resolve_modes(&config, "feature/mode-precedence", &selections).expect("resolve modes");
+        let table = resolve_modes(&config, "feature/mode-precedence", &selections, false)
+            .expect("resolve modes");
         let api = binding(&table, "api");
 
         assert_eq!(api.wire.mode, BindingMode::Shared);
@@ -669,7 +1004,8 @@ mod tests {
             env: BTreeMap::from([("web".to_owned(), BindingMode::Local)]),
         };
 
-        let table = resolve_modes(&config, "feature/resolver", &selections).expect("resolve modes");
+        let table =
+            resolve_modes(&config, "feature/resolver", &selections, false).expect("resolve modes");
 
         assert_eq!(table.workspace, "platform");
         assert_eq!(table.environment, "feature/resolver");
@@ -717,8 +1053,13 @@ mod tests {
     #[test]
     fn resolve_modes_retains_only_committed_attachment_descriptors() {
         let config = workspace_config();
-        let table = resolve_modes(&config, "feature/metadata", &ModeSelections::default())
-            .expect("resolve modes");
+        let table = resolve_modes(
+            &config,
+            "feature/metadata",
+            &ModeSelections::default(),
+            false,
+        )
+        .expect("resolve modes");
 
         let web = binding(&table, "web");
         assert_eq!(web.consumes, vec!["api"]);
@@ -772,7 +1113,7 @@ mod tests {
             env: BTreeMap::from([("missing".to_owned(), BindingMode::Local)]),
         };
 
-        let error = resolve_modes(&config, "feature/unknown", &selections).unwrap_err();
+        let error = resolve_modes(&config, "feature/unknown", &selections, false).unwrap_err();
         assert_catalog_error(error, StackErrorCode::UnknownBinding);
     }
 
@@ -784,7 +1125,7 @@ mod tests {
             env: BTreeMap::new(),
         };
 
-        let error = resolve_modes(&config, "feature/illegal", &selections).unwrap_err();
+        let error = resolve_modes(&config, "feature/illegal", &selections, false).unwrap_err();
         assert_catalog_error(error, StackErrorCode::IllegalModeForKind);
     }
 
@@ -796,8 +1137,481 @@ mod tests {
             env: BTreeMap::new(),
         };
 
-        let error = resolve_modes(&config, "feature/illegal", &selections).unwrap_err();
+        let error = resolve_modes(&config, "feature/illegal", &selections, false).unwrap_err();
         assert_catalog_error(error, StackErrorCode::IllegalModeForKind);
+    }
+
+    #[derive(Clone, Copy)]
+    enum GuardCase {
+        SharedTemporal,
+        MigrationAgainstSharedData,
+        RedisNeverShared,
+        NatsRequired,
+        SharedFrontend,
+    }
+
+    impl GuardCase {
+        const ALL: [Self; 5] = [
+            Self::SharedTemporal,
+            Self::MigrationAgainstSharedData,
+            Self::RedisNeverShared,
+            Self::NatsRequired,
+            Self::SharedFrontend,
+        ];
+
+        const fn code(self) -> GuardCode {
+            match self {
+                Self::SharedTemporal => GuardCode::SharedTemporalRefused,
+                Self::MigrationAgainstSharedData => GuardCode::MigrationAgainstSharedDataRefused,
+                Self::RedisNeverShared => GuardCode::RedisNeverShared,
+                Self::NatsRequired => GuardCode::NatsRequiredForOutbox,
+                Self::SharedFrontend => GuardCode::SharedFrontendIsShared,
+            }
+        }
+    }
+
+    fn guard_case_inputs(case: GuardCase) -> (WorkspaceConfig, ModeSelections) {
+        let mut config = workspace_config();
+        let mut flags = BTreeMap::new();
+        match case {
+            GuardCase::SharedTemporal => {
+                let consumer = config.bindings.remove("worker").expect("worker binding");
+                config.bindings.insert("jobs".to_owned(), consumer);
+                flags.insert("jobs".to_owned(), BindingMode::Local);
+            }
+            GuardCase::MigrationAgainstSharedData => {}
+            GuardCase::RedisNeverShared => {
+                config
+                    .state
+                    .get_mut("redis")
+                    .expect("redis binding")
+                    .default_mode = WorkspaceBindingMode::Shared;
+            }
+            GuardCase::NatsRequired => {
+                let mut consumer = config.bindings.remove("worker").expect("worker binding");
+                consumer.consumes = vec!["nats".to_owned()];
+                config.bindings.insert("event-poller".to_owned(), consumer);
+                flags.insert("event-poller".to_owned(), BindingMode::Local);
+            }
+            GuardCase::SharedFrontend => {
+                flags.insert("api".to_owned(), BindingMode::Local);
+            }
+        }
+        (
+            config,
+            ModeSelections {
+                flags,
+                env: BTreeMap::new(),
+            },
+        )
+    }
+
+    fn guard_outcome(table: &BindingTable, code: GuardCode) -> &GuardOutcome {
+        table
+            .guard_outcomes
+            .iter()
+            .find(|outcome| outcome.guard == code)
+            .unwrap_or_else(|| panic!("missing guard outcome {}", code.as_str()))
+    }
+
+    #[test]
+    fn guard_cases_are_role_derived_and_machine_readable() {
+        for case in GuardCase::ALL {
+            let (config, selections) = guard_case_inputs(case);
+            let table = resolve_modes(&config, "feature/guards", &selections, false)
+                .expect("guard case resolves");
+            let outcome = guard_outcome(&table, case.code());
+
+            match case {
+                GuardCase::SharedTemporal => {
+                    let reason = "local queue consumer(s) `jobs` require `temporal` to be `local` to avoid polling shared preprod task queues";
+                    assert_eq!(outcome.forced_mode, Some(BindingMode::Local));
+                    assert_eq!(outcome.reason, reason);
+                    assert_eq!(outcome.severity, GuardSeverity::Force);
+                    assert_forced_guard(
+                        &table,
+                        "temporal",
+                        GuardCode::SharedTemporalRefused,
+                        BindingMode::Shared,
+                        reason,
+                    );
+                }
+                GuardCase::MigrationAgainstSharedData => {
+                    assert_eq!(outcome.forced_mode, None);
+                    assert_eq!(
+                        outcome.reason,
+                        "`postgres` is `shared`, so migration-only environment variables are withheld and migration-shaped commands must be refused"
+                    );
+                    assert_eq!(outcome.severity, GuardSeverity::Force);
+                    assert!(binding(&table, "postgres").wire.guard.is_none());
+                }
+                GuardCase::RedisNeverShared => {
+                    let reason = "`redis` must be `local` because shared preprod Redis is passwordless and inaccessible outside its private network";
+                    assert_eq!(outcome.reason, reason);
+                    assert_forced_guard(
+                        &table,
+                        "redis",
+                        GuardCode::RedisNeverShared,
+                        BindingMode::Shared,
+                        reason,
+                    );
+                }
+                GuardCase::NatsRequired => {
+                    let reason = "local queue consumer(s) `event-poller` consume `nats`, so `nats` is required in `local` mode";
+                    assert_eq!(outcome.reason, reason);
+                    assert_forced_guard(
+                        &table,
+                        "nats",
+                        GuardCode::NatsRequiredForOutbox,
+                        BindingMode::Off,
+                        reason,
+                    );
+                }
+                GuardCase::SharedFrontend => {
+                    assert_eq!(outcome.forced_mode, None);
+                    assert_eq!(
+                        outcome.reason,
+                        "shared HTTP binding `web` consumes local binding(s) `api`; add `--local web` because shared deployments cannot be repointed per sandbox"
+                    );
+                    assert_eq!(outcome.severity, GuardSeverity::Warn);
+                    let web = binding(&table, "web");
+                    assert_eq!(web.wire.mode, BindingMode::Shared);
+                    assert_eq!(web.wire.mode_source, ModeSource::Manifest);
+                    assert!(web.wire.guard.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn guard_rejects_manifest_missing_active_temporal_target() {
+        let directory = tempdir().expect("workspace tempdir");
+        let manifest_path = directory.path().join("repobox.workspace.yml");
+        fs::write(&manifest_path, workspace_yaml_without_state("temporal"))
+            .expect("write workspace fixture without temporal");
+        let context = WorkspaceContext::load(directory.path())
+            .expect("manifest without temporal remains structurally valid");
+        let selections = ModeSelections {
+            flags: BTreeMap::from([("worker".to_owned(), BindingMode::Local)]),
+            env: BTreeMap::new(),
+        };
+
+        let error = resolve_modes(
+            &context.config,
+            "feature/missing-guard-target",
+            &selections,
+            false,
+        )
+        .expect_err("active temporal guard must reject a missing target");
+
+        assert_catalog_error(error.clone(), StackErrorCode::WorkspaceManifestInvalid);
+        assert!(error.message.contains("shared_temporal_refused"));
+        assert!(error.message.contains("`temporal`"));
+        assert!(error.message.contains("repobox.workspace.yml"));
+        assert!(error.message.contains("active guard target is missing"));
+    }
+
+    #[test]
+    fn guard_nats_fires_for_validated_manifest_consumer() {
+        let yaml = workspace_yaml_with_binding_consume("worker", "nats");
+        let config = WorkspaceConfig::from_yaml(&yaml)
+            .expect("queue consumer may consume the declared nats state binding");
+        let selections = ModeSelections {
+            flags: BTreeMap::from([("worker".to_owned(), BindingMode::Local)]),
+            env: BTreeMap::new(),
+        };
+
+        let table = resolve_modes(&config, "feature/nats-guard", &selections, false)
+            .expect("validated manifest resolves");
+        let reason = "local queue consumer(s) `worker` consume `nats`, so `nats` is required in `local` mode";
+
+        assert_eq!(
+            guard_outcome(&table, GuardCode::NatsRequiredForOutbox).reason,
+            reason
+        );
+        assert_forced_guard(
+            &table,
+            "nats",
+            GuardCode::NatsRequiredForOutbox,
+            BindingMode::Off,
+            reason,
+        );
+    }
+
+    #[test]
+    fn guard_rejects_forced_local_targets_without_local_recipes() {
+        for case in [
+            GuardCase::SharedTemporal,
+            GuardCase::NatsRequired,
+            GuardCase::RedisNeverShared,
+        ] {
+            let target = match case {
+                GuardCase::SharedTemporal => "temporal",
+                GuardCase::NatsRequired => "nats",
+                GuardCase::RedisNeverShared => "redis",
+                GuardCase::MigrationAgainstSharedData | GuardCase::SharedFrontend => unreachable!(),
+            };
+            let mut yaml = workspace_yaml_without_state_local(target);
+            if matches!(case, GuardCase::NatsRequired) {
+                let mut manifest: serde_yaml_ng::Value =
+                    serde_yaml_ng::from_str(&yaml).expect("parse modified workspace YAML");
+                let bindings = manifest
+                    .as_mapping_mut()
+                    .expect("workspace fixture root mapping")
+                    .get_mut(serde_yaml_ng::Value::String("bindings".to_owned()))
+                    .and_then(serde_yaml_ng::Value::as_mapping_mut)
+                    .expect("workspace fixture bindings mapping");
+                bindings
+                    .get_mut(serde_yaml_ng::Value::String("worker".to_owned()))
+                    .and_then(serde_yaml_ng::Value::as_mapping_mut)
+                    .expect("worker binding")
+                    .insert(
+                        serde_yaml_ng::Value::String("consumes".to_owned()),
+                        serde_yaml_ng::Value::Sequence(vec![serde_yaml_ng::Value::String(
+                            "nats".to_owned(),
+                        )]),
+                    );
+                yaml = serde_yaml_ng::to_string(&manifest)
+                    .expect("serialize NATS manifest without local recipe");
+            }
+            let config = WorkspaceConfig::from_yaml(&yaml)
+                .expect("shared/off state target need not declare a local recipe");
+            let flags = match case {
+                GuardCase::SharedTemporal | GuardCase::NatsRequired => {
+                    BTreeMap::from([("worker".to_owned(), BindingMode::Local)])
+                }
+                GuardCase::RedisNeverShared => BTreeMap::new(),
+                GuardCase::MigrationAgainstSharedData | GuardCase::SharedFrontend => unreachable!(),
+            };
+
+            let error = resolve_modes(
+                &config,
+                "feature/missing-local-recipe",
+                &ModeSelections {
+                    flags: flags.clone(),
+                    env: BTreeMap::new(),
+                },
+                false,
+            )
+            .expect_err("guard must not force a target without a local recipe");
+
+            assert_catalog_error(error.clone(), StackErrorCode::WorkspaceManifestInvalid);
+            assert!(error.message.contains(case.code().as_str()));
+            assert!(error.message.contains(&format!("`{target}`")));
+            assert!(error.message.contains("state binding"));
+            assert!(error.message.contains("`local` image/port recipe"));
+
+            if matches!(case, GuardCase::SharedTemporal | GuardCase::NatsRequired) {
+                let mut already_local_flags = flags;
+                already_local_flags.insert(target.to_owned(), BindingMode::Local);
+                let error = resolve_modes(
+                    &config,
+                    "feature/already-local-without-recipe",
+                    &ModeSelections {
+                        flags: already_local_flags,
+                        env: BTreeMap::new(),
+                    },
+                    false,
+                )
+                .expect_err("an already-local active guard target must have a local recipe");
+
+                assert_catalog_error(error.clone(), StackErrorCode::WorkspaceManifestInvalid);
+                assert!(error.message.contains(case.code().as_str()));
+                assert!(error.message.contains(&format!("`{target}`")));
+                assert!(error.message.contains("state binding"));
+                assert!(error.message.contains("`local` image/port recipe"));
+            }
+        }
+    }
+
+    #[test]
+    fn guard_confirmed_override_preserves_shared_target_without_local_recipe() {
+        let yaml = workspace_yaml_without_state_local("temporal");
+        let config = WorkspaceConfig::from_yaml(&yaml)
+            .expect("shared temporal need not declare a local recipe");
+        let selections = ModeSelections {
+            flags: BTreeMap::from([
+                ("worker".to_owned(), BindingMode::Local),
+                ("temporal".to_owned(), BindingMode::Shared),
+            ]),
+            env: BTreeMap::new(),
+        };
+
+        let table = resolve_modes(&config, "feature/confirmed-override", &selections, true)
+            .expect("confirmed shared override does not use a local recipe");
+
+        let temporal = binding(&table, "temporal");
+        assert_eq!(temporal.wire.mode, BindingMode::Shared);
+        assert_eq!(temporal.wire.mode_source, ModeSource::Flag);
+        assert!(
+            table
+                .overridden_guards
+                .iter()
+                .any(|outcome| outcome.guard == GuardCode::SharedTemporalRefused)
+        );
+    }
+
+    fn assert_forced_guard(
+        table: &BindingTable,
+        name: &str,
+        code: GuardCode,
+        requested_mode: BindingMode,
+        reason: &str,
+    ) {
+        let resolved = binding(table, name);
+        assert_eq!(resolved.wire.mode, BindingMode::Local);
+        assert_eq!(resolved.wire.mode_source, ModeSource::Guard);
+        let application = resolved.wire.guard.as_ref().expect("wire guard");
+        assert_eq!(application.code, code);
+        assert_eq!(application.forced_mode, BindingMode::Local);
+        assert_eq!(application.requested_mode, Some(requested_mode));
+        assert_eq!(application.reason, reason);
+        assert_eq!(
+            application.override_command.as_deref(),
+            Some(format!("repobox stack up --shared {name} --yes").as_str())
+        );
+    }
+
+    #[test]
+    fn guard_cases_do_not_fire_without_their_condition() {
+        for case in GuardCase::ALL {
+            let mut config = workspace_config();
+            let mut flags = BTreeMap::new();
+            match case {
+                GuardCase::SharedTemporal | GuardCase::RedisNeverShared => {}
+                GuardCase::MigrationAgainstSharedData => {
+                    flags.insert("postgres".to_owned(), BindingMode::Branch);
+                }
+                GuardCase::NatsRequired => {
+                    flags.insert("worker".to_owned(), BindingMode::Local);
+                }
+                GuardCase::SharedFrontend => {
+                    flags.insert("web".to_owned(), BindingMode::Local);
+                }
+            }
+            if matches!(case, GuardCase::RedisNeverShared) {
+                config
+                    .state
+                    .get_mut("redis")
+                    .expect("redis binding")
+                    .default_mode = WorkspaceBindingMode::Local;
+            }
+            let table = resolve_modes(
+                &config,
+                "feature/no-guard",
+                &ModeSelections {
+                    flags,
+                    env: BTreeMap::new(),
+                },
+                false,
+            )
+            .expect("non-guard case resolves");
+            assert!(
+                table
+                    .guard_outcomes
+                    .iter()
+                    .all(|outcome| outcome.guard != case.code()),
+                "guard {} unexpectedly fired",
+                case.code().as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn guard_override_requires_confirmation() {
+        for case in [
+            GuardCase::SharedTemporal,
+            GuardCase::RedisNeverShared,
+            GuardCase::NatsRequired,
+        ] {
+            let (mut config, mut selections) = guard_case_inputs(case);
+            let target = match case {
+                GuardCase::SharedTemporal => "temporal",
+                GuardCase::RedisNeverShared => "redis",
+                GuardCase::NatsRequired => "nats",
+                GuardCase::MigrationAgainstSharedData | GuardCase::SharedFrontend => unreachable!(),
+            };
+            // The selected shared mode, not the manifest default, is what turns
+            // a force into a confirmation-gated explicit override.
+            config
+                .state
+                .get_mut(target)
+                .expect("guarded state binding")
+                .default_mode = WorkspaceBindingMode::Local;
+            selections
+                .flags
+                .insert(target.to_owned(), BindingMode::Shared);
+
+            let error = resolve_modes(&config, "feature/guard-confirm", &selections, false)
+                .expect_err("explicit shared override requires --yes");
+            assert_eq!(error.kind, repobox_core::ErrorKind::Usage);
+            assert_eq!(error.code, "confirmation_required");
+            assert!(error.message.contains(case.code().as_str()));
+            assert!(error.message.contains(&format!("--shared {target}")));
+            assert_eq!(
+                error.suggestion.as_deref(),
+                Some(
+                    format!(
+                        "Review the risk, then re-run with `--shared {target} --yes` to override this guard."
+                    )
+                    .as_str()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn guard_confirmed_override_retains_reason_and_flag_provenance() {
+        for case in [
+            GuardCase::SharedTemporal,
+            GuardCase::RedisNeverShared,
+            GuardCase::NatsRequired,
+        ] {
+            let (config, mut selections) = guard_case_inputs(case);
+            let target = match case {
+                GuardCase::SharedTemporal => "temporal",
+                GuardCase::RedisNeverShared => "redis",
+                GuardCase::NatsRequired => "nats",
+                GuardCase::MigrationAgainstSharedData | GuardCase::SharedFrontend => unreachable!(),
+            };
+            selections
+                .flags
+                .insert(target.to_owned(), BindingMode::Shared);
+
+            let table = resolve_modes(&config, "feature/guard-override", &selections, true)
+                .expect("confirmed override resolves");
+            let resolved = binding(&table, target);
+            assert_eq!(resolved.wire.mode, BindingMode::Shared);
+            assert_eq!(resolved.wire.mode_source, ModeSource::Flag);
+            assert!(resolved.wire.guard.is_none());
+            let overridden = table
+                .overridden_guards
+                .iter()
+                .find(|outcome| outcome.guard == case.code())
+                .expect("overridden guard reason retained");
+            assert_eq!(overridden.forced_mode, Some(BindingMode::Local));
+            assert!(!overridden.reason.is_empty());
+            assert_eq!(overridden.severity, GuardSeverity::Force);
+        }
+    }
+
+    #[test]
+    fn guard_preserves_explicit_non_shared_mode_precedence() {
+        let (config, mut selections) = guard_case_inputs(GuardCase::NatsRequired);
+        selections.flags.insert("nats".to_owned(), BindingMode::Off);
+
+        let table = resolve_modes(&config, "feature/guard-precedence", &selections, false)
+            .expect("explicit non-shared mode remains above guards");
+        let nats = binding(&table, "nats");
+        assert_eq!(nats.wire.mode, BindingMode::Off);
+        assert_eq!(nats.wire.mode_source, ModeSource::Flag);
+        assert!(nats.wire.guard.is_none());
+        assert!(
+            table
+                .guard_outcomes
+                .iter()
+                .all(|outcome| outcome.guard != GuardCode::NatsRequiredForOutbox)
+        );
     }
 
     fn assert_catalog_error(error: repobox_core::RepoboxError, code: StackErrorCode) {
