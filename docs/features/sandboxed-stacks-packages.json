@@ -2474,6 +2474,11 @@
      "detail": "Add `crates/repobox-provider-xata` to `[workspace].members`."
     },
     {
+     "file": "Cargo.lock",
+     "action": "edit",
+     "detail": "Regenerate with Cargo so the new workspace package entry is recorded. This generated change is required for the binding's `--locked` acceptance commands; do not hand-edit it or update unrelated dependency versions."
+    },
+    {
      "file": "crates/repobox-provider-xata/Cargo.toml",
      "action": "create",
      "detail": "Mirror the planetscale manifest exactly (workspace inherits, `wiremock = \"0.6\"` dev-dep, `[lints] workspace = true`); set a real `description`."
@@ -2553,7 +2558,8 @@
     "Split before dispatch (size L): (a) spike pinning the real Xata REST surface into wiremock fixtures (gated on P0-1's org key), (b) the crate implementation against those fixtures.",
     "Add the crate to BOTH hardcoded lists in .github/workflows/release.yml (artifacts ~line 577, packages ~line 774) and to docs/architecture.md's crate table.",
     "STOP CONDITIONS: if the org-level Xata key does not exist, stop after (a)'s API-doc research and report.",
-    "XATA CONNECTIVITY FINDING (verified 2026-08-10 on a dev laptop): psql/libpq HANGS on Xata pgwire's TLS handshake (TCP+SSLRequest succeed, handshake stalls; PGGSSENCMODE=disable does not help). asyncpg with ssl=True connects instantly. Every acceptance check and tooling path that shells to `psql` must instead use the app's asyncpg engine or a python asyncpg probe. Xata control plane over HTTPS 443 (`xata` CLI, org API key) works fine."
+    "XATA CONNECTIVITY FINDING (verified 2026-08-10 on a dev laptop): psql/libpq HANGS on Xata pgwire's TLS handshake (TCP+SSLRequest succeed, handshake stalls; PGGSSENCMODE=disable does not help). asyncpg with ssl=True connects instantly. Every acceptance check and tooling path that shells to `psql` must instead use the app's asyncpg engine or a python asyncpg probe. Xata control plane over HTTPS 443 (`xata` CLI, org API key) works fine.",
+    "Cargo.lock is binding-authorized generated workspace metadata for this new crate. Its diff must contain only the new `repobox-provider-xata` package/dependency entry required by Cargo metadata; any unrelated dependency version change is out of scope."
    ]
   },
   {
@@ -2816,7 +2822,7 @@
     {
      "file": "crates/repobox/src/stamp.rs",
      "action": "create",
-     "detail": "A `psql`-backed helper: `write_stamp` creates `public._repobox_identity` if absent and upserts one row {project_id, environment, provider, organization, database, branch, namespace, source_branch, created_at}."
+     "detail": "An asyncpg-backed helper: `write_stamp` invokes Python asyncpg with `ssl=True` to create `public._repobox_identity` if absent and upsert one row {project_id, environment, provider, organization, database, branch, namespace, source_branch, created_at}. Never invoke psql/libpq against Xata."
     },
     {
      "file": "crates/repobox/src/stamp.rs",
@@ -2831,7 +2837,7 @@
     {
      "file": "crates/repobox/src/stamp.rs",
      "action": "edit",
-     "detail": "Mint the runtime role password via psql: `ALTER ROLE <role> WITH LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB PASSWORD \u2026`. Secrets travel via env and stdin only, never argv."
+     "detail": "Mint the runtime role password through the same Python asyncpg `ssl=True` execution seam: `ALTER ROLE <role> WITH LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB PASSWORD \u2026`. Use identifier-safe construction and parameterize values where PostgreSQL permits. Secrets travel via env and stdin only, never argv or diagnostics."
     },
     {
      "file": "crates/repobox/src/environment.rs",
@@ -2846,7 +2852,7 @@
     {
      "file": "crates/repobox/src/stamp.rs",
      "action": "edit",
-     "detail": "Unit tests with an injectable psql runner: fresh stamp write, matching verify, mismatch, missing table, base-environment refusal, and that no test output contains a password."
+     "detail": "Unit tests with an injectable asyncpg runner: fresh stamp write, matching verify, mismatch, missing table, base-environment refusal, enforced `ssl=True`, no psql/libpq invocation, and no test output containing a password."
     },
     {
      "file": "docs/agent-contract.md",
@@ -2868,6 +2874,10 @@
      "command": "cargo test -p repobox --locked -- identity_stamp"
     },
     {
+     "check": "Xata stamp operations use asyncpg TLS and never psql/libpq",
+     "command": "grep -q 'asyncpg' crates/repobox/src/stamp.rs && grep -q 'ssl=True' crates/repobox/src/stamp.rs && ! grep -Eqi '\\bpsql\\b|libpq' crates/repobox/src/stamp.rs"
+    },
+    {
      "check": "schemas regenerated, no drift",
      "command": "scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas"
     },
@@ -2879,13 +2889,15 @@
    "out_of_scope": [
     "scripts/db_preflight.py invocation (P2-6)",
     "stack exec migration refusal wording owned by P1",
-    "adding a Postgres client crate dependency \u2014 shell to psql like the existing import path",
+    "adding a Rust Postgres client crate dependency; use the binding-required Python asyncpg ssl=True seam",
     "crates/repobox-provider-xata/**",
     "docs/features/**"
    ],
-   "agent_brief": "Implement the branch identity stamp described in the design (\u00a74.1) and phase-plan invariant 4. On every branch repobox creates, write a single-row `public._repobox_identity` table naming the project, environment, provider, database, branch, namespace and source branch; verify it before any `DATABASE_URL` is handed to a process in branch mode and before any migration. A stamp naming preprod/prod/main is a hard refusal, because a developer who exports `ALEMBIC_DATABASE_URL` by hand bypasses repobox's CLI boundary but not a stamp check. Use `psql` (repobox already shells to it for imports) rather than adding a Postgres driver, and pass every credential through env or stdin, never argv. Also mint the NOBYPASSRLS runtime role password \u2014 a fresh Xata branch's `pepper_app` role has no password and the app's superuser guard refuses to boot without it. Both operations become resumable job-ledger steps, and all output passes SecretRedactor.",
+   "agent_brief": "Implement the branch identity stamp described in the design (\u00a74.1) and phase-plan invariant 4. On every branch repobox creates, write a single-row `public._repobox_identity` table naming the project, environment, provider, database, branch, namespace and source branch; verify it before any `DATABASE_URL` is handed to a process in branch mode and before any migration. A stamp naming preprod/prod/main is a hard refusal, because a developer who exports `ALEMBIC_DATABASE_URL` by hand bypasses repobox's CLI boundary but not a stamp check. Use Python asyncpg with ssl=True through an injectable, cancellation-safe subprocess seam rather than psql/libpq or a new Rust Postgres driver, and pass every credential through env or stdin, never argv. Also mint the NOBYPASSRLS runtime role password \u2014 a fresh Xata branch's `pepper_app` role has no password and the app's superuser guard refuses to boot without it. Both operations become resumable job-ledger steps, and all output passes SecretRedactor.",
    "corrections": [
-    "Add 'mod stamp;' registration to crates/repobox/src/main.rs \u2014 the changes list creates the file but never compiles it."
+    "Add 'mod stamp;' registration to crates/repobox/src/main.rs \u2014 the changes list creates the file but never compiles it.",
+    "XATA CONNECTIVITY OVERRIDE: every drafted psql/libpq instruction is invalid for Xata because its pgwire TLS handshake hangs. Use Python asyncpg with ssl=True through an injectable subprocess seam, consistent with apps/api/src/app/db/engine.py. This correction overrides changes[], agent_brief, and issue-prompt language that says psql.",
+    "The asyncpg subprocess must be cancellation-safe, bounded in time and output, inherit only required runtime/Python variables plus the connection secret, and route all diagnostics through SecretRedactor."
    ]
   },
   {
