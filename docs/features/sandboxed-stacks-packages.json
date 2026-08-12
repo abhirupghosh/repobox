@@ -2285,7 +2285,7 @@
   {
    "id": "P2-1",
    "title": "Audit and widen the DatabaseProvider trait for a non-PlanetScale provider",
-   "goal": "Make `DatabaseProvider` expressible by a provider that has branches but no organizations API, no cluster-size API, no backups API and no control-plane roles API, and add the `created_at` field the reaper needs \u2014 without changing PlanetScale behaviour or breaking the v1 output contract.",
+   "goal": "Make `DatabaseProvider` expressible by a provider that has branches but no organizations API, no cluster-size API, no backups API and no control-plane roles API, and add the required `created_at` field the reaper needs under the resolved D6 next-minor 0.2.0 compatibility decision, while preserving all other PlanetScale behavior.",
    "repo": "repobox",
    "depends_on": [
     "AX-4",
@@ -2300,6 +2300,10 @@
     {
      "path": "crates/repobox-provider-planetscale/src/client.rs",
      "why": "the only current impl; must keep compiling"
+    },
+    {
+     "path": "crates/repobox-provider-planetscale/src/models.rs",
+     "why": "PlanetScale branch wire timestamp must populate the new required provider field"
     },
     {
      "path": "crates/repobox/src/environment.rs",
@@ -2328,12 +2332,22 @@
     {
      "file": "crates/repobox-core/src/provider.rs",
      "action": "edit",
-     "detail": "Add tests proving: (1) a stub impl that overrides nothing returns StackErrorCode::ProviderOperationUnsupported (Usage/exit 2, non-empty suggestion) for each defaulted method; and (2) Branch deserialization without created_at fails while a required DateTime<Utc> timestamp round-trips, freezing the existing required timestamp contract."
+     "detail": "Add required `created_at: DateTime<Utc>` to Branch. Add tests proving: (1) a stub impl that overrides nothing returns StackErrorCode::ProviderOperationUnsupported (Usage/exit 2, non-empty suggestion) for each defaulted method; and (2) Branch deserialization without created_at fails while the required timestamp round-trips."
+    },
+    {
+     "file": "crates/repobox-provider-planetscale/src/models.rs",
+     "action": "edit",
+     "detail": "Deserialize PlanetScale BranchResponse.created_at as required DateTime<Utc>; do not add a serde default or Option fallback."
     },
     {
      "file": "crates/repobox-provider-planetscale/src/client.rs",
      "action": "edit",
-     "detail": "Explicitly keep every provider operation overridden and add the connection_urls trait-method override so PlanetScale behavior remains byte-identical; do not change Branch.created_at, which is already required and populated."
+     "detail": "Explicitly keep every provider operation overridden, map required BranchResponse.created_at into Branch, and add the connection_urls trait-method override so all other PlanetScale behavior remains unchanged."
+    },
+    {
+     "file": "crates/repobox/src/environment.rs",
+     "action": "edit",
+     "detail": "Update only the existing Branch test constructor to provide a deterministic required created_at value; do not change environment behavior or production logic."
     },
     {
      "file": "docs/architecture.md",
@@ -2368,7 +2382,7 @@
      "command": "scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas"
     },
     {
-     "check": "Branch keeps its existing required creation timestamp contract",
+     "check": "Branch has a required creation timestamp contract",
      "command": "cargo test -p repobox-core provider::tests::branch_creation_timestamp_remains_required"
     },
     {
@@ -2386,7 +2400,7 @@
    ],
    "agent_brief": "repobox's `DatabaseProvider` trait (crates/repobox-core/src/provider.rs) is shaped around PlanetScale: organizations, cluster sizes, backups, and control-plane roles. Xata has none of those (its runtime role is set by SQL, and its listing is project-scoped), and `Branch` has no timestamp, which a prune-by-age reaper requires. Widen the trait so a partial provider is expressible: add `created_at: Option<DateTime<Utc>>` to `Branch`, give the nine PlanetScale-only methods default bodies that return a new stable `provider_operation_unsupported` error (ErrorKind::Usage, with a suggestion), and promote `connection_urls` to a trait method whose default delegates to the existing free function. PlanetScale must keep overriding everything so its behaviour is unchanged. Document the capability matrix in docs/architecture.md and the new code in docs/agent-contract.md. Additive only \u2014 no field removals, no code renames.",
    "corrections": [
-    "Drop the drafted created_at change entirely \u2014 provider.rs already has required created_at: DateTime<Utc>; making it Option would be a non-additive wire break. The real regression test must prove missing created_at fails deserialization. Keep defaulted-method widening + connection_urls trait promotion.",
+    "SOURCE CORRECTION: Branch currently has no created_at; the nearby required timestamp belongs to Backup. Add required Branch.created_at: DateTime<Utc> (never Option/default), map PlanetScale BranchResponse.created_at, and update only the existing environment test constructor. This intentional public/wire break is covered by D6's next pre-1.0 minor 0.2.0 decision and must be called out in CHANGELOG. This correction overrides the drafted Option field and every contrary sentence in agent_brief.",
     "Published-crate API change: add the CHANGELOG compatibility entry and D6 next-version decision. Do not edit the workspace version or Cargo.lock in this package; the coordinated release package performs the actual 0.2.0 bump.",
     "D6 RESOLVED: DatabaseProvider stays public/implementable (sealed-trait rejected); ship in the next pre-1.0 minor 0.2.0 with the Unreleased breaking-change note.",
     "AX-4 is the sole error-catalog owner: depend on AX-4 and construct unsupported defaults only through StackErrorCode::ProviderOperationUnsupported. P2-1 must not edit docs/agent-contract.md or stack_errors.rs."
