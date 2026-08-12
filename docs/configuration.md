@@ -124,7 +124,8 @@ Every entry under `services` is one PostgreSQL data service.
 
 - `kind` must be `postgres` in v0.1.
 - `primary` may be true for at most one service. Init assigns `DATABASE_URL` and `DIRECT_DATABASE_URL` to the primary; additional services receive normalized service prefixes.
-- `local.compose_service` names the service removed from transient Compose.
+- `local.compose_service` names the service removed from transient Compose. It is
+  required under the Compose runtime driver and optional under the native runtime driver.
 - `remote.provider` must be `planetscale`.
 - `remote.organization`, `database`, and `base_branch` identify the source database.
 - `remote.cluster_size` is a provider SKU or `auto-smallest`. Automatic selection considers eligible numeric SKUs and chooses the smallest. It minimizes initial cost; it does not estimate the memory required to import or query the configured data.
