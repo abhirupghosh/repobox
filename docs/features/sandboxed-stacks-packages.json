@@ -284,12 +284,12 @@
     {
      "file": ".brainstorm/00-index.md",
      "action": "edit",
-     "detail": "Append a cross-reference to the new ADR on the D10 row so D10 and the phase plan stop being silent about repobox."
+     "detail": "Append a cross-reference to the new ADR on the D10 row so D10 and the phase plan stop being silent about repobox, and reconcile that same row's stale PostgreSQL 17 text to PostgreSQL 18 so it agrees with D17 and the committed workspace contract. Do not edit any other decision row."
     },
     {
      "file": ".brainstorm/04-phase-plan.md",
      "action": "edit",
-     "detail": "Replace only the stale active `platform sandbox up`, `sbx-{owner}-{slug}`, and `CLI home: extend the existing platform user CLI` Phase-1 prose with the accepted repobox/`rbx-` contract, and add an ADR-0052 supersession pointer; do not otherwise rewrite the phase plan."
+     "detail": "Replace the stale active `platform sandbox up`, `sbx-{owner}-{slug}`, and `CLI home: extend the existing platform user CLI` Phase-1 prose with the accepted repobox/`rbx-` contract; add an ADR-0052 supersession pointer; and reconcile only these adversarially identified safety statements: write `_repobox_identity` before credential handoff, migrations, or process startup; require a verified matching stamp plus canonical workspace/environment identity and expiry before destructive PR-close/reaper deletion (missing or mismatched proof is list/report-only); and define the registry record with canonical identity, provider branch, provenance/stamp status, creation time, and expiry. Do not otherwise rewrite the phase plan."
     },
     {
      "file": "docs/_agent/chunks/docs.decisions.0052-repobox-implements-sandbox-phase-1.jsonl",
@@ -337,11 +337,23 @@
     },
     {
      "check": "D10 now cross-references the ADR",
-     "command": "grep -q '0052-repobox-implements-sandbox-phase-1' .brainstorm/00-index.md"
+     "command": "grep -q '0052-repobox-implements-sandbox-phase-1' .brainstorm/00-index.md && awk '/D10/{print; exit}' .brainstorm/00-index.md | grep -q 'PG 18' && ! awk '/D10/{print; exit}' .brainstorm/00-index.md | grep -q 'PG 17'"
     },
     {
      "check": "the Phase-1 source plan no longer presents the superseded CLI or prefix as active",
      "command": "grep -q 'ADR-0052' .brainstorm/04-phase-plan.md && grep -q 'repobox stack up' .brainstorm/04-phase-plan.md && grep -q 'rbx-' .brainstorm/04-phase-plan.md && ! grep -q 'platform sandbox up' .brainstorm/04-phase-plan.md && ! grep -q 'sbx-{owner}-{slug}' .brainstorm/04-phase-plan.md && ! grep -Eqi 'CLI home:.*neura.*user CLI' .brainstorm/04-phase-plan.md"
+    },
+    {
+     "check": "the source plan stamps identity before any fallible credential, migration, or startup handoff",
+     "command": "grep -Eqi '_repobox_identity.*before.*(credential|migration|process|startup)' .brainstorm/04-phase-plan.md"
+    },
+    {
+     "check": "destructive cleanup requires verified identity and degrades to list/report-only when proof is absent",
+     "command": "grep -Eqi '(delete|reap).*(verified|verify).*_repobox_identity|_repobox_identity.*(verified|verify).*(delete|reap)' .brainstorm/04-phase-plan.md && grep -Eqi '(delete|reap).*(workspace|environment)' .brainstorm/04-phase-plan.md && grep -Eqi '(delete|reap).*(expiry|expires)' .brainstorm/04-phase-plan.md && grep -Eqi '(missing|mismatched).*(list|report).*(only|never delete)' .brainstorm/04-phase-plan.md"
+    },
+    {
+     "check": "the registry record carries canonical identity, provenance, and lifecycle timestamps",
+     "command": "grep -Eqi 'registry.*(workspace|environment).*provider branch.*(provenance|stamp).*(creation|created).*(expiry|expires)' .brainstorm/04-phase-plan.md"
     },
     {
      "check": "the reconciliation from P0-2 is cited as evidence",
@@ -354,7 +366,7 @@
    ],
    "out_of_scope": [
     "Editing any other ADR's body",
-    "Rewriting .brainstorm/04-phase-plan.md beyond the three stale Phase-1 CLI/naming instructions and ADR supersession pointer",
+    "Rewriting .brainstorm/04-phase-plan.md beyond the three stale Phase-1 CLI/naming instructions, ADR supersession pointer, identity-stamp ordering, destructive-cleanup proof, and registry-record fields explicitly authorized in corrections[]",
     "Any code change",
     "Generated docs chunks for any source other than the new repobox Phase-1 ADR",
     "Repairing pre-existing docs/_agent staleness (owned by the main-based baseline repair)",
@@ -367,7 +379,10 @@
     "ADR number 0052 has been confirmed free for this package and is now frozen in changes[] and acceptance[]. If a collision appears before merge, STOP and amend this binding before renumbering; do not create paths outside the file fence.",
     "The ADR must formalize resolved D2: reuse rbx- everywhere, introduce no sbx- namespace, and require `_repobox_identity` plus age before destructive reap; P1A-2, P1B-1 and P2-7 key off it.",
     "The override is scoped to three choices, not the whole phase-plan document: keep `related_docs.supersedes` empty, put the exact source path `.brainstorm/04-phase-plan.md` in `related_docs.related_to`, retain the scoped supersession wording in the ADR/source plan, then regenerate the fenced docs-index artifacts.",
-    "The source Phase-1 plan must not continue to present `platform sandbox up`, `sbx-{owner}-{slug}`, or extending the existing Neura user CLI as active after this ADR. The only permitted phase-plan edit is replacing those three stale instructions with the repobox/`rbx-` contract and adding the ADR-0052 supersession pointer.",
+    "The source Phase-1 plan must not continue to present `platform sandbox up`, `sbx-{owner}-{slug}`, or extending the existing Neura user CLI as active after this ADR. The permitted phase-plan edits are replacing those three stale instructions with the repobox/`rbx-` contract, adding the ADR-0052 supersession pointer, and the three narrowly enumerated safety corrections below; no general phase-plan rewrite is authorized.",
+    "SAFETY AMENDMENT (user-approved 2026-08-12): document `_repobox_identity` creation before credential handoff, migrations, or process startup; destructive PR-close/reaper deletion only after verifying the matching stamp, canonical workspace/environment identity, and expiry; missing or mismatched proof is list/report-only and never destructive.",
+    "SAFETY AMENDMENT (user-approved 2026-08-12): replace the owner-centric registry tuple only with canonical workspace/environment identity, provider branch, provenance/stamp status, creation time, and expiry. Do not introduce a product-database registry or a new registry service.",
+    "D10 AMENDMENT (user-approved 2026-08-12): within the existing D10 row only, replace stale PostgreSQL 17 wording with PostgreSQL 18 so it agrees with D17 and the committed workspace contract; editing any other decision row remains out of scope.",
     "After stacking on the green main-based docs-index baseline repair, run `neura-admin docs index build --with-embeddings --no-install-service` and commit only the new ADR chunk plus the five shared generated artifacts named in changes[]; generated docs artifacts are mandatory and must never be hand-edited."
    ]
   },
