@@ -269,7 +269,7 @@
     {
      "file": "docs/decisions/0052-repobox-implements-sandbox-phase-1.md",
      "action": "create",
-     "detail": "Scaffold with `neura-admin docs new decisions 0052-repobox-implements-sandbox-phase-1`, then fill MADR sections. Resolve the numbering collision if 0052 is taken."
+     "detail": "Scaffold with `neura-admin docs new decisions 0052-repobox-implements-sandbox-phase-1`, then fill MADR sections. Resolve the numbering collision if 0052 is taken. The normative decision must include the exact fail-closed identity-stamp, cleanup, stamp-schema, and registry-record sentences frozen in corrections[]; the generated HTML pair and index artifacts must mirror them."
     },
     {
      "file": "docs.html/decisions/0052-repobox-implements-sandbox-phase-1.html",
@@ -284,12 +284,12 @@
     {
      "file": ".brainstorm/00-index.md",
      "action": "edit",
-     "detail": "Append a cross-reference to the new ADR on the D10 row so D10 and the phase plan stop being silent about repobox."
+     "detail": "Append a cross-reference to the new ADR on the D10 row so D10 and the phase plan stop being silent about repobox, and reconcile that same row's stale PostgreSQL 17 text to PostgreSQL 18 so it agrees with D17 and the committed workspace contract. Do not edit any other decision row."
     },
     {
      "file": ".brainstorm/04-phase-plan.md",
      "action": "edit",
-     "detail": "Replace only the stale active `platform sandbox up`, `sbx-{owner}-{slug}`, and `CLI home: extend the existing platform user CLI` Phase-1 prose with the accepted repobox/`rbx-` contract, and add an ADR-0052 supersession pointer; do not otherwise rewrite the phase plan."
+     "detail": "Replace the stale active `platform sandbox up`, `sbx-{owner}-{slug}`, and `CLI home: extend the existing platform user CLI` Phase-1 prose with the accepted repobox/`rbx-` contract; add an ADR-0052 supersession pointer; replace the active `up` sequence so stamp write+verification precedes credential handoff, migrations, and process startup; qualify explicit PR-close/`down` deletion with exact identity proof and automatic reaper/prune deletion with the same identity proof plus expiry; and replace the stale invariant-4 and registry tuples with the exact schemas frozen in corrections[]. The old instructions must be removed, not retained beside new prose. Do not otherwise rewrite the phase plan."
     },
     {
      "file": "docs/_agent/chunks/docs.decisions.0052-repobox-implements-sandbox-phase-1.jsonl",
@@ -337,11 +337,19 @@
     },
     {
      "check": "D10 now cross-references the ADR",
-     "command": "grep -q '0052-repobox-implements-sandbox-phase-1' .brainstorm/00-index.md"
+     "command": "grep -q '0052-repobox-implements-sandbox-phase-1' .brainstorm/00-index.md && awk '/D10/{print; exit}' .brainstorm/00-index.md | grep -q 'PG 18' && ! awk '/D10/{print; exit}' .brainstorm/00-index.md | grep -q 'PG 17'"
     },
     {
      "check": "the Phase-1 source plan no longer presents the superseded CLI or prefix as active",
      "command": "grep -q 'ADR-0052' .brainstorm/04-phase-plan.md && grep -q 'repobox stack up' .brainstorm/04-phase-plan.md && grep -q 'rbx-' .brainstorm/04-phase-plan.md && ! grep -q 'platform sandbox up' .brainstorm/04-phase-plan.md && ! grep -q 'sbx-{owner}-{slug}' .brainstorm/04-phase-plan.md && ! grep -Eqi 'CLI home:.*neura.*user CLI' .brainstorm/04-phase-plan.md"
+    },
+    {
+     "check": "the ADR and source plan both carry the complete fail-closed identity and cleanup contract verbatim",
+     "command": "python3 -c \"from pathlib import Path; files=[Path('docs/decisions/0052-repobox-implements-sandbox-phase-1.md'),Path('.brainstorm/04-phase-plan.md')]; required=['Repobox MUST write `_repobox_identity` before credential handoff, before migrations, and before process startup.','Explicit `down` and PR-close cleanup MUST verify a matching `_repobox_identity` for the canonical project/workspace ID, environment, provider, organization, database, branch, namespace, and source branch; missing or mismatched proof is list/report-only and MUST never delete. Automatic reaper/prune cleanup MUST verify the same matching identity and MUST additionally verify that the branch is expired.','The identity stamp fields are `project_id`, `environment`, `provider`, `organization`, `database`, `branch`, `namespace`, `source_branch`, and `created_at`.','The registry record fields are canonical project/workspace ID, environment, provider branch, provenance/stamp status, `created_at`, and `expires_at`.']; ok=all(all(s in p.read_text() for s in required) for p in files); raise SystemExit(0 if ok else 'missing complete fail-closed contract')\""
+    },
+    {
+     "check": "the active Phase-1 work items use the safe order and qualified cleanup rather than retaining stale executable instructions",
+     "command": "python3 -c \"from pathlib import Path; t=Path('.brainstorm/04-phase-plan.md').read_text(); flat=' '.join(t.split()); required=['Active `up` order: create the provider branch, write and verify `_repobox_identity`, hand off the runtime credential, synthesize environment/config, run migrations, then start processes.','The PR-close hook and `down` MUST apply the explicit-cleanup proof rule above; the reaper MUST apply the automatic-cleanup identity-and-expiry rule before deleting a provider branch.']; stale=['→ stamp branch identity','PR-close hook deletes `ci-pr-{n}` eagerly','`down`: stop processes, delete branch, deregister','{sandbox_id, owner, source, created_at}','register {owner, host, branch, TTL}']; ok=all(s in t for s in required) and all(s not in flat for s in stale); raise SystemExit(0 if ok else 'unsafe active instruction or stale tuple remains')\""
     },
     {
      "check": "the reconciliation from P0-2 is cited as evidence",
@@ -354,7 +362,7 @@
    ],
    "out_of_scope": [
     "Editing any other ADR's body",
-    "Rewriting .brainstorm/04-phase-plan.md beyond the three stale Phase-1 CLI/naming instructions and ADR supersession pointer",
+    "Rewriting .brainstorm/04-phase-plan.md beyond the three stale Phase-1 CLI/naming instructions, ADR supersession pointer, the exact four normative identity/cleanup/schema/registry sentences, removal of the five exact stale forms, and the two exact active-work-item replacement sentences explicitly frozen in corrections[]",
     "Any code change",
     "Generated docs chunks for any source other than the new repobox Phase-1 ADR",
     "Repairing pre-existing docs/_agent staleness (owned by the main-based baseline repair)",
@@ -367,7 +375,13 @@
     "ADR number 0052 has been confirmed free for this package and is now frozen in changes[] and acceptance[]. If a collision appears before merge, STOP and amend this binding before renumbering; do not create paths outside the file fence.",
     "The ADR must formalize resolved D2: reuse rbx- everywhere, introduce no sbx- namespace, and require `_repobox_identity` plus age before destructive reap; P1A-2, P1B-1 and P2-7 key off it.",
     "The override is scoped to three choices, not the whole phase-plan document: keep `related_docs.supersedes` empty, put the exact source path `.brainstorm/04-phase-plan.md` in `related_docs.related_to`, retain the scoped supersession wording in the ADR/source plan, then regenerate the fenced docs-index artifacts.",
-    "The source Phase-1 plan must not continue to present `platform sandbox up`, `sbx-{owner}-{slug}`, or extending the existing Neura user CLI as active after this ADR. The only permitted phase-plan edit is replacing those three stale instructions with the repobox/`rbx-` contract and adding the ADR-0052 supersession pointer.",
+    "The source Phase-1 plan must not continue to present `platform sandbox up`, `sbx-{owner}-{slug}`, or extending the existing Neura user CLI as active after this ADR. The permitted phase-plan edits are replacing those three stale instructions with the repobox/`rbx-` contract, adding the ADR-0052 supersession pointer, and the four narrowly enumerated safety corrections below; no general phase-plan rewrite is authorized.",
+    "SAFETY AMENDMENT (user-approved 2026-08-12): both the ADR Markdown and source phase plan must contain this exact normative sentence: Repobox MUST write `_repobox_identity` before credential handoff, before migrations, and before process startup.",
+    "SAFETY AMENDMENT (user-approved 2026-08-12): both the ADR Markdown and source phase plan must contain this exact normative sentence: Explicit `down` and PR-close cleanup MUST verify a matching `_repobox_identity` for the canonical project/workspace ID, environment, provider, organization, database, branch, namespace, and source branch; missing or mismatched proof is list/report-only and MUST never delete. Automatic reaper/prune cleanup MUST verify the same matching identity and MUST additionally verify that the branch is expired.",
+    "SAFETY AMENDMENT (user-approved 2026-08-12): reconcile phase-plan invariant 4 and the ADR to P2-5 by including this exact normative sentence in both: The identity stamp fields are `project_id`, `environment`, `provider`, `organization`, `database`, `branch`, `namespace`, `source_branch`, and `created_at`.",
+    "SAFETY AMENDMENT (user-approved 2026-08-12): replace the owner-centric registry tuple by including this exact normative sentence in both the ADR and source plan: The registry record fields are canonical project/workspace ID, environment, provider branch, provenance/stamp status, `created_at`, and `expires_at`. Do not introduce a product-database registry or a new registry service.",
+    "RECONCILIATION REQUIREMENT: in the source plan, remove the stale migrate/start-before-stamp sequence, eager PR-close deletion, unconditional `down` deletion, `{sandbox_id, owner, source, created_at}` stamp tuple, and whitespace-normalized `register {owner, host, branch, TTL}` tuple. Add these exact active-work-item sentences: Active `up` order: create the provider branch, write and verify `_repobox_identity`, hand off the runtime credential, synthesize environment/config, run migrations, then start processes. The PR-close hook and `down` MUST apply the explicit-cleanup proof rule above; the reaper MUST apply the automatic-cleanup identity-and-expiry rule before deleting a provider branch.",
+    "D10 AMENDMENT (user-approved 2026-08-12): within the existing D10 row only, replace stale PostgreSQL 17 wording with PostgreSQL 18 so it agrees with D17 and the committed workspace contract; editing any other decision row remains out of scope.",
     "After stacking on the green main-based docs-index baseline repair, run `neura-admin docs index build --with-embeddings --no-install-service` and commit only the new ADR chunk plus the five shared generated artifacts named in changes[]; generated docs artifacts are mandatory and must never be hand-edited."
    ]
   },
