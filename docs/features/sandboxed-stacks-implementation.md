@@ -3,7 +3,7 @@
 **Status:** ready for dispatch, pending the decisions in §4
 **Date:** 2026-08-09
 **Design:** [`sandboxed-stacks.md`](sandboxed-stacks.md) (adversarially verified)
-**Binding package definitions:** [`sandboxed-stacks-packages.json`](sandboxed-stacks-packages.json) — 56 work packages; each package's `corrections[]` entries **override** its drafted text.
+**Binding package definitions:** [`sandboxed-stacks-packages.json`](sandboxed-stacks-packages.json) — 58 work packages; each package's `corrections[]` entries **override** its drafted text.
 
 This plan was produced by 7 planning agents (one per track) and then adversarially reviewed by 3 independent verifiers (codebase grounding, agent-executability, scope/sizing) against the live checkouts. The reviewers' 29 blocker and 46 major findings are folded in: every dependency edge now resolves, every contested file has exactly one owner, sizes are honest, and acceptance commands were repaired where they could never pass (inverted `grep -qv .` idioms, `cargo run` outside a fixture workspace, line-wrapped grep targets).
 
@@ -30,7 +30,7 @@ Product-side agent-friendliness is enforced per package: `--json/--dry-run/--yes
 
 | Track | Packages | Repo(s) | Delivers |
 |---|---|---|---|
-| **P0** — spike + prerequisites | P0-1…P0-8 | platform, frontend | Xata org key + read-only role, ADR, 263-commit-branch reconciliation, stale-doc fixes, verified manifest, throwaway shell spike, Phase-1 input contract |
+| **P0** — spike + prerequisites | P0-1…P0-8, incl. P0-7F | platform, frontend | Xata org key + read-only role, ADR, 263-commit-branch reconciliation, stale-doc fixes, verified manifest, provider-portable smoke/spike role provisioning, Phase-1 input contract |
 | **P1A** — config + CLI | P1A-1…P1A-7 | repobox | `WorkspaceConfig` (`workspace.rs`), `repobox stack` grammar (incl. `logs`/`restart` and all later flags), `namespace_prefix`, detection fixes |
 | **P1B** — resolver + secrets | P1B-1…P1B-9 | repobox | Binding resolver + guards, preprod bundle via `SecretRedactor`, HKDF stable secrets, tier rewrites, env merge into exec path, **down/status/url** |
 | **P2** — branchable data | P2-1…P2-8 | repobox, platform | `DatabaseProvider` widening, `repobox-provider-xata`, provider factory, `_repobox_identity` stamp, preflight hook, prune + nightly reaper |
@@ -47,7 +47,7 @@ Product-side agent-friendliness is enforced per package: `--json/--dry-run/--yes
 - **Gates 3/4:** containerized local bindings; hosted/pinned-image modes (explicitly deferrable).
 
 **Critical path to the end of Phase 1:**
-`AX-1 → AX-3`, then the `AX-4` catalog plus `P1A-3` and `P1A-5` converge at `P1A-6 → P1B-1 → P1B-2 → P1B-3 → P1B-7 → P1B-8 → P1B-9 → AX-6 → AX-7 → P1-EXIT`; P0 (credentials, manifest, spike), P1A-1/2/4, P1B-4/5/6, and AX-2/5 run in parallel alongside it. Everything on the critical path is size S/M; the only L-sized packages (P2-2, P2-4, P3-3, P3-5, P3-6) sit in later phases and carry split instructions in their `corrections[]`.
+`AX-1 → AX-3`, then the `AX-4` catalog plus `P1A-3` and `P1A-5` converge at `P1A-6 → P1B-1 → P1B-2 → P1B-3 → P1B-7 → P1B-8 → P1B-9 → AX-6`. From there, `AX-6 → AX-7`, while `P0-1`, `P1B-9`, and `AX-6` converge at `E2E-CERT`; `AX-7`, `E2E-CERT`, and `P1B-9` then converge at `P1-EXIT`. P0 (credentials, manifest, spike), P1A-1/2/4, P1B-4/5/6, and AX-2/5 run in parallel alongside it. Everything on the critical path is size S/M; the only L-sized packages (P2-2, P2-4, P3-3, P3-5, P3-6) sit in later phases and carry split instructions in their `corrections[]`.
 
 ## 3. Single-owner rules for hot files
 
@@ -67,6 +67,7 @@ The reviewers' biggest structural finding: three tracks drafted independently ha
 | `repobox help stack` | **AX-4** creates the topic and not-found wiring; **P1A-7** only appends workspace/configuration guidance after AX-4 |
 | `agent-contract.md` error-code table | Append-only; **AX-4** owns format + drift test |
 | `Cargo.toml` members + `release.yml` crate arrays | Serialized P2-2 → P3-5 → P4-2 |
+| Managed-provider role provisioning in `scripts/branch_smoke.sh`, `scripts/repobox-stack.sh`, shared helper, and focused governance test | **P0-7F** — post-P0-7 corrective owner; P0-8 consumes the live result and does not edit this surface |
 
 Mode provenance follows the same ownership boundary: P1A-6 loads `WorkspaceContext` and validates
 only explicit CLI mode flags; P1B-1 separately reads `REPOBOX_LOCAL`/`REPOBOX_BRANCH` and is the
@@ -117,7 +118,7 @@ For the record (details in each package's `corrections[]`):
 4. **Acceptance repairs**: inverted `grep -qv .` (fails exactly when correct) → `! … | grep -q .`; `cargo run` assertions moved into fixture workspaces (the repo root has no `.repobox.yml`, so they exited 3 before emitting the asserted JSON); pinned commit-count and line-wrapped grep targets fixed.
 5. **Grounding fixes**: `Branch.created_at` is already required (P2-1's `Option` change dropped — it would have been a non-additive break); `mod stamp;`/`mod preflight;` registrations added; new crates added to the two hardcoded `release.yml` arrays; the design doc's `--quick` corrected to `--mode quick` everywhere.
 6. **Honest sizing**: five packages re-marked L with split instructions; three bumped S→M.
-7. **Safety edges**: P1B-4/P1B-7 now depend on P0-1 (shared mode refuses a credential it cannot prove read-only); credential-gated packages carry STOP CONDITIONS.
+7. **Safety edges**: P1B-4/P1B-7 now depend on P0-1. P1B-4 only materializes the provisioned tooling bundle; P1B-7, where resolved mode and environment layers meet, refuses shared mode unless `DATABASE_URL` comes exclusively from P0-1's proven `XATA_PREPROD_RO_URL` at `preprod:/repobox`. Credential-gated packages carry STOP CONDITIONS.
 
 ## 6. How to start
 
