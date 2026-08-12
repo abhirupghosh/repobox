@@ -187,21 +187,14 @@ pub async fn initialize(
     let services = config
         .services
         .iter()
-        .map(|(name, service)| {
-            let RemoteServiceConfig::Planetscale {
-                organization,
-                database,
-                ..
-            } = &service.remote;
-            InitializedService {
-                name: name.clone(),
-                local_service: service.local.compose_service.clone(),
-                provider: "planetscale".to_owned(),
-                organization: organization.clone(),
-                database: database.clone(),
-                primary: service.primary,
-                bootstrap: format!("{:?}", service.bootstrap.mode).to_lowercase(),
-            }
+        .map(|(name, service)| InitializedService {
+            name: name.clone(),
+            local_service: service.local.compose_service.clone(),
+            provider: service.remote.provider_name().to_owned(),
+            organization: service.remote.organization().to_owned(),
+            database: service.remote.database().to_owned(),
+            primary: service.primary,
+            bootstrap: format!("{:?}", service.bootstrap.mode).to_lowercase(),
         })
         .collect();
     Ok(InitResult {
