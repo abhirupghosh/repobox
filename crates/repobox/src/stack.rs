@@ -140,7 +140,13 @@ impl WorkspaceContext {
             .parent()
             .expect("a workspace manifest has a parent")
             .to_path_buf();
-        let config = WorkspaceConfig::load(&manifest_path)?;
+        let config = WorkspaceConfig::load(&manifest_path).map_err(|error| {
+            if error.code == "workspace_read_failed" {
+                error
+            } else {
+                StackErrorCode::WorkspaceManifestInvalid.error(error.message)
+            }
+        })?;
 
         Ok(Self {
             workspace_root,
@@ -572,6 +578,7 @@ fn apply_forcing_guard(
     };
     let requested_mode = table.bindings[index].wire.mode;
     if requested_mode == forced_mode {
+        validate_forced_local_target(&table.bindings[index], binding_name, guard)?;
         return Ok(());
     }
 
@@ -607,15 +614,7 @@ fn apply_forcing_guard(
         return Ok(());
     }
 
-    if table.bindings[index].wire.kind != BindingKind::State
-        || !table.bindings[index].has_local_recipe
-    {
-        return Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
-            "guard `{}` cannot force `{binding_name}` to `local`: the target must be a state binding with a `local` image/port recipe in {}",
-            guard.as_str(),
-            workspace::WORKSPACE_FILE_NAME,
-        )));
-    }
+    validate_forced_local_target(&table.bindings[index], binding_name, guard)?;
 
     table.bindings[index].wire.mode = forced_mode;
     table.bindings[index].wire.mode_source = ModeSource::Guard;
@@ -628,6 +627,22 @@ fn apply_forcing_guard(
     });
     table.guard_outcomes.push(outcome);
     Ok(())
+}
+
+fn validate_forced_local_target(
+    binding: &ResolvedBinding,
+    binding_name: &str,
+    guard: GuardCode,
+) -> Result<()> {
+    if binding.wire.kind == BindingKind::State && binding.has_local_recipe {
+        return Ok(());
+    }
+
+    Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
+        "guard `{}` cannot force `{binding_name}` to `local`: the target must be a state binding with a `local` image/port recipe in {}",
+        guard.as_str(),
+        workspace::WORKSPACE_FILE_NAME,
+    )))
 }
 
 fn validate_selection_names(manifest: &WorkspaceConfig, selections: &ModeSelections) -> Result<()> {
@@ -1322,6 +1337,11 @@ fn expand_template_value(
 
         let (literal, placeholder_and_rest) = remainder.split_at(open);
         output.push_str(literal);
+        if let Some(length) = json_literal_prefix_length(placeholder_and_rest) {
+            output.push_str(&placeholder_and_rest[..length]);
+            remainder = &placeholder_and_rest[length..];
+            continue;
+        }
         if literal.ends_with('$') {
             let Some(close) = placeholder_and_rest.find('}') else {
                 output.push_str(placeholder_and_rest);
@@ -1334,9 +1354,7 @@ fn expand_template_value(
 
         let Some(close) = placeholder_and_rest.find('}') else {
             let reference = &placeholder_and_rest[1..];
-            if !looks_like_template_reference(reference)
-                && !looks_like_malformed_template_reference(reference)
-            {
+            if !looks_like_unknown_placeholder(reference) {
                 output.push_str(placeholder_and_rest);
                 break;
             }
@@ -1361,18 +1379,17 @@ fn expand_template_value(
             "url" => current.wire.url.as_deref(),
             "namespace" => Some(namespace),
             reference => reference.strip_suffix(".url").and_then(|binding_name| {
-                (!binding_name.is_empty())
-                    .then(|| bindings_by_name.get(binding_name).copied())
-                    .flatten()
-                    .filter(|binding| binding.wire.mode != BindingMode::Off)
-                    .and_then(|binding| binding.wire.url.as_deref())
+                (!binding_name.is_empty()
+                    && current.consumes.iter().any(|name| name == binding_name))
+                .then(|| bindings_by_name.get(binding_name).copied())
+                .flatten()
+                .filter(|binding| binding.wire.mode != BindingMode::Off)
+                .and_then(|binding| binding.wire.url.as_deref())
             }),
         };
 
         let Some(replacement) = replacement else {
-            if looks_like_template_reference(placeholder)
-                || looks_like_malformed_template_reference(placeholder)
-            {
+            if looks_like_unknown_placeholder(placeholder) {
                 return Err(unknown_template_reference(
                     current,
                     env_name,
@@ -1394,6 +1411,20 @@ fn expand_template_value(
         value: output,
         was_template,
     })
+}
+
+#[allow(dead_code)]
+fn json_literal_prefix_length(input: &str) -> Option<usize> {
+    if !matches!(input.as_bytes().first(), Some(b'{' | b'[')) {
+        return None;
+    }
+    let mut values = serde_json::Deserializer::from_str(input).into_iter::<serde_json::Value>();
+    match values.next()? {
+        Ok(serde_json::Value::Object(_) | serde_json::Value::Array(_)) => {
+            Some(values.byte_offset())
+        }
+        _ => None,
+    }
 }
 
 #[allow(dead_code)]
@@ -1426,6 +1457,15 @@ fn looks_like_malformed_template_reference(reference: &str) -> bool {
 }
 
 #[allow(dead_code)]
+fn looks_like_unknown_placeholder(reference: &str) -> bool {
+    looks_like_template_reference(reference)
+        || looks_like_malformed_template_reference(reference)
+        || reference
+            .chars()
+            .any(|character| character.is_ascii_alphabetic() || matches!(character, '_' | '.'))
+}
+
+#[allow(dead_code)]
 fn unknown_template_reference(
     binding: &ResolvedBinding,
     env_name: &str,
@@ -1443,6 +1483,7 @@ fn validate_consumes_acyclic(table: &BindingTable) -> Result<()> {
     let bindings = table
         .bindings
         .iter()
+        .filter(|binding| binding.wire.mode != BindingMode::Off)
         .map(|binding| (binding.wire.name.as_str(), binding))
         .collect::<BTreeMap<_, _>>();
     let mut states = BTreeMap::<&str, u8>::new();
@@ -2088,6 +2129,18 @@ mod tests {
     }
 
     #[test]
+    fn workspace_context_reports_catalog_error_when_manifest_is_invalid() {
+        let directory = tempdir().expect("workspace tempdir");
+        let manifest = directory.path().join("repobox.workspace.yml");
+        fs::write(&manifest, "version: definitely-not-a-number\n")
+            .expect("write invalid workspace manifest");
+
+        let error = WorkspaceContext::load(directory.path()).expect_err("manifest is invalid");
+
+        assert_catalog_error(error, StackErrorCode::WorkspaceManifestInvalid);
+    }
+
+    #[test]
     fn explicit_flags_reject_unknown_binding() {
         let context = workspace();
         let mut args = args();
@@ -2424,6 +2477,8 @@ mod tests {
             "{url}}",
             "{api..url}",
             "{.url}",
+            "{api/url}",
+            "{api url}",
         ];
 
         for template in cases {
@@ -2456,6 +2511,7 @@ mod tests {
         let cases = [
             r#"{"key":"value"}"#,
             r#"{"nested":{"template":"{missing}"}}"#,
+            r#"data={"nested":{"template":"{missing}"}}"#,
             r"item-[0-9]{2,4}",
             "${HOME}/bin",
         ];
@@ -2498,6 +2554,52 @@ mod tests {
         let error = expand_templates(&table).expect_err("api -> web -> api must fail");
         assert_catalog_error(error.clone(), StackErrorCode::BindingCycleDetected);
         assert!(error.message.contains("api -> web -> api"));
+    }
+
+    #[test]
+    fn inactive_bindings_do_not_create_consumes_cycles() {
+        let yaml = workspace_yaml_with_binding_consume("api", "web");
+        let config = WorkspaceConfig::from_yaml(&yaml).expect("cycle is otherwise valid YAML");
+        let table = resolve_modes(
+            &config,
+            "feature/inactive-consumes-cycle",
+            &ModeSelections {
+                flags: BTreeMap::from([
+                    ("api".to_owned(), BindingMode::Off),
+                    ("web".to_owned(), BindingMode::Off),
+                ]),
+                env: BTreeMap::new(),
+            },
+            false,
+        )
+        .expect("modes resolve before expansion");
+
+        expand_templates(&table).expect("inactive cycle must not reject active attachment plan");
+    }
+
+    #[test]
+    fn cross_binding_template_requires_declared_consume() {
+        let mut config = workspace_config();
+        let web = config.bindings.get_mut("web").expect("web binding");
+        web.consumes.clear();
+        web.env.insert(
+            "API_REFERENCE".to_owned(),
+            EnvValueConfig {
+                value: Some("{api.url}/v1".to_owned()),
+                generated: None,
+                build_arg: false,
+            },
+        );
+        let table = resolve_modes(
+            &config,
+            "feature/undeclared-template-reference",
+            &ModeSelections::default(),
+            false,
+        )
+        .expect("modes resolve before expansion");
+
+        let error = expand_templates(&table).expect_err("undeclared reference must fail");
+        assert_catalog_error(error, StackErrorCode::UnknownTemplateReference);
     }
 
     #[test]
@@ -2890,7 +2992,7 @@ mod tests {
                 &config,
                 "feature/missing-local-recipe",
                 &ModeSelections {
-                    flags,
+                    flags: flags.clone(),
                     env: BTreeMap::new(),
                 },
                 false,
@@ -2902,6 +3004,27 @@ mod tests {
             assert!(error.message.contains(&format!("`{target}`")));
             assert!(error.message.contains("state binding"));
             assert!(error.message.contains("`local` image/port recipe"));
+
+            if matches!(case, GuardCase::SharedTemporal | GuardCase::NatsRequired) {
+                let mut already_local_flags = flags;
+                already_local_flags.insert(target.to_owned(), BindingMode::Local);
+                let error = resolve_modes(
+                    &config,
+                    "feature/already-local-without-recipe",
+                    &ModeSelections {
+                        flags: already_local_flags,
+                        env: BTreeMap::new(),
+                    },
+                    false,
+                )
+                .expect_err("an already-local active guard target must have a local recipe");
+
+                assert_catalog_error(error.clone(), StackErrorCode::WorkspaceManifestInvalid);
+                assert!(error.message.contains(case.code().as_str()));
+                assert!(error.message.contains(&format!("`{target}`")));
+                assert!(error.message.contains("state binding"));
+                assert!(error.message.contains("`local` image/port recipe"));
+            }
         }
     }
 
