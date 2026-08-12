@@ -143,15 +143,15 @@
     },
     {
      "check": "the key is stored in Infisical, not a laptop",
-     "command": "infisical secrets get XATA_ORG_API_KEY --env=preprod --path=/api --plain >/dev/null"
+     "command": "infisical secrets get XATA_ORG_API_KEY --env=preprod --path=/repobox --plain >/dev/null"
     },
     {
      "check": "the read-only role can read preprod",
-     "command": "psql \"$XATA_PREPROD_RO_URL\" -tAc 'select 1' >/dev/null"
+     "command": "uv run --frozen --project . --package neura-api python -c 'import asyncio,os,asyncpg; exec(\"async def main():\\n c=await asyncpg.connect(os.environ[\\\"XATA_PREPROD_RO_URL\\\"],ssl=True)\\n try:\\n  assert await c.fetchval(\\\"select 1\\\") == 1\\n finally:\\n  await c.close()\\nasyncio.run(main())\")'"
     },
     {
      "check": "the read-only role cannot write",
-     "command": "! psql \"$XATA_PREPROD_RO_URL\" -c 'create table repobox_probe(i int)'"
+     "command": "uv run --frozen --project . --package neura-api python -c 'import asyncio,os,asyncpg; exec(\"async def main():\\n c=await asyncpg.connect(os.environ[\\\"XATA_PREPROD_RO_URL\\\"],ssl=True)\\n tr=c.transaction()\\n await tr.start()\\n try:\\n  await c.execute(\\\"create table repobox_probe(i int)\\\")\\n except asyncpg.InsufficientPrivilegeError:\\n  await tr.rollback()\\n else:\\n  await tr.rollback()\\n  raise SystemExit(\\\"write unexpectedly allowed\\\")\\n finally:\\n  await c.close()\\nasyncio.run(main())\")'"
     },
     {
      "check": "the read-only role passes the repo's own preflight including the BYPASSRLS guard",
@@ -2479,6 +2479,16 @@
      "detail": "Regenerate with Cargo so the new workspace package entry is recorded. This generated change is required for the binding's `--locked` acceptance commands; do not hand-edit it or update unrelated dependency versions."
     },
     {
+     "file": ".github/workflows/release.yml",
+     "action": "edit",
+     "detail": "Add `repobox-provider-xata` to both hardcoded release artifact and publish-order arrays."
+    },
+    {
+     "file": "docs/architecture.md",
+     "action": "edit",
+     "detail": "Add `repobox-provider-xata` to the workspace crate table as the preprod/sandbox-only Xata control-plane provider."
+    },
+    {
      "file": "crates/repobox-provider-xata/Cargo.toml",
      "action": "create",
      "detail": "Mirror the planetscale manifest exactly (workspace inherits, `wiremock = \"0.6\"` dev-dep, `[lints] workspace = true`); set a real `description`."
@@ -2822,7 +2832,7 @@
     {
      "file": "crates/repobox/src/stamp.rs",
      "action": "create",
-     "detail": "An asyncpg-backed helper: `write_stamp` invokes Python asyncpg with `ssl=True` to create `public._repobox_identity` if absent and upsert one row {project_id, environment, provider, organization, database, branch, namespace, source_branch, created_at}. Never invoke psql/libpq against Xata."
+     "detail": "An asyncpg-backed helper: `write_stamp` invokes the binding-required managed `uv run --frozen --project <workspace-root> --package neura-api python -` runner with a fixed Python program on stdin. The program imports asyncpg and connects with `ssl=True` to create `public._repobox_identity` if absent and upsert one row {project_id, environment, provider, organization, database, branch, namespace, source_branch, created_at}. Never invoke psql/libpq against Xata."
     },
     {
      "file": "crates/repobox/src/stamp.rs",
@@ -2837,7 +2847,7 @@
     {
      "file": "crates/repobox/src/stamp.rs",
      "action": "edit",
-     "detail": "Mint the runtime role password through the same Python asyncpg `ssl=True` execution seam: `ALTER ROLE <role> WITH LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB PASSWORD \u2026`. Use identifier-safe construction and parameterize values where PostgreSQL permits. Secrets travel via env and stdin only, never argv or diagnostics."
+     "detail": "Mint the runtime role password through the same managed asyncpg `ssl=True` seam using the provider-portable P0-7F sequence. Before any password or credential handoff, read the role and fail closed if rolsuper, rolbypassrls, or rolreplication is true. If absent, create it with LOGIN and inspect it. Alter only LOGIN, NOCREATEDB, NOCREATEROLE, and PASSWORD; then re-read and require rolsuper, rolbypassrls, rolreplication, rolcreatedb, and rolcreaterole all false and rolcanlogin true. Use identifier-safe construction and parameterize values where PostgreSQL permits. Secrets travel via an explicit environment allowlist only, never argv, stdout, stderr, or diagnostics."
     },
     {
      "file": "crates/repobox/src/environment.rs",
@@ -2858,24 +2868,33 @@
      "file": "docs/agent-contract.md",
      "action": "edit",
      "detail": "Add `identity_stamp_missing`, `identity_stamp_mismatch`, `identity_stamp_refused_base_environment` rows with agent actions to the stable error-code table."
+    },
+    {
+     "file": "crates/repobox/src/main.rs",
+     "action": "edit",
+     "detail": "Register the new stamp module with `mod stamp;` and make no other main.rs change."
     }
    ],
    "acceptance": [
     {
-     "check": "stamp tests pass",
-     "command": "cargo test -p repobox --locked -- stamp"
+     "check": "the exact stamp contract tests exist and pass (zero matched tests is a failure)",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'stamp::tests::stamp_contract: test' && cargo test -p repobox --locked -- stamp::tests::stamp_contract --exact"
     },
     {
      "check": "new error codes are documented",
      "command": "grep -q 'identity_stamp_mismatch' docs/agent-contract.md && grep -q 'identity_stamp_refused_base_environment' docs/agent-contract.md"
     },
     {
-     "check": "job ledger records the new checkpoints",
-     "command": "cargo test -p repobox --locked -- identity_stamp"
+     "check": "the exact job-ledger checkpoint test exists and passes (zero matched tests is a failure)",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'environment::tests::identity_stamp_job_ledger_checkpoints: test' && cargo test -p repobox --locked -- environment::tests::identity_stamp_job_ledger_checkpoints --exact"
     },
     {
-     "check": "Xata stamp operations use asyncpg TLS and never psql/libpq",
-     "command": "grep -q 'asyncpg' crates/repobox/src/stamp.rs && grep -q 'ssl=True' crates/repobox/src/stamp.rs && ! grep -Eqi '\\bpsql\\b|libpq' crates/repobox/src/stamp.rs"
+     "check": "the production runner contract is behaviorally pinned and fail-closed (zero matched tests is a failure)",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'stamp::tests::production_runner_contract_is_fail_closed: test' && cargo test -p repobox --locked -- stamp::tests::production_runner_contract_is_fail_closed --exact"
+    },
+    {
+     "check": "the provider-portable runtime-role sequence is behaviorally pinned (zero matched tests is a failure)",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'stamp::tests::runtime_role_sequence_is_provider_portable: test' && cargo test -p repobox --locked -- stamp::tests::runtime_role_sequence_is_provider_portable --exact"
     },
     {
      "check": "schemas regenerated, no drift",
@@ -2893,11 +2912,13 @@
     "crates/repobox-provider-xata/**",
     "docs/features/**"
    ],
-   "agent_brief": "Implement the branch identity stamp described in the design (\u00a74.1) and phase-plan invariant 4. On every branch repobox creates, write a single-row `public._repobox_identity` table naming the project, environment, provider, database, branch, namespace and source branch; verify it before any `DATABASE_URL` is handed to a process in branch mode and before any migration. A stamp naming preprod/prod/main is a hard refusal, because a developer who exports `ALEMBIC_DATABASE_URL` by hand bypasses repobox's CLI boundary but not a stamp check. Use Python asyncpg with ssl=True through an injectable, cancellation-safe subprocess seam rather than psql/libpq or a new Rust Postgres driver, and pass every credential through env or stdin, never argv. Also mint the NOBYPASSRLS runtime role password \u2014 a fresh Xata branch's `pepper_app` role has no password and the app's superuser guard refuses to boot without it. Both operations become resumable job-ledger steps, and all output passes SecretRedactor.",
+   "agent_brief": "Implement the branch identity stamp described in the design (\u00a74.1) and phase-plan invariant 4. On every branch repobox creates, write a single-row `public._repobox_identity` table naming the project, environment, provider, organization, database, branch, namespace, source branch, and creation time; verify it before any `DATABASE_URL` is handed to a process in branch mode and before any migration. A stamp naming preprod/prod/main is a hard refusal. Run a fixed Python program through the workspace backend's locked neura-api uv environment, using asyncpg with ssl=True through an injectable, cancellation-safe subprocess seam rather than psql/libpq or a new Rust Postgres driver. Pass every credential through an explicit environment allowlist, never argv or diagnostics. Mint the runtime role password only with P0-7F's provider-portable pre-check, limited ALTER, and post-check sequence. Both operations become resumable job-ledger steps, and all output passes SecretRedactor.",
    "corrections": [
-    "Add 'mod stamp;' registration to crates/repobox/src/main.rs \u2014 the changes list creates the file but never compiles it.",
-    "XATA CONNECTIVITY OVERRIDE: every drafted psql/libpq instruction is invalid for Xata because its pgwire TLS handshake hangs. Use Python asyncpg with ssl=True through an injectable subprocess seam, consistent with apps/api/src/app/db/engine.py. This correction overrides changes[], agent_brief, and issue-prompt language that says psql.",
-    "The asyncpg subprocess must be cancellation-safe, bounded in time and output, inherit only required runtime/Python variables plus the connection secret, and route all diagnostics through SecretRedactor."
+    "Add 'mod stamp;' registration to crates/repobox/src/main.rs; this file is explicitly inside the P2-5 changes[] fence and no other main.rs edit is permitted.",
+    "XATA CONNECTIVITY OVERRIDE: every drafted psql/libpq instruction is invalid for Xata because its pgwire TLS handshake hangs. Use the workspace backend's locked asyncpg runtime: resolve the active backend member's workspace root, require its pyproject.toml and uv.lock, then execute exactly `uv run --frozen --project <workspace-root> --package neura-api python -` with a fixed program on stdin. The program must import asyncpg and connect with ssl=True. Missing uv, the managed project/lock, neura-api, or asyncpg fails closed before credential handoff. This correction overrides changes[], agent_brief, and issue-prompt language that says psql or an ambient Python interpreter.",
+    "The asyncpg subprocess must be cancellation-safe, bounded in time and output, start from an empty environment, and receive only PATH, HOME, XDG_CACHE_HOME, UV_CACHE_DIR when present plus operation-specific non-secret inputs and connection/password secrets. Secrets must not appear in argv, stdout, stderr, or diagnostics; route all captured diagnostics through SecretRedactor.",
+    "ROLE SAFETY OVERRIDE: follow P0-7F exactly. Before any password or credential handoff, fail closed if the role has rolsuper, rolbypassrls, or rolreplication. Create an absent role with LOGIN, then inspect it. ALTER only LOGIN, NOCREATEDB, NOCREATEROLE, and PASSWORD. Post-check that rolsuper, rolbypassrls, rolreplication, rolcreatedb, and rolcreaterole are all false and rolcanlogin is true. Never send NOSUPERUSER, NOBYPASSRLS, or NOREPLICATION to managed Xata.",
+    "BEHAVIORAL TEST OVERRIDE: stamp::tests::production_runner_contract_is_fail_closed must exercise the production runner seam and assert exact uv argv, fixed-program stdin containing `import asyncpg` and `ssl=True`, empty-then-allowlisted environment construction, secret absence from argv/output, timeout, output bound, cancellation cleanup, and fail-closed missing uv/project/lock/package/import behavior before handoff. It must also reject any psql, libpq, psycopg, psycopg2, pg8000, or indirect helper executable/module path. stamp::tests::runtime_role_sequence_is_provider_portable must assert the exact pre-check/limited-ALTER/post-check order and unsafe-role refusal before password mutation. The acceptance commands assert these exact test names exist so zero-test success is impossible."
    ]
   },
   {
