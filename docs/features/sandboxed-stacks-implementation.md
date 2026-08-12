@@ -67,7 +67,7 @@ The reviewers' biggest structural finding: three tracks drafted independently ha
 | `repobox help stack` | **AX-4** creates the topic and not-found wiring; **P1A-7** only appends workspace/configuration guidance after AX-4 |
 | `agent-contract.md` error-code table | Append-only; **AX-4** owns format + drift test |
 | `Cargo.toml` members + `release.yml` crate arrays | Serialized P2-2 → P3-5 → P4-2 |
-| `scripts/branch_smoke.sh` + `scripts/repobox-stack.sh` managed-provider role provisioning | **P0-7F** — post-P0-7 corrective owner; P0-8 consumes the live result and does not edit either script |
+| Managed-provider role provisioning in `scripts/branch_smoke.sh`, `scripts/repobox-stack.sh`, shared helper, and focused governance test | **P0-7F** — post-P0-7 corrective owner; P0-8 consumes the live result and does not edit this surface |
 
 Mode provenance follows the same ownership boundary: P1A-6 loads `WorkspaceContext` and validates
 only explicit CLI mode flags; P1B-1 separately reads `REPOBOX_LOCAL`/`REPOBOX_BRANCH` and is the
