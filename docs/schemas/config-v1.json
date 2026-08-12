@@ -94,12 +94,12 @@
       "additionalProperties": false,
       "properties": {
         "compose_service": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
-      "required": [
-        "compose_service"
-      ],
       "type": "object"
     },
     "NativeConfig": {
