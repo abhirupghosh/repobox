@@ -502,6 +502,13 @@ impl DatabaseProvider for PlanetScaleClient {
         )
         .await
     }
+
+    fn connection_urls(
+        &self,
+        role: &DatabaseRole,
+    ) -> Result<repobox_core::provider::ConnectionUrls> {
+        repobox_core::provider::connection_urls(role)
+    }
 }
 
 fn map_database(response: DatabaseResponse) -> Database {
@@ -520,6 +527,7 @@ fn map_branch(response: BranchResponse) -> Branch {
         state: response.state,
         ready: response.ready,
         production: response.production,
+        created_at: response.created_at,
     }
 }
 
