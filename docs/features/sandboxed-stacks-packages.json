@@ -155,7 +155,7 @@
     },
     {
      "check": "the read-only role passes the repo's own preflight including the BYPASSRLS guard",
-     "command": "python scripts/db_preflight.py --database-url \"$XATA_PREPROD_RO_URL\" --mode quick --check-role --json"
+     "command": "DATABASE_URL=\"$XATA_PREPROD_RO_URL\" uv run --frozen --project . --package neura-api python scripts/db_preflight.py --mode quick --check-role --json"
     }
    ],
    "out_of_scope": [
@@ -2821,7 +2821,7 @@
     },
     {
      "path": "/tmp/repobox-research/platform/scripts/branch_smoke.sh",
-     "why": "the exact NOBYPASSRLS role ALTER and rationale"
+     "why": "historical spike context only; P0-7F's correction is authoritative for the provider-portable pre-check, limited-ALTER, and post-check role sequence"
     },
     {
      "path": "docs/agent-contract.md",
