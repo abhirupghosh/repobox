@@ -8,7 +8,7 @@ use repobox_core::{ErrorKind, RepoboxError, Result};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use crate::detect::{detect_repository, resolve_project};
+use crate::detect::{detect_configuration, detect_repository, resolve_project};
 use crate::model::ComposeProject;
 
 #[derive(Clone, Debug)]
@@ -280,7 +280,17 @@ impl RuntimeDriver for ComposeRuntime {
     }
 
     async fn detect(&self, repository: &Path) -> Result<RuntimeDetection> {
-        detect_repository(repository).await
+        if self.files.is_empty() {
+            detect_repository(repository).await
+        } else {
+            detect_configuration(
+                repository,
+                &self.files,
+                &self.profiles,
+                &self.global_environment,
+            )
+            .await
+        }
     }
 
     async fn status(&self) -> Result<RuntimeStatus> {
