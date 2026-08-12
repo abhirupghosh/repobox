@@ -9,6 +9,10 @@ use uuid::Uuid;
 
 use crate::{ErrorKind, RepoboxError, Result};
 
+// Re-exported so `repobox_core::config::WorkspaceConfig` resolves; the type
+// itself lives in `crate::workspace` (ratified single owner).
+pub use crate::workspace::WorkspaceConfig;
+
 pub const CONFIG_FILE_NAME: &str = ".repobox.yml";
 pub const CONFIG_VERSION: u32 = 1;
 
@@ -98,7 +102,8 @@ pub enum ServiceKind {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalServiceConfig {
-    pub compose_service: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose_service: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -284,7 +289,6 @@ impl RepoboxConfig {
             }
             RuntimeConfig::Compose { .. } | RuntimeConfig::Native { .. } => {}
         }
-
         let primary_count = self
             .services
             .values()
@@ -300,17 +304,30 @@ impl RepoboxConfig {
 
         let mut env_names = BTreeSet::new();
         let mut compose_services = BTreeSet::new();
+        let compose_runtime = matches!(self.runtime, RuntimeConfig::Compose { .. });
         for (name, service) in &self.services {
             validate_name("service", name)?;
-            if !compose_services.insert(service.local.compose_service.as_str()) {
-                return Err(RepoboxError::new(
-                    ErrorKind::Usage,
-                    "duplicate_compose_service",
-                    format!(
-                        "Compose service `{}` is mapped more than once",
-                        service.local.compose_service
-                    ),
-                ));
+            match service.local.compose_service.as_deref() {
+                Some(compose_service) if !compose_services.insert(compose_service) => {
+                    return Err(RepoboxError::new(
+                        ErrorKind::Usage,
+                        "duplicate_compose_service",
+                        format!("Compose service `{compose_service}` is mapped more than once"),
+                    ));
+                }
+                None if compose_runtime => {
+                    return Err(RepoboxError::new(
+                        ErrorKind::Usage,
+                        "compose_service_required",
+                        format!(
+                            "service `{name}` must set local.compose_service under the Compose runtime"
+                        ),
+                    )
+                    .with_suggestion(format!(
+                        "Set `services.{name}.local.compose_service` to its Docker Compose service name."
+                    )));
+                }
+                Some(_) | None => {}
             }
             for env_name in [&service.env.pooled, &service.env.direct] {
                 validate_env_name(env_name)?;
@@ -377,7 +394,7 @@ fn validate_name(kind: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_env_name(value: &str) -> Result<()> {
+pub(crate) fn validate_env_name(value: &str) -> Result<()> {
     let mut characters = value.chars();
     let Some(first) = characters.next() else {
         return Err(RepoboxError::new(
@@ -410,7 +427,7 @@ mod tests {
                 kind: ServiceKind::Postgres,
                 primary: true,
                 local: LocalServiceConfig {
-                    compose_service: "postgres".to_owned(),
+                    compose_service: Some("postgres".to_owned()),
                 },
                 remote: RemoteServiceConfig::Planetscale {
                     organization: "acme".to_owned(),
@@ -451,5 +468,25 @@ mod tests {
             config.validate().unwrap_err().code,
             "duplicate_environment_variable"
         );
+    }
+
+    #[test]
+    fn compose_runtime_requires_compose_service() {
+        let mut config = sample();
+        config.services.get_mut("db").unwrap().local.compose_service = None;
+
+        let error = config.validate().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Usage);
+        assert_eq!(error.code, "compose_service_required");
+        assert!(error.suggestion.is_some());
+
+        config.runtime = RuntimeConfig::Native {
+            native: NativeConfig {
+                command: vec!["true".to_owned()],
+                interactive: false,
+                working_directory: PathBuf::from("."),
+            },
+        };
+        config.validate().unwrap();
     }
 }
