@@ -2176,7 +2176,9 @@ async fn agent_context(output: &Output, repository: &Path, schemas: bool) -> Res
             "success": "docs/schemas/success-v1.json",
             "error": "docs/schemas/error-v1.json",
             "stream": "docs/schemas/stream-v1.json",
-            "mutation": "docs/schemas/mutation-v1.json"
+            "mutation": "docs/schemas/mutation-v1.json",
+            "stack_plan": "docs/schemas/stack-plan-v1.json",
+            "stack_status": "docs/schemas/stack-status-v1.json"
         },
         "environment_variables": [
             {"name": "REPOBOX_ENV", "secret": false, "purpose": "select the data environment"},
@@ -2237,6 +2239,8 @@ fn contract_schemas() -> serde_json::Value {
         "stream": schemars::schema_for!(repobox_core::output::StreamEvent),
         "mutation": schemars::schema_for!(repobox_core::output::MutationReceipt<serde_json::Value>),
         "dry_run": schemars::schema_for!(repobox_core::output::DryRunPlan),
+        "stack_plan": schemars::schema_for!(repobox_core::stack::StackPlan),
+        "stack_status": schemars::schema_for!(repobox_core::stack::StackStatus),
     })
 }
 
