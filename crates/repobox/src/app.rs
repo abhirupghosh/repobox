@@ -1093,7 +1093,7 @@ async fn stream_log_child(
         let Some((is_stderr, line)) = item else {
             break;
         };
-        let line = options.redactor.redact(&line);
+        let line = redact_runtime_log_line(&options.redactor, &line);
         if output.json() {
             let (service, line) = if is_stderr {
                 (options.stderr_service.to_owned(), line)
@@ -1141,6 +1141,16 @@ async fn stream_log_child(
             format!("{} exited with {status}", options.process_label),
         ))
     }
+}
+
+/// Redact a child-process log line before either the human or JSONL renderer
+/// can observe it. Keeping this boundary shared prevents output mode from
+/// becoming a secret-handling bypass.
+pub(crate) fn redact_runtime_log_line(
+    redactor: &repobox_core::redaction::SecretRedactor,
+    line: &str,
+) -> String {
+    redactor.redact(line)
 }
 
 async fn auth(cli: &Cli, output: &Output, command: AuthCommand) -> Result<()> {
