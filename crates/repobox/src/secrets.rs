@@ -203,7 +203,9 @@ fn infisical_command(environment: &str, path: &str) -> (Command, BTreeMap<String
 
 fn railway_command(service: &str, environment: &str) -> Command {
     let mut command = Command::new("railway");
+    command.env_clear();
     command.kill_on_drop(true);
+    command.envs(std::env::vars_os().filter(|(name, _)| railway_needs_environment(name)));
     command.args(["variables", "-s", service, "-e", environment, "--json"]);
     command
 }
@@ -243,6 +245,18 @@ fn remove_inherited_environment(
 }
 
 fn infisical_needs_environment(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        name.starts_with("INFISICAL_") || runtime_environment_names().contains(&name)
+    })
+}
+
+fn railway_needs_environment(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        name.starts_with("RAILWAY_") || runtime_environment_names().contains(&name)
+    })
+}
+
+fn runtime_environment_names() -> &'static [&'static str] {
     const RUNTIME_NAMES: &[&str] = &[
         "PATH",
         "HOME",
@@ -264,8 +278,7 @@ fn infisical_needs_environment(name: &OsStr) -> bool {
         "https_proxy",
         "no_proxy",
     ];
-    name.to_str()
-        .is_some_and(|name| name.starts_with("INFISICAL_") || RUNTIME_NAMES.contains(&name))
+    RUNTIME_NAMES
 }
 
 #[derive(Debug)]
@@ -652,6 +665,19 @@ mod tests {
         )));
         assert!(!infisical_needs_environment(&OsString::from("GH_TOKEN")));
         assert!(!infisical_needs_environment(&OsString::from(
+            "UNRELATED_DATABASE_URL"
+        )));
+    }
+
+    #[test]
+    fn railway_subprocess_inherits_only_runtime_and_auth_environment() {
+        assert!(railway_needs_environment(&OsString::from("PATH")));
+        assert!(railway_needs_environment(&OsString::from("RAILWAY_TOKEN")));
+        assert!(!railway_needs_environment(&OsString::from(
+            "INFISICAL_CLIENT_SECRET"
+        )));
+        assert!(!railway_needs_environment(&OsString::from("GH_TOKEN")));
+        assert!(!railway_needs_environment(&OsString::from(
             "UNRELATED_DATABASE_URL"
         )));
     }
