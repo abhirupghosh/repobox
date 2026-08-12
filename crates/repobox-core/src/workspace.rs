@@ -1,0 +1,495 @@
+//! Strict parsing, validation, and discovery for the `repobox.workspace.yml`
+//! manifest.
+//!
+//! The manifest describes a multi-member sandboxed stack: which repositories
+//! participate, how their code services bind to shared or local endpoints, and
+//! how stateful dependencies are mixed. This module owns the durable manifest
+//! surface only — it deliberately does **not** perform mode resolution, guard
+//! evaluation, template expansion, or secret fetching (those live in P1B).
+//!
+//! Every struct uses `serde(deny_unknown_fields)` so an unexpected key is a
+//! hard error rather than a silently ignored typo, and [`WorkspaceConfig::validate`]
+//! emits stable [`ErrorKind::Usage`] codes so agents can branch on them.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use schemars::{JsonSchema, schema_for};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::config::{self, GitConfig};
+use crate::{ErrorKind, RepoboxError, Result};
+
+/// Committed manifest file name, discovered by walking up from the cwd.
+pub const WORKSPACE_FILE_NAME: &str = "repobox.workspace.yml";
+/// The only supported manifest schema version.
+pub const WORKSPACE_VERSION: u32 = 1;
+
+/// Top-level `repobox.workspace.yml` document.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceConfig {
+    pub version: u32,
+    pub workspace: WorkspaceIdentity,
+    pub members: Vec<MemberConfig>,
+    pub data: WorkspaceDataConfig,
+    pub bindings: BTreeMap<String, BindingConfig>,
+    pub state: BTreeMap<String, StateBindingConfig>,
+    pub secrets: SecretsConfig,
+}
+
+/// Stable identity that namespaces all durable local state for the workspace.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceIdentity {
+    pub id: Uuid,
+    pub name: String,
+}
+
+/// One repository participating in the workspace.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberConfig {
+    pub name: String,
+    pub repo: String,
+    pub path: PathBuf,
+    #[serde(default)]
+    pub git: GitConfig,
+}
+
+/// Workspace-wide data defaults.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceDataConfig {
+    pub base_environment: String,
+}
+
+/// A code service binding (for example `api`, `worker`, or `web`).
+///
+/// `publishes` inverts the wiring: a service declares the environment variables
+/// by which *others* reach it, so adding a member never requires editing an
+/// edge list.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindingConfig {
+    pub member: String,
+    pub role: BindingRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<SharedEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalRecipe>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consumes: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub publishes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, EnvValueConfig>,
+}
+
+/// The role a binding plays, which drives role-derived guards downstream.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingRole {
+    Http,
+    QueueConsumer,
+}
+
+/// The shared (deployed) endpoint a binding points at when not run locally.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedEndpoint {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
+}
+
+/// How to run a binding locally.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalRecipe {
+    pub exec: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
+}
+
+/// A single environment variable produced by a binding's `env` block.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvValueConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated: Option<GeneratedSecretConfig>,
+    /// Marks a value baked in at build time (compiled into a bundle or a
+    /// Docker `ARG`), so restarting with a new value silently has no effect.
+    #[serde(default)]
+    pub build_arg: bool,
+}
+
+/// A deterministically generated secret value.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneratedSecretConfig {
+    #[serde(default)]
+    pub stable_per_environment: bool,
+    pub bytes: u32,
+}
+
+/// A stateful dependency binding (for example `postgres`, `redis`, or `blob`).
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateBindingConfig {
+    pub default_mode: BindingMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<StateSharedConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<StateBranchConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<StateLocalConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off: Option<StateOffConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, StateEnvBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preflight: Vec<String>,
+}
+
+/// The shared-mode configuration for a stateful dependency.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateSharedConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
+/// The branch-mode configuration for a stateful dependency.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateBranchConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+}
+
+/// The local-container configuration for a stateful dependency.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateLocalConfig {
+    pub image: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+}
+
+/// The off-mode configuration for a stateful dependency.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateOffConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_override: Option<TierOverride>,
+}
+
+/// A tier rewrite applied when a stateful dependency is switched off.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TierOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<String>,
+}
+
+/// How a single environment variable maps onto a stateful dependency.
+///
+/// Accepts either the shorthand string form (`REDIS_URL: url`) or the detailed
+/// map form (`ALEMBIC_DATABASE_URL: { direct: true, refuse_when_shared: true }`).
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum StateEnvBinding {
+    Shorthand(String),
+    Detailed(StateEnvBindingDetail),
+}
+
+/// The detailed map form of a [`StateEnvBinding`].
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateEnvBindingDetail {
+    #[serde(default)]
+    pub direct: bool,
+    #[serde(default)]
+    pub refuse_when_shared: bool,
+}
+
+/// The five-valued service-mixing axis. Legality depends on the service kind:
+/// stateful dependencies accept `shared | branch | local | off`.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingMode {
+    Shared,
+    Local,
+    Branch,
+    Hosted,
+    Off,
+}
+
+/// The workspace secrets block: where to fetch from and what to override.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretsConfig {
+    pub source: SecretSource,
+    pub paths: SecretPaths,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generated_stable: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub overrides: BTreeMap<String, String>,
+}
+
+/// The secret store a workspace pulls from.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretSource {
+    Infisical,
+    Railway,
+}
+
+/// Per-member paths within the secret store.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretPaths {
+    pub backend: String,
+    pub frontend: String,
+    pub tooling: String,
+}
+
+impl WorkspaceConfig {
+    /// Read and parse a manifest from `path`, then validate it.
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path).map_err(|error| {
+            RepoboxError::new(
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    ErrorKind::NotFound
+                } else {
+                    ErrorKind::Runtime
+                },
+                "workspace_read_failed",
+                format!("could not read {}: {error}", path.display()),
+            )
+            .with_suggestion(format!(
+                "Ensure a {WORKSPACE_FILE_NAME} exists at the workspace root."
+            ))
+        })?;
+        Self::from_yaml(&raw)
+    }
+
+    /// Parse a manifest from a YAML string, then validate it.
+    pub fn from_yaml(raw: &str) -> Result<Self> {
+        let config: Self = serde_yaml_ng::from_str(raw).map_err(|error| {
+            RepoboxError::new(
+                ErrorKind::Usage,
+                "workspace_parse_failed",
+                format!("invalid workspace manifest: {error}"),
+            )
+            .with_suggestion(format!(
+                "Run `repobox config validate {WORKSPACE_FILE_NAME}` for details."
+            ))
+        })?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Serialize the manifest back to YAML.
+    pub fn to_yaml(&self) -> Result<String> {
+        serde_yaml_ng::to_string(self).map_err(|error| {
+            RepoboxError::new(
+                ErrorKind::Runtime,
+                "workspace_serialize_failed",
+                error.to_string(),
+            )
+        })
+    }
+
+    /// The schemars-generated JSON Schema for the manifest.
+    pub fn json_schema() -> Value {
+        serde_json::to_value(schema_for!(Self)).expect("WorkspaceConfig schema is serializable")
+    }
+
+    /// Enforce cross-field invariants with stable [`ErrorKind::Usage`] codes.
+    pub fn validate(&self) -> Result<()> {
+        if self.version != WORKSPACE_VERSION {
+            return Err(RepoboxError::new(
+                ErrorKind::Usage,
+                "unsupported_workspace_version",
+                format!(
+                    "workspace manifest version must be {WORKSPACE_VERSION} (got: {})",
+                    self.version
+                ),
+            )
+            .with_suggestion(format!(
+                "Set `version: {WORKSPACE_VERSION}` at the top of {WORKSPACE_FILE_NAME}."
+            )));
+        }
+        if self.workspace.id.is_nil() {
+            return Err(RepoboxError::new(
+                ErrorKind::Usage,
+                "invalid_workspace_id",
+                "workspace.id must be a non-nil UUID",
+            )
+            .with_suggestion("Generate a UUID (for example with `uuidgen`) for workspace.id."));
+        }
+        if self.workspace.name.trim().is_empty() {
+            return Err(RepoboxError::new(
+                ErrorKind::Usage,
+                "invalid_workspace_name",
+                "workspace.name cannot be empty",
+            )
+            .with_suggestion("Give the workspace a short, non-empty name."));
+        }
+
+        let mut member_names: BTreeSet<&str> = BTreeSet::new();
+        for member in &self.members {
+            if !member_names.insert(member.name.as_str()) {
+                return Err(RepoboxError::new(
+                    ErrorKind::Usage,
+                    "duplicate_workspace_member",
+                    format!("member name `{}` is declared more than once", member.name),
+                )
+                .with_suggestion(
+                    "Give each member a unique name; name-based resolution must be unambiguous.",
+                ));
+            }
+        }
+        let binding_names: BTreeSet<&str> = self.bindings.keys().map(String::as_str).collect();
+        if let Some(name) = self
+            .state
+            .keys()
+            .find(|name| binding_names.contains(name.as_str()))
+        {
+            return Err(RepoboxError::new(
+                ErrorKind::Usage,
+                "duplicate_workspace_binding",
+                format!("binding name `{name}` is declared in both bindings and state"),
+            )
+            .with_suggestion(
+                "Rename one entry so every binding name is unique across bindings and state.",
+            ));
+        }
+        let known_binding_names = binding_names
+            .iter()
+            .copied()
+            .chain(self.state.keys().map(String::as_str))
+            .collect::<BTreeSet<_>>();
+
+        let mut published_env: BTreeSet<&str> = BTreeSet::new();
+        for (name, binding) in &self.bindings {
+            if !member_names.contains(binding.member.as_str()) {
+                return Err(RepoboxError::new(
+                    ErrorKind::Usage,
+                    "unknown_workspace_member",
+                    format!(
+                        "binding `{name}` references unknown member `{}`",
+                        binding.member
+                    ),
+                )
+                .with_suggestion(
+                    "Add the member to members[] or correct the binding's member field.",
+                ));
+            }
+            if binding.local.is_none() {
+                return Err(RepoboxError::new(
+                    ErrorKind::Usage,
+                    "missing_local_recipe",
+                    format!("binding `{name}` must declare a local recipe"),
+                )
+                .with_suggestion("Add a `local.exec` argv for the binding."));
+            }
+            for consumed in &binding.consumes {
+                if !known_binding_names.contains(consumed.as_str()) {
+                    return Err(RepoboxError::new(
+                        ErrorKind::Usage,
+                        "unknown_binding_reference",
+                        format!("binding `{name}` consumes unknown binding `{consumed}`"),
+                    )
+                    .with_suggestion("Reference an existing binding name in consumes[]."));
+                }
+            }
+            for env_name in binding.publishes.keys() {
+                config::validate_env_name(env_name)?;
+                if !published_env.insert(env_name.as_str()) {
+                    return Err(RepoboxError::new(
+                        ErrorKind::Usage,
+                        "duplicate_workspace_env",
+                        format!(
+                            "environment variable `{env_name}` is published by more than one binding"
+                        ),
+                    )
+                    .with_suggestion("Publish each environment variable from exactly one binding."));
+                }
+            }
+            for (env_name, value) in &binding.env {
+                config::validate_env_name(env_name)?;
+                if value.value.is_some() && value.generated.is_some() {
+                    return Err(RepoboxError::new(
+                        ErrorKind::Usage,
+                        "conflicting_env_value",
+                        format!(
+                            "binding `{name}` env `{env_name}` sets both `value` and `generated`"
+                        ),
+                    )
+                    .with_suggestion(
+                        "Give an env entry at most one value source: `value` or `generated`.",
+                    ));
+                }
+            }
+        }
+
+        for (name, service) in &self.state {
+            if service.default_mode == BindingMode::Hosted {
+                return Err(RepoboxError::new(
+                    ErrorKind::Usage,
+                    "illegal_binding_mode",
+                    format!("state service `{name}` cannot use mode `hosted`"),
+                )
+                .with_suggestion("Stateful services accept shared, branch, local, or off."));
+            }
+            if service.default_mode == BindingMode::Local && service.local.is_none() {
+                return Err(RepoboxError::new(
+                    ErrorKind::Usage,
+                    "missing_local_recipe",
+                    format!("state service `{name}` defaults to local but declares no local block"),
+                )
+                .with_suggestion("Add a `local` image/port block for the service."));
+            }
+            for env_name in service.env.keys() {
+                config::validate_env_name(env_name)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Walk up from `start` returning the nearest [`WORKSPACE_FILE_NAME`], exactly
+/// like [`crate::config::discover`] does for `.repobox.yml`.
+pub fn discover(start: &Path) -> Option<PathBuf> {
+    let mut current = start;
+    loop {
+        let candidate = current.join(WORKSPACE_FILE_NAME);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        current = current.parent()?;
+    }
+}
