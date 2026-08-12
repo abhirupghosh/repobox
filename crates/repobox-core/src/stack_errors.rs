@@ -25,6 +25,7 @@ pub enum StackErrorCode {
     BindingCycleDetected,
     StackStateInvalid,
     ProviderBranchListingUnavailable,
+    ProviderOperationUnsupported,
     SecretSourceUnavailable,
     SecretBundleFailed,
     SecretSourceUnauthorized,
@@ -54,6 +55,7 @@ impl StackErrorCode {
         Self::BindingCycleDetected,
         Self::StackStateInvalid,
         Self::ProviderBranchListingUnavailable,
+        Self::ProviderOperationUnsupported,
         Self::SecretSourceUnavailable,
         Self::SecretBundleFailed,
         Self::SecretSourceUnauthorized,
@@ -83,6 +85,7 @@ impl StackErrorCode {
             Self::BindingCycleDetected => "binding_cycle_detected",
             Self::StackStateInvalid => "stack_state_invalid",
             Self::ProviderBranchListingUnavailable => "provider_branch_listing_unavailable",
+            Self::ProviderOperationUnsupported => "provider_operation_unsupported",
             Self::SecretSourceUnavailable => "secret_source_unavailable",
             Self::SecretBundleFailed => "secret_bundle_failed",
             Self::SecretSourceUnauthorized => "secret_source_unauthorized",
@@ -103,7 +106,8 @@ impl StackErrorCode {
             | Self::SharedFrontendIsShared
             | Self::WriteEscalationRequiresApproval
             | Self::UnknownTemplateReference
-            | Self::BindingCycleDetected => ErrorKind::Usage,
+            | Self::BindingCycleDetected
+            | Self::ProviderOperationUnsupported => ErrorKind::Usage,
             Self::SharedTemporalRefused
             | Self::MigrationAgainstSharedDataRefused
             | Self::RedisNeverShared
@@ -180,6 +184,9 @@ impl StackErrorCode {
             }
             Self::ProviderBranchListingUnavailable => {
                 "Retry `repobox stack list --remote --json` and confirm complete provider timestamps before running prune."
+            }
+            Self::ProviderOperationUnsupported => {
+                "Run `repobox agent-context --json` to inspect the configured provider, then choose an operation that provider supports."
             }
             Self::SecretSourceUnavailable => {
                 "Run `infisical login` or configure a Railway token, then retry `repobox stack up`."
@@ -310,6 +317,10 @@ mod tests {
             (
                 StackErrorCode::ProviderBranchListingUnavailable,
                 ErrorKind::Runtime,
+            ),
+            (
+                StackErrorCode::ProviderOperationUnsupported,
+                ErrorKind::Usage,
             ),
             (StackErrorCode::SecretSourceUnavailable, ErrorKind::NotFound),
             (StackErrorCode::SecretBundleFailed, ErrorKind::Runtime),

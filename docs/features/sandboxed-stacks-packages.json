@@ -700,13 +700,113 @@
    ]
   },
   {
+   "id": "P0-7F",
+   "title": "Make Xata runtime-role provisioning provider-portable",
+   "goal": "Unblock the Phase-0 live smoke by provisioning an already-safe Xata runtime role without privileged ALTER ROLE tokens, while failing closed before credential creation if the target role has an unsafe capability.",
+   "repo": "platform",
+   "depends_on": [
+    "P0-7"
+   ],
+   "context": [
+    {
+     "path": "scripts/branch_smoke.sh",
+     "why": "the live Phase-0 smoke fails at its generated runtime-role provisioner"
+    },
+    {
+     "path": "scripts/repobox-stack.sh",
+     "why": "the merged spike duplicates the same non-portable ALTER ROLE statement"
+    },
+    {
+     "path": "apps/api/migrations/versions/0120_pepper_app_norls_grants.py",
+     "why": "read-only reference for the provider-portable read, attempt, and fail-closed assertion pattern"
+    },
+    {
+     "path": ".brainstorm/phase0a/import-report.md",
+     "why": "read-only evidence of the identical managed-Xata failure and correction"
+    }
+   ],
+   "changes": [
+    {
+     "file": "scripts/branch_smoke.sh",
+     "action": "edit",
+     "detail": "Remove every psycopg2/libpq Xata probe and provisioner path. Use the shared asyncpg ssl=True helper for runtime-role provisioning and make the TLS gate asyncpg-only. Preserve no-baseline, cleanup, redaction, and fail-closed behavior."
+    },
+    {
+     "file": "scripts/repobox-stack.sh",
+     "action": "edit",
+     "detail": "Replace the inline privileged ALTER with the shared asyncpg ssl=True helper without weakening the 300-line spike cap, cleanup, redaction, or plan-before-mutate behavior."
+    },
+    {
+     "file": "scripts/xata_runtime_role.py",
+     "action": "create",
+     "detail": "Shared asyncpg provisioner. Before writing a password or credential file, read the role and fail closed if rolsuper, rolbypassrls, or rolreplication is true. If absent, create it with LOGIN, then inspect it. Alter only LOGIN, NOCREATEDB, NOCREATEROLE, and PASSWORD; re-read and assert all five elevated flags false and LOGIN true; atomically write mode-0600 output only after the post-check. CLI connections to Xata always use ssl=True."
+    },
+    {
+     "file": "tests/governance/test_xata_runtime_role.py",
+     "action": "create",
+     "detail": "Fast isolated regressions for safe existing and missing roles plus SUPERUSER/BYPASSRLS/REPLICATION fail-closed paths. Prove unsafe cases fail before ALTER/password/output-file creation, complete post-state is checked, output is redacted, no password is passed in argv, and the CLI connector requests ssl=True."
+    }
+   ],
+   "acceptance": [
+    {
+     "check": "both scripts parse and pass shellcheck",
+     "command": "bash -n scripts/branch_smoke.sh && shellcheck scripts/branch_smoke.sh && bash -n scripts/repobox-stack.sh && shellcheck scripts/repobox-stack.sh"
+    },
+    {
+     "check": "the throwaway spike remains bounded",
+     "command": "test \"$(wc -l < scripts/repobox-stack.sh)\" -le 300"
+    },
+    {
+     "check": "the provider-portable role tests pass without network access",
+     "command": "uv run python tests/governance/test_xata_runtime_role.py"
+    },
+    {
+     "check": "no Xata path imports or invokes psycopg2/libpq and no ALTER carries privileged tokens",
+     "command": "! grep -iEq 'import psycopg2|psycopg2\\.connect|libpq|\\bpsql\\b|alter role[^;]*(nosuperuser|nobypassrls|noreplication)' scripts/branch_smoke.sh scripts/repobox-stack.sh scripts/xata_runtime_role.py"
+    },
+    {
+     "check": "the real Xata smoke passes without writing the P0-8 baseline",
+     "command": "bash -c 'set -euo pipefail; before=$(sha256sum .brainstorm/baselines.md); infisical run --env=preprod --path=/repobox -- sh -c '\"'\"'export XATA_API_KEY=\"$XATA_ORG_API_KEY\"; exec scripts/branch_smoke.sh --parent preprod --secrets infisical --no-baseline'\"'\"'; after=$(sha256sum .brainstorm/baselines.md); test \"$before\" = \"$after\"'"
+    },
+    {
+     "check": "the authenticated orphan proof is clean after the smoke",
+     "command": "infisical run --env=preprod --path=/repobox -- sh -c 'export XATA_API_KEY=\"$XATA_ORG_API_KEY\"; exec scripts/branch_smoke.sh --parent preprod --list-orphans'"
+    },
+    {
+     "check": "the live spike reaches bounded API health, always runs down, and proves no process remains",
+     "command": "bash -c 'set -euo pipefail; up_pid=; log=$(mktemp); chmod 600 \"$log\"; cleanup(){ rc=$?; trap - EXIT; cleanup_rc=0; scripts/repobox-stack.sh down --yes >/dev/null 2>&1 || cleanup_rc=1; if [ -n \"$up_pid\" ]; then kill -TERM \"$up_pid\" 2>/dev/null || true; for _ in $(seq 1 50); do kill -0 \"$up_pid\" 2>/dev/null || break; sleep .1; done; kill -0 \"$up_pid\" 2>/dev/null && { kill -KILL \"$up_pid\" 2>/dev/null || true; cleanup_rc=1; }; wait \"$up_pid\" 2>/dev/null || true; fi; scripts/repobox-stack.sh status --json | jq -e \".running == false\" >/dev/null || cleanup_rc=1; rm -f -- \"$log\"; if [ \"$cleanup_rc\" -ne 0 ]; then exit 1; fi; exit \"$rc\"; }; trap cleanup EXIT; scripts/repobox-stack.sh up --local api --branch postgres --yes >\"$log\" 2>&1 & up_pid=$!; ready=0; for _ in $(seq 1 120); do if curl -fsS http://127.0.0.1:8000/health >/dev/null; then ready=1; break; fi; kill -0 \"$up_pid\" 2>/dev/null || break; sleep 1; done; test \"$ready\" -eq 1; ! grep -E \"postgres(ql)?://[^[:space:]\\\"]+:[^@[:space:]\\\"]+@\" \"$log\" >/dev/null; ! ps -eo args= | grep -E \"postgres(ql)?://[^[:space:]\\\"]+:[^@[:space:]\\\"]+@\" >/dev/null'"
+    },
+    {
+     "check": "no connection string or password appears in evidence or committed files",
+     "command": "git diff --check && ! git diff \"$(git merge-base origin/main HEAD)\"...HEAD -- scripts/branch_smoke.sh scripts/repobox-stack.sh scripts/xata_runtime_role.py tests/governance/test_xata_runtime_role.py | grep -E 'postgres(ql)?://[^[:space:]\"]+:[^@[:space:]\"]+@' >/dev/null && bash -o pipefail -c '! printf \"postgresql://user:secret@example.invalid/db\\ntrailer\\n\" | grep -E \"postgres(ql)?://[^[:space:]\\\"]+:[^@[:space:]\\\"]+@\" >/dev/null' >/dev/null 2>&1"
+    }
+   ],
+   "out_of_scope": [
+    "apps/**, packages/**, migrations/**, docs/**, .brainstorm/**",
+    "repobox.workspace.yml or neura.config.deploy.yaml",
+    "Any Rust code or schema in the repobox repo",
+    "Changing the runtime role name or weakening the role capability assertions",
+    "Using psql, psycopg2, or any libpq path against Xata"
+   ],
+   "size": "M",
+   "agent_brief": "Factor the two Phase-0 shell provisioners through one tested asyncpg ssl=True helper so managed-Xata credentials never issue privileged ALTER ROLE tokens or use libpq. Read and fail closed on unsafe capabilities before any password/env-file write; alter only LOGIN/NOCREATEDB/NOCREATEROLE/PASSWORD; assert all five elevated flags false afterward. Run both bounded live flows and prove cleanup without writing P0-8's baseline. Preserve all secret-redaction and no-argv-secret invariants.",
+   "corrections": [
+    "PostgreSQL rejecting NOSUPERUSER does not prove the role is superuser; merely mentioning NOSUPERUSER, NOBYPASSRLS, or NOREPLICATION requires superuser authority on managed providers.",
+    "Orphan commit 669e4027 is evidence only: it is not ancestral to main/pre-prod/P0-8 and its post-check is incomplete. Do not blindly cherry-pick it; harden the pre-check and post-check exactly as changes[] requires.",
+    "Never use psql, psycopg2, or any libpq path against Xata. All Xata probes and provisioning in these files use asyncpg with ssl=True; the current Alembic environment already uses the app's async engine.",
+    "The P0-7F live smoke must pass --no-baseline. P0-8 alone owns the real certified baselines.md row.",
+    "STOP if either live flow cannot pass without leaving the four-file fence or if orphan/process cleanup cannot be proven."
+   ]
+  },
+  {
    "id": "P0-8",
    "title": "Phase 0 exit report: manifest deltas, baselines row, Phase 1 input contract",
    "goal": "Close Phase 0 by recording what the spike proved or broke, filling the missing branch_smoke timing row, and handing the P1 Rust track a frozen manifest plus an explicit list of what the resolver must handle.",
    "repo": "platform",
    "depends_on": [
     "P0-3",
-    "P0-7"
+    "P0-7",
+    "P0-7F"
    ],
    "context": [
     {
@@ -1943,6 +2043,10 @@
     {
      "path": "crates/repobox-core/Cargo.toml",
      "why": "serde_yaml_ng availability"
+    },
+    {
+     "path": "Cargo.toml",
+     "why": "workspace nix dependency already supplies safe Unix process APIs; P1B-6 needs its fs feature for portable no-follow directory-relative writes"
     }
    ],
    "changes": [
@@ -1959,12 +2063,17 @@
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Insert NEURA_CONFIG_PATH (env var name taken from the manifest, not hardcoded) into the resolved variable map; under --dry-run report the target path and rewrite list without writing any file."
+     "detail": "Define the frozen Phase-1 service-config protocol constants in stack.rs: source `neura.config.deploy.yaml`, output filename `neura.config.yaml`, and exported env name `NEURA_CONFIG_PATH`. Insert the constant env name into the resolved variable map; under --dry-run report the target path and rewrite list without writing any file."
     },
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
      "detail": "Tests using tempfile: rewrite applied when blob is off, absent when blob is shared, output path never inside either repository, file mode 0600 on unix."
+    },
+    {
+     "file": "Cargo.toml",
+     "action": "edit",
+     "detail": "Add only nix's existing `fs` feature to the workspace dependency so safe openat/mkdirat/renameat APIs can pin XDG directories on Linux and macOS without unsafe code. Do not change the nix version or any workspace member/release array."
     }
    ],
    "acceptance": [
@@ -1989,7 +2098,12 @@
     "docs/schemas regeneration"
    ],
    "size": "M",
-   "agent_brief": "Implement the generated-artifact half of the design's section 3.5. Add a RepoboxPaths::workspace_state helper next to the existing project_state/jobs/state helpers, then generate a per-environment copy of the workspace member's committed deploy config with per-dependency tier rewrites applied, driven by ResolvedBinding.wire.mode plus its non-secret manifest descriptors rather than by flags. Never serialize the internal BindingTable or consume resolved secret values. The manifest declares tier overrides per state binding per mode (for example storage tier platform when blob is off, which skips S3 validation at boot). Write the generated config 0600 under the XDG state dir, never inside a repository, and export its path through the manifest-declared env var. Under --dry-run, plan only: report the target path and rewrite names, never values, and write nothing."
+   "agent_brief": "Implement the generated-artifact half of the design's section 3.5. Add a RepoboxPaths::workspace_state helper next to the existing project_state/jobs/state helpers, then generate a per-environment copy of the workspace member's committed deploy config with per-dependency tier rewrites applied, driven by ResolvedBinding.wire.mode plus its non-secret manifest descriptors rather than by flags. Never serialize the internal BindingTable or consume resolved secret values. The manifest declares tier overrides per state binding per mode (for example storage tier platform when blob is off, which skips S3 validation at boot). Write the generated config 0600 under the XDG state dir, never inside a repository, and export its path through the manifest-declared env var. Under --dry-run, plan only: report the target path and rewrite names, never values, and write nothing.",
+   "corrections": [
+    "The design freezes this artifact as a Neura Phase-1 protocol, not a generic manifest extension. Define source `neura.config.deploy.yaml`, output `neura.config.yaml`, and env `NEURA_CONFIG_PATH` as named constants in stack.rs. This correction overrides the drafted brief/change wording that said the env name comes from the manifest; WorkspaceConfig and its fixture remain out of scope.",
+    "The state binding's existing tier_override remains manifest-driven. Only the three artifact protocol identifiers are constants; do not hardcode tier names or rewrite values.",
+    "FILESYSTEM SAFETY CORRECTION: generated config writes must resist ancestor-symlink swaps between validation and rename on Linux and macOS. P1B-6 may edit root Cargo.toml only to enable the existing nix dependency's `fs` feature, then use safe no-follow directory-relative APIs in stack.rs. Cargo.lock should remain byte-identical because the nix version is unchanged; any lockfile delta or unsafe block is out of scope. Add Linux/macOS-compatible swap and concurrency regressions."
+   ]
   },
   {
    "id": "P1B-7",
@@ -2181,9 +2295,10 @@
   {
    "id": "P2-1",
    "title": "Audit and widen the DatabaseProvider trait for a non-PlanetScale provider",
-   "goal": "Make `DatabaseProvider` expressible by a provider that has branches but no organizations API, no cluster-size API, no backups API and no control-plane roles API, and add the `created_at` field the reaper needs \u2014 without changing PlanetScale behaviour or breaking the v1 output contract.",
+   "goal": "Make `DatabaseProvider` expressible by a provider that has branches but no organizations API, no cluster-size API, no backups API and no control-plane roles API, and add the required `created_at` field the reaper needs under the resolved D6 next-minor 0.2.0 compatibility decision, while preserving all other PlanetScale behavior.",
    "repo": "repobox",
    "depends_on": [
+    "AX-4",
     "AX-1"
    ],
    "size": "M",
@@ -2195,6 +2310,10 @@
     {
      "path": "crates/repobox-provider-planetscale/src/client.rs",
      "why": "the only current impl; must keep compiling"
+    },
+    {
+     "path": "crates/repobox-provider-planetscale/src/models.rs",
+     "why": "PlanetScale branch wire timestamp must populate the new required provider field"
     },
     {
      "path": "crates/repobox/src/environment.rs",
@@ -2213,12 +2332,7 @@
     {
      "file": "crates/repobox-core/src/provider.rs",
      "action": "edit",
-     "detail": "Add `created_at: Option<DateTime<Utc>>` to `Branch` (additive, `#[serde(default)]`). PlanetScale client fills it from its branch payload or `None`."
-    },
-    {
-     "file": "crates/repobox-core/src/provider.rs",
-     "action": "edit",
-     "detail": "Give `list_organizations`, `list_cluster_sizes`, `create_database`, `delete_database`, `list_backups`, `create_backup`, `list_roles`, `create_role`, `delete_role` default bodies returning a new `provider_operation_unsupported` error."
+     "detail": "Give `list_organizations`, `list_cluster_sizes`, `create_database`, `delete_database`, `list_backups`, `create_backup`, `list_roles`, `create_role`, `delete_role` default bodies returning StackErrorCode::ProviderOperationUnsupported."
     },
     {
      "file": "crates/repobox-core/src/provider.rs",
@@ -2228,12 +2342,22 @@
     {
      "file": "crates/repobox-core/src/provider.rs",
      "action": "edit",
-     "detail": "Add a `#[test]` proving a stub impl that overrides nothing returns kind Usage and code `provider_operation_unsupported` with a non-empty suggestion for each defaulted method."
+     "detail": "Add required `created_at: DateTime<Utc>` to Branch. Add tests proving: (1) a stub impl that overrides nothing returns StackErrorCode::ProviderOperationUnsupported (Usage/exit 2, non-empty suggestion) for each defaulted method; and (2) Branch deserialization without created_at fails while the required timestamp round-trips."
+    },
+    {
+     "file": "crates/repobox-provider-planetscale/src/models.rs",
+     "action": "edit",
+     "detail": "Deserialize PlanetScale BranchResponse.created_at as required DateTime<Utc>; do not add a serde default or Option fallback."
     },
     {
      "file": "crates/repobox-provider-planetscale/src/client.rs",
      "action": "edit",
-     "detail": "Populate `Branch.created_at`; explicitly keep every method overridden so PlanetScale behaviour is byte-identical."
+     "detail": "Explicitly keep every provider operation overridden, map required BranchResponse.created_at into Branch, and add the connection_urls trait-method override so all other PlanetScale behavior remains unchanged."
+    },
+    {
+     "file": "crates/repobox/src/environment.rs",
+     "action": "edit",
+     "detail": "Update the existing Branch test constructor with deterministic required created_at. Replace the four production free-function `connection_urls(...)` calls with dynamic dispatch through the active `DatabaseProvider` so future Xata overrides are honored; preserve PlanetScale behavior and add a provider-override regression."
     },
     {
      "file": "docs/architecture.md",
@@ -2241,9 +2365,9 @@
      "detail": "Add a `## Database providers` section with a method \u00d7 provider support matrix and the rule that unsupported methods fail with a stable code."
     },
     {
-     "file": "docs/agent-contract.md",
+     "file": "CHANGELOG.md",
      "action": "edit",
-     "detail": "Add a `provider_operation_unsupported` row to the stable error-code table with the agent action."
+     "detail": "Under Unreleased/Changed, document the public DatabaseProvider widening and the D6 decision that it ships in the next pre-1.0 minor 0.2.0. This package records the decision only; do not bump the workspace version or Cargo.lock before the coordinated release package."
     }
    ],
    "acceptance": [
@@ -2268,12 +2392,12 @@
      "command": "scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas"
     },
     {
-     "check": "Branch carries a creation timestamp",
-     "command": "grep -n 'created_at' crates/repobox-core/src/provider.rs"
+     "check": "Branch has a required creation timestamp contract",
+     "command": "cargo test -p repobox-core provider::tests::branch_creation_timestamp_remains_required"
     },
     {
-     "check": "new error code documented",
-     "command": "grep -q 'provider_operation_unsupported' docs/agent-contract.md"
+     "check": "the D6 next-minor compatibility decision is recorded",
+     "command": "grep -q 'DatabaseProvider' CHANGELOG.md && grep -q '0\\.2\\.0' CHANGELOG.md"
     }
    ],
    "out_of_scope": [
@@ -2281,13 +2405,16 @@
     "crates/repobox-core/src/config.rs",
     "crates/repobox/src/app.rs",
     "crates/repobox/src/cli.rs",
+    "Cargo.toml and Cargo.lock version changes (the coordinated release package performs the 0.2.0 bump)",
     "any CLI flag or command change"
    ],
    "agent_brief": "repobox's `DatabaseProvider` trait (crates/repobox-core/src/provider.rs) is shaped around PlanetScale: organizations, cluster sizes, backups, and control-plane roles. Xata has none of those (its runtime role is set by SQL, and its listing is project-scoped), and `Branch` has no timestamp, which a prune-by-age reaper requires. Widen the trait so a partial provider is expressible: add `created_at: Option<DateTime<Utc>>` to `Branch`, give the nine PlanetScale-only methods default bodies that return a new stable `provider_operation_unsupported` error (ErrorKind::Usage, with a suggestion), and promote `connection_urls` to a trait method whose default delegates to the existing free function. PlanetScale must keep overriding everything so its behaviour is unchanged. Document the capability matrix in docs/architecture.md and the new code in docs/agent-contract.md. Additive only \u2014 no field removals, no code renames.",
    "corrections": [
-    "Drop the created_at change entirely \u2014 provider.rs:54 already has required created_at: DateTime<Utc>; making it Option would be a non-additive break. Keep defaulted-method widening + connection_urls trait promotion.",
-    "Published-crate API break: add CHANGELOG breaking-change entry and version-bump decision (D6); replace the vacuous grep acceptance with a real test.",
-    "D6 RESOLVED: DatabaseProvider stays public/implementable (sealed-trait rejected); pre-1.0 minor + breaking-change CHANGELOG entry."
+    "SOURCE CORRECTION: Branch currently has no created_at; the nearby required timestamp belongs to Backup. Add required Branch.created_at: DateTime<Utc> (never Option/default), map PlanetScale BranchResponse.created_at, and update the existing environment test constructor. This intentional public/wire break is covered by D6's next pre-1.0 minor 0.2.0 decision and must be called out in CHANGELOG. This correction overrides the drafted Option field and every contrary sentence in agent_brief.",
+    "DISPATCH CORRECTION: promoting connection_urls without routing active environment workflows through the trait would bypass the future Xata override. P2-1 owns replacement of the four existing production free-function calls in environment.rs with active-provider dispatch plus a regression proving an override is used. No other environment behavior is in scope.",
+    "Published-crate API change: add the CHANGELOG compatibility entry and D6 next-version decision. Do not edit the workspace version or Cargo.lock in this package; the coordinated release package performs the actual 0.2.0 bump.",
+    "D6 RESOLVED: DatabaseProvider stays public/implementable (sealed-trait rejected); ship in the next pre-1.0 minor 0.2.0 with the Unreleased breaking-change note.",
+    "AX-4 is the sole error-catalog owner: depend on AX-4 and construct unsupported defaults only through StackErrorCode::ProviderOperationUnsupported. P2-1 must not edit docs/agent-contract.md or stack_errors.rs."
    ]
   },
   {
@@ -4965,7 +5092,7 @@
     {
      "file": "crates/repobox-core/src/stack_errors.rs",
      "action": "create",
-     "detail": "The exhaustive catalog also includes UnknownTemplateReference (code unknown_template_reference, ErrorKind::Usage), BindingCycleDetected (code binding_cycle_detected, ErrorKind::Usage), StackStateInvalid (code stack_state_invalid, ErrorKind::Conflict), ProviderBranchListingUnavailable (code provider_branch_listing_unavailable, ErrorKind::Runtime), SecretSourceUnavailable (code secret_source_unavailable, ErrorKind::NotFound), SecretBundleFailed (code secret_bundle_failed, ErrorKind::Runtime), SecretSourceUnauthorized (code secret_source_unauthorized, ErrorKind::Authentication), and SharedDatabaseCredentialUnproven (code shared_database_credential_unproven, ErrorKind::Conflict). The four secret/credential suggestions name the concrete Infisical/Railway login or P0-1 provisioning/verification action. StackStateInvalid covers corrupt JSON, an unsupported state_version, or unavailable/unverifiable process start identity; its suggestion tells the user not to signal/delete blindly and to inspect `repobox stack status --json`. ProviderBranchListingUnavailable covers provider-agnostic listing/timestamp uncertainty and tells the user to retry `stack list --remote --json` before prune. P1B-3, P1B-4, P1B-7, P1B-9, and P2-7 construct these errors only through StackErrorCode."
+     "detail": "The exhaustive catalog also includes UnknownTemplateReference (code unknown_template_reference, ErrorKind::Usage), BindingCycleDetected (code binding_cycle_detected, ErrorKind::Usage), StackStateInvalid (code stack_state_invalid, ErrorKind::Conflict), ProviderBranchListingUnavailable (code provider_branch_listing_unavailable, ErrorKind::Runtime), ProviderOperationUnsupported (code provider_operation_unsupported, ErrorKind::Usage), SecretSourceUnavailable (code secret_source_unavailable, ErrorKind::NotFound), SecretBundleFailed (code secret_bundle_failed, ErrorKind::Runtime), SecretSourceUnauthorized (code secret_source_unauthorized, ErrorKind::Authentication), and SharedDatabaseCredentialUnproven (code shared_database_credential_unproven, ErrorKind::Conflict). ProviderOperationUnsupported tells the agent to inspect provider capabilities and select a supported provider/operation. The four secret/credential suggestions name the concrete Infisical/Railway login or P0-1 provisioning/verification action. StackStateInvalid covers corrupt JSON, an unsupported state_version, or unavailable/unverifiable process start identity; its suggestion tells the user not to signal/delete blindly and to inspect `repobox stack status --json`. ProviderBranchListingUnavailable covers provider-agnostic listing/timestamp uncertainty and tells the user to retry `stack list --remote --json` before prune. P1B-3, P1B-4, P1B-7, P1B-9, P2-1, and P2-7 construct these errors only through StackErrorCode."
     },
     {
      "file": "docs/agent-contract.md",
@@ -5010,7 +5137,7 @@
     },
     {
      "check": "Template, persisted-state, provider-listing, secret-source, and shared-credential codes are cataloged with frozen kinds and suggestions.",
-     "command": "cargo test -p repobox-core stack_errors:: && rg -q 'UnknownTemplateReference' crates/repobox-core/src/stack_errors.rs && rg -q 'BindingCycleDetected' crates/repobox-core/src/stack_errors.rs && rg -q 'StackStateInvalid' crates/repobox-core/src/stack_errors.rs && rg -q 'ProviderBranchListingUnavailable' crates/repobox-core/src/stack_errors.rs && rg -q 'SecretSourceUnavailable' crates/repobox-core/src/stack_errors.rs && rg -q 'SecretBundleFailed' crates/repobox-core/src/stack_errors.rs && rg -q 'SecretSourceUnauthorized' crates/repobox-core/src/stack_errors.rs && rg -q 'SharedDatabaseCredentialUnproven' crates/repobox-core/src/stack_errors.rs"
+     "command": "cargo test -p repobox-core stack_errors:: && rg -q 'UnknownTemplateReference' crates/repobox-core/src/stack_errors.rs && rg -q 'BindingCycleDetected' crates/repobox-core/src/stack_errors.rs && rg -q 'StackStateInvalid' crates/repobox-core/src/stack_errors.rs && rg -q 'ProviderBranchListingUnavailable' crates/repobox-core/src/stack_errors.rs && rg -q 'ProviderOperationUnsupported' crates/repobox-core/src/stack_errors.rs && rg -q 'SecretSourceUnavailable' crates/repobox-core/src/stack_errors.rs && rg -q 'SecretBundleFailed' crates/repobox-core/src/stack_errors.rs && rg -q 'SecretSourceUnauthorized' crates/repobox-core/src/stack_errors.rs && rg -q 'SharedDatabaseCredentialUnproven' crates/repobox-core/src/stack_errors.rs"
     },
     {
      "check": "Help surface audit still passes.",
