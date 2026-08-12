@@ -6,6 +6,9 @@ use uuid::Uuid;
 
 use crate::{ErrorKind, RepoboxError, Result};
 
+const MAX_STATE_COMPONENT_LEN: usize = 255;
+const STATE_DISCRIMINATOR_SUFFIX_LEN: usize = 1 + 8;
+
 #[derive(Clone, Debug)]
 pub struct RepoboxPaths {
     pub config_dir: PathBuf,
@@ -77,7 +80,11 @@ fn environment_state_component(workspace_id: Uuid, environment: &str) -> String 
     // cannot make distinct environments share durable state.
     let digest = Sha256::digest(format!("{workspace_id}:{environment}").as_bytes());
     let discriminator = hex::encode(&digest[..4]);
-    format!("{}-{discriminator}", slugify_environment(environment))
+    let mut slug = slugify_environment(environment);
+    // Unix filesystems commonly cap one component at 255 bytes. The slug is
+    // ASCII-only, so character truncation is also byte-safe.
+    slug.truncate(MAX_STATE_COMPONENT_LEN - STATE_DISCRIMINATOR_SUFFIX_LEN);
+    format!("{slug}-{discriminator}")
 }
 
 fn slugify_environment(value: &str) -> String {
@@ -161,5 +168,23 @@ mod tests {
             paths.workspace_state(workspace_id, "Feature/API"),
             paths.workspace_state(workspace_id, "feature/api")
         );
+    }
+
+    #[test]
+    fn workspace_state_bounds_maximum_length_environment_component() {
+        let directory = tempdir().expect("state tempdir");
+        let paths = RepoboxPaths {
+            config_dir: directory.path().join("config"),
+            state_dir: directory.path().join("state"),
+            cache_dir: directory.path().join("cache"),
+        };
+        let workspace_id = Uuid::new_v4();
+        let environment = "a".repeat(256);
+
+        let state = paths.workspace_state(workspace_id, &environment);
+        let component = state.file_name().expect("environment component");
+
+        assert!(component.len() <= 255);
+        assert_eq!(component.len(), 255);
     }
 }
