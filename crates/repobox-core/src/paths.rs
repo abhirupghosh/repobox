@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::{ErrorKind, RepoboxError, Result};
 
 const MAX_STATE_COMPONENT_LEN: usize = 255;
-const STATE_DISCRIMINATOR_SUFFIX_LEN: usize = 1 + 8;
+const STATE_DISCRIMINATOR_SUFFIX_LEN: usize = 1 + 32;
 
 #[derive(Clone, Debug)]
 pub struct RepoboxPaths {
@@ -79,7 +79,7 @@ fn environment_state_component(workspace_id: Uuid, environment: &str) -> String 
     // Match the identity module's stable discriminator input so lossy slugs
     // cannot make distinct environments share durable state.
     let digest = Sha256::digest(format!("{workspace_id}:{environment}").as_bytes());
-    let discriminator = hex::encode(&digest[..4]);
+    let discriminator = hex::encode(&digest[..16]);
     let mut slug = slugify_environment(environment);
     // Unix filesystems commonly cap one component at 255 bytes. The slug is
     // ASCII-only, so character truncation is also byte-safe.
@@ -167,6 +167,13 @@ mod tests {
         assert_ne!(
             paths.workspace_state(workspace_id, "Feature/API"),
             paths.workspace_state(workspace_id, "feature/api")
+        );
+
+        let reviewed_workspace_id =
+            Uuid::parse_str("0a6d2cb9-23ea-4b7f-a74f-70855a32e680").unwrap();
+        assert_ne!(
+            paths.workspace_state(reviewed_workspace_id, "a.a.a+a@a+a+a@a_a"),
+            paths.workspace_state(reviewed_workspace_id, "a.a_a/a.a/a_a-a.a")
         );
     }
 
