@@ -62,7 +62,9 @@
       "required": [
         "code",
         "forced_mode",
-        "reason"
+        "requested_mode",
+        "reason",
+        "override_command"
       ],
       "type": "object"
     },
@@ -181,11 +183,18 @@
       },
       "required": [
         "name",
+        "member",
         "kind",
         "mode",
         "mode_source",
+        "url",
+        "health",
+        "namespace",
+        "guard",
         "publishes",
-        "health_state"
+        "health_state",
+        "pid",
+        "detail"
       ],
       "type": "object"
     }
