@@ -774,11 +774,11 @@
     },
     {
      "check": "the live spike reaches bounded API health, always runs down, and proves no process remains",
-     "command": "bash -c 'set -euo pipefail; up_pid=; cleanup(){ scripts/repobox-stack.sh down --yes >/dev/null 2>&1 || true; if [ -n \"$up_pid\" ]; then kill -TERM \"$up_pid\" 2>/dev/null || true; wait \"$up_pid\" 2>/dev/null || true; fi; }; trap cleanup EXIT; scripts/repobox-stack.sh up --local api --branch postgres --yes > /tmp/p0-7f-stack.log 2>&1 & up_pid=$!; ready=0; for _ in $(seq 1 120); do if curl -fsS http://127.0.0.1:8000/health >/dev/null; then ready=1; break; fi; kill -0 \"$up_pid\" 2>/dev/null || break; sleep 1; done; test \"$ready\" -eq 1; scripts/repobox-stack.sh down --yes; wait \"$up_pid\" 2>/dev/null || true; up_pid=; scripts/repobox-stack.sh status --json | jq -e \".running == false\"; trap - EXIT'"
+     "command": "bash -c 'set -euo pipefail; up_pid=; log=$(mktemp); chmod 600 \"$log\"; cleanup(){ scripts/repobox-stack.sh down --yes >/dev/null 2>&1 || true; if [ -n \"$up_pid\" ]; then kill -TERM \"$up_pid\" 2>/dev/null || true; wait \"$up_pid\" 2>/dev/null || true; fi; rm -f -- \"$log\"; }; trap cleanup EXIT; scripts/repobox-stack.sh up --local api --branch postgres --yes >\"$log\" 2>&1 & up_pid=$!; ready=0; for _ in $(seq 1 120); do if curl -fsS http://127.0.0.1:8000/health >/dev/null; then ready=1; break; fi; kill -0 \"$up_pid\" 2>/dev/null || break; sleep 1; done; test \"$ready\" -eq 1; ! grep -qE \"postgres(ql)?://[^[:space:]\\\"]+:[^@[:space:]\\\"]+@\" \"$log\"; ! ps -eo args= | grep -qE \"postgres(ql)?://[^[:space:]\\\"]+:[^@[:space:]\\\"]+@\"; scripts/repobox-stack.sh down --yes; wait \"$up_pid\" 2>/dev/null || true; up_pid=; scripts/repobox-stack.sh status --json | jq -e \".running == false\"; rm -f -- \"$log\"; trap - EXIT'"
     },
     {
      "check": "no connection string or password appears in evidence or committed files",
-     "command": "git diff --check && ! grep -qE 'postgres(ql)?://[^[:space:]\"]+:[^@[:space:]\"]+@' /tmp/p0-7f-stack.log && ! git diff -- scripts/branch_smoke.sh scripts/repobox-stack.sh scripts/xata_runtime_role.py tests/governance/test_xata_runtime_role.py | grep -qE 'postgres(ql)?://[^[:space:]\"]+:[^@[:space:]\"]+@'"
+     "command": "git diff --check && ! git diff -- scripts/branch_smoke.sh scripts/repobox-stack.sh scripts/xata_runtime_role.py tests/governance/test_xata_runtime_role.py | grep -qE 'postgres(ql)?://[^[:space:]\"]+:[^@[:space:]\"]+@'"
     }
    ],
    "out_of_scope": [
