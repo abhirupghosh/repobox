@@ -160,15 +160,40 @@ impl XataClient {
         branch: &str,
         timeout: Duration,
     ) -> Result<BranchResponse> {
+        self.wait_ready_response_with_interval(
+            organization,
+            project,
+            branch,
+            timeout,
+            READY_POLL_INTERVAL,
+        )
+        .await
+    }
+
+    async fn wait_ready_response_with_interval(
+        &self,
+        organization: &str,
+        project: &str,
+        branch: &str,
+        timeout: Duration,
+        poll_interval: Duration,
+    ) -> Result<BranchResponse> {
         let deadline = Instant::now() + timeout;
         loop {
-            let response = match self
-                .get_branch_response(organization, project, branch)
-                .await
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(branch_ready_timeout(branch));
+            }
+            let response = match tokio::time::timeout(
+                remaining,
+                self.get_branch_response(organization, project, branch),
+            )
+            .await
             {
-                Ok(response) => Some(response),
-                Err(error) if error.kind == ErrorKind::NotFound => None,
-                Err(error) => return Err(error),
+                Err(_) => return Err(branch_ready_timeout(branch)),
+                Ok(Ok(response)) => Some(response),
+                Ok(Err(error)) if error.kind == ErrorKind::NotFound => None,
+                Ok(Err(error)) => return Err(error),
             };
             if let Some(response) = response
                 && response
@@ -180,16 +205,9 @@ impl XataClient {
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(RepoboxError::new(
-                    ErrorKind::Runtime,
-                    "xata_branch_ready_timeout",
-                    format!("Xata branch `{branch}` did not become healthy before the deadline"),
-                )
-                .with_suggestion(
-                    "Inspect the branch in Xata, then retry or delete the incomplete branch.",
-                ));
+                return Err(branch_ready_timeout(branch));
             }
-            tokio::time::sleep(READY_POLL_INTERVAL.min(deadline - now)).await;
+            tokio::time::sleep(poll_interval.min(deadline - now)).await;
         }
     }
 
@@ -692,6 +710,15 @@ fn branch_configuration_mismatch(branch: &str, detail: &str) -> RepoboxError {
     )
 }
 
+fn branch_ready_timeout(branch: &str) -> RepoboxError {
+    RepoboxError::new(
+        ErrorKind::Runtime,
+        "xata_branch_ready_timeout",
+        format!("Xata branch `{branch}` did not become healthy before the deadline"),
+    )
+    .with_suggestion("Inspect the branch in Xata, then retry or delete the incomplete branch.")
+}
+
 fn api_error(
     status: StatusCode,
     body: &str,
@@ -1020,11 +1047,40 @@ mod tests {
             .await;
         let client = XataClient::with_base_url(credentials(), defaults(), server.uri()).unwrap();
         let branch = client
-            .wait_ready("acme", "prj_123", "br_123", Duration::from_secs(1))
+            .wait_ready_response_with_interval(
+                "acme",
+                "prj_123",
+                "br_123",
+                Duration::from_secs(1),
+                Duration::from_millis(10),
+            )
             .await
+            .map(map_branch)
             .unwrap();
         assert!(branch.ready);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn wait_ready_bounds_an_in_flight_describe_by_the_deadline() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/organizations/acme/projects/prj_123/branches/br_123"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(250))
+                    .set_body_json(branch_detail(HEALTHY_STATUS)),
+            )
+            .mount(&server)
+            .await;
+        let client = XataClient::with_base_url(credentials(), defaults(), server.uri()).unwrap();
+        let started = Instant::now();
+        let error = client
+            .wait_ready("acme", "prj_123", "br_123", Duration::from_millis(25))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "xata_branch_ready_timeout");
+        assert!(started.elapsed() < Duration::from_millis(200));
     }
 
     #[tokio::test]
