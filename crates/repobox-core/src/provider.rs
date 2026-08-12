@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::Result;
+use crate::stack_errors::StackErrorCode;
 
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize)]
 pub struct ProviderCapabilities {
@@ -43,6 +44,7 @@ pub struct Branch {
     pub state: String,
     pub ready: bool,
     pub production: bool,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
@@ -104,11 +106,31 @@ pub trait DatabaseProvider: Send + Sync {
     fn name(&self) -> &'static str;
 
     async fn validate_auth(&self) -> Result<ProviderCapabilities>;
-    async fn list_organizations(&self) -> Result<Vec<Organization>>;
+    async fn list_organizations(&self) -> Result<Vec<Organization>> {
+        Err(provider_operation_unsupported(
+            self.name(),
+            "list organizations",
+        ))
+    }
     async fn list_databases(&self, organization: &str) -> Result<Vec<Database>>;
-    async fn create_database(&self, request: &CreateDatabaseRequest) -> Result<Database>;
-    async fn delete_database(&self, organization: &str, database: &str) -> Result<()>;
-    async fn list_cluster_sizes(&self, organization: &str) -> Result<Vec<String>>;
+    async fn create_database(&self, _request: &CreateDatabaseRequest) -> Result<Database> {
+        Err(provider_operation_unsupported(
+            self.name(),
+            "create database",
+        ))
+    }
+    async fn delete_database(&self, _organization: &str, _database: &str) -> Result<()> {
+        Err(provider_operation_unsupported(
+            self.name(),
+            "delete database",
+        ))
+    }
+    async fn list_cluster_sizes(&self, _organization: &str) -> Result<Vec<String>> {
+        Err(provider_operation_unsupported(
+            self.name(),
+            "list cluster sizes",
+        ))
+    }
 
     async fn list_branches(&self, organization: &str, database: &str) -> Result<Vec<Branch>>;
     async fn get_branch(&self, organization: &str, database: &str, branch: &str) -> Result<Branch>;
@@ -124,33 +146,53 @@ pub trait DatabaseProvider: Send + Sync {
 
     async fn list_backups(
         &self,
-        organization: &str,
-        database: &str,
-        branch: &str,
-    ) -> Result<Vec<Backup>>;
+        _organization: &str,
+        _database: &str,
+        _branch: &str,
+    ) -> Result<Vec<Backup>> {
+        Err(provider_operation_unsupported(self.name(), "list backups"))
+    }
     async fn create_backup(
         &self,
-        organization: &str,
-        database: &str,
-        branch: &str,
-        name: &str,
-    ) -> Result<Backup>;
+        _organization: &str,
+        _database: &str,
+        _branch: &str,
+        _name: &str,
+    ) -> Result<Backup> {
+        Err(provider_operation_unsupported(self.name(), "create backup"))
+    }
 
     async fn list_roles(
         &self,
-        organization: &str,
-        database: &str,
-        branch: &str,
-    ) -> Result<Vec<DatabaseRole>>;
-    async fn create_role(&self, request: &CreateRoleRequest) -> Result<DatabaseRole>;
+        _organization: &str,
+        _database: &str,
+        _branch: &str,
+    ) -> Result<Vec<DatabaseRole>> {
+        Err(provider_operation_unsupported(self.name(), "list roles"))
+    }
+    async fn create_role(&self, _request: &CreateRoleRequest) -> Result<DatabaseRole> {
+        Err(provider_operation_unsupported(self.name(), "create role"))
+    }
     async fn delete_role(
         &self,
-        organization: &str,
-        database: &str,
-        branch: &str,
-        role_id: &str,
-        successor: Option<&str>,
-    ) -> Result<()>;
+        _organization: &str,
+        _database: &str,
+        _branch: &str,
+        _role_id: &str,
+        _successor: Option<&str>,
+    ) -> Result<()> {
+        Err(provider_operation_unsupported(self.name(), "delete role"))
+    }
+
+    fn connection_urls(&self, role: &DatabaseRole) -> Result<ConnectionUrls> {
+        connection_urls(role)
+    }
+}
+
+fn provider_operation_unsupported(provider: &str, operation: &str) -> crate::RepoboxError {
+    StackErrorCode::ProviderOperationUnsupported.error(format!(
+        "Database provider `{provider}` does not support `{operation}`"
+    ))
 }
 
 pub fn connection_urls(role: &DatabaseRole) -> Result<ConnectionUrls> {
@@ -219,7 +261,145 @@ fn set_tls_query(url: &mut Url) {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
     use super::*;
+
+    fn block_on_ready<F: Future>(future: F) -> F::Output {
+        let mut context = Context::from_waker(Waker::noop());
+        let mut future = pin!(future);
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("provider default unexpectedly performed asynchronous work"),
+        }
+    }
+
+    struct BranchOnlyProvider;
+
+    #[async_trait]
+    impl DatabaseProvider for BranchOnlyProvider {
+        fn name(&self) -> &'static str {
+            "branch-only"
+        }
+
+        async fn validate_auth(&self) -> Result<ProviderCapabilities> {
+            Ok(ProviderCapabilities::default())
+        }
+
+        async fn list_databases(&self, _organization: &str) -> Result<Vec<Database>> {
+            Ok(Vec::new())
+        }
+
+        async fn list_branches(&self, _organization: &str, _database: &str) -> Result<Vec<Branch>> {
+            Ok(Vec::new())
+        }
+
+        async fn get_branch(
+            &self,
+            _organization: &str,
+            _database: &str,
+            _branch: &str,
+        ) -> Result<Branch> {
+            unreachable!("not exercised by provider default tests")
+        }
+
+        async fn create_branch(&self, _request: &CreateBranchRequest) -> Result<Branch> {
+            unreachable!("not exercised by provider default tests")
+        }
+
+        async fn rename_branch(
+            &self,
+            _organization: &str,
+            _database: &str,
+            _branch: &str,
+            _new_name: &str,
+        ) -> Result<Branch> {
+            unreachable!("not exercised by provider default tests")
+        }
+
+        async fn delete_branch(
+            &self,
+            _organization: &str,
+            _database: &str,
+            _branch: &str,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn assert_unsupported<T>(result: Result<T>) {
+        let error = result.err().expect("operation must be unsupported");
+        assert_eq!(error.kind, crate::ErrorKind::Usage);
+        assert_eq!(error.code, "provider_operation_unsupported");
+        assert_eq!(error.exit_code(), 2);
+        assert!(
+            error
+                .suggestion
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
+        );
+    }
+
+    #[test]
+    fn branch_only_provider_gets_stable_unsupported_defaults() {
+        let provider = BranchOnlyProvider;
+        let database_request = CreateDatabaseRequest {
+            organization: "org".to_owned(),
+            name: "db".to_owned(),
+            region: None,
+            cluster_size: "small".to_owned(),
+            major_version: None,
+        };
+        let role_request = CreateRoleRequest {
+            organization: "org".to_owned(),
+            database: "db".to_owned(),
+            branch: "branch".to_owned(),
+            name: "role".to_owned(),
+            inherited_roles: Vec::new(),
+        };
+
+        assert_unsupported(block_on_ready(provider.list_organizations()));
+        assert_unsupported(block_on_ready(provider.create_database(&database_request)));
+        assert_unsupported(block_on_ready(provider.delete_database("org", "db")));
+        assert_unsupported(block_on_ready(provider.list_cluster_sizes("org")));
+        assert_unsupported(block_on_ready(provider.list_backups("org", "db", "branch")));
+        assert_unsupported(block_on_ready(
+            provider.create_backup("org", "db", "branch", "backup"),
+        ));
+        assert_unsupported(block_on_ready(provider.list_roles("org", "db", "branch")));
+        assert_unsupported(block_on_ready(provider.create_role(&role_request)));
+        assert_unsupported(block_on_ready(
+            provider.delete_role("org", "db", "branch", "role", None),
+        ));
+    }
+
+    #[test]
+    fn branch_creation_timestamp_remains_required() {
+        let missing = serde_json::json!({
+            "id": "branch-1",
+            "name": "feature",
+            "state": "ready",
+            "ready": true,
+            "production": false
+        });
+        assert!(serde_json::from_value::<Branch>(missing).is_err());
+
+        let timestamp = "2026-08-12T00:00:00Z";
+        let branch: Branch = serde_json::from_value(serde_json::json!({
+            "id": "branch-1",
+            "name": "feature",
+            "state": "ready",
+            "ready": true,
+            "production": false,
+            "created_at": timestamp
+        }))
+        .unwrap();
+        assert_eq!(branch.created_at.to_rfc3339(), "2026-08-12T00:00:00+00:00");
+        let encoded = serde_json::to_value(branch).unwrap();
+        assert_eq!(encoded["created_at"], timestamp);
+    }
 
     #[test]
     fn builds_direct_and_pooled_urls_from_planetscale_hostname() {

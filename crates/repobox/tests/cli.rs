@@ -714,6 +714,8 @@ fn committed_schema_snapshots_match_the_binary() {
         ("stream", "stream-v1.json"),
         ("mutation", "mutation-v1.json"),
         ("dry_run", "dry-run-v1.json"),
+        ("stack_plan", "stack-plan-v1.json"),
+        ("stack_status", "stack-status-v1.json"),
     ] {
         let expected: serde_json::Value = serde_json::from_slice(
             &fs::read(repository_root.join("docs/schemas").join(file)).unwrap(),
