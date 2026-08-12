@@ -771,11 +771,14 @@ fn expand_templates(table: &BindingTable) -> Result<AttachmentPlan> {
 #[allow(dead_code)]
 fn plan_service_config(
     table: &BindingTable,
+    source_path: &Path,
     target_dir: &Path,
 ) -> Result<GeneratedServiceConfigPlan> {
     let rewrites = collect_service_config_rewrites(table)?;
+    let target_path = target_dir.join(SERVICE_CONFIG_OUTPUT_FILE);
+    validate_service_config_paths(source_path, &target_path)?;
     Ok(GeneratedServiceConfigPlan {
-        target_path: target_dir.join(SERVICE_CONFIG_OUTPUT_FILE),
+        target_path,
         rewrite_names: rewrites.into_keys().collect(),
     })
 }
@@ -789,17 +792,7 @@ fn generate_service_config(
 ) -> Result<GeneratedServiceConfigPlan> {
     let rewrites = collect_service_config_rewrites(table)?;
     let target_path = target_dir.join(SERVICE_CONFIG_OUTPUT_FILE);
-    if source_path
-        .parent()
-        .is_some_and(|repository| target_path.starts_with(repository))
-    {
-        return Err(RepoboxError::new(
-            ErrorKind::Usage,
-            "generated_config_inside_repository",
-            "generated service configuration must be written outside the member repository",
-        )
-        .with_suggestion("Use RepoboxPaths::workspace_state as the generated-config target."));
-    }
+    validate_service_config_paths(source_path, &target_path)?;
 
     let source = fs::read_to_string(source_path).map_err(|error| {
         RepoboxError::new(
@@ -825,6 +818,7 @@ fn generate_service_config(
         )
         .with_suggestion("Fix the committed deploy configuration, then retry the stack command.")
     })?;
+    validate_service_config_root(&document)?;
     for (rewrite, value) in &rewrites {
         apply_service_config_rewrite(&mut document, rewrite, value.clone())?;
     }
@@ -848,6 +842,81 @@ fn generate_service_config(
     })
 }
 
+fn validate_service_config_paths(source_path: &Path, target_path: &Path) -> Result<()> {
+    let invalid = |message: String| {
+        RepoboxError::new(
+            ErrorKind::Usage,
+            "generated_config_inside_repository",
+            message,
+        )
+        .with_suggestion("Use RepoboxPaths::workspace_state as the generated-config target.")
+    };
+    if !source_path.is_absolute() || !target_path.is_absolute() {
+        return Err(invalid(
+            "generated service configuration paths must be absolute".to_owned(),
+        ));
+    }
+
+    let source_repository = find_repository_ancestor(source_path).ok_or_else(|| {
+        invalid(format!(
+            "could not establish the member repository boundary for {}",
+            source_path.display()
+        ))
+    })?;
+    let source_repository = fs::canonicalize(source_repository).map_err(|error| {
+        invalid(format!(
+            "could not resolve the member repository boundary for {}: {error}",
+            source_path.display()
+        ))
+    })?;
+
+    if find_repository_ancestor(target_path).is_some() {
+        return Err(invalid(
+            "generated service configuration must be written outside every member repository"
+                .to_owned(),
+        ));
+    }
+
+    let existing_target_ancestor = target_path
+        .ancestors()
+        .find(|ancestor| ancestor.exists())
+        .ok_or_else(|| {
+            invalid("generated service configuration has no existing ancestor".into())
+        })?;
+    let resolved_target_ancestor = fs::canonicalize(existing_target_ancestor).map_err(|error| {
+        invalid(format!(
+            "could not resolve generated service configuration target {}: {error}",
+            target_path.display()
+        ))
+    })?;
+    if resolved_target_ancestor.starts_with(&source_repository)
+        || find_repository_ancestor(&resolved_target_ancestor).is_some()
+    {
+        return Err(invalid(
+            "generated service configuration must be written outside every member repository"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn find_repository_ancestor(path: &Path) -> Option<&Path> {
+    path.ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+}
+
+fn validate_service_config_root(document: &serde_yaml_ng::Value) -> Result<()> {
+    if document.is_mapping() {
+        return Ok(());
+    }
+    Err(RepoboxError::new(
+        ErrorKind::Usage,
+        "service_config_invalid",
+        "committed service configuration must contain a YAML mapping at its root",
+    )
+    .with_suggestion("Fix the committed deploy configuration, then retry the stack command."))
+}
+
 /// Add the generated config's frozen protocol variable to resolved values.
 ///
 /// `dry_run` deliberately selects planning rather than materialization, so the
@@ -861,7 +930,7 @@ fn prepare_service_config(
     dry_run: bool,
 ) -> Result<GeneratedServiceConfigPlan> {
     let plan = if dry_run {
-        plan_service_config(table, target_dir)?
+        plan_service_config(table, source_path, target_dir)?
     } else {
         generate_service_config(table, source_path, target_dir)?
     };
@@ -929,6 +998,7 @@ fn insert_service_config_path(attachments: &mut AttachmentPlan, path: &Path) -> 
     if attachments.values.contains_key(SERVICE_CONFIG_ENV)
         || attachments.templates.contains_key(SERVICE_CONFIG_ENV)
         || attachments.generated.contains_key(SERVICE_CONFIG_ENV)
+        || attachments.build_arg_names.contains(SERVICE_CONFIG_ENV)
     {
         return Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
             "environment variable `{SERVICE_CONFIG_ENV}` conflicts with the generated service-config protocol"
@@ -1379,6 +1449,7 @@ mod tests {
 
     fn write_source_service_config(repository: &Path) -> PathBuf {
         fs::create_dir_all(repository).expect("create member repository");
+        fs::create_dir_all(repository.join(".git")).expect("mark member repository");
         let source = repository.join(SERVICE_CONFIG_SOURCE_FILE);
         fs::write(
             &source,
@@ -1446,10 +1517,9 @@ mod tests {
     #[test]
     fn generated_config_dry_run_reports_names_and_writes_nothing() {
         let directory = tempdir().expect("generated config tempdir");
-        let source = directory
-            .path()
-            .join("missing-member")
-            .join(SERVICE_CONFIG_SOURCE_FILE);
+        let repository = directory.path().join("workspace/backend");
+        fs::create_dir_all(repository.join(".git")).expect("mark member repository");
+        let source = repository.join(SERVICE_CONFIG_SOURCE_FILE);
         let state = directory
             .path()
             .join("xdg-state/workspaces/workspace/environment");
@@ -1510,6 +1580,87 @@ mod tests {
 
         assert_eq!(error.code, "generated_config_inside_repository");
         assert!(!backend.join(".repobox").exists());
+    }
+
+    #[test]
+    fn generated_config_refuses_sibling_member_repository_target() {
+        let directory = tempdir().expect("generated config tempdir");
+        let backend = directory.path().join("workspace/backend");
+        let frontend = directory.path().join("workspace/frontend");
+        let source = write_source_service_config(&backend);
+        fs::create_dir_all(frontend.join(".git")).expect("mark sibling member repository");
+        let table = generated_config_table(BindingMode::Off);
+
+        let error = generate_service_config(&table, &source, &frontend.join(".repobox"))
+            .expect_err("sibling repository target must be refused");
+
+        assert_eq!(error.code, "generated_config_inside_repository");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_config_refuses_symlinked_repository_ancestor() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempdir().expect("generated config tempdir");
+        let backend = directory.path().join("workspace/backend");
+        let source = write_source_service_config(&backend);
+        let state_link = directory.path().join("state-link");
+        symlink(&backend, &state_link).expect("link state target into member repository");
+        let table = generated_config_table(BindingMode::Off);
+
+        let error = generate_service_config(&table, &source, &state_link.join("environment"))
+            .expect_err("symlinked repository target must be refused");
+
+        assert_eq!(error.code, "generated_config_inside_repository");
+    }
+
+    #[test]
+    fn generated_config_refuses_relative_target() {
+        let directory = tempdir().expect("generated config tempdir");
+        let source = write_source_service_config(&directory.path().join("workspace/backend"));
+        let table = generated_config_table(BindingMode::Off);
+
+        let error = generate_service_config(&table, &source, Path::new("relative-state"))
+            .expect_err("relative target must be refused");
+
+        assert_eq!(error.code, "generated_config_inside_repository");
+    }
+
+    #[test]
+    fn generated_config_rejects_non_mapping_yaml_without_rewrites() {
+        for invalid_yaml in ["scalar\n", "- sequence\n"] {
+            let directory = tempdir().expect("generated config tempdir");
+            let backend = directory.path().join("workspace/backend");
+            let source = write_source_service_config(&backend);
+            fs::write(&source, invalid_yaml).expect("replace source config");
+            let state = directory.path().join("xdg-state/environment");
+            let table = generated_config_table(BindingMode::Shared);
+
+            let error = generate_service_config(&table, &source, &state)
+                .expect_err("non-mapping YAML root must be refused");
+
+            assert_eq!(error.code, "service_config_invalid");
+            assert!(!state.exists());
+        }
+    }
+
+    #[test]
+    fn generated_config_env_rejects_build_arg_only_collision() {
+        let table = generated_config_table(BindingMode::Shared);
+        let mut attachments = expand_templates(&table).expect("expand attachment plan");
+        attachments
+            .build_arg_names
+            .insert(SERVICE_CONFIG_ENV.to_owned());
+        let directory = tempdir().expect("generated config tempdir");
+
+        let error = super::insert_service_config_path(
+            &mut attachments,
+            &directory.path().join(SERVICE_CONFIG_OUTPUT_FILE),
+        )
+        .expect_err("build argument collision must be refused");
+
+        assert_catalog_error(error, StackErrorCode::WorkspaceManifestInvalid);
     }
 
     fn workspace_yaml_without_state(name: &str) -> String {
