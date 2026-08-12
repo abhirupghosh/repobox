@@ -539,6 +539,7 @@ fn apply_forcing_guard(
     };
     let requested_mode = table.bindings[index].wire.mode;
     if requested_mode == forced_mode {
+        validate_forced_local_target(&table.bindings[index], binding_name, guard)?;
         return Ok(());
     }
 
@@ -574,15 +575,7 @@ fn apply_forcing_guard(
         return Ok(());
     }
 
-    if table.bindings[index].wire.kind != BindingKind::State
-        || !table.bindings[index].has_local_recipe
-    {
-        return Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
-            "guard `{}` cannot force `{binding_name}` to `local`: the target must be a state binding with a `local` image/port recipe in {}",
-            guard.as_str(),
-            workspace::WORKSPACE_FILE_NAME,
-        )));
-    }
+    validate_forced_local_target(&table.bindings[index], binding_name, guard)?;
 
     table.bindings[index].wire.mode = forced_mode;
     table.bindings[index].wire.mode_source = ModeSource::Guard;
@@ -595,6 +588,22 @@ fn apply_forcing_guard(
     });
     table.guard_outcomes.push(outcome);
     Ok(())
+}
+
+fn validate_forced_local_target(
+    binding: &ResolvedBinding,
+    binding_name: &str,
+    guard: GuardCode,
+) -> Result<()> {
+    if binding.wire.kind == BindingKind::State && binding.has_local_recipe {
+        return Ok(());
+    }
+
+    Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
+        "guard `{}` cannot force `{binding_name}` to `local`: the target must be a state binding with a `local` image/port recipe in {}",
+        guard.as_str(),
+        workspace::WORKSPACE_FILE_NAME,
+    )))
 }
 
 fn validate_selection_names(manifest: &WorkspaceConfig, selections: &ModeSelections) -> Result<()> {
@@ -1379,7 +1388,7 @@ mod tests {
                 &config,
                 "feature/missing-local-recipe",
                 &ModeSelections {
-                    flags,
+                    flags: flags.clone(),
                     env: BTreeMap::new(),
                 },
                 false,
@@ -1391,6 +1400,27 @@ mod tests {
             assert!(error.message.contains(&format!("`{target}`")));
             assert!(error.message.contains("state binding"));
             assert!(error.message.contains("`local` image/port recipe"));
+
+            if matches!(case, GuardCase::SharedTemporal | GuardCase::NatsRequired) {
+                let mut already_local_flags = flags;
+                already_local_flags.insert(target.to_owned(), BindingMode::Local);
+                let error = resolve_modes(
+                    &config,
+                    "feature/already-local-without-recipe",
+                    &ModeSelections {
+                        flags: already_local_flags,
+                        env: BTreeMap::new(),
+                    },
+                    false,
+                )
+                .expect_err("an already-local active guard target must have a local recipe");
+
+                assert_catalog_error(error.clone(), StackErrorCode::WorkspaceManifestInvalid);
+                assert!(error.message.contains(case.code().as_str()));
+                assert!(error.message.contains(&format!("`{target}`")));
+                assert!(error.message.contains("state binding"));
+                assert!(error.message.contains("`local` image/port recipe"));
+            }
         }
     }
 
