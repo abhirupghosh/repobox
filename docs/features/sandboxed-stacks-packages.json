@@ -782,7 +782,7 @@
     }
    ],
    "out_of_scope": [
-    "apps/**, packages/**, migrations/**, docs/**, .brainstorm/** except the exact new governance test listed in changes[]",
+    "apps/**, packages/**, migrations/**, docs/**, .brainstorm/**",
     "repobox.workspace.yml or neura.config.deploy.yaml",
     "Any Rust code or schema in the repobox repo",
     "Changing the runtime role name or weakening the role capability assertions",
