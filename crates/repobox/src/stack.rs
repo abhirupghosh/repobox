@@ -983,12 +983,18 @@ fn prepare_service_config(
     target_dir: &Path,
     dry_run: bool,
 ) -> Result<GeneratedServiceConfigPlan> {
+    // Validate every attachment collision and path encoding before the
+    // non-dry-run branch can create or replace an artifact. Commit the cloned
+    // plan only after generation succeeds so failures remain side-effect free.
+    let mut prepared_attachments = attachments.clone();
+    let target_path = target_dir.join(SERVICE_CONFIG_OUTPUT_FILE);
+    insert_service_config_path(&mut prepared_attachments, &target_path)?;
     let plan = if dry_run {
         plan_service_config(table, source_path, state_root, target_dir)?
     } else {
         generate_service_config(table, source_path, state_root, target_dir)?
     };
-    insert_service_config_path(attachments, &plan.target_path)?;
+    *attachments = prepared_attachments;
     Ok(plan)
 }
 
@@ -1094,7 +1100,7 @@ fn write_service_config_private(
         Uuid::new_v4()
     ));
     let result = (|| -> std::io::Result<()> {
-        let mut options = OpenOptions::new();
+        let mut options = fs::OpenOptions::new();
         options.create_new(true).write(true);
         #[cfg(unix)]
         {
@@ -1182,10 +1188,10 @@ where
     }
 
     let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW;
-    let resolved_state_root = resolve_with_existing_ancestor(state_root).map_err(|error| {
-        service_config_write_error(state_root, "pin its trusted state root", error)
-    })?;
-    let state_fd = open_absolute_directory(&resolved_state_root, flags).map_err(|error| {
+    // Traverse the lexical state root itself with O_NOFOLLOW. Canonicalizing it
+    // here would reopen the validation-to-write race: an attacker could swap a
+    // validated ancestor for a symlink and make us pin the symlink destination.
+    let state_fd = open_absolute_directory(state_root, flags).map_err(|error| {
         service_config_write_error(state_root, "pin its trusted state root", error)
     })?;
     let relative_target = target_dir.strip_prefix(state_root).map_err(|error| {
@@ -1880,6 +1886,37 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn generated_config_write_rejects_state_root_symlink_swap_before_pin() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempdir().expect("generated config tempdir");
+        let backend = directory.path().join("workspace/backend");
+        let source = write_source_service_config(&backend);
+        let state_root = directory.path().join("xdg-state");
+        let target = state_root.join("workspaces/workspace/environment");
+        let target_path = target.join(SERVICE_CONFIG_OUTPUT_FILE);
+        fs::create_dir_all(&target).expect("create validated target state directory");
+
+        super::validate_service_config_paths(&source, &state_root, &target_path)
+            .expect("validate original state root");
+        fs::rename(&state_root, directory.path().join("parked-state"))
+            .expect("park validated state root");
+        symlink(&backend, &state_root).expect("swap state root to repository symlink");
+
+        let error = super::write_service_config_private(
+            &state_root,
+            &target,
+            &target_path,
+            b"storage:\n  tier: platform\n",
+        )
+        .expect_err("symlink swapped before pin must be refused");
+
+        assert_eq!(error.code, "service_config_write_failed");
+        assert!(!backend.join("workspaces/workspace/environment").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn generated_config_write_stays_in_pinned_directory_during_ancestor_swap() {
         use std::os::unix::fs::symlink;
 
@@ -2034,6 +2071,32 @@ mod tests {
         .expect_err("build argument collision must be refused");
 
         assert_catalog_error(error, StackErrorCode::WorkspaceManifestInvalid);
+    }
+
+    #[test]
+    fn generated_config_collision_fails_before_writing_artifact() {
+        let directory = tempdir().expect("generated config tempdir");
+        let source = write_source_service_config(&directory.path().join("workspace/backend"));
+        let state_root = directory.path().join("xdg-state");
+        let target = state_root.join("workspaces/workspace/environment");
+        let table = generated_config_table(BindingMode::Off);
+        let mut attachments = expand_templates(&table).expect("expand attachment plan");
+        attachments
+            .build_arg_names
+            .insert(SERVICE_CONFIG_ENV.to_owned());
+
+        let error = prepare_service_config(
+            &table,
+            &mut attachments,
+            &source,
+            &state_root,
+            &target,
+            false,
+        )
+        .expect_err("attachment collision must fail before generating config");
+
+        assert_catalog_error(error, StackErrorCode::WorkspaceManifestInvalid);
+        assert!(!target.exists());
     }
 
     fn workspace_yaml_without_state(name: &str) -> String {
