@@ -12,6 +12,8 @@ const COMPOSE_NAMES: &[&str] = &[
     "compose.yml",
     "docker-compose.yaml",
     "docker-compose.yml",
+    "docker-compose.services.yml",
+    "docker-compose.services.yaml",
 ];
 
 pub fn detect_compose_files(repository: &Path) -> Vec<PathBuf> {
@@ -157,6 +159,15 @@ fn is_postgres(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_docker_compose_services_file() {
+        let repository = tempfile::tempdir().unwrap();
+        let compose_file = repository.path().join("docker-compose.services.yml");
+        std::fs::write(&compose_file, "services: {}\n").unwrap();
+
+        assert_eq!(detect_compose_files(repository.path()), vec![compose_file]);
+    }
 
     #[test]
     fn recognizes_postgres_images_and_environment() {

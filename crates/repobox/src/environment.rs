@@ -2000,6 +2000,18 @@ impl<'a> EnvironmentManager<'a> {
                 "automatic local Postgres import currently requires Docker Compose",
             ));
         };
+        let compose_service = service.local.compose_service.as_deref().ok_or_else(|| {
+            RepoboxError::new(
+                ErrorKind::Usage,
+                "compose_service_required",
+                format!(
+                    "service `{service_name}` must set local.compose_service for a Compose import"
+                ),
+            )
+            .with_suggestion(format!(
+                "Set `services.{service_name}.local.compose_service` to its Docker Compose service name."
+            ))
+        })?;
         let RemoteServiceConfig::Planetscale {
             organization,
             database,
@@ -2103,7 +2115,7 @@ impl<'a> EnvironmentManager<'a> {
                 branch: base_branch,
             };
             self.copy_compose_database(
-                &service.local.compose_service,
+                compose_service,
                 &compose.files,
                 &compose.profiles,
                 &direct,
@@ -4364,7 +4376,7 @@ mod tests {
             kind: ServiceKind::Postgres,
             primary: true,
             local: LocalServiceConfig {
-                compose_service: "postgres".to_owned(),
+                compose_service: Some("postgres".to_owned()),
             },
             remote: RemoteServiceConfig::Planetscale {
                 organization: "test-org".to_owned(),
