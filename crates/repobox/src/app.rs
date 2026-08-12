@@ -109,7 +109,22 @@ pub async fn run(cli: Cli, output: &Output, cancellation: &OperationCancellation
             )
             .await
         }
-        Command::Stack(command) => crate::stack::dispatch(&cli, output, &repository, command).await,
+        Command::Stack(command) => {
+            let mut operation = Box::pin(crate::stack::dispatch(
+                &cli,
+                output,
+                &repository,
+                command,
+                cancellation,
+            ));
+            tokio::select! {
+                result = operation.as_mut() => result,
+                () = stack_termination_signal() => {
+                    cancellation.cancel();
+                    operation.await
+                }
+            }
+        }
         Command::Auth(command) => auth(&cli, output, command).await,
         Command::Env(command) => {
             environment(&cli, output, &repository, command, cancellation).await
@@ -450,6 +465,7 @@ async fn run_project(
                         redactor: runtime_redactor(&variables),
                         cancellation: Some(cancellation.clone()),
                         child_control,
+                        output_lock: None,
                     },
                 )
                 .await?;
@@ -582,6 +598,7 @@ async fn run_compose_json(
             redactor: runtime_redactor(variables),
             cancellation: Some(cancellation.clone()),
             child_control: RuntimeChildControl::Immediate,
+            output_lock: None,
         },
     )
     .await;
@@ -616,6 +633,7 @@ async fn run_compose_plain(
             redactor: runtime_redactor(variables),
             cancellation: Some(cancellation.clone()),
             child_control: RuntimeChildControl::Immediate,
+            output_lock: None,
         },
     )
     .await;
@@ -721,6 +739,7 @@ async fn logs(
             redactor: runtime_redactor(&variables),
             cancellation: None,
             child_control: RuntimeChildControl::Immediate,
+            output_lock: None,
         },
     )
     .await
@@ -735,6 +754,7 @@ struct LogStreamOptions {
     redactor: repobox_core::redaction::SecretRedactor,
     cancellation: Option<OperationCancellation>,
     child_control: RuntimeChildControl,
+    output_lock: Option<std::sync::Arc<std::sync::Mutex<()>>>,
 }
 
 struct ManagedRuntimeChild {
@@ -1073,7 +1093,7 @@ async fn stream_log_child(
         let Some((is_stderr, line)) = item else {
             break;
         };
-        let line = options.redactor.redact(&line);
+        let line = redact_runtime_log_line(&options.redactor, &line);
         if output.json() {
             let (service, line) = if is_stderr {
                 (options.stderr_service.to_owned(), line)
@@ -1082,6 +1102,10 @@ async fn stream_log_child(
             } else {
                 ("native".to_owned(), line)
             };
+            let _output_guard = options.output_lock.as_ref().map(|lock| {
+                lock.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
             output.stream(
                 "log",
                 &serde_json::json!({
@@ -1117,6 +1141,16 @@ async fn stream_log_child(
             format!("{} exited with {status}", options.process_label),
         ))
     }
+}
+
+/// Redact a child-process log line before either the human or JSONL renderer
+/// can observe it. Keeping this boundary shared prevents output mode from
+/// becoming a secret-handling bypass.
+pub(crate) fn redact_runtime_log_line(
+    redactor: &repobox_core::redaction::SecretRedactor,
+    line: &str,
+) -> String {
+    redactor.redact(line)
 }
 
 async fn auth(cli: &Cli, output: &Output, command: AuthCommand) -> Result<()> {
@@ -2697,6 +2731,120 @@ fn runtime_redactor(
     redactor
 }
 
+/// Run one stack exec recipe with the resolved process-private environment.
+///
+/// Stack orchestration remains in `stack.rs`; this function intentionally
+/// reuses the native child/process-group/logging path until P3-3 lifts it into
+/// `repobox-core`.
+pub(crate) struct StackProcessOptions {
+    pub(crate) inherit_stdin: bool,
+    pub(crate) output_lock: std::sync::Arc<std::sync::Mutex<()>>,
+}
+
+pub(crate) async fn run_stack_process(
+    output: &Output,
+    working_directory: &Path,
+    argv: &[String],
+    variables: &BTreeMap<String, String>,
+    redactor: repobox_core::redaction::SecretRedactor,
+    cancellation: &OperationCancellation,
+    options: StackProcessOptions,
+) -> Result<()> {
+    let (program, arguments) = argv.split_first().ok_or_else(|| {
+        RepoboxError::new(
+            ErrorKind::Usage,
+            "native_command_required",
+            "stack exec recipe has an empty command",
+        )
+        .with_suggestion("Add an exec argv to the local binding in repobox.workspace.yml.")
+    })?;
+    let mut command = TokioCommand::new(program);
+    command
+        .args(arguments)
+        .current_dir(working_directory)
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(name, _)| stack_process_needs_runtime_environment(name)))
+        .envs(variables)
+        .stdin(if options.inherit_stdin && !output.json() {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child_control = RuntimeChildControl::NativeIsolated;
+    #[cfg(unix)]
+    configure_native_process_group(&mut command, child_control);
+    let child = command.spawn().map_err(|error| {
+        RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            format!(
+                "could not start stack command `{program}` in {}: {error}",
+                working_directory.display()
+            ),
+        )
+        .with_suggestion("Verify the member path and executable, then retry the stack command.")
+    })?;
+    stream_log_child(
+        output,
+        child,
+        LogStreamOptions {
+            interruptible: true,
+            stderr_service: "stack",
+            compose_format: false,
+            failure_code: "native_runtime_failed",
+            process_label: "stack exec process",
+            redactor,
+            cancellation: Some(cancellation.clone()),
+            child_control,
+            output_lock: Some(options.output_lock),
+        },
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn stack_termination_signal() {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("SIGTERM handler can be installed");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate.recv() => {}
+    }
+}
+
+#[cfg(not(unix))]
+async fn stack_termination_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+fn stack_process_needs_runtime_environment(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        matches!(
+            name,
+            "PATH"
+                | "HOME"
+                | "USERPROFILE"
+                | "XDG_CONFIG_HOME"
+                | "XDG_CACHE_HOME"
+                | "APPDATA"
+                | "LOCALAPPDATA"
+                | "TMPDIR"
+                | "TEMP"
+                | "TMP"
+                | "SYSTEMROOT"
+                | "PATHEXT"
+                | "SSL_CERT_FILE"
+                | "SSL_CERT_DIR"
+                | "VIRTUAL_ENV"
+                | "UV_CACHE_DIR"
+                | "BUN_INSTALL"
+        )
+    })
+}
+
 fn credential_store(paths: &RepoboxPaths) -> CredentialStore {
     CredentialStore::new(paths.credentials_file())
 }
@@ -2842,9 +2990,26 @@ mod tests {
         AuthPending, OperationCancellation, RuntimeChildControl, agent_runtime_guidance,
         compose_runtime_variables, database_connection_guidance, finish_compose_shutdown,
         native_child_control, native_inherits_stdin, native_runtime_cleanup_io_error,
+        stack_process_needs_runtime_environment,
     };
     #[cfg(target_os = "linux")]
     use super::{configure_native_process_group, wait_native_runtime_child};
+
+    #[test]
+    fn stack_process_environment_allowlist_excludes_parent_credentials() {
+        assert!(stack_process_needs_runtime_environment(
+            std::ffi::OsStr::new("PATH")
+        ));
+        assert!(stack_process_needs_runtime_environment(
+            std::ffi::OsStr::new("VIRTUAL_ENV")
+        ));
+        assert!(!stack_process_needs_runtime_environment(
+            std::ffi::OsStr::new("AWS_SECRET_ACCESS_KEY")
+        ));
+        assert!(!stack_process_needs_runtime_environment(
+            std::ffi::OsStr::new("INFISICAL_TOKEN")
+        ));
+    }
 
     #[test]
     fn auth_pending_contains_only_public_handoff_values() {
