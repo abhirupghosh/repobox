@@ -143,19 +143,19 @@
     },
     {
      "check": "the key is stored in Infisical, not a laptop",
-     "command": "infisical secrets get XATA_ORG_API_KEY --env=preprod --path=/api --plain >/dev/null"
+     "command": "infisical secrets get XATA_ORG_API_KEY --env=preprod --path=/repobox --plain >/dev/null"
     },
     {
      "check": "the read-only role can read preprod",
-     "command": "psql \"$XATA_PREPROD_RO_URL\" -tAc 'select 1' >/dev/null"
+     "command": "uv run --frozen --project . --package neura-api python -c 'import asyncio,os,asyncpg; exec(\"async def main():\\n c=await asyncpg.connect(os.environ[\\\"XATA_PREPROD_RO_URL\\\"],ssl=True)\\n try:\\n  assert await c.fetchval(\\\"select 1\\\") == 1\\n finally:\\n  await c.close()\\nasyncio.run(main())\")'"
     },
     {
      "check": "the read-only role cannot write",
-     "command": "! psql \"$XATA_PREPROD_RO_URL\" -c 'create table repobox_probe(i int)'"
+     "command": "uv run --frozen --project . --package neura-api python -c 'import asyncio,os,asyncpg; exec(\"async def main():\\n c=await asyncpg.connect(os.environ[\\\"XATA_PREPROD_RO_URL\\\"],ssl=True)\\n tr=c.transaction()\\n await tr.start()\\n try:\\n  await c.execute(\\\"create table repobox_probe(i int)\\\")\\n except asyncpg.InsufficientPrivilegeError:\\n  await tr.rollback()\\n else:\\n  await tr.rollback()\\n  raise SystemExit(\\\"write unexpectedly allowed\\\")\\n finally:\\n  await c.close()\\nasyncio.run(main())\")'"
     },
     {
      "check": "the read-only role passes the repo's own preflight including the BYPASSRLS guard",
-     "command": "python scripts/db_preflight.py --database-url \"$XATA_PREPROD_RO_URL\" --mode quick --check-role --json"
+     "command": "DATABASE_URL=\"$XATA_PREPROD_RO_URL\" uv run --frozen --project . --package neura-api python scripts/db_preflight.py --mode quick --check-role --json"
     }
    ],
    "out_of_scope": [
@@ -269,7 +269,7 @@
     {
      "file": "docs/decisions/0052-repobox-implements-sandbox-phase-1.md",
      "action": "create",
-     "detail": "Scaffold with `neura-admin docs new decisions 0052-repobox-implements-sandbox-phase-1`, then fill MADR sections. Resolve the numbering collision if 0052 is taken."
+     "detail": "Scaffold with `neura-admin docs new decisions 0052-repobox-implements-sandbox-phase-1`, then fill MADR sections. Resolve the numbering collision if 0052 is taken. The normative decision must include the exact fail-closed identity-stamp, cleanup, stamp-schema, and registry-record sentences frozen in corrections[]; the generated HTML pair and index artifacts must mirror them."
     },
     {
      "file": "docs.html/decisions/0052-repobox-implements-sandbox-phase-1.html",
@@ -284,12 +284,12 @@
     {
      "file": ".brainstorm/00-index.md",
      "action": "edit",
-     "detail": "Append a cross-reference to the new ADR on the D10 row so D10 and the phase plan stop being silent about repobox."
+     "detail": "Append a cross-reference to the new ADR on the D10 row so D10 and the phase plan stop being silent about repobox, and reconcile that same row's stale PostgreSQL 17 text to PostgreSQL 18 so it agrees with D17 and the committed workspace contract. Do not edit any other decision row."
     },
     {
      "file": ".brainstorm/04-phase-plan.md",
      "action": "edit",
-     "detail": "Replace only the stale active `platform sandbox up`, `sbx-{owner}-{slug}`, and `CLI home: extend the existing platform user CLI` Phase-1 prose with the accepted repobox/`rbx-` contract, and add an ADR-0052 supersession pointer; do not otherwise rewrite the phase plan."
+     "detail": "Replace the stale active `platform sandbox up`, `sbx-{owner}-{slug}`, and `CLI home: extend the existing platform user CLI` Phase-1 prose with the accepted repobox/`rbx-` contract; add an ADR-0052 supersession pointer; replace the active `up` sequence so stamp write+verification precedes credential handoff, migrations, and process startup; qualify explicit PR-close/`down` deletion with exact identity proof and automatic reaper/prune deletion with the same identity proof plus expiry; and replace the stale invariant-4 and registry tuples with the exact schemas frozen in corrections[]. The old instructions must be removed, not retained beside new prose. Do not otherwise rewrite the phase plan."
     },
     {
      "file": "docs/_agent/chunks/docs.decisions.0052-repobox-implements-sandbox-phase-1.jsonl",
@@ -337,11 +337,19 @@
     },
     {
      "check": "D10 now cross-references the ADR",
-     "command": "grep -q '0052-repobox-implements-sandbox-phase-1' .brainstorm/00-index.md"
+     "command": "grep -q '0052-repobox-implements-sandbox-phase-1' .brainstorm/00-index.md && awk '/D10/{print; exit}' .brainstorm/00-index.md | grep -q 'PG 18' && ! awk '/D10/{print; exit}' .brainstorm/00-index.md | grep -q 'PG 17'"
     },
     {
      "check": "the Phase-1 source plan no longer presents the superseded CLI or prefix as active",
      "command": "grep -q 'ADR-0052' .brainstorm/04-phase-plan.md && grep -q 'repobox stack up' .brainstorm/04-phase-plan.md && grep -q 'rbx-' .brainstorm/04-phase-plan.md && ! grep -q 'platform sandbox up' .brainstorm/04-phase-plan.md && ! grep -q 'sbx-{owner}-{slug}' .brainstorm/04-phase-plan.md && ! grep -Eqi 'CLI home:.*neura.*user CLI' .brainstorm/04-phase-plan.md"
+    },
+    {
+     "check": "the ADR and source plan both carry the complete fail-closed identity and cleanup contract verbatim",
+     "command": "python3 -c \"from pathlib import Path; files=[Path('docs/decisions/0052-repobox-implements-sandbox-phase-1.md'),Path('.brainstorm/04-phase-plan.md')]; required=['Repobox MUST write `_repobox_identity` before credential handoff, before migrations, and before process startup.','Explicit `down` and PR-close cleanup MUST verify a matching `_repobox_identity` for the canonical project/workspace ID, environment, provider, organization, database, branch, namespace, and source branch; missing or mismatched proof is list/report-only and MUST never delete. Automatic reaper/prune cleanup MUST verify the same matching identity and MUST additionally verify that the branch is expired.','The identity stamp fields are `project_id`, `environment`, `provider`, `organization`, `database`, `branch`, `namespace`, `source_branch`, and `created_at`.','The registry record fields are canonical project/workspace ID, environment, provider branch, provenance/stamp status, `created_at`, and `expires_at`.']; ok=all(all(s in p.read_text() for s in required) for p in files); raise SystemExit(0 if ok else 'missing complete fail-closed contract')\""
+    },
+    {
+     "check": "the active Phase-1 work items use the safe order and qualified cleanup rather than retaining stale executable instructions",
+     "command": "python3 -c \"from pathlib import Path; t=Path('.brainstorm/04-phase-plan.md').read_text(); flat=' '.join(t.split()); required=['Active `up` order: create the provider branch, write and verify `_repobox_identity`, hand off the runtime credential, synthesize environment/config, run migrations, then start processes.','The PR-close hook and `down` MUST apply the explicit-cleanup proof rule above; the reaper MUST apply the automatic-cleanup identity-and-expiry rule before deleting a provider branch.']; stale=['→ stamp branch identity','PR-close hook deletes `ci-pr-{n}` eagerly','`down`: stop processes, delete branch, deregister','{sandbox_id, owner, source, created_at}','register {owner, host, branch, TTL}']; ok=all(s in t for s in required) and all(s not in flat for s in stale); raise SystemExit(0 if ok else 'unsafe active instruction or stale tuple remains')\""
     },
     {
      "check": "the reconciliation from P0-2 is cited as evidence",
@@ -354,7 +362,7 @@
    ],
    "out_of_scope": [
     "Editing any other ADR's body",
-    "Rewriting .brainstorm/04-phase-plan.md beyond the three stale Phase-1 CLI/naming instructions and ADR supersession pointer",
+    "Rewriting .brainstorm/04-phase-plan.md beyond the three stale Phase-1 CLI/naming instructions, ADR supersession pointer, the exact four normative identity/cleanup/schema/registry sentences, removal of the five exact stale forms, and the two exact active-work-item replacement sentences explicitly frozen in corrections[]",
     "Any code change",
     "Generated docs chunks for any source other than the new repobox Phase-1 ADR",
     "Repairing pre-existing docs/_agent staleness (owned by the main-based baseline repair)",
@@ -367,7 +375,13 @@
     "ADR number 0052 has been confirmed free for this package and is now frozen in changes[] and acceptance[]. If a collision appears before merge, STOP and amend this binding before renumbering; do not create paths outside the file fence.",
     "The ADR must formalize resolved D2: reuse rbx- everywhere, introduce no sbx- namespace, and require `_repobox_identity` plus age before destructive reap; P1A-2, P1B-1 and P2-7 key off it.",
     "The override is scoped to three choices, not the whole phase-plan document: keep `related_docs.supersedes` empty, put the exact source path `.brainstorm/04-phase-plan.md` in `related_docs.related_to`, retain the scoped supersession wording in the ADR/source plan, then regenerate the fenced docs-index artifacts.",
-    "The source Phase-1 plan must not continue to present `platform sandbox up`, `sbx-{owner}-{slug}`, or extending the existing Neura user CLI as active after this ADR. The only permitted phase-plan edit is replacing those three stale instructions with the repobox/`rbx-` contract and adding the ADR-0052 supersession pointer.",
+    "The source Phase-1 plan must not continue to present `platform sandbox up`, `sbx-{owner}-{slug}`, or extending the existing Neura user CLI as active after this ADR. The permitted phase-plan edits are replacing those three stale instructions with the repobox/`rbx-` contract, adding the ADR-0052 supersession pointer, and the four narrowly enumerated safety corrections below; no general phase-plan rewrite is authorized.",
+    "SAFETY AMENDMENT (user-approved 2026-08-12): both the ADR Markdown and source phase plan must contain this exact normative sentence: Repobox MUST write `_repobox_identity` before credential handoff, before migrations, and before process startup.",
+    "SAFETY AMENDMENT (user-approved 2026-08-12): both the ADR Markdown and source phase plan must contain this exact normative sentence: Explicit `down` and PR-close cleanup MUST verify a matching `_repobox_identity` for the canonical project/workspace ID, environment, provider, organization, database, branch, namespace, and source branch; missing or mismatched proof is list/report-only and MUST never delete. Automatic reaper/prune cleanup MUST verify the same matching identity and MUST additionally verify that the branch is expired.",
+    "SAFETY AMENDMENT (user-approved 2026-08-12): reconcile phase-plan invariant 4 and the ADR to P2-5 by including this exact normative sentence in both: The identity stamp fields are `project_id`, `environment`, `provider`, `organization`, `database`, `branch`, `namespace`, `source_branch`, and `created_at`.",
+    "SAFETY AMENDMENT (user-approved 2026-08-12): replace the owner-centric registry tuple by including this exact normative sentence in both the ADR and source plan: The registry record fields are canonical project/workspace ID, environment, provider branch, provenance/stamp status, `created_at`, and `expires_at`. Do not introduce a product-database registry or a new registry service.",
+    "RECONCILIATION REQUIREMENT: in the source plan, remove the stale migrate/start-before-stamp sequence, eager PR-close deletion, unconditional `down` deletion, `{sandbox_id, owner, source, created_at}` stamp tuple, and whitespace-normalized `register {owner, host, branch, TTL}` tuple. Add these exact active-work-item sentences: Active `up` order: create the provider branch, write and verify `_repobox_identity`, hand off the runtime credential, synthesize environment/config, run migrations, then start processes. The PR-close hook and `down` MUST apply the explicit-cleanup proof rule above; the reaper MUST apply the automatic-cleanup identity-and-expiry rule before deleting a provider branch.",
+    "D10 AMENDMENT (user-approved 2026-08-12): within the existing D10 row only, replace stale PostgreSQL 17 wording with PostgreSQL 18 so it agrees with D17 and the committed workspace contract; editing any other decision row remains out of scope.",
     "After stacking on the green main-based docs-index baseline repair, run `neura-admin docs index build --with-embeddings --no-install-service` and commit only the new ADR chunk plus the five shared generated artifacts named in changes[]; generated docs artifacts are mandatory and must never be hand-edited."
    ]
   },
@@ -2460,6 +2474,21 @@
      "detail": "Add `crates/repobox-provider-xata` to `[workspace].members`."
     },
     {
+     "file": "Cargo.lock",
+     "action": "edit",
+     "detail": "Regenerate with Cargo so the new workspace package entry is recorded. This generated change is required for the binding's `--locked` acceptance commands; do not hand-edit it or update unrelated dependency versions."
+    },
+    {
+     "file": ".github/workflows/release.yml",
+     "action": "edit",
+     "detail": "Add `repobox-provider-xata` to both hardcoded release artifact and publish-order arrays."
+    },
+    {
+     "file": "docs/architecture.md",
+     "action": "edit",
+     "detail": "Add `repobox-provider-xata` to the workspace crate table as the preprod/sandbox-only Xata control-plane provider."
+    },
+    {
      "file": "crates/repobox-provider-xata/Cargo.toml",
      "action": "create",
      "detail": "Mirror the planetscale manifest exactly (workspace inherits, `wiremock = \"0.6\"` dev-dep, `[lints] workspace = true`); set a real `description`."
@@ -2539,7 +2568,8 @@
     "Split before dispatch (size L): (a) spike pinning the real Xata REST surface into wiremock fixtures (gated on P0-1's org key), (b) the crate implementation against those fixtures.",
     "Add the crate to BOTH hardcoded lists in .github/workflows/release.yml (artifacts ~line 577, packages ~line 774) and to docs/architecture.md's crate table.",
     "STOP CONDITIONS: if the org-level Xata key does not exist, stop after (a)'s API-doc research and report.",
-    "XATA CONNECTIVITY FINDING (verified 2026-08-10 on a dev laptop): psql/libpq HANGS on Xata pgwire's TLS handshake (TCP+SSLRequest succeed, handshake stalls; PGGSSENCMODE=disable does not help). asyncpg with ssl=True connects instantly. Every acceptance check and tooling path that shells to `psql` must instead use the app's asyncpg engine or a python asyncpg probe. Xata control plane over HTTPS 443 (`xata` CLI, org API key) works fine."
+    "XATA CONNECTIVITY FINDING (verified 2026-08-10 on a dev laptop): psql/libpq HANGS on Xata pgwire's TLS handshake (TCP+SSLRequest succeed, handshake stalls; PGGSSENCMODE=disable does not help). asyncpg with ssl=True connects instantly. Every acceptance check and tooling path that shells to `psql` must instead use the app's asyncpg engine or a python asyncpg probe. Xata control plane over HTTPS 443 (`xata` CLI, org API key) works fine.",
+    "Cargo.lock is binding-authorized generated workspace metadata for this new crate. Its diff must contain only the new `repobox-provider-xata` package/dependency entry required by Cargo metadata; any unrelated dependency version change is out of scope."
    ]
   },
   {
@@ -2791,7 +2821,7 @@
     },
     {
      "path": "/tmp/repobox-research/platform/scripts/branch_smoke.sh",
-     "why": "the exact NOBYPASSRLS role ALTER and rationale"
+     "why": "historical spike context only; P0-7F's correction is authoritative for the provider-portable pre-check, limited-ALTER, and post-check role sequence"
     },
     {
      "path": "docs/agent-contract.md",
@@ -2802,7 +2832,7 @@
     {
      "file": "crates/repobox/src/stamp.rs",
      "action": "create",
-     "detail": "A `psql`-backed helper: `write_stamp` creates `public._repobox_identity` if absent and upserts one row {project_id, environment, provider, organization, database, branch, namespace, source_branch, created_at}."
+     "detail": "An asyncpg-backed helper: `write_stamp` invokes the binding-required managed `uv run --frozen --project <workspace-root> --package neura-api python -` runner with a fixed Python program on stdin. The program imports asyncpg and connects with `ssl=True` to create `public._repobox_identity` if absent and upsert one row {project_id, environment, provider, organization, database, branch, namespace, source_branch, created_at}. Never invoke psql/libpq against Xata."
     },
     {
      "file": "crates/repobox/src/stamp.rs",
@@ -2817,7 +2847,7 @@
     {
      "file": "crates/repobox/src/stamp.rs",
      "action": "edit",
-     "detail": "Mint the runtime role password via psql: `ALTER ROLE <role> WITH LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB PASSWORD \u2026`. Secrets travel via env and stdin only, never argv."
+     "detail": "Mint the runtime role password through the same managed asyncpg `ssl=True` seam using the provider-portable P0-7F sequence. Before any password or credential handoff, read the role and fail closed if rolsuper, rolbypassrls, or rolreplication is true. If absent, create it with LOGIN and inspect it. Alter only LOGIN, NOCREATEDB, NOCREATEROLE, and PASSWORD; then re-read and require rolsuper, rolbypassrls, rolreplication, rolcreatedb, and rolcreaterole all false and rolcanlogin true. Use identifier-safe construction and parameterize values where PostgreSQL permits. Secrets travel via an explicit environment allowlist only, never argv, stdout, stderr, or diagnostics."
     },
     {
      "file": "crates/repobox/src/environment.rs",
@@ -2832,26 +2862,39 @@
     {
      "file": "crates/repobox/src/stamp.rs",
      "action": "edit",
-     "detail": "Unit tests with an injectable psql runner: fresh stamp write, matching verify, mismatch, missing table, base-environment refusal, and that no test output contains a password."
+     "detail": "Unit tests with an injectable asyncpg runner: fresh stamp write, matching verify, mismatch, missing table, base-environment refusal, enforced `ssl=True`, no psql/libpq invocation, and no test output containing a password."
     },
     {
      "file": "docs/agent-contract.md",
      "action": "edit",
      "detail": "Add `identity_stamp_missing`, `identity_stamp_mismatch`, `identity_stamp_refused_base_environment` rows with agent actions to the stable error-code table."
+    },
+    {
+     "file": "crates/repobox/src/main.rs",
+     "action": "edit",
+     "detail": "Register the new stamp module with `mod stamp;` and make no other main.rs change."
     }
    ],
    "acceptance": [
     {
-     "check": "stamp tests pass",
-     "command": "cargo test -p repobox --locked -- stamp"
+     "check": "the exact stamp contract tests exist and pass (zero matched tests is a failure)",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'stamp::tests::stamp_contract: test' && cargo test -p repobox --locked -- stamp::tests::stamp_contract --exact"
     },
     {
      "check": "new error codes are documented",
      "command": "grep -q 'identity_stamp_mismatch' docs/agent-contract.md && grep -q 'identity_stamp_refused_base_environment' docs/agent-contract.md"
     },
     {
-     "check": "job ledger records the new checkpoints",
-     "command": "cargo test -p repobox --locked -- identity_stamp"
+     "check": "the exact job-ledger checkpoint test exists and passes (zero matched tests is a failure)",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'environment::tests::identity_stamp_job_ledger_checkpoints: test' && cargo test -p repobox --locked -- environment::tests::identity_stamp_job_ledger_checkpoints --exact"
+    },
+    {
+     "check": "the production runner contract is behaviorally pinned and fail-closed (zero matched tests is a failure)",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'stamp::tests::production_runner_contract_is_fail_closed: test' && cargo test -p repobox --locked -- stamp::tests::production_runner_contract_is_fail_closed --exact"
+    },
+    {
+     "check": "the provider-portable runtime-role sequence is behaviorally pinned (zero matched tests is a failure)",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'stamp::tests::runtime_role_sequence_is_provider_portable: test' && cargo test -p repobox --locked -- stamp::tests::runtime_role_sequence_is_provider_portable --exact"
     },
     {
      "check": "schemas regenerated, no drift",
@@ -2865,13 +2908,17 @@
    "out_of_scope": [
     "scripts/db_preflight.py invocation (P2-6)",
     "stack exec migration refusal wording owned by P1",
-    "adding a Postgres client crate dependency \u2014 shell to psql like the existing import path",
+    "adding a Rust Postgres client crate dependency; use the binding-required Python asyncpg ssl=True seam",
     "crates/repobox-provider-xata/**",
     "docs/features/**"
    ],
-   "agent_brief": "Implement the branch identity stamp described in the design (\u00a74.1) and phase-plan invariant 4. On every branch repobox creates, write a single-row `public._repobox_identity` table naming the project, environment, provider, database, branch, namespace and source branch; verify it before any `DATABASE_URL` is handed to a process in branch mode and before any migration. A stamp naming preprod/prod/main is a hard refusal, because a developer who exports `ALEMBIC_DATABASE_URL` by hand bypasses repobox's CLI boundary but not a stamp check. Use `psql` (repobox already shells to it for imports) rather than adding a Postgres driver, and pass every credential through env or stdin, never argv. Also mint the NOBYPASSRLS runtime role password \u2014 a fresh Xata branch's `pepper_app` role has no password and the app's superuser guard refuses to boot without it. Both operations become resumable job-ledger steps, and all output passes SecretRedactor.",
+   "agent_brief": "Implement the branch identity stamp described in the design (\u00a74.1) and phase-plan invariant 4. On every branch repobox creates, write a single-row `public._repobox_identity` table naming the project, environment, provider, organization, database, branch, namespace, source branch, and creation time; verify it before any `DATABASE_URL` is handed to a process in branch mode and before any migration. A stamp naming preprod/prod/main is a hard refusal. Run a fixed Python program through the workspace backend's locked neura-api uv environment, using asyncpg with ssl=True through an injectable, cancellation-safe subprocess seam rather than psql/libpq or a new Rust Postgres driver. Pass every credential through an explicit environment allowlist, never argv or diagnostics. Mint the runtime role password only with P0-7F's provider-portable pre-check, limited ALTER, and post-check sequence. Both operations become resumable job-ledger steps, and all output passes SecretRedactor.",
    "corrections": [
-    "Add 'mod stamp;' registration to crates/repobox/src/main.rs \u2014 the changes list creates the file but never compiles it."
+    "Add 'mod stamp;' registration to crates/repobox/src/main.rs; this file is explicitly inside the P2-5 changes[] fence and no other main.rs edit is permitted.",
+    "XATA CONNECTIVITY OVERRIDE: every drafted psql/libpq instruction is invalid for Xata because its pgwire TLS handshake hangs. Use the workspace backend's locked asyncpg runtime: resolve the active backend member's workspace root, require its pyproject.toml and uv.lock, then execute exactly `uv run --frozen --project <workspace-root> --package neura-api python -` with a fixed program on stdin. The program must import asyncpg and connect with ssl=True. Missing uv, the managed project/lock, neura-api, or asyncpg fails closed before credential handoff. This correction overrides changes[], agent_brief, and issue-prompt language that says psql or an ambient Python interpreter.",
+    "The asyncpg subprocess must be cancellation-safe, bounded in time and output, start from an empty environment, and receive only PATH, HOME, XDG_CACHE_HOME, UV_CACHE_DIR when present plus operation-specific non-secret inputs and connection/password secrets. Secrets must not appear in argv, stdout, stderr, or diagnostics; route all captured diagnostics through SecretRedactor.",
+    "ROLE SAFETY OVERRIDE: follow P0-7F exactly. Before any password or credential handoff, fail closed if the role has rolsuper, rolbypassrls, or rolreplication. Create an absent role with LOGIN, then inspect it. ALTER only LOGIN, NOCREATEDB, NOCREATEROLE, and PASSWORD. Post-check that rolsuper, rolbypassrls, rolreplication, rolcreatedb, and rolcreaterole are all false and rolcanlogin is true. Never send NOSUPERUSER, NOBYPASSRLS, or NOREPLICATION to managed Xata.",
+    "BEHAVIORAL TEST OVERRIDE: stamp::tests::production_runner_contract_is_fail_closed must exercise the production runner seam and assert exact uv argv, fixed-program stdin containing `import asyncpg` and `ssl=True`, empty-then-allowlisted environment construction, secret absence from argv/output, timeout, output bound, cancellation cleanup, and fail-closed missing uv/project/lock/package/import behavior before handoff. It must also reject any psql, libpq, psycopg, psycopg2, pg8000, or indirect helper executable/module path. stamp::tests::runtime_role_sequence_is_provider_portable must assert the exact pre-check/limited-ALTER/post-check order and unsafe-role refusal before password mutation. The acceptance commands assert these exact test names exist so zero-test success is impossible."
    ]
   },
   {
