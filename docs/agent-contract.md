@@ -56,7 +56,7 @@ repobox
 └── help
 ```
 
-All help pages include concrete examples. Long prose is available through `repobox help setup|agents|data|connections|environment|environments|formatting|config|exit-codes`.
+All help pages include concrete examples. Long prose is available through `repobox help setup|agents|data|connections|environment|environments|formatting|config|exit-codes|stack`.
 
 ## Global controls
 
@@ -255,9 +255,44 @@ detached child's cleanup. It must trap Repobox's graceful interrupt and wait for
 the child before exiting; agents should verify expected listening ports after
 stopping such a runtime.
 
+## Stack error codes
+
+Every stack error carries a non-empty `suggestion` with a concrete recovery command or flag.
+A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.code` using the same identifier, so an agent sees one string whether the guard was applied or the refusal was fatal.
+
+| Error code | Exit | Meaning | Agent action |
+|---|---:|---|---|
+| `workspace_manifest_not_found` | 3 | No `repobox.workspace.yml` could be discovered. | Add `repobox.workspace.yml` at the workspace root, or re-run with `--repo PATH` pointing to a workspace. |
+| `workspace_manifest_invalid` | 2 | The workspace manifest does not satisfy the versioned contract. | Read the validation message, run `repobox help stack --json` for manifest rules, fix `repobox.workspace.yml`, and retry. |
+| `unknown_binding` | 3 | A mode flag or command named no workspace binding. | Run `repobox agent-context --json` to list workspace bindings, then retry with one of those names. |
+| `illegal_mode_for_kind` | 2 | The selected mode is not legal for the binding's code or state kind. | Run `repobox agent-context --json` to inspect the binding's legal modes, then choose a listed mode flag. |
+| `conflicting_mode_flags` | 2 | More than one explicit mode was selected for a binding. | Choose only one of `--shared`, `--local`, `--branch`, `--hosted`, or `--off` for the binding and retry. |
+| `shared_temporal_refused` | 5 | A local queue consumer would poll shared preprod Temporal. | Re-run with `--shared temporal --yes` to accept preprod task-queue polling, or drop `--local worker`. |
+| `migration_against_shared_data_refused` | 5 | A migration was requested while Postgres is shared. | Run `repobox stack up --branch postgres`, then re-run the migration with `repobox stack exec`. |
+| `redis_never_shared` | 5 | Shared preprod Redis is not safely reachable from a sandbox. | Re-run with `--local redis`, or use `--off redis` when the selected services do not need Redis. |
+| `nats_required_for_outbox` | 5 | A local outbox process requires local NATS. | Re-run with `--local nats`, or drop `--local outbox`. |
+| `shared_frontend_is_shared` | 2 | A shared frontend cannot be repointed at one developer's local API. | Add `--local web` to exercise the local API through the UI, or drop `--local api`. |
+| `write_escalation_requires_approval` | 2 | Shared-data write access was requested without approval. | Review the stack plan, then re-run with `--write --yes` to approve shared-data writes. |
+| `build_arg_change_requires_rebuild` | 5 | A build-time environment value changed after the service was built. | Run `repobox stack down`, then re-run `repobox stack up` so the service is rebuilt with the new build argument. |
+| `local_port_unavailable` | 5 | A local binding's configured port is already occupied. | Stop the process using the port, or change the binding's local port in `repobox.workspace.yml`, then re-run `repobox stack up`. |
+| `secrets_bundle_unavailable` | 1 | The configured preprod secret bundle could not be materialized. | Run `infisical login` or `railway login` for the configured secret source, then retry `repobox stack up`. |
+| `base_environment_attach_only` | 5 | The base environment may be attached to but never provider-branched. | Run `unset REPOBOX_BRANCH REPOBOX_ENV`; then attach with `repobox stack up --shared postgres`, or select a non-base environment with `repobox stack up --environment NON_BASE --branch postgres`. |
+| `stack_not_running` | 3 | No supervised stack exists for the selected workspace and environment. | Run `repobox stack up` for this workspace and environment, then retry the command. |
+| `unknown_template_reference` | 2 | A workspace binding references a template that does not exist. | Run `repobox help stack --json`, replace the unknown template reference in `repobox.workspace.yml`, and retry. |
+| `binding_cycle_detected` | 2 | Workspace publishes and consumes declarations form a dependency cycle. | Inspect `repobox.workspace.yml`, remove the reported publishes/consumes cycle, and retry `repobox stack up`. |
+| `stack_state_invalid` | 5 | Persisted stack state is corrupt, has an unsupported version, or has an unavailable or unverifiable process start identity. | Do not signal processes or delete state blindly; inspect `repobox stack status --json` and repair the reported state or process identity before retrying. |
+| `provider_branch_listing_unavailable` | 1 | The provider could not return a complete branch listing with trustworthy timestamps. | Retry `repobox stack list --remote --json` and confirm complete provider timestamps before running prune. |
+| `provider_operation_unsupported` | 2 | The selected database provider does not implement the requested operation. | Run `repobox agent-context --json` to inspect the configured provider, then choose an operation that provider supports. |
+| `secret_source_unavailable` | 3 | The configured Infisical or Railway secret source is not installed or reachable. | Run `infisical login` or configure a Railway token, then retry `repobox stack up`. |
+| `secret_bundle_failed` | 1 | The configured secret source could not return or parse the required bundle. | Verify the configured Infisical or Railway bundle path, then retry `repobox stack up --json --no-input`. |
+| `secret_source_unauthorized` | 4 | The configured secret source rejected its credential. | Run `infisical login` or refresh the configured Railway token, then retry `repobox stack up`. |
+| `shared_database_credential_unproven` | 5 | Shared Postgres did not resolve exclusively from the provisioned read-only tooling secret. | Run `infisical secrets get XATA_PREPROD_RO_URL --env=preprod --path=/repobox --plain >/dev/null`, then retry `repobox stack up --shared postgres`. |
+
 ## Compatibility
 
 - `schema_version: 1` is the compatibility boundary for output and config.
+- Making a previously required config field optional is widening writer acceptance and is
+  backward-compatible within schema version 1; this ruling applies to `local.compose_service`.
 - Additive fields and commands are allowed in v0.x; consumers must ignore unknown response fields.
 - Field removal, semantic reuse, or exit-code reassignment requires a major version.
 - Committed schemas under `docs/schemas/` are regenerated and diffed in CI.
