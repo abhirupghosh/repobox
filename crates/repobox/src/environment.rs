@@ -4321,6 +4321,7 @@ mod tests {
             state: if ready { "ready" } else { "pending" }.to_owned(),
             ready,
             production: false,
+            created_at: chrono::DateTime::UNIX_EPOCH,
         }
     }
 
