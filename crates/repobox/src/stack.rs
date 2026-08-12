@@ -772,11 +772,12 @@ fn expand_templates(table: &BindingTable) -> Result<AttachmentPlan> {
 fn plan_service_config(
     table: &BindingTable,
     source_path: &Path,
+    state_root: &Path,
     target_dir: &Path,
 ) -> Result<GeneratedServiceConfigPlan> {
     let rewrites = collect_service_config_rewrites(table)?;
     let target_path = target_dir.join(SERVICE_CONFIG_OUTPUT_FILE);
-    validate_service_config_paths(source_path, &target_path)?;
+    validate_service_config_paths(source_path, state_root, &target_path)?;
     Ok(GeneratedServiceConfigPlan {
         target_path,
         rewrite_names: rewrites.into_keys().collect(),
@@ -788,11 +789,12 @@ fn plan_service_config(
 fn generate_service_config(
     table: &BindingTable,
     source_path: &Path,
+    state_root: &Path,
     target_dir: &Path,
 ) -> Result<GeneratedServiceConfigPlan> {
     let rewrites = collect_service_config_rewrites(table)?;
     let target_path = target_dir.join(SERVICE_CONFIG_OUTPUT_FILE);
-    validate_service_config_paths(source_path, &target_path)?;
+    validate_service_config_paths(source_path, state_root, &target_path)?;
 
     let source = fs::read_to_string(source_path).map_err(|error| {
         RepoboxError::new(
@@ -842,7 +844,11 @@ fn generate_service_config(
     })
 }
 
-fn validate_service_config_paths(source_path: &Path, target_path: &Path) -> Result<()> {
+fn validate_service_config_paths(
+    source_path: &Path,
+    state_root: &Path,
+    target_path: &Path,
+) -> Result<()> {
     let invalid = |message: String| {
         RepoboxError::new(
             ErrorKind::Usage,
@@ -851,10 +857,35 @@ fn validate_service_config_paths(source_path: &Path, target_path: &Path) -> Resu
         )
         .with_suggestion("Use RepoboxPaths::workspace_state as the generated-config target.")
     };
-    if !source_path.is_absolute() || !target_path.is_absolute() {
+    if !source_path.is_absolute() || !state_root.is_absolute() || !target_path.is_absolute() {
         return Err(invalid(
             "generated service configuration paths must be absolute".to_owned(),
         ));
+    }
+    if !target_path.starts_with(state_root) {
+        return Err(invalid(format!(
+            "generated service configuration target must stay under the XDG state root {}",
+            state_root.display()
+        )));
+    }
+
+    let resolved_state_root = resolve_with_existing_ancestor(state_root).map_err(|error| {
+        invalid(format!(
+            "could not resolve XDG state root {}: {error}",
+            state_root.display()
+        ))
+    })?;
+    let resolved_target = resolve_with_existing_ancestor(target_path).map_err(|error| {
+        invalid(format!(
+            "could not resolve generated service configuration target {}: {error}",
+            target_path.display()
+        ))
+    })?;
+    if !resolved_target.starts_with(&resolved_state_root) {
+        return Err(invalid(format!(
+            "generated service configuration target resolves outside the XDG state root {}",
+            state_root.display()
+        )));
     }
 
     let source_repository = find_repository_ancestor(source_path).ok_or_else(|| {
@@ -900,6 +931,16 @@ fn validate_service_config_paths(source_path: &Path, target_path: &Path) -> Resu
     Ok(())
 }
 
+fn resolve_with_existing_ancestor(path: &Path) -> std::io::Result<PathBuf> {
+    let ancestor = path
+        .ancestors()
+        .find(|ancestor| ancestor.exists())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no existing ancestor"))?;
+    let resolved = fs::canonicalize(ancestor)?;
+    let suffix = path.strip_prefix(ancestor).map_err(std::io::Error::other)?;
+    Ok(resolved.join(suffix))
+}
+
 fn find_repository_ancestor(path: &Path) -> Option<&Path> {
     path.ancestors()
         .find(|ancestor| ancestor.join(".git").exists())
@@ -926,13 +967,14 @@ fn prepare_service_config(
     table: &BindingTable,
     attachments: &mut AttachmentPlan,
     source_path: &Path,
+    state_root: &Path,
     target_dir: &Path,
     dry_run: bool,
 ) -> Result<GeneratedServiceConfigPlan> {
     let plan = if dry_run {
-        plan_service_config(table, source_path, target_dir)?
+        plan_service_config(table, source_path, state_root, target_dir)?
     } else {
-        generate_service_config(table, source_path, target_dir)?
+        generate_service_config(table, source_path, state_root, target_dir)?
     };
     insert_service_config_path(attachments, &plan.target_path)?;
     Ok(plan)
@@ -1390,7 +1432,7 @@ mod tests {
         AttachmentConfig, BindingTable, GuardOutcome, GuardSeverity, ModeSelections,
         ResolvedBinding, SERVICE_CONFIG_ENV, SERVICE_CONFIG_OUTPUT_FILE,
         SERVICE_CONFIG_SOURCE_FILE, WorkspaceContext, environment_mode_selections,
-        expand_templates, explicit_mode_selections, generate_service_config,
+        expand_templates, explicit_mode_selections, generate_service_config, plan_service_config,
         prepare_service_config, resolve_modes, validate_explicit_mode_flags,
     };
     use crate::cli::{EnvironmentSelector, StackUpArgs};
@@ -1466,14 +1508,20 @@ mod tests {
         let frontend = directory.path().join("workspace/frontend");
         fs::create_dir_all(&frontend).expect("create frontend repository");
         let source = write_source_service_config(&backend);
-        let state = directory
-            .path()
-            .join("xdg-state/workspaces/workspace/environment");
+        let state_root = directory.path().join("xdg-state");
+        let state = state_root.join("workspaces/workspace/environment");
         let table = generated_config_table(BindingMode::Off);
         let mut attachments = expand_templates(&table).expect("expand attachment plan");
 
-        let plan = prepare_service_config(&table, &mut attachments, &source, &state, false)
-            .expect("generate service config");
+        let plan = prepare_service_config(
+            &table,
+            &mut attachments,
+            &source,
+            &state_root,
+            &state,
+            false,
+        )
+        .expect("generate service config");
 
         assert_eq!(plan.target_path, state.join(SERVICE_CONFIG_OUTPUT_FILE));
         assert_eq!(plan.rewrite_names, vec!["storage.tier"]);
@@ -1498,12 +1546,11 @@ mod tests {
     fn generated_config_leaves_tier_unchanged_when_blob_is_shared() {
         let directory = tempdir().expect("generated config tempdir");
         let source = write_source_service_config(&directory.path().join("workspace/backend"));
-        let state = directory
-            .path()
-            .join("xdg-state/workspaces/workspace/environment");
+        let state_root = directory.path().join("xdg-state");
+        let state = state_root.join("workspaces/workspace/environment");
         let table = generated_config_table(BindingMode::Shared);
 
-        let plan = generate_service_config(&table, &source, &state)
+        let plan = generate_service_config(&table, &source, &state_root, &state)
             .expect("generate service config without tier rewrite");
 
         assert!(plan.rewrite_names.is_empty());
@@ -1520,14 +1567,14 @@ mod tests {
         let repository = directory.path().join("workspace/backend");
         fs::create_dir_all(repository.join(".git")).expect("mark member repository");
         let source = repository.join(SERVICE_CONFIG_SOURCE_FILE);
-        let state = directory
-            .path()
-            .join("xdg-state/workspaces/workspace/environment");
+        let state_root = directory.path().join("xdg-state");
+        let state = state_root.join("workspaces/workspace/environment");
         let table = generated_config_table(BindingMode::Off);
         let mut attachments = expand_templates(&table).expect("expand attachment plan");
 
-        let plan = prepare_service_config(&table, &mut attachments, &source, &state, true)
-            .expect("plan generated service config");
+        let plan =
+            prepare_service_config(&table, &mut attachments, &source, &state_root, &state, true)
+                .expect("plan generated service config");
 
         assert_eq!(plan.rewrite_names, vec!["storage.tier"]);
         assert_eq!(plan.target_path, state.join(SERVICE_CONFIG_OUTPUT_FILE));
@@ -1552,12 +1599,11 @@ mod tests {
 
         let directory = tempdir().expect("generated config tempdir");
         let source = write_source_service_config(&directory.path().join("workspace/backend"));
-        let state = directory
-            .path()
-            .join("xdg-state/workspaces/workspace/environment");
+        let state_root = directory.path().join("xdg-state");
+        let state = state_root.join("workspaces/workspace/environment");
         let table = generated_config_table(BindingMode::Off);
 
-        let plan = generate_service_config(&table, &source, &state)
+        let plan = generate_service_config(&table, &source, &state_root, &state)
             .expect("generate private service config");
 
         let mode = fs::metadata(plan.target_path)
@@ -1575,8 +1621,9 @@ mod tests {
         let source = write_source_service_config(&backend);
         let table = generated_config_table(BindingMode::Off);
 
-        let error = generate_service_config(&table, &source, &backend.join(".repobox"))
-            .expect_err("repository target must be refused");
+        let error =
+            generate_service_config(&table, &source, directory.path(), &backend.join(".repobox"))
+                .expect_err("repository target must be refused");
 
         assert_eq!(error.code, "generated_config_inside_repository");
         assert!(!backend.join(".repobox").exists());
@@ -1591,8 +1638,13 @@ mod tests {
         fs::create_dir_all(frontend.join(".git")).expect("mark sibling member repository");
         let table = generated_config_table(BindingMode::Off);
 
-        let error = generate_service_config(&table, &source, &frontend.join(".repobox"))
-            .expect_err("sibling repository target must be refused");
+        let error = generate_service_config(
+            &table,
+            &source,
+            directory.path(),
+            &frontend.join(".repobox"),
+        )
+        .expect_err("sibling repository target must be refused");
 
         assert_eq!(error.code, "generated_config_inside_repository");
     }
@@ -1605,14 +1657,47 @@ mod tests {
         let directory = tempdir().expect("generated config tempdir");
         let backend = directory.path().join("workspace/backend");
         let source = write_source_service_config(&backend);
-        let state_link = directory.path().join("state-link");
+        let state_root = directory.path().join("xdg-state");
+        fs::create_dir_all(&state_root).expect("create state root");
+        let state_link = state_root.join("workspaces");
         symlink(&backend, &state_link).expect("link state target into member repository");
         let table = generated_config_table(BindingMode::Off);
 
-        let error = generate_service_config(&table, &source, &state_link.join("environment"))
-            .expect_err("symlinked repository target must be refused");
+        let error = generate_service_config(
+            &table,
+            &source,
+            &state_root,
+            &state_link.join("environment"),
+        )
+        .expect_err("symlinked repository target must be refused");
 
         assert_eq!(error.code, "generated_config_inside_repository");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_config_refuses_state_ancestor_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempdir().expect("generated config tempdir");
+        let source = write_source_service_config(&directory.path().join("workspace/backend"));
+        let state_root = directory.path().join("xdg-state");
+        let outside = directory.path().join("outside-state");
+        fs::create_dir_all(&state_root).expect("create trusted state root");
+        fs::create_dir_all(&outside).expect("create non-repository escape target");
+        symlink(&outside, state_root.join("workspaces"))
+            .expect("link workspace state outside trusted root");
+        let target = state_root.join("workspaces/workspace/environment");
+        let table = generated_config_table(BindingMode::Off);
+
+        let dry_run_error = plan_service_config(&table, &source, &state_root, &target)
+            .expect_err("dry-run state ancestor symlink escape must be refused");
+        let error = generate_service_config(&table, &source, &state_root, &target)
+            .expect_err("state ancestor symlink escape must be refused");
+
+        assert_eq!(dry_run_error.code, "generated_config_inside_repository");
+        assert_eq!(error.code, "generated_config_inside_repository");
+        assert!(!outside.join("workspace/environment").exists());
     }
 
     #[test]
@@ -1621,8 +1706,13 @@ mod tests {
         let source = write_source_service_config(&directory.path().join("workspace/backend"));
         let table = generated_config_table(BindingMode::Off);
 
-        let error = generate_service_config(&table, &source, Path::new("relative-state"))
-            .expect_err("relative target must be refused");
+        let error = generate_service_config(
+            &table,
+            &source,
+            directory.path(),
+            Path::new("relative-state"),
+        )
+        .expect_err("relative target must be refused");
 
         assert_eq!(error.code, "generated_config_inside_repository");
     }
@@ -1634,10 +1724,11 @@ mod tests {
             let backend = directory.path().join("workspace/backend");
             let source = write_source_service_config(&backend);
             fs::write(&source, invalid_yaml).expect("replace source config");
-            let state = directory.path().join("xdg-state/environment");
+            let state_root = directory.path().join("xdg-state");
+            let state = state_root.join("environment");
             let table = generated_config_table(BindingMode::Shared);
 
-            let error = generate_service_config(&table, &source, &state)
+            let error = generate_service_config(&table, &source, &state_root, &state)
                 .expect_err("non-mapping YAML root must be refused");
 
             assert_eq!(error.code, "service_config_invalid");
