@@ -729,12 +729,22 @@
     {
      "file": "scripts/branch_smoke.sh",
      "action": "edit",
-     "detail": "Before writing a password or credential file, read the runtime role and fail closed if rolsuper, rolbypassrls, or rolreplication is true. Alter only LOGIN, NOCREATEDB, NOCREATEROLE, and PASSWORD, then re-read and assert all five elevated flags false and LOGIN true. If absent, create the role with LOGIN before inspecting it."
+     "detail": "Remove every psycopg2/libpq Xata probe and provisioner path. Use the shared asyncpg ssl=True helper for runtime-role provisioning and make the TLS gate asyncpg-only. Preserve no-baseline, cleanup, redaction, and fail-closed behavior."
     },
     {
      "file": "scripts/repobox-stack.sh",
      "action": "edit",
-     "detail": "Apply the identical provider-portable runtime-role algorithm without weakening the 300-line spike cap, cleanup, redaction, or plan-before-mutate behavior."
+     "detail": "Replace the inline privileged ALTER with the shared asyncpg ssl=True helper without weakening the 300-line spike cap, cleanup, redaction, or plan-before-mutate behavior."
+    },
+    {
+     "file": "scripts/xata_runtime_role.py",
+     "action": "create",
+     "detail": "Shared asyncpg provisioner. Before writing a password or credential file, read the role and fail closed if rolsuper, rolbypassrls, or rolreplication is true. If absent, create it with LOGIN, then inspect it. Alter only LOGIN, NOCREATEDB, NOCREATEROLE, and PASSWORD; re-read and assert all five elevated flags false and LOGIN true; atomically write mode-0600 output only after the post-check. CLI connections to Xata always use ssl=True."
+    },
+    {
+     "file": "tests/governance/test_xata_runtime_role.py",
+     "action": "create",
+     "detail": "Fast isolated regressions for safe existing and missing roles plus SUPERUSER/BYPASSRLS/REPLICATION fail-closed paths. Prove unsafe cases fail before ALTER/password/output-file creation, complete post-state is checked, output is redacted, and the CLI connector requests ssl=True."
     }
    ],
    "acceptance": [
@@ -747,40 +757,45 @@
      "command": "test \"$(wc -l < scripts/repobox-stack.sh)\" -le 300"
     },
     {
-     "check": "neither provisioner mentions privileged ALTER tokens",
-     "command": "! sed -n '/ALTER ROLE/,/PASSWORD/p' scripts/branch_smoke.sh scripts/repobox-stack.sh | grep -Eq 'NOSUPERUSER|NOBYPASSRLS|NOREPLICATION'"
+     "check": "the provider-portable role tests pass without network access",
+     "command": "uv run python tests/governance/test_xata_runtime_role.py"
     },
     {
-     "check": "the real Xata smoke passes and cleans up",
-     "command": "scripts/branch_smoke.sh --parent preprod"
+     "check": "no Xata path imports or invokes psycopg2/libpq and no ALTER carries privileged tokens",
+     "command": "! grep -iEq 'import psycopg2|psycopg2\\.connect|libpq|\\bpsql\\b|alter role[^;]*(nosuperuser|nobypassrls|noreplication)' scripts/branch_smoke.sh scripts/repobox-stack.sh scripts/xata_runtime_role.py"
+    },
+    {
+     "check": "the real Xata smoke passes without writing the P0-8 baseline",
+     "command": "infisical run --env=preprod --path=/repobox -- sh -c 'export XATA_API_KEY=\"$XATA_ORG_API_KEY\"; exec scripts/branch_smoke.sh --parent preprod --secrets infisical --no-baseline'"
     },
     {
      "check": "the authenticated orphan proof is clean after the smoke",
-     "command": "scripts/branch_smoke.sh --parent preprod --list-orphans"
+     "command": "infisical run --env=preprod --path=/repobox -- sh -c 'export XATA_API_KEY=\"$XATA_ORG_API_KEY\"; exec scripts/branch_smoke.sh --parent preprod --list-orphans'"
     },
     {
-     "check": "the live spike branch flow reaches its bounded health proof and cleans up",
-     "command": "scripts/repobox-stack.sh up --local api --branch postgres --yes && scripts/repobox-stack.sh down --yes"
+     "check": "the live spike reaches bounded API health, always runs down, and proves no process remains",
+     "command": "bash -c 'set -euo pipefail; up_pid=; cleanup(){ scripts/repobox-stack.sh down --yes >/dev/null 2>&1 || true; if [ -n \"$up_pid\" ]; then kill -TERM \"$up_pid\" 2>/dev/null || true; wait \"$up_pid\" 2>/dev/null || true; fi; }; trap cleanup EXIT; scripts/repobox-stack.sh up --local api --branch postgres --yes > /tmp/p0-7f-stack.log 2>&1 & up_pid=$!; ready=0; for _ in $(seq 1 120); do if curl -fsS http://127.0.0.1:8000/health >/dev/null; then ready=1; break; fi; kill -0 \"$up_pid\" 2>/dev/null || break; sleep 1; done; test \"$ready\" -eq 1; scripts/repobox-stack.sh down --yes; wait \"$up_pid\" 2>/dev/null || true; up_pid=; scripts/repobox-stack.sh status --json | jq -e \".running == false\"; trap - EXIT'"
     },
     {
-     "check": "no connection string or password was committed",
-     "command": "git diff --check && ! git diff -- scripts/branch_smoke.sh scripts/repobox-stack.sh | grep -qE 'postgres(ql)?://[^[:space:]\"]+:[^@[:space:]\"]+@'"
+     "check": "no connection string or password appears in evidence or committed files",
+     "command": "git diff --check && ! grep -qE 'postgres(ql)?://[^[:space:]\"]+:[^@[:space:]\"]+@' /tmp/p0-7f-stack.log && ! git diff -- scripts/branch_smoke.sh scripts/repobox-stack.sh scripts/xata_runtime_role.py tests/governance/test_xata_runtime_role.py | grep -qE 'postgres(ql)?://[^[:space:]\"]+:[^@[:space:]\"]+@'"
     }
    ],
    "out_of_scope": [
-    "apps/**, packages/**, migrations/**, docs/**, .brainstorm/**",
+    "apps/**, packages/**, migrations/**, docs/**, .brainstorm/** except the exact new governance test listed in changes[]",
     "repobox.workspace.yml or neura.config.deploy.yaml",
     "Any Rust code or schema in the repobox repo",
     "Changing the runtime role name or weakening the role capability assertions",
-    "Using psql/libpq for Xata probes"
+    "Using psql, psycopg2, or any libpq path against Xata"
    ],
-   "size": "S",
-   "agent_brief": "Fix the two Phase-0 shell provisioners so managed-Xata credentials never issue privileged ALTER ROLE tokens. Read and fail closed on unsafe capabilities before any password/env-file write; then alter only LOGIN/NOCREATEDB/NOCREATEROLE/PASSWORD and assert all five elevated flags false afterward. Run both live flows and prove cleanup. Preserve all secret-redaction and no-argv-secret invariants.",
+   "size": "M",
+   "agent_brief": "Factor the two Phase-0 shell provisioners through one tested asyncpg ssl=True helper so managed-Xata credentials never issue privileged ALTER ROLE tokens or use libpq. Read and fail closed on unsafe capabilities before any password/env-file write; alter only LOGIN/NOCREATEDB/NOCREATEROLE/PASSWORD; assert all five elevated flags false afterward. Run both bounded live flows and prove cleanup without writing P0-8's baseline. Preserve all secret-redaction and no-argv-secret invariants.",
    "corrections": [
     "PostgreSQL rejecting NOSUPERUSER does not prove the role is superuser; merely mentioning NOSUPERUSER, NOBYPASSRLS, or NOREPLICATION requires superuser authority on managed providers.",
     "Orphan commit 669e4027 is evidence only: it is not ancestral to main/pre-prod/P0-8 and its post-check is incomplete. Do not blindly cherry-pick it; harden the pre-check and post-check exactly as changes[] requires.",
-    "Never use psql against Xata. The existing scripts may use the application drivers; any direct asyncpg probe must pass ssl=True.",
-    "STOP if either live flow cannot pass without leaving the two-file fence or if orphan cleanup cannot be proven."
+    "Never use psql, psycopg2, or any libpq path against Xata. All Xata probes and provisioning in these files use asyncpg with ssl=True; the current Alembic environment already uses the app's async engine.",
+    "The P0-7F live smoke must pass --no-baseline. P0-8 alone owns the real certified baselines.md row.",
+    "STOP if either live flow cannot pass without leaving the four-file fence or if orphan/process cleanup cannot be proven."
    ]
   },
   {
