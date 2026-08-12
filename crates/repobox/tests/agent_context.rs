@@ -77,7 +77,8 @@ fn workspace_is_null_without_a_manifest() {
 
 #[test]
 fn workspace_block_lists_bindings_and_legal_modes() {
-    let context = agent_context(&fixture_repository());
+    let repository = fixture_repository();
+    let context = agent_context(&repository);
     let workspace = &context["data"]["workspace"];
     let binding_names = workspace["bindings"]
         .as_array()
@@ -117,6 +118,29 @@ fn workspace_block_lists_bindings_and_legal_modes() {
         workspace["mode_precedence"],
         serde_json::json!(["flag", "env", "guard", "manifest"])
     );
+
+    let branch = std::process::Command::new("git")
+        .args(["branch", "--show-current"])
+        .current_dir(&repository)
+        .output()
+        .unwrap();
+    assert!(branch.status.success());
+    let branch = String::from_utf8(branch.stdout).unwrap().trim().to_owned();
+    let expected_environment = if branch.is_empty() {
+        let commit = std::process::Command::new("git")
+            .args(["rev-parse", "--short=12", "HEAD"])
+            .current_dir(&repository)
+            .output()
+            .unwrap();
+        assert!(commit.status.success());
+        format!(
+            "detached-{}",
+            String::from_utf8(commit.stdout).unwrap().trim()
+        )
+    } else {
+        branch
+    };
+    assert_eq!(workspace["environment"], expected_environment);
 }
 
 #[test]
@@ -161,6 +185,14 @@ fn workspace_block_contains_no_values() {
             "user:password@example.invalid:platform",
             "example.invalid:platform",
         ),
+        (
+            "https://example.invalid/platform?access_token=secret-token",
+            "https://example.invalid/platform",
+        ),
+        (
+            "https://example.invalid/platform#access_token=secret-token",
+            "https://example.invalid/platform",
+        ),
     ] {
         let credential_repository = tempfile::tempdir().unwrap();
         fs::write(
@@ -178,6 +210,7 @@ fn workspace_block_contains_no_values() {
                 .iter()
                 .any(|member| member["repo"] == expected)
         );
+        assert!(!credential_workspace.to_string().contains("secret-token"));
     }
 }
 
