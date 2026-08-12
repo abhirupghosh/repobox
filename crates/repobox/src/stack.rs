@@ -6,18 +6,23 @@ use std::path::{Path, PathBuf};
 
 use repobox_core::identity::{namespace_prefix, validate_environment_name};
 use repobox_core::paths::RepoboxPaths;
+use repobox_core::redaction::SecretRedactor;
 use repobox_core::stack::{
-    BindingKind, BindingMode, GuardApplication, GuardCode, IsolationPlan, ModeSource, StackBinding,
+    BindingKind, BindingMode, EnvAssignment, EnvLayer, GuardApplication, GuardCode, IsolationPlan,
+    ModeSource, StackBinding, StackPlan, StackWarning,
 };
 use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::workspace::{
-    self, BindingRole, EnvValueConfig, StateEnvBinding, TierOverride, WorkspaceConfig,
+    self, BindingRole, EnvValueConfig, SecretSource, StateEnvBinding, TierOverride, WorkspaceConfig,
 };
 use repobox_core::{ErrorKind, RepoboxError, Result};
 use uuid::Uuid;
 
 use crate::cli::{Cli, StackCommand, StackUpArgs};
+use crate::credentials::{CredentialStore, derive_stable_secret};
+use crate::environment::OperationCancellation;
 use crate::output::Output;
+use crate::secrets::{InfisicalSource, RailwaySource, materialize_bundle};
 
 pub(crate) const SERVICE_CONFIG_SOURCE_FILE: &str = "neura.config.deploy.yaml";
 pub(crate) const SERVICE_CONFIG_OUTPUT_FILE: &str = "neura.config.yaml";
@@ -106,6 +111,38 @@ pub(crate) struct AttachmentPlan {
     build_arg_names: BTreeSet<String>,
     generated: BTreeMap<String, repobox_core::workspace::GeneratedSecretConfig>,
 }
+
+/// Fully resolved, process-private environment for stack exec recipes.
+///
+/// Values never cross the output boundary. Public plans are built from
+/// `layers` and `build_args`, which carry names and provenance only.
+#[derive(Clone)]
+pub(crate) struct StackEnvironment {
+    pub(crate) variables: BTreeMap<String, String>,
+    pub(crate) build_args: BTreeMap<String, String>,
+    pub(crate) redactor: SecretRedactor,
+    pub(crate) layers: BTreeMap<String, &'static str>,
+}
+
+impl std::fmt::Debug for StackEnvironment {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StackEnvironment")
+            .field("variable_names", &self.variables.keys().collect::<Vec<_>>())
+            .field(
+                "build_arg_names",
+                &self.build_args.keys().collect::<Vec<_>>(),
+            )
+            .field("layers", &self.layers)
+            .finish_non_exhaustive()
+    }
+}
+
+const LAYER_BASE: &str = "base";
+const LAYER_ISOLATION: &str = "isolation";
+const LAYER_ATTACHMENT: &str = "attachment";
+const TOOLING_READ_ONLY_DATABASE_URL: &str = "XATA_PREPROD_RO_URL";
+const WORKSPACE_MASTER_KEY: &str = "REPOBOX_WORKSPACE_MASTER_KEY";
 
 /// Secret-free description of the generated service configuration.
 ///
@@ -777,6 +814,416 @@ fn expand_templates(table: &BindingTable) -> Result<AttachmentPlan> {
         build_arg_names,
         generated,
     })
+}
+
+/// Merge the base bundle, unconditional namespace isolation, and resolved
+/// attachments into the exact environment passed to local processes.
+///
+/// `tooling_bundle` is deliberately separate from `base_bundle`: tooling
+/// credentials are provenance-bearing inputs, never wholesale child env.
+fn resolve_stack_environment(
+    manifest: &WorkspaceConfig,
+    table: &BindingTable,
+    attachments: &AttachmentPlan,
+    base_bundle: &BTreeMap<String, String>,
+    tooling_bundle: &BTreeMap<String, String>,
+    cached_master_key: Option<&str>,
+) -> Result<StackEnvironment> {
+    let shared_postgres = table
+        .bindings
+        .iter()
+        .any(|binding| binding.wire.name == "postgres" && binding.wire.mode == BindingMode::Shared);
+    let direct_database_names = shared_postgres_direct_names(manifest, shared_postgres);
+
+    if shared_postgres
+        && table
+            .isolation
+            .namespace_env
+            .keys()
+            .any(|name| name == "DATABASE_URL" || direct_database_names.contains(name))
+    {
+        return Err(StackErrorCode::SharedDatabaseCredentialUnproven
+            .error("shared postgres namespace_env collides with a protected database credential"));
+    }
+
+    if shared_postgres
+        && (base_bundle.contains_key("DATABASE_URL")
+            || attachments.values.contains_key("DATABASE_URL")
+            || attachments.templates.contains_key("DATABASE_URL")
+            || attachments.generated.contains_key("DATABASE_URL")
+            || manifest.secrets.overrides.contains_key("DATABASE_URL")
+            || manifest
+                .secrets
+                .generated_stable
+                .iter()
+                .any(|name| name == "DATABASE_URL"))
+    {
+        return Err(StackErrorCode::SharedDatabaseCredentialUnproven.error(
+            "shared postgres received a competing DATABASE_URL outside the provisioned tooling credential",
+        ));
+    }
+
+    let mut variables = BTreeMap::new();
+    let mut layers = BTreeMap::new();
+    let mut redactor = SecretRedactor::default();
+    for (name, value) in base_bundle {
+        if direct_database_names.contains(name) {
+            continue;
+        }
+        insert_environment_value(&mut variables, &mut layers, name, value, LAYER_BASE);
+        redactor.add(value);
+    }
+
+    if shared_postgres {
+        let read_only_url = tooling_bundle
+            .get(TOOLING_READ_ONLY_DATABASE_URL)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                StackErrorCode::SharedDatabaseCredentialUnproven.error(format!(
+                    "shared postgres requires non-empty {TOOLING_READ_ONLY_DATABASE_URL} from preprod:/repobox"
+                ))
+            })?;
+        insert_environment_value(
+            &mut variables,
+            &mut layers,
+            "DATABASE_URL",
+            read_only_url,
+            LAYER_BASE,
+        );
+        redactor.add(read_only_url);
+    }
+
+    for (name, value) in &table.isolation.namespace_env {
+        insert_environment_value(&mut variables, &mut layers, name, value, LAYER_ISOLATION);
+    }
+
+    apply_state_attachment_values(
+        manifest,
+        table,
+        &mut variables,
+        &mut layers,
+        shared_postgres,
+    )?;
+
+    for (name, value) in attachments.values.iter().chain(&attachments.templates) {
+        if direct_database_names.contains(name) {
+            continue;
+        }
+        insert_environment_value(&mut variables, &mut layers, name, value, LAYER_ATTACHMENT);
+    }
+
+    let generated_names = attachments
+        .generated
+        .keys()
+        .chain(&manifest.secrets.generated_stable)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    if generated_names
+        .iter()
+        .any(|name| manifest.secrets.overrides.contains_key(name))
+    {
+        return Err(StackErrorCode::WorkspaceManifestInvalid
+            .error("a generated stable secret cannot also be declared in secrets.overrides"));
+    }
+    for (name, descriptor) in &attachments.generated {
+        if !descriptor.stable_per_environment || descriptor.bytes != 32 {
+            return Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
+                "generated env `{name}` must request a stable 32-byte secret"
+            )));
+        }
+    }
+
+    if !generated_names.is_empty() {
+        let master_key = tooling_bundle
+            .get(WORKSPACE_MASTER_KEY)
+            .filter(|value| !value.is_empty())
+            .map(String::as_str)
+            .or(cached_master_key)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                RepoboxError::new(
+                    ErrorKind::Usage,
+                    "workspace_master_key_missing",
+                    "REPOBOX_WORKSPACE_MASTER_KEY is absent from preprod:/repobox and the local cache",
+                )
+                .with_suggestion(
+                    "Run `infisical run --env=preprod --path=/repobox -- repobox stack up --no-input` so the machine identity can supply the workspace master key.",
+                )
+            })?;
+        for name in generated_names {
+            if direct_database_names.contains(&name) {
+                continue;
+            }
+            let value = derive_stable_secret(
+                master_key.as_bytes(),
+                manifest.workspace.id,
+                &table.environment,
+                &name,
+            );
+            insert_environment_value(&mut variables, &mut layers, &name, &value, LAYER_ATTACHMENT);
+            redactor.add(&value);
+        }
+    }
+
+    for (name, template) in &manifest.secrets.overrides {
+        if direct_database_names.contains(name) {
+            continue;
+        }
+        let value = template.replace("{namespace}", &table.isolation.namespace);
+        insert_environment_value(&mut variables, &mut layers, name, &value, LAYER_ATTACHMENT);
+    }
+
+    let build_args = attachments
+        .build_arg_names
+        .iter()
+        .filter_map(|name| {
+            variables
+                .get(name)
+                .map(|value| (name.clone(), value.clone()))
+        })
+        .collect();
+    Ok(StackEnvironment {
+        variables,
+        build_args,
+        redactor,
+        layers,
+    })
+}
+
+fn insert_environment_value(
+    variables: &mut BTreeMap<String, String>,
+    layers: &mut BTreeMap<String, &'static str>,
+    name: &str,
+    value: &str,
+    layer: &'static str,
+) {
+    variables.insert(name.to_owned(), value.to_owned());
+    layers.insert(name.to_owned(), layer);
+}
+
+fn shared_postgres_direct_names(
+    manifest: &WorkspaceConfig,
+    shared_postgres: bool,
+) -> BTreeSet<String> {
+    if !shared_postgres {
+        return BTreeSet::new();
+    }
+    manifest
+        .state
+        .get("postgres")
+        .into_iter()
+        .flat_map(|binding| &binding.env)
+        .filter(|(_, attachment)| match attachment {
+            StateEnvBinding::Shorthand(kind) => kind == "direct",
+            StateEnvBinding::Detailed(details) => details.direct || details.refuse_when_shared,
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+fn planned_stack_environment(
+    manifest: &WorkspaceConfig,
+    table: &BindingTable,
+    attachments: &AttachmentPlan,
+) -> Result<Vec<EnvAssignment>> {
+    let shared_postgres = table
+        .bindings
+        .iter()
+        .any(|binding| binding.wire.name == "postgres" && binding.wire.mode == BindingMode::Shared);
+    let direct_names = shared_postgres_direct_names(manifest, shared_postgres);
+    if shared_postgres
+        && table
+            .isolation
+            .namespace_env
+            .keys()
+            .any(|name| name == "DATABASE_URL" || direct_names.contains(name))
+    {
+        return Err(StackErrorCode::SharedDatabaseCredentialUnproven
+            .error("shared postgres namespace_env collides with a protected database credential"));
+    }
+    let mut assignments = BTreeMap::<String, EnvAssignment>::new();
+    if shared_postgres {
+        assignments.insert(
+            "DATABASE_URL".to_owned(),
+            EnvAssignment {
+                name: "DATABASE_URL".to_owned(),
+                layer: EnvLayer::Base,
+                source: format!("preprod:/repobox:{TOOLING_READ_ONLY_DATABASE_URL}"),
+                build_arg: false,
+                secret: true,
+            },
+        );
+    }
+
+    for name in table.isolation.namespace_env.keys() {
+        assignments.insert(
+            name.clone(),
+            EnvAssignment {
+                name: name.clone(),
+                layer: EnvLayer::Isolation,
+                source: "namespace_env".to_owned(),
+                build_arg: attachments.build_arg_names.contains(name),
+                secret: false,
+            },
+        );
+    }
+    for resolved in table
+        .bindings
+        .iter()
+        .filter(|binding| binding.wire.kind == BindingKind::State)
+    {
+        if resolved.wire.mode == BindingMode::Off {
+            continue;
+        }
+        let config = manifest
+            .state
+            .get(&resolved.wire.name)
+            .expect("resolved state binding came from the manifest");
+        for name in config.env.keys() {
+            if direct_names.contains(name)
+                || (shared_postgres && resolved.wire.name == "postgres" && name == "DATABASE_URL")
+            {
+                continue;
+            }
+            assignments.insert(
+                name.clone(),
+                EnvAssignment {
+                    name: name.clone(),
+                    layer: EnvLayer::Attachment,
+                    source: format!("state:{}", resolved.wire.name),
+                    build_arg: attachments.build_arg_names.contains(name),
+                    secret: matches!(
+                        resolved.wire.mode,
+                        BindingMode::Shared | BindingMode::Branch
+                    ),
+                },
+            );
+        }
+    }
+    for name in attachments
+        .values
+        .keys()
+        .chain(attachments.templates.keys())
+        .chain(attachments.generated.keys())
+        .chain(manifest.secrets.generated_stable.iter())
+        .chain(manifest.secrets.overrides.keys())
+    {
+        if direct_names.contains(name) {
+            continue;
+        }
+        let generated = attachments.generated.contains_key(name)
+            || manifest
+                .secrets
+                .generated_stable
+                .iter()
+                .any(|generated| generated == name);
+        assignments.insert(
+            name.clone(),
+            EnvAssignment {
+                name: name.clone(),
+                layer: EnvLayer::Attachment,
+                source: if generated {
+                    "generated_stable".to_owned()
+                } else if manifest.secrets.overrides.contains_key(name) {
+                    "manifest_override".to_owned()
+                } else {
+                    "attachment".to_owned()
+                },
+                build_arg: attachments.build_arg_names.contains(name),
+                secret: generated,
+            },
+        );
+    }
+    Ok(assignments.into_values().collect())
+}
+
+fn apply_state_attachment_values(
+    manifest: &WorkspaceConfig,
+    table: &BindingTable,
+    variables: &mut BTreeMap<String, String>,
+    layers: &mut BTreeMap<String, &'static str>,
+    shared_postgres: bool,
+) -> Result<()> {
+    for resolved in table
+        .bindings
+        .iter()
+        .filter(|binding| binding.wire.kind == BindingKind::State)
+    {
+        let config = manifest
+            .state
+            .get(&resolved.wire.name)
+            .expect("resolved state binding came from the manifest");
+        for name in config.env.keys() {
+            if shared_postgres && resolved.wire.name == "postgres" && name == "DATABASE_URL" {
+                continue;
+            }
+            match resolved.wire.mode {
+                BindingMode::Shared => {
+                    // L1 already carries the shared service's application
+                    // value. Marking it as attachment records the winning
+                    // per-mode decision without changing its secret value.
+                    if variables.contains_key(name) {
+                        layers.insert(name.clone(), LAYER_ATTACHMENT);
+                    }
+                }
+                BindingMode::Local => {
+                    let local = config.local.as_ref().ok_or_else(|| {
+                        StackErrorCode::WorkspaceManifestInvalid.error(format!(
+                            "local state binding `{}` has no local recipe",
+                            resolved.wire.name
+                        ))
+                    })?;
+                    let descriptor = &config.env[name];
+                    let value =
+                        local_state_attachment_value(&resolved.wire.name, local.port, descriptor)?;
+                    insert_environment_value(variables, layers, name, &value, LAYER_ATTACHMENT);
+                }
+                BindingMode::Off => {
+                    variables.remove(name);
+                    layers.remove(name);
+                }
+                BindingMode::Branch => {
+                    return Err(StackErrorCode::ProviderOperationUnsupported.error(format!(
+                        "branch credentials for state binding `{}` have not been materialized",
+                        resolved.wire.name
+                    )));
+                }
+                BindingMode::Hosted => unreachable!("hosted mode is illegal for state bindings"),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn local_state_attachment_value(
+    binding_name: &str,
+    port: u16,
+    descriptor: &StateEnvBinding,
+) -> Result<String> {
+    let kind = match descriptor {
+        StateEnvBinding::Shorthand(kind) => kind.as_str(),
+        StateEnvBinding::Detailed(details) if details.direct => "direct",
+        StateEnvBinding::Detailed(_) => "url",
+    };
+    let value = match kind {
+        "clear_when_local" => String::new(),
+        "hostport" => format!("127.0.0.1:{port}"),
+        "endpoint" => format!("http://127.0.0.1:{port}"),
+        "url" => match binding_name {
+            "redis" => format!("redis://127.0.0.1:{port}"),
+            "nats" => format!("nats://127.0.0.1:{port}"),
+            _ => format!("http://127.0.0.1:{port}"),
+        },
+        "pooled" | "direct" if binding_name == "postgres" => {
+            format!("postgresql://postgres@127.0.0.1:{port}/postgres")
+        }
+        other => {
+            return Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
+                "local state binding `{binding_name}` uses unsupported env attachment `{other}`"
+            )));
+        }
+    };
+    Ok(value)
 }
 
 /// Plan the generated service config without reading or writing its contents.
@@ -1553,40 +2000,347 @@ fn visit_consumes<'a>(
     Ok(())
 }
 
+fn stack_plan(
+    context: &WorkspaceContext,
+    table: &BindingTable,
+    operation: &str,
+    environment_variables: Vec<EnvAssignment>,
+    generated_config: Option<&GeneratedServiceConfigPlan>,
+) -> StackPlan {
+    let warnings = table
+        .guard_outcomes
+        .iter()
+        .filter(|outcome| outcome.severity == GuardSeverity::Warn)
+        .map(|outcome| StackWarning {
+            code: outcome.guard.as_str().to_owned(),
+            message: outcome.reason.clone(),
+            suggestion: None,
+        })
+        .collect();
+    StackPlan {
+        operation: operation.to_owned(),
+        workspace: table.workspace.clone(),
+        workspace_id: context.config.workspace.id.to_string(),
+        environment: table.environment.clone(),
+        bindings: table
+            .bindings
+            .iter()
+            .map(|binding| binding.wire.clone())
+            .collect(),
+        isolation: table.isolation.clone(),
+        environment_variables,
+        warnings,
+        provider_calls: Vec::new(),
+        generated_artifacts: generated_config
+            .into_iter()
+            .map(|plan| plan.target_path.display().to_string())
+            .collect(),
+    }
+}
+
+fn resolved_environment_assignments(
+    manifest: &WorkspaceConfig,
+    attachments: &AttachmentPlan,
+    environment: &StackEnvironment,
+) -> Vec<EnvAssignment> {
+    environment
+        .layers
+        .iter()
+        .map(|(name, layer)| {
+            let generated = attachments.generated.contains_key(name)
+                || manifest
+                    .secrets
+                    .generated_stable
+                    .iter()
+                    .any(|generated| generated == name);
+            EnvAssignment {
+                name: name.clone(),
+                layer: match *layer {
+                    LAYER_BASE => EnvLayer::Base,
+                    LAYER_ISOLATION => EnvLayer::Isolation,
+                    _ => EnvLayer::Attachment,
+                },
+                source: if name == "DATABASE_URL" {
+                    format!("preprod:/repobox:{TOOLING_READ_ONLY_DATABASE_URL}")
+                } else if generated {
+                    "generated_stable".to_owned()
+                } else if manifest.secrets.overrides.contains_key(name) {
+                    "manifest_override".to_owned()
+                } else {
+                    (*layer).to_owned()
+                },
+                build_arg: environment.build_args.contains_key(name),
+                secret: *layer == LAYER_BASE || generated,
+            }
+        })
+        .collect()
+}
+
+fn prepare_stack_attachments(
+    context: &WorkspaceContext,
+    table: &BindingTable,
+    dry_run: bool,
+) -> Result<(AttachmentPlan, Option<GeneratedServiceConfigPlan>)> {
+    let mut attachments = expand_templates(table)?;
+    let service_config_member = context.config.members.iter().find(|member| {
+        context
+            .workspace_root
+            .join(&member.path)
+            .join(SERVICE_CONFIG_SOURCE_FILE)
+            .exists()
+    });
+    let Some(member) = service_config_member else {
+        return Ok((attachments, None));
+    };
+    let source = context
+        .workspace_root
+        .join(&member.path)
+        .join(SERVICE_CONFIG_SOURCE_FILE);
+    let state_root = context
+        .paths
+        .workspace_state(context.config.workspace.id, &table.environment);
+    let target_dir = state_root.join("generated-config");
+    let plan = prepare_service_config(
+        table,
+        &mut attachments,
+        &source,
+        &state_root,
+        &target_dir,
+        dry_run,
+    )?;
+    Ok((attachments, Some(plan)))
+}
+
+async fn materialize_stack_bundles(
+    manifest: &WorkspaceConfig,
+) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>)> {
+    let base_environment = &manifest.data.base_environment;
+    let (backend_bundle, frontend_bundle) = match manifest.secrets.source {
+        SecretSource::Infisical => (
+            materialize_bundle(
+                &InfisicalSource,
+                base_environment,
+                &manifest.secrets.paths.backend,
+            )
+            .await?
+            .0,
+            materialize_bundle(
+                &InfisicalSource,
+                base_environment,
+                &manifest.secrets.paths.frontend,
+            )
+            .await?
+            .0,
+        ),
+        SecretSource::Railway => (
+            materialize_bundle(&RailwaySource::new("api"), base_environment, "")
+                .await?
+                .0,
+            materialize_bundle(&RailwaySource::new("web"), base_environment, "")
+                .await?
+                .0,
+        ),
+    };
+    let mut base_bundle = backend_bundle;
+    for (name, value) in frontend_bundle {
+        if base_bundle
+            .insert(name.clone(), value.clone())
+            .is_some_and(|previous| previous != value)
+        {
+            return Err(StackErrorCode::SecretBundleFailed.error(format!(
+                "backend and frontend secret bundles disagree on `{name}`"
+            )));
+        }
+    }
+    // The shared-database proof and D4 master key are provisioned at this
+    // exact Infisical location independently of the application's L1 source.
+    let tooling_bundle = materialize_bundle(
+        &InfisicalSource,
+        "preprod",
+        crate::secrets::TOOLING_BUNDLE_PATH,
+    )
+    .await?
+    .0;
+    Ok((base_bundle, tooling_bundle))
+}
+
+fn cached_workspace_master_key(
+    context: &WorkspaceContext,
+    tooling_bundle: &BTreeMap<String, String>,
+    no_input: bool,
+) -> Result<Option<String>> {
+    if tooling_bundle
+        .get(WORKSPACE_MASTER_KEY)
+        .is_some_and(|value| !value.is_empty())
+    {
+        return Ok(None);
+    }
+    let store = CredentialStore::new(context.paths.credentials_file());
+    match store.workspace_master_key(context.config.workspace.id, no_input) {
+        Ok(master) => Ok(Some(master)),
+        Err(error) if error.code == "workspace_master_key_missing" => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn cache_provisioned_workspace_master_key(
+    context: &WorkspaceContext,
+    tooling_bundle: &BTreeMap<String, String>,
+) -> Result<()> {
+    let Some(master) = tooling_bundle
+        .get(WORKSPACE_MASTER_KEY)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(());
+    };
+    CredentialStore::new(context.paths.credentials_file())
+        .store_workspace_master_key(context.config.workspace.id, master)?;
+    Ok(())
+}
+
+fn local_exec_recipes(
+    context: &WorkspaceContext,
+    table: &BindingTable,
+) -> Result<Vec<(String, PathBuf, Vec<String>)>> {
+    let bindings_by_name = table
+        .bindings
+        .iter()
+        .map(|binding| (binding.wire.name.as_str(), binding))
+        .collect::<BTreeMap<_, _>>();
+    let members = context
+        .config
+        .members
+        .iter()
+        .map(|member| (member.name.as_str(), member))
+        .collect::<BTreeMap<_, _>>();
+    let mut recipes = Vec::new();
+    for resolved in table.bindings.iter().filter(|binding| {
+        binding.wire.kind == BindingKind::Code && binding.wire.mode == BindingMode::Local
+    }) {
+        let config = context
+            .config
+            .bindings
+            .get(&resolved.wire.name)
+            .expect("resolved code binding came from the manifest");
+        let recipe = config.local.as_ref().ok_or_else(|| {
+            StackErrorCode::WorkspaceManifestInvalid.error(format!(
+                "local binding `{}` has no local exec recipe",
+                resolved.wire.name
+            ))
+        })?;
+        let member = members.get(config.member.as_str()).ok_or_else(|| {
+            StackErrorCode::WorkspaceManifestInvalid.error(format!(
+                "binding `{}` references unknown member `{}`",
+                resolved.wire.name, config.member
+            ))
+        })?;
+        let argv = recipe
+            .exec
+            .iter()
+            .map(|argument| {
+                expand_template_value(
+                    argument,
+                    resolved,
+                    &bindings_by_name,
+                    &table.isolation.namespace,
+                    "local.exec",
+                )
+                .map(|expanded| expanded.value)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        recipes.push((
+            resolved.wire.name.clone(),
+            context.workspace_root.join(&member.path),
+            argv,
+        ));
+    }
+    Ok(recipes)
+}
+
+fn is_migration_command(argv: &[String]) -> bool {
+    let basenames = argv
+        .iter()
+        .map(|argument| {
+            let normalized = argument.to_ascii_lowercase();
+            Path::new(&normalized)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(&normalized)
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    let direct = basenames
+        .iter()
+        .any(|name| matches!(name.as_str(), "alembic" | "migrate.py" | "django-admin"))
+        || basenames.first().is_some_and(|name| name == "migrate")
+        || basenames
+            .windows(2)
+            .any(|pair| pair[0] == "manage.py" && pair[1] == "migrate");
+    let package_script = basenames.windows(3).any(|parts| {
+        matches!(parts[0].as_str(), "npm" | "bun" | "pnpm" | "yarn")
+            && parts[1] == "run"
+            && parts[2].contains("migrat")
+    });
+    let shell_script = basenames.iter().enumerate().any(|(index, name)| {
+        matches!(name.as_str(), "sh" | "bash" | "zsh")
+            && argv[index + 1..].windows(2).any(|parts| {
+                let option = &parts[0];
+                (option == "--command" || (option.starts_with('-') && option[1..].contains('c')))
+                    && is_migration_command(
+                        &parts[1]
+                            .split_whitespace()
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>(),
+                    )
+            })
+    });
+    direct || package_script || shell_script
+}
+
+fn reject_shared_migration(table: &BindingTable, argv: &[String]) -> Result<()> {
+    let shared_postgres = table
+        .bindings
+        .iter()
+        .any(|binding| binding.wire.name == "postgres" && binding.wire.mode == BindingMode::Shared);
+    if shared_postgres && is_migration_command(argv) {
+        return Err(StackErrorCode::MigrationAgainstSharedDataRefused
+            .error("stack exec refused a migration-shaped command while postgres is shared"));
+    }
+    Ok(())
+}
+
+async fn selected_environment(repository: &Path, explicit: Option<&str>) -> Result<String> {
+    match explicit {
+        Some(environment) => {
+            validate_environment_name(environment)?;
+            Ok(environment.to_owned())
+        }
+        None => crate::git::current_environment(repository).await,
+    }
+}
+
 /// Dispatch a `repobox stack` subcommand.
-///
-/// This is the seam that the sandboxed-stacks rollout fills in: P1A-6 adds
-/// workspace loading and explicit flag validation, and the P1B packages add
-/// mode resolution, guards, and preprod materialization. Until then every verb returns
-/// a stable `stack_not_implemented` runtime error so agents get a predictable
-/// contract instead of a panic.
-// The `async` signature is the seam P1A-6 and P1B fill with awaited work.
-#[allow(clippy::unused_async)]
 pub async fn dispatch(
     cli: &Cli,
-    _output: &Output,
+    output: &Output,
     repository: &Path,
     command: StackCommand,
+    cancellation: &OperationCancellation,
 ) -> Result<()> {
     let context = WorkspaceContext::load(repository)?;
-    let verb = match &command {
+    match command {
         StackCommand::Up(args) => {
-            validate_explicit_mode_flags(&context.config, args)?;
-            let environment = match args.environment.environment.as_deref() {
-                Some(environment) => {
-                    validate_environment_name(environment)?;
-                    environment.to_owned()
-                }
-                None => crate::git::current_environment(repository).await?,
-            };
-            let flags = explicit_mode_selections(args)?;
+            validate_explicit_mode_flags(&context.config, &args)?;
+            let environment =
+                selected_environment(repository, args.environment.environment.as_deref()).await?;
+            let flags = explicit_mode_selections(&args)?;
             let local =
                 env::var_os("REPOBOX_LOCAL").map(|value| value.to_string_lossy().into_owned());
             let branch =
                 env::var_os("REPOBOX_BRANCH").map(|value| value.to_string_lossy().into_owned());
             let environment_selections =
                 environment_mode_selections(local.as_deref(), branch.as_deref())?;
-            let _binding_table = resolve_modes(
+            let table = resolve_modes(
                 &context.config,
                 &environment,
                 &ModeSelections {
@@ -1595,25 +2349,225 @@ pub async fn dispatch(
                 },
                 cli.yes,
             )?;
-            "up"
+            let (attachments, generated_config) =
+                prepare_stack_attachments(&context, &table, true)?;
+
+            if cli.dry_run {
+                let plan = stack_plan(
+                    &context,
+                    &table,
+                    "up",
+                    planned_stack_environment(&context.config, &table, &attachments)?,
+                    generated_config.as_ref(),
+                );
+                output.stream("plan", &plan)?;
+                return output.stream_mutation(
+                    &plan,
+                    Some("repobox stack down".to_owned()),
+                    Some("stop the planned stack processes".to_owned()),
+                );
+            }
+            if args.detach {
+                return Err(RepoboxError::new(
+                    ErrorKind::Runtime,
+                    "stack_not_implemented",
+                    "detached stack supervision lands with P1B-9",
+                )
+                .with_suggestion(
+                    "Run without --detach until supervised stack state is available.",
+                ));
+            }
+
+            let (base_bundle, tooling_bundle) = materialize_stack_bundles(&context.config).await?;
+            let cached_master =
+                cached_workspace_master_key(&context, &tooling_bundle, cli.no_input)?;
+            let environment = resolve_stack_environment(
+                &context.config,
+                &table,
+                &attachments,
+                &base_bundle,
+                &tooling_bundle,
+                cached_master.as_deref(),
+            )?;
+            cache_provisioned_workspace_master_key(&context, &tooling_bundle)?;
+            let (attachments, generated_config) =
+                prepare_stack_attachments(&context, &table, false)?;
+            let plan = stack_plan(
+                &context,
+                &table,
+                "up",
+                resolved_environment_assignments(&context.config, &attachments, &environment),
+                generated_config.as_ref(),
+            );
+            output.stream("plan", &plan)?;
+
+            let recipes = local_exec_recipes(&context, &table)?;
+            let mut processes = tokio::task::JoinSet::new();
+            let output_lock = std::sync::Arc::new(std::sync::Mutex::new(()));
+            for (binding, working_directory, argv) in recipes {
+                let process_output = output.clone();
+                let variables = environment.variables.clone();
+                let redactor = environment.redactor.clone();
+                let process_cancellation = cancellation.clone();
+                let process_output_lock = output_lock.clone();
+                processes.spawn(async move {
+                    {
+                        let _guard = process_output_lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        process_output
+                            .stream("process_started", &serde_json::json!({"binding": binding}))?;
+                    }
+                    let result = crate::app::run_stack_process(
+                        &process_output,
+                        &working_directory,
+                        &argv,
+                        &variables,
+                        redactor,
+                        &process_cancellation,
+                        crate::app::StackProcessOptions {
+                            inherit_stdin: false,
+                            output_lock: process_output_lock.clone(),
+                        },
+                    )
+                    .await;
+                    if result.is_ok() {
+                        let _guard = process_output_lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        process_output
+                            .stream("process_stopped", &serde_json::json!({"binding": binding}))?;
+                    }
+                    result
+                });
+            }
+            while let Some(result) = processes.join_next().await {
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        cancellation.cancel();
+                        while processes.join_next().await.is_some() {}
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        cancellation.cancel();
+                        while processes.join_next().await.is_some() {}
+                        return Err(RepoboxError::new(
+                            ErrorKind::Runtime,
+                            "native_runtime_failed",
+                            format!("stack process task failed: {error}"),
+                        ));
+                    }
+                }
+            }
+            output.stream_mutation(
+                &plan,
+                Some("repobox stack down".to_owned()),
+                Some("stop the stack processes".to_owned()),
+            )
         }
-        StackCommand::Down(_) => "down",
-        StackCommand::Status(_) => "status",
-        StackCommand::Url(_) => "url",
-        StackCommand::Exec(_) => "exec",
-        StackCommand::List(_) => "list",
-        StackCommand::Prune(_) => "prune",
-        StackCommand::Logs(_) => "logs",
-        StackCommand::Restart(_) => "restart",
-    };
-    Err(RepoboxError::new(
-        ErrorKind::Runtime,
-        "stack_not_implemented",
-        format!("`repobox stack {verb}` is not implemented yet"),
-    )
-    .with_suggestion(
-        "Track the sandboxed-stacks rollout; `repobox stack` lands across the P1A-6 and P1B packages.",
-    ))
+        StackCommand::Exec(args) => {
+            if args.command.is_empty() {
+                return Err(RepoboxError::new(
+                    ErrorKind::Usage,
+                    "cli_usage_error",
+                    "`repobox stack exec` requires a command after `--`",
+                )
+                .with_suggestion("Run `repobox stack exec -- COMMAND [ARGS...]`."));
+            }
+            let environment =
+                selected_environment(repository, args.environment.environment.as_deref()).await?;
+            let local =
+                env::var_os("REPOBOX_LOCAL").map(|value| value.to_string_lossy().into_owned());
+            let branch =
+                env::var_os("REPOBOX_BRANCH").map(|value| value.to_string_lossy().into_owned());
+            let table = resolve_modes(
+                &context.config,
+                &environment,
+                &ModeSelections {
+                    flags: BTreeMap::new(),
+                    env: environment_mode_selections(local.as_deref(), branch.as_deref())?,
+                },
+                cli.yes,
+            )?;
+            reject_shared_migration(&table, &args.command)?;
+            let (attachments, generated_config) =
+                prepare_stack_attachments(&context, &table, true)?;
+            if cli.dry_run {
+                let plan = stack_plan(
+                    &context,
+                    &table,
+                    "exec",
+                    planned_stack_environment(&context.config, &table, &attachments)?,
+                    generated_config.as_ref(),
+                );
+                output.stream("plan", &plan)?;
+                return output.stream_mutation(
+                    &plan,
+                    Some("repobox stack down".to_owned()),
+                    Some("stop any processes started for this stack".to_owned()),
+                );
+            }
+            let (base_bundle, tooling_bundle) = materialize_stack_bundles(&context.config).await?;
+            let cached_master =
+                cached_workspace_master_key(&context, &tooling_bundle, cli.no_input)?;
+            let environment = resolve_stack_environment(
+                &context.config,
+                &table,
+                &attachments,
+                &base_bundle,
+                &tooling_bundle,
+                cached_master.as_deref(),
+            )?;
+            cache_provisioned_workspace_master_key(&context, &tooling_bundle)?;
+            let (attachments, generated_config) =
+                prepare_stack_attachments(&context, &table, false)?;
+            let plan = stack_plan(
+                &context,
+                &table,
+                "exec",
+                resolved_environment_assignments(&context.config, &attachments, &environment),
+                generated_config.as_ref(),
+            );
+            output.stream("plan", &plan)?;
+            crate::app::run_stack_process(
+                output,
+                repository,
+                &args.command,
+                &environment.variables,
+                environment.redactor,
+                cancellation,
+                crate::app::StackProcessOptions {
+                    inherit_stdin: !cli.no_input,
+                    output_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+                },
+            )
+            .await?;
+            output.stream_mutation(
+                &plan,
+                Some("repobox stack down".to_owned()),
+                Some("stop any processes started for this stack".to_owned()),
+            )
+        }
+        other => {
+            let verb = match other {
+                StackCommand::Down(_) => "down",
+                StackCommand::Status(_) => "status",
+                StackCommand::Url(_) => "url",
+                StackCommand::List(_) => "list",
+                StackCommand::Prune(_) => "prune",
+                StackCommand::Logs(_) => "logs",
+                StackCommand::Restart(_) => "restart",
+                StackCommand::Up(_) | StackCommand::Exec(_) => unreachable!(),
+            };
+            Err(RepoboxError::new(
+                ErrorKind::Runtime,
+                "stack_not_implemented",
+                format!("`repobox stack {verb}` is not implemented yet"),
+            )
+            .with_suggestion("Track the sandboxed-stacks rollout; lifecycle verbs land in P1B-9."))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1622,7 +2576,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use repobox_core::stack::{BindingMode, GuardCode, ModeSource};
+    use repobox_core::stack::{BindingMode, EnvLayer, GuardCode, ModeSource};
     use repobox_core::stack_errors::StackErrorCode;
     use repobox_core::workspace::{
         BindingMode as WorkspaceBindingMode, EnvValueConfig, GeneratedSecretConfig,
@@ -1635,7 +2589,9 @@ mod tests {
         ResolvedBinding, SERVICE_CONFIG_ENV, SERVICE_CONFIG_OUTPUT_FILE,
         SERVICE_CONFIG_SOURCE_FILE, WorkspaceContext, environment_mode_selections,
         expand_templates, explicit_mode_selections, generate_service_config, plan_service_config,
-        prepare_service_config, resolve_modes, validate_explicit_mode_flags,
+        planned_stack_environment, prepare_service_config, reject_shared_migration, resolve_modes,
+        resolve_stack_environment, resolved_environment_assignments, stack_plan,
+        validate_explicit_mode_flags,
     };
     use crate::cli::{EnvironmentSelector, StackUpArgs};
 
@@ -1701,6 +2657,246 @@ mod tests {
         )
         .expect("write committed service config");
         source
+    }
+
+    fn resolved_default_table(config: &WorkspaceConfig) -> BindingTable {
+        resolve_modes(
+            config,
+            "feature/env-layers",
+            &ModeSelections::default(),
+            false,
+        )
+        .expect("resolve default table")
+    }
+
+    fn tooling_bundle() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (
+                "XATA_PREPROD_RO_URL".to_owned(),
+                "postgres://readonly:top-secret@xata.example/platform".to_owned(),
+            ),
+            (
+                "REPOBOX_WORKSPACE_MASTER_KEY".to_owned(),
+                "workspace-master-value".to_owned(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn layers_apply_base_then_isolation_then_attachment_and_forced_overrides() {
+        let config = workspace_config();
+        let table = resolved_default_table(&config);
+        let attachments = expand_templates(&table).expect("expand attachments");
+        let base = BTreeMap::from([
+            ("NODE_ENV".to_owned(), "production".to_owned()),
+            (
+                "ALEMBIC_DATABASE_URL".to_owned(),
+                "postgres://migration-secret".to_owned(),
+            ),
+            (
+                "NEURA_DB_URL".to_owned(),
+                "postgres://direct-secret".to_owned(),
+            ),
+            ("WORKOS_API_KEY".to_owned(), "workos-secret".to_owned()),
+        ]);
+
+        let resolved = resolve_stack_environment(
+            &config,
+            &table,
+            &attachments,
+            &base,
+            &tooling_bundle(),
+            None,
+        )
+        .expect("resolve stack environment");
+
+        assert_eq!(resolved.variables["NODE_ENV"], "development");
+        assert_eq!(resolved.layers["NODE_ENV"], "attachment");
+        assert_eq!(
+            resolved.variables["REDIS_KEY_PREFIX"],
+            table.isolation.namespace
+        );
+        assert_eq!(resolved.layers["REDIS_KEY_PREFIX"], "isolation");
+        assert_eq!(resolved.variables["REDIS_URL"], "redis://127.0.0.1:16379");
+        assert_eq!(resolved.layers["REDIS_URL"], "attachment");
+        assert_eq!(resolved.variables["BILLING_PROVIDER"], "null");
+        assert_eq!(
+            resolved.variables["LANGFUSE_TRACING_ENVIRONMENT"],
+            table.isolation.namespace
+        );
+        assert!(!resolved.variables.contains_key("ALEMBIC_DATABASE_URL"));
+        assert!(!resolved.variables.contains_key("NEURA_DB_URL"));
+        assert!(
+            resolved
+                .build_args
+                .contains_key("NEXT_SERVER_ACTIONS_ENCRYPTION_KEY")
+        );
+        let redacted = resolved
+            .redactor
+            .redact("workos-secret postgres://readonly:top-secret@xata.example/platform");
+        assert!(!redacted.contains("workos-secret"));
+        assert!(!redacted.contains("top-secret"));
+    }
+
+    #[test]
+    fn migration_against_shared_data_refused_uses_catalog_error() {
+        let config = workspace_config();
+        let table = resolved_default_table(&config);
+        let error = reject_shared_migration(
+            &table,
+            &[
+                "uv".to_owned(),
+                "run".to_owned(),
+                "alembic".to_owned(),
+                "upgrade".to_owned(),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "migration_against_shared_data_refused");
+        assert_eq!(error.kind, repobox_core::ErrorKind::Conflict);
+
+        reject_shared_migration(
+            &table,
+            &["uv".to_owned(), "run".to_owned(), "pytest".to_owned()],
+        )
+        .expect("ordinary command is allowed");
+        reject_shared_migration(&table, &["echo".to_owned(), "migrate".to_owned()])
+            .expect("a non-command argument named migrate is allowed");
+        for command in [
+            vec!["npm", "run", "migrate"],
+            vec!["bun", "run", "db:migrate"],
+            vec!["sh", "-c", "uv run alembic upgrade head"],
+            vec!["sh", "-lc", "uv run alembic upgrade head"],
+            vec!["env", "sh", "-c", "uv run alembic upgrade head"],
+        ] {
+            let argv = command.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            assert_eq!(
+                reject_shared_migration(&table, &argv).unwrap_err().code,
+                "migration_against_shared_data_refused"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_mode_uses_only_provisioned_readonly_url() {
+        let config = workspace_config();
+        let table = resolved_default_table(&config);
+        let attachments = expand_templates(&table).expect("expand attachments");
+
+        for tooling in [
+            BTreeMap::new(),
+            BTreeMap::from([("XATA_PREPROD_RO_URL".to_owned(), String::new())]),
+        ] {
+            let error = resolve_stack_environment(
+                &config,
+                &table,
+                &attachments,
+                &BTreeMap::new(),
+                &tooling,
+                Some("cached-master"),
+            )
+            .unwrap_err();
+            assert_eq!(error.code, "shared_database_credential_unproven");
+        }
+
+        let competing = BTreeMap::from([(
+            "DATABASE_URL".to_owned(),
+            "postgres://api-bundle-write-role".to_owned(),
+        )]);
+        let error = resolve_stack_environment(
+            &config,
+            &table,
+            &attachments,
+            &competing,
+            &tooling_bundle(),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "shared_database_credential_unproven");
+
+        let resolved = resolve_stack_environment(
+            &config,
+            &table,
+            &attachments,
+            &BTreeMap::new(),
+            &tooling_bundle(),
+            None,
+        )
+        .expect("proven tooling credential is accepted");
+        assert_eq!(
+            resolved.variables["DATABASE_URL"],
+            tooling_bundle()["XATA_PREPROD_RO_URL"]
+        );
+        assert!(!resolved.variables.contains_key("XATA_PREPROD_RO_URL"));
+        assert!(
+            !resolved
+                .variables
+                .contains_key("REPOBOX_WORKSPACE_MASTER_KEY")
+        );
+
+        let mut collision_config = config.clone();
+        collision_config
+            .state
+            .get_mut("redis")
+            .expect("redis binding")
+            .namespace_env = Some("DATABASE_URL".to_owned());
+        let collision_table = resolved_default_table(&collision_config);
+        let collision_attachments =
+            expand_templates(&collision_table).expect("expand collision attachments");
+        let error = resolve_stack_environment(
+            &collision_config,
+            &collision_table,
+            &collision_attachments,
+            &BTreeMap::new(),
+            &tooling_bundle(),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "shared_database_credential_unproven");
+    }
+
+    #[test]
+    fn dry_run_plan_omits_secret_values() {
+        let context = workspace();
+        let config = workspace_config();
+        let table = resolved_default_table(&config);
+        let attachments = expand_templates(&table).expect("expand attachments");
+        let base = BTreeMap::from([(
+            "WORKOS_API_KEY".to_owned(),
+            "never-serialize-this-secret".to_owned(),
+        )]);
+        let resolved = resolve_stack_environment(
+            &config,
+            &table,
+            &attachments,
+            &base,
+            &tooling_bundle(),
+            None,
+        )
+        .expect("resolve stack environment");
+        let plan = stack_plan(
+            &context,
+            &table,
+            "up",
+            resolved_environment_assignments(&config, &attachments, &resolved),
+            None,
+        );
+        let json = serde_json::to_string(&plan).expect("serialize dry-run plan");
+        assert!(json.contains("WORKOS_API_KEY"));
+        assert!(!json.contains("never-serialize-this-secret"));
+        assert!(!json.contains("top-secret"));
+
+        let planned = planned_stack_environment(&config, &table, &attachments)
+            .expect("plan stack environment");
+        assert!(planned.iter().all(|assignment| !assignment.name.is_empty()));
+        assert!(planned.iter().any(|assignment| {
+            assignment.name == "REDIS_URL" && assignment.layer == EnvLayer::Attachment
+        }));
+        assert!(
+            !planned
+                .iter()
+                .any(|assignment| assignment.name == "ALEMBIC_DATABASE_URL")
+        );
     }
 
     #[test]
