@@ -1,0 +1,232 @@
+# Sandboxed stacks — execution protocol
+
+**Status:** binding protocol for the sandboxed-stacks work packages
+**Date:** 2026-08-09
+**Design:** [`sandboxed-stacks.md`](sandboxed-stacks.md) · **Plan:** [`sandboxed-stacks-implementation.md`](sandboxed-stacks-implementation.md) · **Packages:** [`sandboxed-stacks-packages.json`](sandboxed-stacks-packages.json)
+
+This document is the single, diffable place that tells every coding agent (Devin / Claude
+Code / Codex) which package it owns, what it must read, what commands prove it done, and
+what files it must not touch — so parallel agents never conflict and a reviewing agent can
+verify acceptance mechanically before a human looks. It is derived from the plan's tracks
+P0–P4 and AX (design §5); the binding per-package spec is
+[`sandboxed-stacks-packages.json`](sandboxed-stacks-packages.json), whose `corrections[]`
+override the drafted text.
+
+## Package-state store
+
+Package state lives in **GitHub issues on `abhirupghosh/repobox`**, not in this repository.
+Each package is one issue; the seven track epics are parent issues; the issue **assignee is
+the owner**; a PR moves state by closing its issue with `Closes #<n>`.
+
+| # | Decision | Detail |
+|---|---|---|
+| D1 | **Package-state store = GitHub issues** (resolved 2026-08-09, user) | One issue per package under a track epic. Assignee = owner. `Closes #<n>` in the PR flips the state. No in-repo checkbox ledger exists. |
+
+**Rationale for the chosen store.** The assignee field is the claim/lock that keeps two
+agents off the same package; `Closes #<n>` makes state change atomically with the merge, with
+no second file to keep in sync; parent epics group a whole track; and the issue thread is the
+natural home for the start comment, the PR link, and the acceptance evidence.
+
+**Rejected alternative — an in-repo markdown checkbox ledger** (`- [ ] AX-1 …` flipped to
+`- [x]` in each PR). It is greppable and diffable, but it duplicates state the issues already
+hold, forces a manual checkbox flip in every PR, and turns one hot file into a merge-conflict
+magnet across parallel agents. The repo also has no work-tracking issue template today (only
+`.github/ISSUE_TEMPLATE/bug.yml`), which was the original argument for a ledger; that argument
+is void now that the issues themselves are the store.
+
+**Epic and package issues** (state is read from these, never from this file). The authoritative
+**package-id → issue-number map** is
+[`sandboxed-stacks-issues.json`](sandboxed-stacks-issues.json): its `packages` object maps every
+package id (P0-P4 **and** AX) to its `abhirupghosh/repobox` issue number, and its `epics` object
+maps each track to its epic. Look a package up rather than hand-copying from the reader's-index
+table below (which only spells out the AX row):
+
+```sh
+jq -r '.packages["P2-3"]' docs/features/sandboxed-stacks-issues.json   # -> 46
+jq -r '.epics["P2"]'      docs/features/sandboxed-stacks-issues.json    # -> 14
+```
+
+Every tracking issue lives in `abhirupghosh/repobox`, regardless of which repo the package's
+code PR targets (see **Branch and PR rules** for the cross-repo closing rule).
+
+| Track | Epic | Package issues |
+|---|---|---|
+| P0 — spike + prerequisites | [#11](https://github.com/abhirupghosh/repobox/issues/11) | P0-1 … P0-8 |
+| P1A — config + CLI | [#12](https://github.com/abhirupghosh/repobox/issues/12) | P1A-1 … P1A-7 |
+| P1B — resolver + secrets | [#13](https://github.com/abhirupghosh/repobox/issues/13) | P1B-1 … P1B-9 |
+| P2 — branchable data | [#14](https://github.com/abhirupghosh/repobox/issues/14) | P2-1 … P2-8 |
+| P3 — containers | [#15](https://github.com/abhirupghosh/repobox/issues/15) | P3-1 … P3-8 |
+| P4 — hosted + images | [#16](https://github.com/abhirupghosh/repobox/issues/16) | P4-1 … P4-8 |
+| AX — agent experience + protocol | [#17](https://github.com/abhirupghosh/repobox/issues/17) | AX-1 [#18](https://github.com/abhirupghosh/repobox/issues/18) · AX-2 [#27](https://github.com/abhirupghosh/repobox/issues/27) · AX-3 [#28](https://github.com/abhirupghosh/repobox/issues/28) · AX-4 [#38](https://github.com/abhirupghosh/repobox/issues/38) · AX-5 [#55](https://github.com/abhirupghosh/repobox/issues/55) · AX-6 [#66](https://github.com/abhirupghosh/repobox/issues/66) · AX-7 [#68](https://github.com/abhirupghosh/repobox/issues/68) |
+
+## Handoff template
+
+This fenced block is the literal prompt handed to a Devin / Claude Code / Codex session. Fill
+every field from the package's row in
+[`sandboxed-stacks-packages.json`](sandboxed-stacks-packages.json); its `corrections[]`
+override anything drafted below.
+
+```text
+PACKAGE ID
+  <e.g. AX-3> — <one-line title>.
+  Tracking issue: abhirupghosh/repobox#<n>  — look <n> up, do not guess:
+    jq -r '.packages["<ID>"]' docs/features/sandboxed-stacks-issues.json
+  ALL tracking issues live in abhirupghosh/repobox, even when the code PR targets another repo.
+
+GOAL
+  <the one paragraph from the package's goal — what "done" buys the plan>.
+
+REPO + BRANCH
+  Code repo: abhirupghosh/<repo from the package row's "repo" field —
+    one of repobox | platform | neura-frontend>, base main.
+  Branch: agent/stack-<lowercased-package-id>-<short-slug>
+  (e.g. agent/stack-ax-3-stack-wire-types). One package = one branch = one PR.
+  Closing the tracking issue (which is always in repobox) depends on the code repo:
+    - code repo == repobox     -> PR body: Closes #<n>            (auto-closes on merge)
+    - code repo != repobox     -> PR body: Closes abhirupghosh/repobox#<n>
+                                  AND a human closes the issue MANUALLY on merge
+                                  (cross-repo keywords do NOT auto-close). See Branch and PR rules.
+
+READ FIRST   (repo-relative path — why, one per line)
+  docs/features/sandboxed-stacks.md            — the verified design being executed.
+  docs/features/sandboxed-stacks-protocol.md   — this protocol: rules, CI gates, fences.
+  <path from the package's context[]>          — <the package's one-line why>.
+
+CHANGES   (file — create|edit|delete — scope fence)
+  <path>  create|edit|delete  <the section/function region you may touch>
+
+ACCEPTANCE   (one shell command per line — expected observable result)
+  <command>                                    # <expected: exit 0 / jq assertion / named test passes>
+
+OUT OF SCOPE   (hard file/dir fence — belongs to another package)
+  <path or glob>                               — owned by <package id>.
+
+STOP CONDITIONS
+  - If a listed file does not exist, stop and report on the issue — do not invent identifiers.
+  - If acceptance cannot pass without editing an out-of-scope file, stop and report the
+    conflict; do not resolve a fence collision unilaterally.
+  - If you need a credential, permission, or resource you do not have, stop and report.
+```
+
+## Branch and PR rules
+
+- **One package = one branch = one PR.** No package is split across PRs, and no PR carries two
+  package ids.
+- **Branch prefix `agent/`,** matching existing history on this repo
+  (`agent/fix-import-pipeline-errors`, `agent/website-one-pager`). Stack packages use
+  `agent/stack-<lowercased-package-id>-<short-slug>` (e.g.
+  `agent/stack-ax-1-execution-protocol`).
+- **PRs target `main`.** Never merge, never enable auto-merge, never force-push, never push to
+  `main`. Human review is required.
+- **The PR title starts with the package id** — `AX-1: <title>` — so a reviewer can map a PR to
+  a package at a glance.
+- **The PR body closes the package's tracking issue.** Every tracking issue lives in
+  `abhirupghosh/repobox`, but code PRs may target `abhirupghosh/repobox`, `abhirupghosh/platform`,
+  or `abhirupghosh/neura-frontend` — whichever the package row's `repo` field names. Because
+  GitHub closing keywords do **not** work across repositories, the syntax depends on where the PR
+  lives:
+  - **Same-repo (repobox) packages:** put a bare **`Closes #<n>`** in the PR body. Merging the PR
+    auto-closes the issue.
+  - **Cross-repo packages (platform / neura-frontend):** put the fully-qualified
+    **`Closes abhirupghosh/repobox#<n>`** in the PR body **and** close the issue **manually on
+    merge**. The cross-repo reference only back-links the PR from the issue; it will **not**
+    auto-close it, so a bare `Closes #<n>` here would either do nothing or close an unrelated
+    issue `#<n>` in the code repo. Never rely on auto-close for a cross-repo package.
+
+  Look `<n>` up in [`sandboxed-stacks-issues.json`](sandboxed-stacks-issues.json)
+  (`jq -r '.packages["<ID>"]' docs/features/sandboxed-stacks-issues.json`) — never guess it. The
+  body is written against
+  [`.github/pull_request_template.md`](../../.github/pull_request_template.md): package id +
+  issue link, acceptance evidence, out-of-scope fence checkbox, and the contract-impact checklist.
+
+## CI gates
+
+Job and step names below are copied verbatim from
+[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml). A reviewing agent greps for these
+exact strings — do not paraphrase or invent gate names. Every gate must be green before human
+review.
+
+**Jobs**
+
+| Job (`name:`) | Recovery when red |
+|---|---|
+| Format, lint, test, and contracts | The `quality` job — fix whichever step below failed. |
+| macOS tests | Reproduce the failing `cargo test --workspace --all-targets --locked` on macOS; platform-specific code needs a `cfg` guard or a portable fix. |
+| Dependency audit | `rustsec/audit-check` flagged an advisory — update or patch the affected dependency in the Cargo lockfile. |
+| Secret scan | Gitleaks matched a secret in history — rotate it, then redact/rewrite; never commit a live token. |
+
+**Steps of the `quality` job**
+
+| Step (`name:`) | Command it runs | Recovery when red |
+|---|---|---|
+| Check formatting | `cargo fmt --all -- --check` | Run `cargo fmt --all` and commit. |
+| Lint | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | Fix every clippy warning; the gate treats warnings as errors. |
+| Test | `cargo test --workspace --all-targets --locked` | Fix the failing test or the code under it; do not `#[ignore]` to pass. |
+| Audit shell scripts | `shellcheck scripts/*.sh` | Resolve each shellcheck finding in the named script. |
+| Audit help surface | `scripts/audit-help.sh` | Add the missing `--help` example or long-form help page for the changed command. |
+| Regenerate public schemas | `scripts/generate-schemas.sh` | Run the generator so `docs/schemas` reflects the current wire types. |
+| Reject schema drift | `git diff --exit-code -- docs/schemas` | Run `scripts/generate-schemas.sh` and commit the regenerated `docs/schemas`. |
+| Check package manifests | `cargo package --workspace --locked --no-verify` | Fix crate metadata / add a new crate to the workspace members so every manifest packages cleanly. |
+
+## Parallelism and file fences
+
+**The rule:** two in-flight packages must have **disjoint primary-file sets**. Where a file is
+unavoidably shared, a package may touch only the function-level or section-level sub-fence named
+for it below; everything else in that file belongs to another owner. A fence conflict is
+**reported on the issue, not resolved unilaterally** — the single-owner table in the plan (§3)
+is binding, and `depends_on` serializes edits to a shared file so they never race.
+
+| Hot file | Sub-fence | Owner(s) |
+|---|---|---|
+| `crates/repobox/src/app.rs` | schema registration | AX-3 |
+| `crates/repobox/src/app.rs` | stack error → exit-code mapping | AX-4 |
+| `crates/repobox/src/app.rs` | `agent_context()` workspace block | AX-5 |
+| `crates/repobox/src/app.rs` | generated `neura.config.yaml` + `NEURA_CONFIG_PATH` | P1A-6 |
+| `crates/repobox/src/cli.rs` | `stack` grammar (verbs + `--remote/--older-than/--hosted/--image`, `logs`, `restart`) | P1A-5 — later packages edit help text only |
+| `crates/repobox-core/src/config.rs` | detection fix: optional `compose_service` under `Native` | P1A-1 (`WorkspaceConfig` lives in `workspace.rs`, **not** here) |
+| `crates/repobox-core/src/stack.rs` | wire types (`BindingMode`, `ModeSource`, `GuardCode`, `StackPlan`, `StackStatus`) | AX-3 — everyone else imports |
+| `crates/repobox/tests/cli.rs` | stack CLI assertions | AX-3 — other test packages add their own `*.rs` (`contract_docs.rs`, `agent_context.rs`, `golden.rs`) |
+| `docs/agent-contract.md` | error-code table format + drift test | AX-4 (append-only); command-grammar/connection refresh is AX-7, serialized by `depends_on` |
+| `scripts/generate-schemas.sh` loop + `contract_schemas()` | extend once; additions append behind it | AX-3 |
+| Golden files (`crates/repobox/tests/golden/`) | single system | AX-6 |
+| Committed workspace-manifest fixture | one copy; consumers reference it | P1A-3 |
+| `Cargo.toml` members + `release.yml` crate arrays | serialized | P2-2 → P3-5 → P4-2 |
+
+## Acceptance verification
+
+"Done" is a command's exit code, not a judgment call. Before any package reaches human review, a
+reviewing agent runs this protocol and records the result on the PR:
+
+1. Check out the PR branch.
+2. Run `scripts/verify-package.sh` (added by AX-2) — the eight `quality`-job gates as one
+   command, kept in lockstep with `.github/workflows/ci.yml` by a drift test.
+3. Run **each** `ACCEPTANCE` command from the package verbatim and capture its real exit code.
+4. Paste every command and its exit code into the PR's **Acceptance evidence** block.
+5. Confirm the out-of-scope fence held: `git diff --name-only origin/main...HEAD` lists only the
+   package's declared files.
+
+No package reaches human review until every acceptance command has been executed and its exit
+code recorded. A command that does not exit `0` is a blocker, not a footnote.
+
+## State and status updates
+
+State lives in the GitHub issues (see **Package-state store**), and the workflow around a single
+package is:
+
+1. **Claim** — the package's issue is assigned to the owning agent (assignee = owner).
+2. **Start** — the agent posts a start comment on the issue naming its branch.
+3. **Ship** — the agent opens exactly one PR whose title starts with the package id and whose
+   body closes the tracking issue per **Branch and PR rules**: a bare `Closes #<n>` for a repobox
+   PR (auto-closes on merge), or `Closes abhirupghosh/repobox#<n>` **plus a manual issue close**
+   for a cross-repo (platform / neura-frontend) PR, since cross-repo keywords do not auto-close.
+4. **Report** — the agent posts a final comment linking the PR and its acceptance exit codes.
+
+Remaining work is read from the issues, not from this repo:
+
+```sh
+gh issue list -R abhirupghosh/repobox --state open        # open packages + epics
+gh issue list -R abhirupghosh/repobox --state open --assignee "" | wc -l   # unclaimed
+```
+
+This replaces the old in-repo idiom (`grep -c '^- \[ \]' <ledger>`): there is no ledger, so
+there is nothing to grep and nothing to keep in sync — the issues are authoritative.
