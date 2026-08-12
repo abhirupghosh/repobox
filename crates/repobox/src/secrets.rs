@@ -295,8 +295,9 @@ impl ManagedSourceChild {
     fn spawn(mut command: Command, source: &str) -> Result<Self> {
         // A dedicated sentinel owns the process-group ID. The credential source can then be
         // reaped for its exit status while the sentinel prevents PGID reuse until cleanup.
-        let mut leader_command = Command::new("sleep");
+        let mut leader_command = Command::new("/bin/sleep");
         leader_command
+            .env_clear()
             .arg("2147483647")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
