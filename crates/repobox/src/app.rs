@@ -15,6 +15,7 @@ use repobox_core::paths::RepoboxPaths;
 use repobox_core::provider::DatabaseProvider;
 use repobox_core::runtime::RuntimeDriver;
 use repobox_core::state::EnvironmentStatus;
+use repobox_core::workspace::WorkspaceConfig;
 use repobox_core::{ErrorKind, RepoboxError, Result};
 use repobox_provider_planetscale::{
     PlanetScaleClient, PlanetScaleCredentials, PlanetScaleDeviceAuth,
@@ -492,7 +493,7 @@ async fn dashboard(
     cancellation: &OperationCancellation,
 ) -> Result<()> {
     let redactor = runtime_redactor(variables);
-    let mut child = runtime.spawn_logs(None, true, 200)?;
+    let mut child = runtime.spawn_logs(None, true, 200).await?;
     let stdout = child.stdout.take().expect("logs stdout is piped");
     let stderr = child.stderr.take().expect("logs stderr is piped");
     let (sender, receiver) = mpsc::channel(2_000);
@@ -568,7 +569,7 @@ async fn run_compose_json(
         "runtime_started",
         &serde_json::json!({"environment": environment, "runtime": "compose"}),
     )?;
-    let child = runtime.spawn_logs(None, true, 200)?;
+    let child = runtime.spawn_logs(None, true, 200).await?;
     let logs_result = stream_log_child(
         output,
         child,
@@ -602,7 +603,7 @@ async fn run_compose_plain(
     cancellation: &OperationCancellation,
 ) -> Result<()> {
     runtime.start(variables, true).await?;
-    let child = runtime.spawn_logs(None, true, 200)?;
+    let child = runtime.spawn_logs(None, true, 200).await?;
     let logs_result = stream_log_child(
         output,
         child,
@@ -707,7 +708,7 @@ async fn logs(
     let environment = context.environment(environment_name).await?;
     let variables = available_runtime_variables(&context, &environment)?;
     let runtime = compose_runtime(&context, &environment, &BTreeMap::new()).await?;
-    let child = runtime.spawn_logs(service, follow, tail)?;
+    let child = runtime.spawn_logs(service, follow, tail).await?;
     stream_log_child(
         output,
         child,
@@ -1841,7 +1842,14 @@ async fn config(
             let context = ProjectContext::load(repository)?;
             output.data("config view", &context.config)
         }
-        ConfigCommand::Schema => output.data("config schema", &RepoboxConfig::json_schema()),
+        ConfigCommand::Schema(args) => {
+            let schema = if args.workspace {
+                WorkspaceConfig::json_schema()
+            } else {
+                RepoboxConfig::json_schema()
+            };
+            output.data("config schema", &schema)
+        }
         ConfigCommand::Validate(args) => {
             let path = match args.path {
                 Some(path) => path,
@@ -2234,6 +2242,7 @@ fn database_connection_guidance() -> serde_json::Value {
 fn contract_schemas() -> serde_json::Value {
     serde_json::json!({
         "config": RepoboxConfig::json_schema(),
+        "workspace_config": WorkspaceConfig::json_schema(),
         "success": schemars::schema_for!(repobox_core::output::SuccessEnvelope<serde_json::Value>),
         "error": schemars::schema_for!(repobox_core::output::ErrorEnvelope),
         "stream": schemars::schema_for!(repobox_core::output::StreamEvent),
@@ -2318,7 +2327,7 @@ fn help(output: &Output, args: &HelpArgs) -> Result<()> {
         ),
         "stack" => (
             "stack",
-            "`repobox.workspace.yml` is discovered upward from `--repo PATH`, must declare version 1, and is strict: remove unknown fields named by a validation error. Workspace bindings use shared, local, branch, hosted, or off mode: code bindings allow shared/local/hosted/off, while state bindings allow shared/local/branch/off. Resolution precedence is flag > env > guard > manifest; REPOBOX_LOCAL and REPOBOX_BRANCH supply env selections. `repobox stack status --json` reports each binding's mode_source and guard.code. Migrations are refused while postgres is shared. `repobox stack up --dry-run --json` emits the resolved plan and exits without mutation.",
+            "`repobox.workspace.yml` is discovered upward from `--repo PATH`, must declare version 1, and is strict: remove unknown fields named by a validation error. Run `repobox config schema --workspace --json` for the committed workspace contract. Workspace bindings use shared, local, branch, hosted, or off mode: code bindings allow shared/local/hosted/off and default to shared, while state bindings allow shared/local/branch/off and declare their manifest fallback with `default_mode`. Resolution precedence is flag > env > guard > manifest; REPOBOX_LOCAL and REPOBOX_BRANCH supply env selections. `repobox stack status --json` reports each binding's mode_source and guard.code. Migrations are refused while postgres is shared. `repobox stack up --dry-run --json` emits the resolved plan and exits without mutation.",
         ),
         unknown => {
             return Err(RepoboxError::new(
@@ -2454,7 +2463,7 @@ async fn compose_runtime(
         .config
         .services
         .values()
-        .map(|service| service.local.compose_service.clone())
+        .filter_map(|service| service.local.compose_service.clone())
         .collect::<BTreeSet<_>>();
     let mappings = detection
         .services
