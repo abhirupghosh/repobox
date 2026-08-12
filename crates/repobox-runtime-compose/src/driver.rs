@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Output, Stdio};
 
 use async_trait::async_trait;
 use repobox_core::runtime::{RuntimeDetection, RuntimeDriver, RuntimeServiceStatus, RuntimeStatus};
@@ -10,6 +10,24 @@ use tokio::process::Command;
 
 use crate::detect::{detect_configuration, detect_repository, resolve_project};
 use crate::model::ComposeProject;
+
+#[derive(Clone, Copy)]
+enum ComposeStdio {
+    Inherit,
+    Null,
+    Capture,
+}
+
+enum ComposeExecution {
+    Status(ExitStatus),
+    Output(Output),
+}
+
+#[derive(Clone, Copy)]
+enum UnresolvedInterpolation {
+    Reject,
+    PreserveForLifecycle,
+}
 
 #[derive(Clone, Debug)]
 pub struct ComposeRuntime {
@@ -46,6 +64,7 @@ impl ComposeRuntime {
     async fn transformed_yaml(
         &self,
         global_environment: &BTreeMap<String, String>,
+        unresolved_interpolation: UnresolvedInterpolation,
     ) -> Result<String> {
         let absolute_files: Vec<_> = self
             .files
@@ -72,31 +91,37 @@ impl ComposeRuntime {
             &self.environment_by_service,
             &interpolation_environment,
         );
-        serde_yaml_ng::to_string(&project).map_err(|error| {
+        let yaml = serde_yaml_ng::to_string(&project).map_err(|error| {
             RepoboxError::new(
                 ErrorKind::Runtime,
                 "compose_transform_failed",
                 error.to_string(),
             )
-        })
+        })?;
+        Ok(finalize_transformed_yaml(yaml, unresolved_interpolation))
     }
 
     pub fn project_name(&self) -> &str {
         &self.project_name
     }
 
-    pub fn spawn_logs(
+    pub async fn spawn_logs(
         &self,
         service: Option<&str>,
         follow: bool,
         tail: usize,
     ) -> Result<tokio::process::Child> {
+        let yaml = self
+            .transformed_yaml(
+                &BTreeMap::new(),
+                UnresolvedInterpolation::PreserveForLifecycle,
+            )
+            .await?;
         let mut command = Command::new("docker");
         command.current_dir(&self.repository).arg("compose");
         self.add_profiles(&mut command);
-        self.add_files(&mut command);
         command
-            .args(["-p", &self.project_name, "logs", "--no-color"])
+            .args(["-p", &self.project_name, "-f", "-", "logs", "--no-color"])
             .arg(format!("--tail={tail}"));
         if follow {
             command.arg("--follow");
@@ -106,24 +131,39 @@ impl ComposeRuntime {
         }
         command
             .envs(&self.global_environment)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        command.spawn().map_err(|error| {
+        let mut child = command.spawn().map_err(|error| {
             RepoboxError::new(
                 ErrorKind::Runtime,
                 "compose_logs_failed",
                 format!("could not start Docker Compose logs: {error}"),
             )
-        })
+        })?;
+        let mut stdin = child.stdin.take().expect("piped stdin is available");
+        stdin.write_all(yaml.as_bytes()).await.map_err(|error| {
+            RepoboxError::new(
+                ErrorKind::Runtime,
+                "compose_logs_failed",
+                format!("could not send the transformed project to Docker Compose logs: {error}"),
+            )
+        })?;
+        drop(stdin);
+        Ok(child)
     }
 
     async fn compose_with_stdin(
         &self,
         args: &[&str],
         environment: &BTreeMap<String, String>,
-        quiet: bool,
-    ) -> Result<std::process::ExitStatus> {
-        let yaml = self.transformed_yaml(environment).await?;
+        stdio_policy: ComposeStdio,
+        error_code: &'static str,
+        unresolved_interpolation: UnresolvedInterpolation,
+    ) -> Result<ComposeExecution> {
+        let yaml = self
+            .transformed_yaml(environment, unresolved_interpolation)
+            .await?;
         let mut command = Command::new("docker");
         command.current_dir(&self.repository).arg("compose");
         self.add_profiles(&mut command);
@@ -133,25 +173,57 @@ impl ComposeRuntime {
             .envs(&self.global_environment)
             .envs(environment)
             .stdin(Stdio::piped());
-        if quiet {
-            command.stdout(Stdio::null()).stderr(Stdio::null());
-        } else {
-            command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        match stdio_policy {
+            ComposeStdio::Inherit => {
+                command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+            }
+            ComposeStdio::Null => {
+                command.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+            ComposeStdio::Capture => {
+                command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            }
         }
         let mut child = command.spawn().map_err(|error| {
             RepoboxError::new(
                 ErrorKind::Runtime,
-                "compose_start_failed",
+                error_code,
                 format!("could not start Docker Compose: {error}"),
             )
         })?;
-        child
-            .stdin
-            .take()
-            .expect("piped stdin is available")
-            .write_all(yaml.as_bytes())
-            .await?;
-        child.wait().await.map_err(Into::into)
+        let mut stdin = child.stdin.take().expect("piped stdin is available");
+        stdin.write_all(yaml.as_bytes()).await.map_err(|error| {
+            RepoboxError::new(
+                ErrorKind::Runtime,
+                error_code,
+                format!("could not send the transformed project to Docker Compose: {error}"),
+            )
+        })?;
+        drop(stdin);
+        match stdio_policy {
+            ComposeStdio::Capture => child
+                .wait_with_output()
+                .await
+                .map(ComposeExecution::Output)
+                .map_err(|error| {
+                    RepoboxError::new(
+                        ErrorKind::Runtime,
+                        error_code,
+                        format!("could not wait for Docker Compose: {error}"),
+                    )
+                }),
+            ComposeStdio::Inherit | ComposeStdio::Null => child
+                .wait()
+                .await
+                .map(ComposeExecution::Status)
+                .map_err(|error| {
+                    RepoboxError::new(
+                        ErrorKind::Runtime,
+                        error_code,
+                        format!("could not wait for Docker Compose: {error}"),
+                    )
+                }),
+        }
     }
 
     pub async fn start_quiet(&self, environment: &BTreeMap<String, String>) -> Result<()> {
@@ -177,7 +249,23 @@ impl ComposeRuntime {
         } else {
             vec!["up", "--remove-orphans"]
         };
-        let status = self.compose_with_stdin(&args, environment, quiet).await?;
+        let stdio = if quiet {
+            ComposeStdio::Null
+        } else {
+            ComposeStdio::Inherit
+        };
+        let ComposeExecution::Status(status) = self
+            .compose_with_stdin(
+                &args,
+                environment,
+                stdio,
+                "compose_start_failed",
+                UnresolvedInterpolation::Reject,
+            )
+            .await?
+        else {
+            unreachable!("non-capturing Compose execution returns an exit status")
+        };
         if status.success() {
             Ok(())
         } else {
@@ -190,17 +278,23 @@ impl ComposeRuntime {
     }
 
     async fn stop_internal(&self, quiet: bool) -> Result<()> {
-        let mut command = Command::new("docker");
-        command.current_dir(&self.repository).arg("compose");
-        self.add_profiles(&mut command);
-        self.add_files(&mut command);
-        command
-            .args(["-p", &self.project_name, "stop"])
-            .envs(&self.global_environment);
-        if quiet {
-            command.stdout(Stdio::null()).stderr(Stdio::null());
-        }
-        let status = command.status().await?;
+        let stdio = if quiet {
+            ComposeStdio::Null
+        } else {
+            ComposeStdio::Inherit
+        };
+        let ComposeExecution::Status(status) = self
+            .compose_with_stdin(
+                &["stop"],
+                &BTreeMap::new(),
+                stdio,
+                "compose_stop_failed",
+                UnresolvedInterpolation::PreserveForLifecycle,
+            )
+            .await?
+        else {
+            unreachable!("non-capturing Compose execution returns an exit status")
+        };
         if status.success() {
             Ok(())
         } else {
@@ -213,20 +307,27 @@ impl ComposeRuntime {
     }
 
     async fn restart_internal(&self, service: Option<&str>, quiet: bool) -> Result<()> {
-        let mut command = Command::new("docker");
-        command.current_dir(&self.repository).arg("compose");
-        self.add_profiles(&mut command);
-        self.add_files(&mut command);
-        command
-            .args(["-p", &self.project_name, "restart"])
-            .envs(&self.global_environment);
+        let mut args = vec!["restart"];
         if let Some(service) = service {
-            command.arg(service);
+            args.push(service);
         }
-        if quiet {
-            command.stdout(Stdio::null()).stderr(Stdio::null());
-        }
-        let status = command.status().await?;
+        let stdio = if quiet {
+            ComposeStdio::Null
+        } else {
+            ComposeStdio::Inherit
+        };
+        let ComposeExecution::Status(status) = self
+            .compose_with_stdin(
+                &args,
+                &BTreeMap::new(),
+                stdio,
+                "compose_restart_failed",
+                UnresolvedInterpolation::PreserveForLifecycle,
+            )
+            .await?
+        else {
+            unreachable!("non-capturing Compose execution returns an exit status")
+        };
         if status.success() {
             Ok(())
         } else {
@@ -243,12 +344,42 @@ impl ComposeRuntime {
             command.arg("--profile").arg(profile);
         }
     }
+}
 
-    fn add_files(&self, command: &mut Command) {
-        for file in &self.files {
-            command.arg("-f").arg(file);
+fn finalize_transformed_yaml(
+    yaml: String,
+    unresolved_interpolation: UnresolvedInterpolation,
+) -> String {
+    if matches!(
+        unresolved_interpolation,
+        UnresolvedInterpolation::PreserveForLifecycle
+    ) {
+        escape_compose_interpolation(&yaml)
+    } else {
+        yaml
+    }
+}
+
+fn escape_compose_interpolation(yaml: &str) -> String {
+    // `docker compose config` escapes resolved literal dollars as `$$`, while the
+    // `--no-interpolate` fallback leaves unresolved expressions as a single `$`.
+    // The transformed model is parsed by Compose once more, so escape only those
+    // unresolved single dollars and preserve already escaped pairs byte-for-byte.
+    let mut escaped = String::with_capacity(yaml.len());
+    let mut characters = yaml.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character != '$' {
+            escaped.push(character);
+            continue;
+        }
+        escaped.push('$');
+        if characters.peek() == Some(&'$') {
+            escaped.push(characters.next().expect("peeked dollar is available"));
+        } else {
+            escaped.push('$');
         }
     }
+    escaped
 }
 
 fn transform_project(
@@ -294,15 +425,18 @@ impl RuntimeDriver for ComposeRuntime {
     }
 
     async fn status(&self) -> Result<RuntimeStatus> {
-        let mut command = Command::new("docker");
-        command.current_dir(&self.repository).arg("compose");
-        self.add_profiles(&mut command);
-        self.add_files(&mut command);
-        let output = command
-            .args(["-p", &self.project_name, "ps", "--format", "json", "--all"])
-            .envs(&self.global_environment)
-            .output()
-            .await?;
+        let ComposeExecution::Output(output) = self
+            .compose_with_stdin(
+                &["ps", "--format", "json", "--all"],
+                &BTreeMap::new(),
+                ComposeStdio::Capture,
+                "compose_runtime_failed",
+                UnresolvedInterpolation::PreserveForLifecycle,
+            )
+            .await?
+        else {
+            unreachable!("capturing Compose execution returns output")
+        };
         if !output.status.success() {
             return Ok(RuntimeStatus {
                 running: false,
@@ -424,5 +558,19 @@ mod tests {
         let lines = "{\"Service\":\"web\",\"State\":\"running\"}\n{\"Service\":\"worker\",\"State\":\"exited\"}\n";
         assert_eq!(parse_status_values(array).unwrap().len(), 1);
         assert_eq!(parse_status_values(lines).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn transformed_yaml_cannot_be_interpolated_a_second_time() {
+        let yaml =
+            "required: ${MISSING:?required}\nliteral: $$HOME\nshorthand: $MISSING\n".to_owned();
+        assert_eq!(
+            finalize_transformed_yaml(yaml.clone(), UnresolvedInterpolation::PreserveForLifecycle),
+            "required: $${MISSING:?required}\nliteral: $$HOME\nshorthand: $$MISSING\n"
+        );
+        assert_eq!(
+            finalize_transformed_yaml(yaml.clone(), UnresolvedInterpolation::Reject),
+            yaml
+        );
     }
 }
