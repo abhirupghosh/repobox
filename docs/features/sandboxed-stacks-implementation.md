@@ -95,7 +95,7 @@ before signalling; persisted HTTP(S) URLs contain no userinfo, query, or fragmen
 | # | Decision | Blocks | Recommendation |
 |---|---|---|---|
 | D1 | Package-state store | AX-1 | **Resolved 2026-08-09 (user): GitHub issues** on `abhirupghosh/repobox` — one issue per package, track epics as parents, assignee = owner, PRs close via `Closes #N`. AX-1 re-scoped: protocol doc + PR template, no checkbox ledger |
-| D2 | Branch/namespace prefix | P1A-2, P1B-1, P2-7 | **Resolved: reuse `rbx-`** for stack-created branches; reap eligibility requires the `_repobox_identity` stamp plus age, never prefix alone; do not introduce `sbx-` |
+| D2 | Branch/namespace prefix `sbx-` vs existing `rbx-` | P1A-2, P1B-1, P2-7 | **Resolved 2026-08-10 (user): reuse the existing `rbx-` prefix** for stack-created branches — shipped in P1A-2 (`crates/repobox-core/src/identity.rs`); the P0-3 ADR still needs to ratify/record it. Reap eligibility is the `_repobox_identity` stamp + TTL, not the prefix: unstamped `rbx-` branches are listed read-only and never reaped |
 | D3 | Schema-compat ruling: relaxing required `compose_service` in committed `config-v1.json` | P1A-1 | Allow, with an explicit Compatibility-section entry (widens writer acceptance) |
 | D4 | Master-key distribution (design requires cross-machine-identical derived secrets) | P1B-5, P1B-7 | Master key in Infisical (machine identity); OS keyring as cache |
 | D5 | Home for ops runbooks | — | **Applied**: `platform/docs/runbooks/` with `.html` pairs |
