@@ -8,10 +8,12 @@ use repobox_core::{ErrorKind, RepoboxError, Result};
 use repobox_provider_planetscale::PlanetScaleCredentials;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 const KEYRING_SERVICE: &str = "repobox";
 const PROVIDER_KEY: &str = "provider.planetscale";
+const WORKSPACE_MASTER_KEY_ENV: &str = "REPOBOX_WORKSPACE_MASTER_KEY";
 
 trait KeyringBackend {
     fn get(&self, key: &str) -> std::result::Result<String, keyring::Error>;
@@ -193,6 +195,91 @@ impl CredentialStore {
         format!("database.{project_id}.{provider_branch}.{service}")
     }
 
+    // Wired into stack environment resolution by P1B-7.
+    #[allow(dead_code)]
+    pub fn workspace_secret_key(workspace_id: Uuid) -> String {
+        format!("workspace.{workspace_id}.master")
+    }
+
+    // Wired into stack environment resolution by P1B-7.
+    #[allow(dead_code)]
+    pub fn store_workspace_master_key(
+        &self,
+        workspace_id: Uuid,
+        master: &str,
+    ) -> Result<CredentialSource> {
+        self.store_value_with(
+            &Self::workspace_secret_key(workspace_id),
+            master.to_owned(),
+            &SystemKeyring,
+        )
+    }
+
+    /// Loads the Infisical-provisioned workspace master key, falling back to its local cache.
+    ///
+    /// The environment value is canonical under D4. This function never mints a replacement:
+    /// doing so would let two machines derive different secrets for the same environment.
+    // Wired into stack environment resolution by P1B-7.
+    #[allow(dead_code)]
+    pub fn workspace_master_key(&self, workspace_id: Uuid, no_input: bool) -> Result<String> {
+        let environment_master = env::var(WORKSPACE_MASTER_KEY_ENV)
+            .ok()
+            .filter(|value| !value.is_empty());
+        self.workspace_master_key_with(
+            workspace_id,
+            no_input,
+            environment_master.as_deref(),
+            &SystemKeyring,
+        )
+    }
+
+    fn workspace_master_key_with<B: KeyringBackend>(
+        &self,
+        workspace_id: Uuid,
+        no_input: bool,
+        environment_master: Option<&str>,
+        keyring: &B,
+    ) -> Result<String> {
+        if let Some(master) = environment_master {
+            let key = Self::workspace_secret_key(workspace_id);
+            if let Err(refresh_error) = self.store_value_with(&key, master.to_owned(), keyring) {
+                if let Err(invalidation_error) = self.invalidate_cached_value(&key) {
+                    return Err(RepoboxError::new(
+                        refresh_error.kind,
+                        refresh_error.code.clone(),
+                        format!(
+                            "{}; the stale workspace-master-key cache could not be invalidated: {}",
+                            refresh_error.message, invalidation_error.message
+                        ),
+                    )
+                    .with_suggestion(
+                        "Restore secure credential-file access, then retry with REPOBOX_WORKSPACE_MASTER_KEY supplied by Infisical.",
+                    ));
+                }
+                return Err(refresh_error);
+            }
+            return Ok(master.to_owned());
+        }
+
+        if let Some((master, _)) =
+            self.stored_value_with(&Self::workspace_secret_key(workspace_id), keyring)?
+        {
+            return Ok(master);
+        }
+
+        let suggestion = if no_input {
+            "Run `infisical run --env=preprod --path=/repobox -- repobox stack up --no-input` so REPOBOX_WORKSPACE_MASTER_KEY is supplied by the machine identity."
+        } else {
+            "Run `infisical run --env=preprod --path=/repobox -- repobox stack up` so REPOBOX_WORKSPACE_MASTER_KEY is supplied by the machine identity."
+        };
+        Err(RepoboxError::new(
+            ErrorKind::Usage,
+            "workspace_master_key_missing",
+            "REPOBOX_WORKSPACE_MASTER_KEY is absent and no cached workspace master key exists",
+        )
+        .with_suggestion(suggestion))
+    }
+
     pub fn store_database_urls(
         &self,
         key: &str,
@@ -362,6 +449,18 @@ impl CredentialStore {
         Ok(CredentialSource::PermissionLockedFile)
     }
 
+    /// Blocks reads of a cached value without requiring access to the backing keyring entry.
+    ///
+    /// A later successful store clears this tombstone through the normal metadata update path.
+    fn invalidate_cached_value(&self, key: &str) -> Result<()> {
+        let mut file = self.read_file()?;
+        file.schema_version = schema_version();
+        file.items.remove(key);
+        file.keyring_items.remove(key);
+        file.removed_items.insert(key.to_owned());
+        self.write_file(&file)
+    }
+
     fn remove_stored_value_with<B: KeyringBackend>(&self, key: &str, keyring: &B) -> Result<()> {
         let mut file = self.read_file()?;
         let fallback_present = file.items.contains_key(key);
@@ -428,6 +527,94 @@ impl CredentialStore {
         set_private_permissions(&self.fallback_path)?;
         Ok(())
     }
+}
+
+/// Derives a stable 32-byte secret using RFC 5869 HKDF-SHA256 and standard base64.
+// Wired into stack environment resolution by P1B-7.
+#[allow(dead_code)]
+pub fn derive_stable_secret(
+    master: &[u8],
+    workspace_id: Uuid,
+    environment: &str,
+    name: &str,
+) -> String {
+    let info = format!("repobox:stable-secret:{environment}:{name}");
+    let derived = hkdf_sha256(master, workspace_id.as_bytes(), info.as_bytes(), 32);
+    base64_standard(&derived)
+}
+
+fn hkdf_sha256(input_key_material: &[u8], salt: &[u8], info: &[u8], length: usize) -> Vec<u8> {
+    const HASH_LENGTH: usize = 32;
+    assert!(length <= 255 * HASH_LENGTH, "HKDF output is too long");
+
+    let zero_salt = [0_u8; HASH_LENGTH];
+    let effective_salt = if salt.is_empty() { &zero_salt } else { salt };
+    let pseudorandom_key = hmac_sha256(effective_salt, input_key_material);
+    let mut output = Vec::with_capacity(length);
+    let mut previous = Vec::new();
+
+    for counter in 1..=length.div_ceil(HASH_LENGTH) {
+        let mut block_input = Vec::with_capacity(previous.len() + info.len() + 1);
+        block_input.extend_from_slice(&previous);
+        block_input.extend_from_slice(info);
+        block_input.push(u8::try_from(counter).expect("HKDF block counter is bounded"));
+        previous = hmac_sha256(&pseudorandom_key, &block_input).to_vec();
+        output.extend_from_slice(&previous);
+    }
+    output.truncate(length);
+    output
+}
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK_LENGTH: usize = 64;
+    let mut normalized_key = [0_u8; BLOCK_LENGTH];
+    if key.len() > BLOCK_LENGTH {
+        normalized_key[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        normalized_key[..key.len()].copy_from_slice(key);
+    }
+
+    let mut inner_pad = [0x36_u8; BLOCK_LENGTH];
+    let mut outer_pad = [0x5c_u8; BLOCK_LENGTH];
+    for (index, byte) in normalized_key.iter().enumerate() {
+        inner_pad[index] ^= byte;
+        outer_pad[index] ^= byte;
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(inner_pad);
+    inner.update(message);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(outer_pad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+fn base64_standard(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or_default();
+        let third = chunk.get(2).copied().unwrap_or_default();
+        output.push(char::from(ALPHABET[usize::from(first >> 2)]));
+        output.push(char::from(
+            ALPHABET[usize::from(((first & 0x03) << 4) | (second >> 4))],
+        ));
+        output.push(if chunk.len() > 1 {
+            char::from(ALPHABET[usize::from(((second & 0x0f) << 2) | (third >> 6))])
+        } else {
+            '='
+        });
+        output.push(if chunk.len() > 2 {
+            char::from(ALPHABET[usize::from(third & 0x3f)])
+        } else {
+            '='
+        });
+    }
+    output
 }
 
 fn encode_provider_secret(credentials: &PlanetScaleCredentials) -> Result<String> {
@@ -719,6 +906,176 @@ mod tests {
             file.keyring_items.insert(key.to_owned());
         }
         store.write_file(&file).unwrap();
+    }
+
+    #[test]
+    fn hkdf_matches_rfc5869_vectors() {
+        let input_key_material = vec![0x0b; 22];
+        let salt = hex::decode("000102030405060708090a0b0c").unwrap();
+        let info = hex::decode("f0f1f2f3f4f5f6f7f8f9").unwrap();
+        let expected = hex::decode(
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+        )
+        .unwrap();
+
+        assert_eq!(hkdf_sha256(&input_key_material, &salt, &info, 42), expected);
+    }
+
+    #[test]
+    fn stable_secret_is_deterministic_and_domain_separated() {
+        let workspace_id = Uuid::parse_str("a13a9414-4a68-4c7d-ab8a-46ec90220e5c").unwrap();
+        let master = b"canonical-workspace-master";
+        let first = derive_stable_secret(master, workspace_id, "feature/demo", "DEV_LOGIN_SECRET");
+        let second = derive_stable_secret(master, workspace_id, "feature/demo", "DEV_LOGIN_SECRET");
+        let other_environment =
+            derive_stable_secret(master, workspace_id, "feature/other", "DEV_LOGIN_SECRET");
+        let other_name = derive_stable_secret(
+            master,
+            workspace_id,
+            "feature/demo",
+            "SESSION_COOKIE_PASSWORD",
+        );
+
+        assert_eq!(first, second);
+        assert_ne!(first, other_environment);
+        assert_ne!(first, other_name);
+        assert_eq!(first.len(), 44);
+        assert!(first.ends_with('='));
+    }
+
+    #[test]
+    fn workspace_master_key_missing_is_usage_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(temp.path().join("credentials.json"));
+        let keyring = FakeKeyring::default();
+        let workspace_id = Uuid::parse_str("a13a9414-4a68-4c7d-ab8a-46ec90220e5c").unwrap();
+
+        let error = store
+            .workspace_master_key_with(workspace_id, true, None, &keyring)
+            .unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::Usage);
+        assert_eq!(error.code, "workspace_master_key_missing");
+        assert!(error.suggestion.as_deref().unwrap().contains(
+            "infisical run --env=preprod --path=/repobox -- repobox stack up --no-input"
+        ));
+    }
+
+    #[test]
+    fn canonical_workspace_master_key_populates_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(temp.path().join("credentials.json"));
+        let keyring = FakeKeyring::default();
+        let workspace_id = Uuid::parse_str("a13a9414-4a68-4c7d-ab8a-46ec90220e5c").unwrap();
+
+        let master = store
+            .workspace_master_key_with(workspace_id, true, Some("infisical-canonical"), &keyring)
+            .unwrap();
+
+        assert_eq!(master, "infisical-canonical");
+        assert_eq!(
+            keyring.value.borrow().as_deref(),
+            Some("infisical-canonical")
+        );
+        assert_eq!(keyring.set_calls.get(), 1);
+    }
+
+    #[test]
+    fn canonical_workspace_master_key_refreshes_stale_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(temp.path().join("credentials.json"));
+        let keyring = FakeKeyring::with_value("stale-cache");
+        let workspace_id = Uuid::parse_str("a13a9414-4a68-4c7d-ab8a-46ec90220e5c").unwrap();
+
+        let master = store
+            .workspace_master_key_with(workspace_id, true, Some("infisical-canonical"), &keyring)
+            .unwrap();
+
+        assert_eq!(master, "infisical-canonical");
+        assert_eq!(
+            keyring.value.borrow().as_deref(),
+            Some("infisical-canonical")
+        );
+        assert_eq!(keyring.set_calls.get(), 1);
+
+        let cached = store
+            .workspace_master_key_with(workspace_id, true, None, &keyring)
+            .unwrap();
+        assert_eq!(cached, "infisical-canonical");
+    }
+
+    #[test]
+    fn failed_canonical_refresh_tombstones_stale_cache_until_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(temp.path().join("credentials.json"));
+        let workspace_id = Uuid::parse_str("a13a9414-4a68-4c7d-ab8a-46ec90220e5c").unwrap();
+        let key = CredentialStore::workspace_secret_key(workspace_id);
+        seed_secret_file(&store, &key, None, true);
+        let keyring = FakeKeyring::with_value("stale-cache");
+        keyring.set_failure.set(Some(FakeFailure::Unavailable));
+
+        let refresh_error = store
+            .workspace_master_key_with(workspace_id, true, Some("rotated-canonical"), &keyring)
+            .unwrap_err();
+
+        assert_eq!(refresh_error.code, "credential_store_failed");
+        assert_eq!(keyring.value.borrow().as_deref(), Some("stale-cache"));
+        let file = store.read_file().unwrap();
+        assert!(!file.items.contains_key(&key));
+        assert!(!file.keyring_items.contains(&key));
+        assert!(file.removed_items.contains(&key));
+
+        keyring.set_failure.set(None);
+        let offline_error = store
+            .workspace_master_key_with(workspace_id, true, None, &keyring)
+            .unwrap_err();
+        assert_eq!(offline_error.code, "workspace_master_key_missing");
+
+        let refreshed = store
+            .workspace_master_key_with(workspace_id, true, Some("rotated-canonical"), &keyring)
+            .unwrap();
+        assert_eq!(refreshed, "rotated-canonical");
+        assert_eq!(keyring.value.borrow().as_deref(), Some("rotated-canonical"));
+        assert!(!store.read_file().unwrap().removed_items.contains(&key));
+
+        let cached = store
+            .workspace_master_key_with(workspace_id, true, None, &keyring)
+            .unwrap();
+        assert_eq!(cached, "rotated-canonical");
+    }
+
+    #[test]
+    fn cached_workspace_master_key_is_used_offline() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(temp.path().join("credentials.json"));
+        let keyring = FakeKeyring::with_value("cached-master");
+        let workspace_id = Uuid::parse_str("a13a9414-4a68-4c7d-ab8a-46ec90220e5c").unwrap();
+
+        let master = store
+            .workspace_master_key_with(workspace_id, true, None, &keyring)
+            .unwrap();
+
+        assert_eq!(master, "cached-master");
+    }
+
+    #[test]
+    fn canonical_workspace_master_key_uses_file_cache_when_keyring_is_unavailable() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(temp.path().join("credentials.json"));
+        let keyring = FakeKeyring::default();
+        keyring.get_failure.set(Some(FakeFailure::Unavailable));
+        let workspace_id = Uuid::parse_str("a13a9414-4a68-4c7d-ab8a-46ec90220e5c").unwrap();
+
+        let master = store
+            .workspace_master_key_with(workspace_id, true, Some("infisical-canonical"), &keyring)
+            .unwrap();
+        assert_eq!(master, "infisical-canonical");
+        assert_eq!(keyring.set_calls.get(), 0);
+
+        let cached = store
+            .workspace_master_key_with(workspace_id, true, None, &keyring)
+            .unwrap();
+        assert_eq!(cached, "infisical-canonical");
     }
 
     #[test]

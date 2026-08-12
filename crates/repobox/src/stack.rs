@@ -82,7 +82,13 @@ impl WorkspaceContext {
             .parent()
             .expect("a workspace manifest has a parent")
             .to_path_buf();
-        let config = WorkspaceConfig::load(&manifest_path)?;
+        let config = WorkspaceConfig::load(&manifest_path).map_err(|error| {
+            if error.code == "workspace_read_failed" {
+                error
+            } else {
+                StackErrorCode::WorkspaceManifestInvalid.error(error.message)
+            }
+        })?;
 
         Ok(Self {
             workspace_root,
@@ -534,6 +540,18 @@ mod tests {
             error.suggestion.as_deref(),
             Some(StackErrorCode::WorkspaceManifestNotFound.suggestion())
         );
+    }
+
+    #[test]
+    fn workspace_context_reports_catalog_error_when_manifest_is_invalid() {
+        let directory = tempdir().expect("workspace tempdir");
+        let manifest = directory.path().join("repobox.workspace.yml");
+        fs::write(&manifest, "version: definitely-not-a-number\n")
+            .expect("write invalid workspace manifest");
+
+        let error = WorkspaceContext::load(directory.path()).expect_err("manifest is invalid");
+
+        assert_catalog_error(error, StackErrorCode::WorkspaceManifestInvalid);
     }
 
     #[test]

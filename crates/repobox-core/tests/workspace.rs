@@ -171,6 +171,18 @@ fn rejects_unknown_binding_reference() {
 }
 
 #[test]
+fn allows_state_binding_reference_in_consumes() {
+    let manifest = BASE_MANIFEST.replace(
+        "    local: { exec: [run] }\n",
+        "    local: { exec: [run] }\n    consumes: [postgres]\n",
+    );
+
+    let config = WorkspaceConfig::from_yaml(&manifest)
+        .expect("a code binding may consume a declared state binding");
+    assert_eq!(config.bindings["api"].consumes, ["postgres"]);
+}
+
+#[test]
 fn rejects_duplicate_workspace_env() {
     let mut config = base_config();
     let clone = config.bindings["api"].clone();
