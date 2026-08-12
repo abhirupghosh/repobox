@@ -67,7 +67,7 @@ So the recommendation is: **repobox becomes the implementation of that Phase 1**
 | No hosted/shareable sandbox URL in Phase 1–3 | Phase 4 `--hosted`, wrapping `railway environment new --duplicate preprod` (the mechanism `pr-preview.yml` already uses) |
 | `shared` = preprod's *live* deployment, so a preprod redeploy changes your sandbox mid-session; no offline mode | Phase 4 image publishing + an `image:` binding mode (no registry push exists today in any repo — Railway builds from committed Dockerfiles into its internal store) |
 | Shared preprod Postgres is genuinely shared — a bad write hits everyone | A read-only Xata credential as the default, `--write` behind confirmation, and a hard refusal to inject `ALEMBIC_DATABASE_URL` in shared mode |
-| No live cross-developer registry service | The provider's own branch list, filtered by prefix, plus a nightly GitHub Actions reaper |
+| No live cross-developer registry service | The provider's own branch list, plus a nightly GitHub Actions reaper gated by the `_repobox_identity` stamp + TTL (D2, resolved: `rbx-` is shared with pre-existing unstamped branches, so reap eligibility can no longer key off the prefix alone) |
 
 ---
 
@@ -149,13 +149,13 @@ plan  environment=fix/outbox-dedup  workspace=platform
                requires a Railway variable write plus restart.
                Add --local web to exercise your api through a UI.
 
-  postgres   branch   xata  sbx-3f9a1c22-fix-outbox-dedup-9b41   (source: --branch)
+  postgres   branch   xata  rbx-3f9a1c22-fix-outbox-dedup-9b41   (source: --branch)
   redis      local    redis://127.0.0.1:16379/0        (source: guard: never shared)
   temporal   local    127.0.0.1:17233                  (source: guard: local worker in scope)
   nats       off      NEURA_NATS_URL=""             (source: default)
   blob       skipped  storage.tier=platform            (source: default)
 
-  isolation  namespace=sbx-3f9a1c22-fix-outbox-dedup-9b41
+  isolation  namespace=rbx-3f9a1c22-fix-outbox-dedup-9b41
 ```
 
 What happens, each step recorded in the append-only job ledger (`crates/repobox-core/src/jobs.rs`) so a failure is resumable with `repobox job resume`:
@@ -214,7 +214,7 @@ repobox stack list --remote --json    # every live sandbox org-wide, from the pr
 repobox stack prune --older-than 72h --yes --json
 ```
 
-No registry service, no daemon. The provider's branch list *is* the registry: every branch repobox creates carries the deterministic `sbx-<project8>-` prefix and a creation timestamp. A nightly GitHub Action runs `repobox stack prune`. This satisfies the phase plan's D16 "reaper, phase-1-mandatory" and its "registry lives outside the product DB" constraint (invariant 5 — the constraint the unmerged branch's implementation violated) without introducing new infrastructure. **Prerequisite:** the non-interactive CLI and the reaper both need an org-level Xata API key, which does not exist yet (`.brainstorm/phase0a/coordination-notes.md:92` logs it as a Phase-1 blocker) — minting it is a hard prerequisite, not a follow-up.
+No registry service, no daemon. The provider's branch list *is* the registry: every branch repobox creates carries the deterministic `rbx-<project8>-` prefix (D2, resolved: reuse the existing `rbx-` prefix rather than a new `sbx-` one) and a creation timestamp — enough to enumerate candidates, though reap *eligibility* is gated by the `_repobox_identity` stamp + TTL, not the prefix (see Phase 2 below). A nightly GitHub Action runs `repobox stack prune`. This satisfies the phase plan's D16 "reaper, phase-1-mandatory" and its "registry lives outside the product DB" constraint (invariant 5 — the constraint the unmerged branch's implementation violated) without introducing new infrastructure. **Prerequisite satisfied by P0-1:** the non-interactive CLI and reaper org-level Xata API key is provisioned for the `repobox-agents` machine identity; `.brainstorm/phase0a/coordination-notes.md:92` records the original Phase-1 blocker.
 
 ---
 
@@ -249,7 +249,7 @@ For every stateful service declaring a `namespace_env`, repobox sets it from one
 
 ```
 namespace = namespace_prefix(project_id, environment)
-          = "sbx-" + project_id[..8] + "-" + slug(environment) + "-" + sha256(project_id:environment)[..4]
+          = "rbx-" + project_id[..8] + "-" + slug(environment) + "-" + sha256(project_id:environment)[..4]
 ```
 
 This is a thin wrapper over the identical SHA-256 that `provider_branch_name` (`crates/repobox-core/src/identity.rs:39`) already computes, so a keyspace prefix, an S3 prefix, a Temporal namespace, a trace environment tag and a data branch name are provably the same identity. Unconditional application is the property that makes `shared` mode safe by construction rather than by convention.
@@ -436,7 +436,7 @@ Preprod Postgres is on **Xata** (cutover executed 2026-08-05, `docs/runbooks/db-
 
 **The branch identity stamp is what makes this safe.** repobox writes `_repobox_identity` on every branch it creates and verifies it *before* injecting any `DATABASE_URL` under `branch` mode and *before* running any migration. A stamp reading `preprod` or `prod` is a hard refusal. This matters because refusing at repobox's own boundary is not enough — a developer who exports `ALEMBIC_DATABASE_URL` by hand, or runs the api container's entrypoint (`app/db/migrate.py` under `pg_advisory_lock(839271)`) instead of bare uvicorn, bypasses a boundary check but not a stamp check.
 
-**Provider note.** repobox v0.1 ships one `DatabaseProvider` implementation — PlanetScale, pinned at ~8 wiring sites (`crates/repobox/src/app.rs:235,2516,2521`…) over an existing trait seam (`crates/repobox-core/src/provider.rs:103`, already exercised by a `FakeProvider` in tests). That provider is now **production's** engine per D10, and D10's research note records PlanetScale branches as restore-based, not copy-on-write — minutes at preprod's data size, versus Xata's seconds. Phase 2 adds `repobox-provider-xata` and makes selection config-driven through the `RemoteServiceConfig` tagged enum. PlanetScale support stays for production-adjacent use. The trait needs a light audit first: it currently speaks PlanetScale's nouns (organizations, cluster sizes, backups, inherited roles). **Hard prerequisite:** an org-level Xata API key for non-interactive use — none exists today (`coordination-notes.md:92`); the existing harness authenticates via the interactive `xata` CLI, which cannot serve a reaper.
+**Provider note.** repobox v0.1 ships one `DatabaseProvider` implementation — PlanetScale, pinned at ~8 wiring sites (`crates/repobox/src/app.rs:235,2516,2521`…) over an existing trait seam (`crates/repobox-core/src/provider.rs:103`, already exercised by a `FakeProvider` in tests). That provider is now **production's** engine per D10, and D10's research note records PlanetScale branches as restore-based, not copy-on-write — minutes at preprod's data size, versus Xata's seconds. Phase 2 adds `repobox-provider-xata` and makes selection config-driven through the `RemoteServiceConfig` tagged enum. PlanetScale support stays for production-adjacent use. The trait needs a light audit first: it currently speaks PlanetScale's nouns (organizations, cluster sizes, backups, inherited roles). **Prerequisite satisfied by P0-1:** the org-level Xata API key for non-interactive use is provisioned for the `repobox-agents` machine identity; `coordination-notes.md:92` records why the interactive `xata` CLI alone could not serve a reaper.
 
 ### 4.2 Redis — never shared today
 
@@ -474,7 +474,7 @@ WorkOS, Stripe, Resend, OpenRouter, Langfuse, and the integration providers (Fre
 
 ### Phase 0 — the spike (days, no Rust)
 
-Commit `repobox.workspace.yml` plus a ~200-line `scripts/repobox-stack.sh` to `abhirupghosh/platform` that implements the three flows by shelling to `railway variables` / `infisical run`, `bun run serve --backend <url>`, `uvicorn`, and — for shared data — a read-only Xata credential. **Throwaway** — its only purpose is to validate the manifest shape before any Rust is written, and to force the three non-code prerequisites: mint the org-level Xata API key, create the read-only role on the Xata preprod branch, and record the "repobox implements Phase 1" ADR. (The preprod hostname question is already closed: `api.staging.example.com` resolves; `staging.api.example.com` does not — fix `SETUP.md:457` and `docs/architecture/environments.md:112`.)
+Commit `repobox.workspace.yml` plus a ~200-line `scripts/repobox-stack.sh` to `abhirupghosh/platform` that implements the three flows by shelling to `railway variables` / `infisical run`, `bun run serve --backend <url>`, `uvicorn`, and — for shared data — a read-only Xata credential. **Throwaway** — its only purpose is to validate the manifest shape before any Rust is written, and to force the three non-code prerequisites: verify the provisioned org-level Xata API key, verify the read-only role on the Xata preprod branch, and record the "repobox implements Phase 1" ADR. (The preprod hostname question is already closed: `api.staging.example.com` resolves; `staging.api.example.com` does not — fix `SETUP.md:457` and `docs/architecture/environments.md:112`.)
 
 ### Phase 1 — `repobox stack`, usable end-to-end (~1–2 weeks)
 
@@ -496,11 +496,11 @@ Scoped deliberately to **exec recipes only** — no container builds, no new pro
 
 ### Phase 2 — real branchable data (+2–3 weeks; unblocked — the Xata cutover already happened)
 
-- **New crate `crates/repobox-provider-xata`** implementing `DatabaseProvider` (`crates/repobox-core/src/provider.rs`), after a light audit of the trait's PlanetScale-shaped nouns. Xata has no Terraform provider; the phase plan already specifies wrapping the REST API directly, with "reset = delete + recreate" and exponential backoff for control-plane blips. Prerequisite: the org-level Xata API key (interactive `xata auth login` cannot serve a reaper).
+- **New crate `crates/repobox-provider-xata`** implementing `DatabaseProvider` (`crates/repobox-core/src/provider.rs`), after a light audit of the trait's PlanetScale-shaped nouns. Xata has no Terraform provider; the phase plan already specifies wrapping the REST API directly, with "reset = delete + recreate" and exponential backoff for control-plane blips. The P0-1-provisioned org-level Xata API key supplies non-interactive authentication (interactive `xata auth login` cannot serve a reaper).
 - Provider selection driven by the `RemoteServiceConfig` tagged enum, replacing the hardcoded `PlanetScaleClient` at the ~8 wiring sites in `crates/repobox/src/app.rs`.
 - `_repobox_identity` stamp write + verify; migration refusal keyed off the stamp.
 - `preflight:` hook shelling to `scripts/db_preflight.py` before a branch is handed to any process.
-- `repobox stack list --remote` and `prune --older-than`, reaping Xata branches by the `sbx-` prefix. Nightly GitHub Action calling the same binary with a service token.
+- `repobox stack list --remote` and `prune --older-than`; reap eligibility is the `_repobox_identity` stamp (marks a stack sandbox) plus TTL, not the `rbx-` prefix — unstamped `rbx-` branches are listed read-only and never reaped. Nightly GitHub Action calling the same binary with a service token.
 
 ### Phase 3 — containerized local bindings (+2–3 weeks)
 
@@ -557,7 +557,7 @@ The last one deserves a sentence: `alien dev` is `Platform::Local`-only, deliber
 
 **Shared preprod Postgres reachable from every laptop.** Post-cutover this is a direct TLS connection to Xata, not a public proxy — better than the pre-cutover world, but the exposure is now credential hygiene plus connection budget. The seatbelts: the default credential is **read-only** (must be created before rollout, or this ships with no seatbelt at all — hard prerequisite), sandbox pools are small against Xata's `max_connections=100` of which preprod's own services plan ~85, and `stack down` closes the pool.
 
-**Sandbox data-sharing semantics conflict with the phase plan's naming.** repobox derives branch names deterministically from `(project_id, environment)`, so two developers — or a developer and their agent — on the same git branch converge on the *same* branch. `.brainstorm/04-phase-plan.md` specifies `sbx-{owner}-{slug}`, which gives every owner a *different* branch. The task brief says data should be shared across sandboxes by default, which favours the deterministic form; the phase plan favours owner isolation. **This needs an explicit decision before Phase 2**, and the derivation should be made configurable either way.
+**Sandbox data-sharing semantics conflict with the phase plan's naming.** repobox derives branch names deterministically from `(project_id, environment)`, so two developers — or a developer and their agent — on the same git branch converge on the *same* branch. `.brainstorm/04-phase-plan.md` specifies `sbx-{owner}-{slug}`, which gives every owner a *different* branch. (The letters themselves are settled — D2 resolved to reuse the existing `rbx-` prefix, and that's what shipped in P1A-2; the conflict below is about the *shape* of the name, owner-scoped vs. deterministic, not the prefix string.) The task brief says data should be shared across sandboxes by default, which favours the deterministic form; the phase plan favours owner isolation. **This needs an explicit decision before Phase 2**, and the derivation should be made configurable either way.
 
 **`shared` means preprod's live deployment, not a pinned artifact.** A preprod redeploy mid-session changes your sandbox's behaviour under you; offline work is impossible; you cannot combine pinned code with branched data. Image publishing plus the `image:` binding mode (Phase 4) is the fix, and it is deliberately deferred — no repo pushes images anywhere today.
 
@@ -575,7 +575,7 @@ The last one deserves a sentence: `alien dev` is `Platform::Local`-only, deliber
 
 ### Open questions
 
-1. **Finish Phase 0a's execute half.** The cutover itself happened (2026-08-05), but `baselines.md` still has no real `branch_smoke` timing row, and the org-level Xata API key does not exist. Both are Phase 1/2 prerequisites; neither is large.
+1. **Finish Phase 0a's execute half.** The cutover itself happened (2026-08-05), and P0-1 provisioned the org-level Xata API key. `baselines.md` still needs the real `branch_smoke` timing row before the Phase-0 exit gate.
 2. **Deterministic-shared or owner-scoped branch names?** See above. Affects the registry, the reaper, and whether an agent shares its human's data.
 3. **Does repobox replace `platform sandbox up`, or become its engine?** The phase plan puts the CLI home in the existing `platform` user CLI (ADR-0017 posture). Two plausible answers: repobox is the tool and `platform sandbox` is never built, or `platform sandbox` shells out to repobox. Pick one in the ADR before Phase 1 ships, or both exist forever. D10 and the phase plan must be cross-referenced either way — today they do not mention repobox at all.
 4. **Blob read-through.** Does `providers/s3.py` grow an `S3_KEY_PREFIX_FALLBACK` so a branched sandbox can read preprod's existing objects while writing to its own prefix? Without it, every knowledge-file flow in a branched sandbox sees dangling references.
@@ -591,7 +591,7 @@ Six load-bearing claims from the first draft were independently fact-checked aga
 
 1. **`transform_project` reuse** — the compose transform is service-generic and reusable verbatim, but its input pipeline is PlanetScale-only; a new declaration/resolution layer is required, plus `stop`/`restart`/`logs`/`status` parity and `links`/`network_mode` handling (§3.6, §5).
 2. **The frontend seam** — `PEPPER_API_URL` only; `NEURA_API_URL` has zero callers; the seam is a `src/`-scoped invariant (scripts carry their own fallbacks); "deployed frontend cannot be repointed" was false — the guard is justified by blast radius, not impossibility (§1, §3.3).
-3. **Phase-plan alignment** — the spec match is verbatim, but the sandbox CLI is 0% built on `main`; the prior build lives on an unmerged branch whose registry design invariant 5 explicitly repudiates; the Xata REST path is blocked on a nonexistent org API key (§1, §5).
+3. **Phase-plan alignment** — the spec match is verbatim, and the package DAG is now landing on `main`; the prior build lives on an unmerged branch whose registry design invariant 5 explicitly repudiates. P0-1 removed the former Xata REST credential blocker (§1, §5).
 4. **D10 and repobox** — D10 never mentions repobox (no Neura repo does); repobox v0.1 predates D10 and its PlanetScale provider is now *production's* engine; "repobox targets the wrong provider" was a category error — the real work item is `repobox-provider-xata` over the existing trait seam, plus an ADR recording the new decision (§1, §4.1).
 5. **Where preprod's data lives** — the Railway-TCP-proxy runbook is stale; preprod cut over to Xata and production to PlanetScale on 2026-08-05; Xata CoW branching is proven at 63.7 s. The entire shared-mode proxy machinery in the first draft was deleted in favour of direct TLS + read-only credential (§2, §4.1, §5, §7).
 6. **Registries and compose** — confirmed: no repo pushes images to any registry (Railway builds committed Dockerfiles into its internal store; the frontend has no prod deploy workflow). But "repobox cannot attach to a compose file here" was overstated — the real defects are `COMPOSE_NAMES` detection and the non-optional `compose_service`, both small fixes (§3.6, §5, §7).

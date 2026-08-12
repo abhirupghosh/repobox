@@ -20,6 +20,16 @@ repobox
 ├── pull
 ├── status
 ├── logs
+├── stack
+│   ├── up
+│   ├── down
+│   ├── status
+│   ├── url
+│   ├── exec
+│   ├── list
+│   ├── prune
+│   ├── logs
+│   └── restart
 ├── auth
 │   ├── login
 │   ├── status
@@ -55,6 +65,10 @@ repobox
 ├── agent-context
 └── help
 ```
+
+Stack commands discover the nearest `repobox.workspace.yml` by walking upward from
+`--repo PATH` (or the current directory). Use
+`repobox config schema --workspace --json` to inspect its strict versioned contract.
 
 All help pages include concrete examples. Long prose is available through `repobox help setup|agents|data|connections|environment|environments|formatting|config|exit-codes|stack`.
 
@@ -282,10 +296,17 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 | `binding_cycle_detected` | 2 | Workspace publishes and consumes declarations form a dependency cycle. | Inspect `repobox.workspace.yml`, remove the reported publishes/consumes cycle, and retry `repobox stack up`. |
 | `stack_state_invalid` | 5 | Persisted stack state is corrupt, has an unsupported version, or has an unavailable or unverifiable process start identity. | Do not signal processes or delete state blindly; inspect `repobox stack status --json` and repair the reported state or process identity before retrying. |
 | `provider_branch_listing_unavailable` | 1 | The provider could not return a complete branch listing with trustworthy timestamps. | Retry `repobox stack list --remote --json` and confirm complete provider timestamps before running prune. |
+| `provider_operation_unsupported` | 2 | The selected database provider does not implement the requested operation. | Run `repobox agent-context --json` to inspect the configured provider, then choose an operation that provider supports. |
+| `secret_source_unavailable` | 3 | The configured Infisical or Railway secret source is not installed or reachable. | Run `infisical login` or configure a Railway token, then retry `repobox stack up`. |
+| `secret_bundle_failed` | 1 | The configured secret source could not return or parse the required bundle. | Verify the configured Infisical or Railway bundle path, then retry `repobox stack up --json --no-input`. |
+| `secret_source_unauthorized` | 4 | The configured secret source rejected its credential. | Run `infisical login` or refresh the configured Railway token, then retry `repobox stack up`. |
+| `shared_database_credential_unproven` | 5 | Shared Postgres did not resolve exclusively from the provisioned read-only tooling secret. | Run `infisical secrets get XATA_PREPROD_RO_URL --env=preprod --path=/repobox --plain >/dev/null`, then retry `repobox stack up --shared postgres`. |
 
 ## Compatibility
 
 - `schema_version: 1` is the compatibility boundary for output and config.
+- Making a previously required config field optional is widening writer acceptance and is
+  backward-compatible within schema version 1; this ruling applies to `local.compose_service`.
 - Additive fields and commands are allowed in v0.x; consumers must ignore unknown response fields.
 - Field removal, semantic reuse, or exit-code reassignment requires a major version.
 - Committed schemas under `docs/schemas/` are regenerated and diffed in CI.
