@@ -971,6 +971,7 @@ fn resolve_stack_environment(
         }
         let value = template.replace("{namespace}", &table.isolation.namespace);
         insert_environment_value(&mut variables, &mut layers, name, &value, LAYER_ATTACHMENT);
+        redactor.add(&value);
     }
 
     let build_args = attachments
@@ -1117,6 +1118,7 @@ fn planned_stack_environment(
                 .generated_stable
                 .iter()
                 .any(|generated| generated == name);
+        let manifest_override = manifest.secrets.overrides.contains_key(name);
         assignments.insert(
             name.clone(),
             EnvAssignment {
@@ -1124,13 +1126,13 @@ fn planned_stack_environment(
                 layer: EnvLayer::Attachment,
                 source: if generated {
                     "generated_stable".to_owned()
-                } else if manifest.secrets.overrides.contains_key(name) {
+                } else if manifest_override {
                     "manifest_override".to_owned()
                 } else {
                     "attachment".to_owned()
                 },
                 build_arg: attachments.build_arg_names.contains(name),
-                secret: generated,
+                secret: generated || manifest_override,
             },
         );
     }
@@ -2053,6 +2055,7 @@ fn resolved_environment_assignments(
                     .generated_stable
                     .iter()
                     .any(|generated| generated == name);
+            let manifest_override = manifest.secrets.overrides.contains_key(name);
             EnvAssignment {
                 name: name.clone(),
                 layer: match *layer {
@@ -2064,13 +2067,13 @@ fn resolved_environment_assignments(
                     format!("preprod:/repobox:{TOOLING_READ_ONLY_DATABASE_URL}")
                 } else if generated {
                     "generated_stable".to_owned()
-                } else if manifest.secrets.overrides.contains_key(name) {
+                } else if manifest_override {
                     "manifest_override".to_owned()
                 } else {
                     (*layer).to_owned()
                 },
                 build_arg: environment.build_args.contains_key(name),
-                secret: *layer == LAYER_BASE || generated,
+                secret: *layer == LAYER_BASE || generated || manifest_override,
             }
         })
         .collect()
@@ -2684,7 +2687,11 @@ mod tests {
 
     #[test]
     fn layers_apply_base_then_isolation_then_attachment_and_forced_overrides() {
-        let config = workspace_config();
+        let mut config = workspace_config();
+        config.secrets.overrides.insert(
+            "OVERRIDE_SECRET".to_owned(),
+            "override-{namespace}-secret".to_owned(),
+        );
         let table = resolved_default_table(&config);
         let attachments = expand_templates(&table).expect("expand attachments");
         let base = BTreeMap::from([
@@ -2731,11 +2738,18 @@ mod tests {
                 .build_args
                 .contains_key("NEXT_SERVER_ACTIONS_ENCRYPTION_KEY")
         );
-        let redacted = resolved
-            .redactor
-            .redact("workos-secret postgres://readonly:top-secret@xata.example/platform");
+        let override_secret = resolved.variables["OVERRIDE_SECRET"].clone();
+        let redacted = resolved.redactor.redact(&format!(
+            "workos-secret postgres://readonly:top-secret@xata.example/platform {override_secret}"
+        ));
         assert!(!redacted.contains("workos-secret"));
         assert!(!redacted.contains("top-secret"));
+        assert!(!redacted.contains("override-"));
+        let child_line = crate::app::redact_runtime_log_line(
+            &resolved.redactor,
+            &format!("child printed {override_secret}"),
+        );
+        assert_eq!(child_line, "child printed [REDACTED]");
     }
 
     #[test]
@@ -2885,6 +2899,16 @@ mod tests {
         assert!(json.contains("WORKOS_API_KEY"));
         assert!(!json.contains("never-serialize-this-secret"));
         assert!(!json.contains("top-secret"));
+        let serialized = serde_json::to_value(&plan).expect("serialize plan metadata");
+        let override_assignment = serialized["environment_variables"]
+            .as_array()
+            .expect("environment assignment array")
+            .iter()
+            .find(|assignment| assignment["name"] == "BILLING_PROVIDER")
+            .expect("manifest override assignment");
+        assert_eq!(override_assignment["source"], "manifest_override");
+        assert_eq!(override_assignment["secret"], true);
+        assert!(override_assignment.get("value").is_none());
 
         let planned = planned_stack_environment(&config, &table, &attachments)
             .expect("plan stack environment");
