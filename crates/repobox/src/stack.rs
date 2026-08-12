@@ -1120,60 +1120,35 @@ fn write_service_config_private_unix<F>(
 where
     F: FnOnce(),
 {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
+    use nix::errno::Errno;
+    use nix::fcntl::{OFlag, open, openat, renameat};
+    use nix::sys::stat::{Mode, mkdirat};
+    use nix::unistd::{UnlinkatFlags, unlinkat};
 
-    #[cfg(target_os = "linux")]
-    const O_CLOEXEC: i32 = 0o2_000_000;
-    #[cfg(target_os = "linux")]
-    const O_DIRECTORY: i32 = 0o200_000;
-    #[cfg(target_os = "linux")]
-    const O_NOFOLLOW: i32 = 0o400_000;
-    #[cfg(target_os = "macos")]
-    const O_CLOEXEC: i32 = 0x1000000;
-    #[cfg(target_os = "macos")]
-    const O_DIRECTORY: i32 = 0x100000;
-    #[cfg(target_os = "macos")]
-    const O_NOFOLLOW: i32 = 0x100;
-
-    #[cfg(target_os = "linux")]
-    fn fd_path(fd: i32) -> PathBuf {
-        PathBuf::from(format!("/proc/self/fd/{fd}"))
-    }
-
-    #[cfg(target_os = "macos")]
-    fn fd_path(fd: i32) -> PathBuf {
-        PathBuf::from(format!("/dev/fd/{fd}"))
-    }
-
-    fn open_directory(path: &Path, flags: i32) -> std::io::Result<std::fs::File> {
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).custom_flags(flags);
-        options.open(path)
+    fn io_error(error: Errno) -> std::io::Error {
+        std::io::Error::from_raw_os_error(error as i32)
     }
 
     fn open_or_create_directory(
-        parent: &std::fs::File,
+        parent: &std::os::fd::OwnedFd,
         name: &std::ffi::OsStr,
-        flags: i32,
-    ) -> std::io::Result<std::fs::File> {
-        let child = fd_path(parent.as_raw_fd()).join(name);
-        match open_directory(&child, flags) {
+        flags: OFlag,
+    ) -> std::io::Result<std::os::fd::OwnedFd> {
+        match openat(parent, name, flags, Mode::empty()) {
             Ok(directory) => Ok(directory),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                match fs::create_dir(&child) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(error) => return Err(error),
+            Err(Errno::ENOENT) => {
+                match mkdirat(parent, name, Mode::from_bits_truncate(0o700)) {
+                    Ok(()) | Err(Errno::EEXIST) => {}
+                    Err(error) => return Err(io_error(error)),
                 }
-                open_directory(&child, flags)
+                openat(parent, name, flags, Mode::empty()).map_err(io_error)
             }
-            Err(error) => Err(error),
+            Err(error) => Err(io_error(error)),
         }
     }
 
-    fn open_absolute_directory(path: &Path, flags: i32) -> std::io::Result<std::fs::File> {
-        let mut current = open_directory(Path::new("/"), flags)?;
+    fn open_absolute_directory(path: &Path, flags: OFlag) -> std::io::Result<std::os::fd::OwnedFd> {
+        let mut current = open(Path::new("/"), flags, Mode::empty()).map_err(io_error)?;
         for part in path.components() {
             match part {
                 std::path::Component::RootDir => {}
@@ -1191,7 +1166,7 @@ where
         Ok(current)
     }
 
-    let flags = O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW;
+    let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW;
     let resolved_state_root = resolve_with_existing_ancestor(state_root).map_err(|error| {
         service_config_write_error(state_root, "pin its trusted state root", error)
     })?;
@@ -1225,29 +1200,31 @@ where
     after_target_pinned();
 
     let temporary_name = format!(".{SERVICE_CONFIG_OUTPUT_FILE}.{}.tmp", Uuid::new_v4());
-    let pinned_target = fd_path(target_fd.as_raw_fd());
-    let temporary = pinned_target.join(temporary_name);
-    let output = pinned_target.join(
-        path.file_name()
-            .expect("validated service config target has a filename"),
-    );
-    let mut options = std::fs::OpenOptions::new();
-    options
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(O_CLOEXEC | O_NOFOLLOW);
-    let mut file = options.open(&temporary).map_err(|error| {
-        service_config_write_error(path, "create its private temporary file", error)
+    let output_name = path
+        .file_name()
+        .expect("validated service config target has a filename");
+    let temporary_fd = openat(
+        &target_fd,
+        temporary_name.as_str(),
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
+        Mode::from_bits_truncate(0o600),
+    )
+    .map_err(|error| {
+        service_config_write_error(path, "create its private temporary file", io_error(error))
     })?;
+    let mut file = std::fs::File::from(temporary_fd);
     let result = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::rename(&temporary, &output)?;
+        renameat(&target_fd, temporary_name.as_str(), &target_fd, output_name).map_err(io_error)?;
         Ok(())
     })();
     if let Err(error) = result {
-        let _ = fs::remove_file(&temporary);
+        let _ = unlinkat(
+            &target_fd,
+            temporary_name.as_str(),
+            UnlinkatFlags::NoRemoveDir,
+        );
         return Err(service_config_write_error(path, "write it", error));
     }
     Ok(())
