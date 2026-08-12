@@ -700,13 +700,98 @@
    ]
   },
   {
+   "id": "P0-7F",
+   "title": "Make Xata runtime-role provisioning provider-portable",
+   "goal": "Unblock the Phase-0 live smoke by provisioning an already-safe Xata runtime role without privileged ALTER ROLE tokens, while failing closed before credential creation if the target role has an unsafe capability.",
+   "repo": "platform",
+   "depends_on": [
+    "P0-7"
+   ],
+   "context": [
+    {
+     "path": "scripts/branch_smoke.sh",
+     "why": "the live Phase-0 smoke fails at its generated runtime-role provisioner"
+    },
+    {
+     "path": "scripts/repobox-stack.sh",
+     "why": "the merged spike duplicates the same non-portable ALTER ROLE statement"
+    },
+    {
+     "path": "apps/api/migrations/versions/0120_pepper_app_norls_grants.py",
+     "why": "read-only reference for the provider-portable read, attempt, and fail-closed assertion pattern"
+    },
+    {
+     "path": ".brainstorm/phase0a/import-report.md",
+     "why": "read-only evidence of the identical managed-Xata failure and correction"
+    }
+   ],
+   "changes": [
+    {
+     "file": "scripts/branch_smoke.sh",
+     "action": "edit",
+     "detail": "Before writing a password or credential file, read the runtime role and fail closed if rolsuper, rolbypassrls, or rolreplication is true. Alter only LOGIN, NOCREATEDB, NOCREATEROLE, and PASSWORD, then re-read and assert all five elevated flags false and LOGIN true. If absent, create the role with LOGIN before inspecting it."
+    },
+    {
+     "file": "scripts/repobox-stack.sh",
+     "action": "edit",
+     "detail": "Apply the identical provider-portable runtime-role algorithm without weakening the 300-line spike cap, cleanup, redaction, or plan-before-mutate behavior."
+    }
+   ],
+   "acceptance": [
+    {
+     "check": "both scripts parse and pass shellcheck",
+     "command": "bash -n scripts/branch_smoke.sh && shellcheck scripts/branch_smoke.sh && bash -n scripts/repobox-stack.sh && shellcheck scripts/repobox-stack.sh"
+    },
+    {
+     "check": "the throwaway spike remains bounded",
+     "command": "test \"$(wc -l < scripts/repobox-stack.sh)\" -le 300"
+    },
+    {
+     "check": "neither provisioner mentions privileged ALTER tokens",
+     "command": "! sed -n '/ALTER ROLE/,/PASSWORD/p' scripts/branch_smoke.sh scripts/repobox-stack.sh | grep -Eq 'NOSUPERUSER|NOBYPASSRLS|NOREPLICATION'"
+    },
+    {
+     "check": "the real Xata smoke passes and cleans up",
+     "command": "scripts/branch_smoke.sh --parent preprod"
+    },
+    {
+     "check": "the authenticated orphan proof is clean after the smoke",
+     "command": "scripts/branch_smoke.sh --parent preprod --list-orphans"
+    },
+    {
+     "check": "the live spike branch flow reaches its bounded health proof and cleans up",
+     "command": "scripts/repobox-stack.sh up --local api --branch postgres --yes && scripts/repobox-stack.sh down --yes"
+    },
+    {
+     "check": "no connection string or password was committed",
+     "command": "git diff --check && ! git diff -- scripts/branch_smoke.sh scripts/repobox-stack.sh | grep -qE 'postgres(ql)?://[^[:space:]\"]+:[^@[:space:]\"]+@'"
+    }
+   ],
+   "out_of_scope": [
+    "apps/**, packages/**, migrations/**, docs/**, .brainstorm/**",
+    "repobox.workspace.yml or neura.config.deploy.yaml",
+    "Any Rust code or schema in the repobox repo",
+    "Changing the runtime role name or weakening the role capability assertions",
+    "Using psql/libpq for Xata probes"
+   ],
+   "size": "S",
+   "agent_brief": "Fix the two Phase-0 shell provisioners so managed-Xata credentials never issue privileged ALTER ROLE tokens. Read and fail closed on unsafe capabilities before any password/env-file write; then alter only LOGIN/NOCREATEDB/NOCREATEROLE/PASSWORD and assert all five elevated flags false afterward. Run both live flows and prove cleanup. Preserve all secret-redaction and no-argv-secret invariants.",
+   "corrections": [
+    "PostgreSQL rejecting NOSUPERUSER does not prove the role is superuser; merely mentioning NOSUPERUSER, NOBYPASSRLS, or NOREPLICATION requires superuser authority on managed providers.",
+    "Orphan commit 669e4027 is evidence only: it is not ancestral to main/pre-prod/P0-8 and its post-check is incomplete. Do not blindly cherry-pick it; harden the pre-check and post-check exactly as changes[] requires.",
+    "Never use psql against Xata. The existing scripts may use the application drivers; any direct asyncpg probe must pass ssl=True.",
+    "STOP if either live flow cannot pass without leaving the two-file fence or if orphan cleanup cannot be proven."
+   ]
+  },
+  {
    "id": "P0-8",
    "title": "Phase 0 exit report: manifest deltas, baselines row, Phase 1 input contract",
    "goal": "Close Phase 0 by recording what the spike proved or broke, filling the missing branch_smoke timing row, and handing the P1 Rust track a frozen manifest plus an explicit list of what the resolver must handle.",
    "repo": "platform",
    "depends_on": [
     "P0-3",
-    "P0-7"
+    "P0-7",
+    "P0-7F"
    ],
    "context": [
     {
