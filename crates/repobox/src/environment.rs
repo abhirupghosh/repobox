@@ -5,15 +5,14 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use chrono::Utc;
-use repobox_core::config::{
-    BootstrapMode, RemoteServiceConfig, RepoboxConfig, RuntimeConfig, ServiceConfig,
-};
+use repobox_core::config::{BootstrapMode, RepoboxConfig, RuntimeConfig, ServiceConfig};
 use repobox_core::identity::provider_branch_name;
 use repobox_core::jobs::{JobKind, JobRecord, JobStatus, JobStore, StepStatus};
 use repobox_core::output::{DryRunPlan, PlannedCall};
 use repobox_core::provider::{
     Backup, Branch, CreateBranchRequest, CreateDatabaseRequest, CreateRoleRequest, DatabaseProvider,
 };
+use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::state::{
     DatabaseBinding, EnvironmentRecord, EnvironmentStatus, ProjectState, StateStore,
 };
@@ -744,25 +743,22 @@ impl<'a> EnvironmentManager<'a> {
         let services = self.selected_services(options)?;
         let mut calls = vec![];
         for (name, service) in services {
-            let RemoteServiceConfig::Planetscale {
-                organization,
-                database,
-                base_branch,
-                ..
-            } = &service.remote;
+            let organization = service.remote.organization();
+            let database = service.remote.database();
+            let base_branch = service.remote.base_branch();
             calls.extend([
                 PlannedCall {
-                    provider: "planetscale".to_owned(),
+                    provider: service.remote.provider_name().to_owned(),
                     action: "ensure_database".to_owned(),
                     resource: format!("{organization}/{database}"),
                 },
                 PlannedCall {
-                    provider: "planetscale".to_owned(),
+                    provider: service.remote.provider_name().to_owned(),
                     action: "restore_latest_backup".to_owned(),
                     resource: format!("{organization}/{database}/{base_branch} -> {branch}"),
                 },
                 PlannedCall {
-                    provider: "planetscale".to_owned(),
+                    provider: service.remote.provider_name().to_owned(),
                     action: "ensure_role".to_owned(),
                     resource: format!("{organization}/{database}/{branch} ({name})"),
                 },
@@ -804,8 +800,12 @@ impl<'a> EnvironmentManager<'a> {
         let provider_calls = targets
             .into_iter()
             .flat_map(|(service, targets)| {
+                let provider = record.databases.get(&service).map_or_else(
+                    || self.provider.name().to_owned(),
+                    |binding| binding.provider.clone(),
+                );
                 targets.into_keys().map(move |target| PlannedCall {
-                    provider: "planetscale".to_owned(),
+                    provider: provider.clone(),
                     action: "delete_branch".to_owned(),
                     resource: format!(
                         "{}/{}/{} ({service})",
@@ -852,6 +852,7 @@ impl<'a> EnvironmentManager<'a> {
         let provider_branch = provider_branch_name(self.config.project.id, environment)?;
         let mut state = self.state_store.load(self.config.project.id)?;
         let selected = self.selected_services(options)?;
+        validate_selected_provider(&selected, self.provider.name())?;
         let (mut job, resumed) = if let Some(job) = exact_job {
             (
                 self.prepare_resumable_job(
@@ -1053,6 +1054,12 @@ impl<'a> EnvironmentManager<'a> {
         )?;
         let cleanup_jobs = mutation_jobs_to_reconcile(&mutation_lineages, &checkpoint_jobs);
         let deletion_targets = environment_deletion_targets(&record, &cleanup_jobs)?;
+        validate_deletion_provider(
+            &record,
+            self.config,
+            deletion_targets.keys().map(String::as_str),
+            self.provider.name(),
+        )?;
         let mut job = JobRecord::new(
             JobKind::EnvironmentDelete,
             self.config.project.id,
@@ -1168,25 +1175,22 @@ impl<'a> EnvironmentManager<'a> {
         let branch = provider_branch_name(self.config.project.id, environment)?;
         let mut calls = vec![];
         for (_, service) in self.selected_services(options)? {
-            let RemoteServiceConfig::Planetscale {
-                organization,
-                database,
-                base_branch,
-                ..
-            } = &service.remote;
+            let organization = service.remote.organization();
+            let database = service.remote.database();
+            let base_branch = service.remote.base_branch();
             calls.extend([
                 PlannedCall {
-                    provider: "planetscale".to_owned(),
+                    provider: service.remote.provider_name().to_owned(),
                     action: "restore_staging_branch".to_owned(),
                     resource: format!("{organization}/{database}/{base_branch} -> {branch}-next-*"),
                 },
                 PlannedCall {
-                    provider: "planetscale".to_owned(),
+                    provider: service.remote.provider_name().to_owned(),
                     action: "delete_environment_branch".to_owned(),
                     resource: format!("{organization}/{database}/{branch}"),
                 },
                 PlannedCall {
-                    provider: "planetscale".to_owned(),
+                    provider: service.remote.provider_name().to_owned(),
                     action: "rename_staging_branch".to_owned(),
                     resource: format!("{organization}/{database}/{branch}"),
                 },
@@ -1235,6 +1239,7 @@ impl<'a> EnvironmentManager<'a> {
     ) -> Result<EnvironmentMutation> {
         let canonical = provider_branch_name(self.config.project.id, environment)?;
         let selected = self.selected_services(options)?;
+        validate_selected_provider(&selected, self.provider.name())?;
         let mut state = self.state_store.load(self.config.project.id)?;
         let initial_status = state
             .environments
@@ -1457,16 +1462,14 @@ impl<'a> EnvironmentManager<'a> {
         options: &ProvisionOptions,
     ) -> Result<DatabaseBinding> {
         self.cancellation.check()?;
-        let RemoteServiceConfig::Planetscale {
-            organization,
-            database,
-            base_branch,
-            cluster_size,
-        } = &service.remote;
+        let organization = service.remote.organization();
+        let database = service.remote.database();
+        let base_branch = service.remote.base_branch();
+        let cluster_size = service.remote.cluster_size().unwrap_or("auto-smallest");
         let sizes = if cluster_size == "auto-smallest" {
             self.provider.list_cluster_sizes(organization).await?
         } else {
-            vec![cluster_size.clone()]
+            vec![cluster_size.to_owned()]
         };
         let size = select_smallest_size(&sizes)?;
         self.cancellation.check()?;
@@ -1496,8 +1499,8 @@ impl<'a> EnvironmentManager<'a> {
                     ));
                     self.provider
                         .create_database(&CreateDatabaseRequest {
-                            organization: organization.clone(),
-                            name: database.clone(),
+                            organization: organization.to_owned(),
+                            name: database.to_owned(),
                             region: None,
                             cluster_size: size.clone(),
                             major_version: None,
@@ -1526,9 +1529,9 @@ impl<'a> EnvironmentManager<'a> {
         {
             return Ok(DatabaseBinding {
                 service: service_name.to_owned(),
-                provider: "planetscale".to_owned(),
-                organization: organization.clone(),
-                database: database.clone(),
+                provider: service.remote.provider_name().to_owned(),
+                organization: organization.to_owned(),
+                database: database.to_owned(),
                 branch: provider_branch.to_owned(),
                 role_id: role.id,
                 role_name: role.name,
@@ -1559,10 +1562,10 @@ impl<'a> EnvironmentManager<'a> {
             ));
             self.provider
                 .create_branch(&CreateBranchRequest {
-                    organization: organization.clone(),
-                    database: database.clone(),
+                    organization: organization.to_owned(),
+                    database: database.to_owned(),
                     name: provider_branch.to_owned(),
-                    parent_branch: base_branch.clone(),
+                    parent_branch: base_branch.to_owned(),
                     backup_id: Some(backup.id),
                     cluster_size: Some(size),
                 })
@@ -1594,8 +1597,8 @@ impl<'a> EnvironmentManager<'a> {
         let role = self
             .provider
             .create_role(&CreateRoleRequest {
-                organization: organization.clone(),
-                database: database.clone(),
+                organization: organization.to_owned(),
+                database: database.to_owned(),
                 branch: provider_branch.to_owned(),
                 name: desired_role_name.clone(),
                 inherited_roles: vec!["postgres".to_owned()],
@@ -1621,9 +1624,9 @@ impl<'a> EnvironmentManager<'a> {
             .store_database_urls(&key, urls.pooled.as_str(), urls.direct.as_str())?;
         Ok(DatabaseBinding {
             service: service_name.to_owned(),
-            provider: "planetscale".to_owned(),
-            organization: organization.clone(),
-            database: database.clone(),
+            provider: service.remote.provider_name().to_owned(),
+            organization: organization.to_owned(),
+            database: database.to_owned(),
             branch: provider_branch.to_owned(),
             role_id: role.id,
             role_name: role.name,
@@ -1641,12 +1644,10 @@ impl<'a> EnvironmentManager<'a> {
         job: &mut JobRecord,
         step: &str,
     ) -> Result<DatabaseBinding> {
-        let RemoteServiceConfig::Planetscale {
-            organization,
-            database,
-            base_branch,
-            cluster_size,
-        } = &service.remote;
+        let organization = service.remote.organization();
+        let database = service.remote.database();
+        let base_branch = service.remote.base_branch();
+        let cluster_size = service.remote.cluster_size().unwrap_or("auto-smallest");
         let staging = staging_branch_name(canonical, job.id);
         let mut phase = job
             .steps
@@ -1704,15 +1705,15 @@ impl<'a> EnvironmentManager<'a> {
                 let size = if cluster_size == "auto-smallest" {
                     select_smallest_size(&self.provider.list_cluster_sizes(organization).await?)?
                 } else {
-                    cluster_size.clone()
+                    cluster_size.to_owned()
                 };
                 self.cancellation.check()?;
                 self.provider
                     .create_branch(&CreateBranchRequest {
-                        organization: organization.clone(),
-                        database: database.clone(),
+                        organization: organization.to_owned(),
+                        database: database.to_owned(),
                         name: staging.clone(),
-                        parent_branch: base_branch.clone(),
+                        parent_branch: base_branch.to_owned(),
                         backup_id: Some(backup.id),
                         cluster_size: Some(size),
                     })
@@ -1850,9 +1851,9 @@ impl<'a> EnvironmentManager<'a> {
             })?;
         Ok(DatabaseBinding {
             service: service_name.to_owned(),
-            provider: "planetscale".to_owned(),
-            organization: organization.clone(),
-            database: database.clone(),
+            provider: service.remote.provider_name().to_owned(),
+            organization: organization.to_owned(),
+            database: database.to_owned(),
             branch: canonical.to_owned(),
             role_id: role.id,
             role_name: role.name,
@@ -2012,16 +2013,14 @@ impl<'a> EnvironmentManager<'a> {
                 "Set `services.{service_name}.local.compose_service` to its Docker Compose service name."
             ))
         })?;
-        let RemoteServiceConfig::Planetscale {
-            organization,
-            database,
-            base_branch,
-            cluster_size,
-        } = &service.remote;
+        let organization = service.remote.organization();
+        let database = service.remote.database();
+        let base_branch = service.remote.base_branch();
+        let cluster_size = service.remote.cluster_size().unwrap_or("auto-smallest");
         let size = if cluster_size == "auto-smallest" {
             select_smallest_size(&self.provider.list_cluster_sizes(organization).await?)?
         } else {
-            cluster_size.clone()
+            cluster_size.to_owned()
         };
         self.cancellation.check()?;
         if !self
@@ -2030,8 +2029,8 @@ impl<'a> EnvironmentManager<'a> {
         {
             self.provider
                 .create_database(&CreateDatabaseRequest {
-                    organization: organization.clone(),
-                    name: database.clone(),
+                    organization: organization.to_owned(),
+                    name: database.to_owned(),
                     region: None,
                     cluster_size: size,
                     major_version: None,
@@ -2100,9 +2099,9 @@ impl<'a> EnvironmentManager<'a> {
         let role = self
             .provider
             .create_role(&CreateRoleRequest {
-                organization: organization.clone(),
-                database: database.clone(),
-                branch: base_branch.clone(),
+                organization: organization.to_owned(),
+                database: database.to_owned(),
+                branch: base_branch.to_owned(),
                 name: role_name,
                 inherited_roles: vec!["postgres".to_owned()],
             })
@@ -3229,13 +3228,11 @@ pub fn environment_variables(
                 format!("environment has no binding for service `{name}`"),
             )
         })?;
-        let RemoteServiceConfig::Planetscale {
-            organization,
-            database,
-            ..
-        } = &service.remote;
-        if binding.organization != *organization
-            || binding.database != *database
+        let organization = service.remote.organization();
+        let database = service.remote.database();
+        if binding.provider != service.remote.provider_name()
+            || binding.organization != organization
+            || binding.database != database
             || binding.branch != expected_branch
             || !binding.ready
         {
@@ -3283,6 +3280,63 @@ fn optional_database_urls(result: Result<(String, String)>) -> Result<Option<(St
         Err(error) if error.code == "database_credentials_not_found" => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+fn validate_selected_provider(
+    selected: &BTreeMap<String, ServiceConfig>,
+    active_provider: &str,
+) -> Result<()> {
+    for (service_name, service) in selected {
+        let configured_provider = service.remote.provider_name();
+        if configured_provider != active_provider {
+            return Err(provider_mismatch(
+                service_name,
+                configured_provider,
+                active_provider,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_deletion_provider<'a>(
+    record: &EnvironmentRecord,
+    config: &RepoboxConfig,
+    services: impl IntoIterator<Item = &'a str>,
+    active_provider: &str,
+) -> Result<()> {
+    for service_name in services {
+        let configured_provider = record
+            .databases
+            .get(service_name)
+            .map(|binding| binding.provider.as_str())
+            .or_else(|| {
+                config
+                    .services
+                    .get(service_name)
+                    .map(|service| service.remote.provider_name())
+            });
+        if let Some(configured_provider) = configured_provider
+            && configured_provider != active_provider
+        {
+            return Err(provider_mismatch(
+                service_name,
+                configured_provider,
+                active_provider,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn provider_mismatch(
+    service_name: &str,
+    configured_provider: &str,
+    active_provider: &str,
+) -> RepoboxError {
+    StackErrorCode::ProviderOperationUnsupported.error(format!(
+        "service `{service_name}` is configured for database provider `{configured_provider}`, but the active provider is `{active_provider}`"
+    ))
 }
 
 fn database_urls_or_fallback<F>(
@@ -3348,12 +3402,9 @@ fn role_name(provider_branch: &str, service: &str) -> String {
 }
 
 fn bootstrap_service_marker(service_name: &str, service: &ServiceConfig) -> String {
-    let RemoteServiceConfig::Planetscale {
-        organization,
-        database,
-        base_branch,
-        ..
-    } = &service.remote;
+    let organization = service.remote.organization();
+    let database = service.remote.database();
+    let base_branch = service.remote.base_branch();
     format!("{service_name}@{organization}/{database}/{base_branch}")
 }
 
@@ -3366,14 +3417,12 @@ fn incomplete_environment_services(
         .services
         .iter()
         .filter_map(|(service_name, service)| {
-            let RemoteServiceConfig::Planetscale {
-                organization,
-                database,
-                ..
-            } = &service.remote;
+            let organization = service.remote.organization();
+            let database = service.remote.database();
             let complete = record.databases.get(service_name).is_some_and(|binding| {
-                binding.organization == *organization
-                    && binding.database == *database
+                binding.provider == service.remote.provider_name()
+                    && binding.organization == organization
+                    && binding.database == database
                     && binding.branch == canonical
                     && binding.ready
             });
@@ -3418,13 +3467,11 @@ fn validate_selected_binding_identity(
             }
             continue;
         };
-        let RemoteServiceConfig::Planetscale {
-            organization,
-            database,
-            ..
-        } = &service.remote;
-        if binding.organization != *organization
-            || binding.database != *database
+        let organization = service.remote.organization();
+        let database = service.remote.database();
+        if binding.provider != service.remote.provider_name()
+            || binding.organization != organization
+            || binding.database != database
             || binding.branch != canonical
             || !binding.ready
         {
@@ -3824,16 +3871,13 @@ fn prepare_create_job_resources(
                     format!("job step `{step_name}` does not exist"),
                 )
             })?;
-        let RemoteServiceConfig::Planetscale {
-            organization,
-            database,
-            base_branch,
-            ..
-        } = &service.remote;
+        let organization = service.remote.organization();
+        let database = service.remote.database();
+        let base_branch = service.remote.base_branch();
         let expected = [
-            ("organization", organization.as_str()),
-            ("database", database.as_str()),
-            ("base_branch", base_branch.as_str()),
+            ("organization", organization),
+            ("database", database),
+            ("base_branch", base_branch),
             ("canonical", canonical),
         ];
         let has_identity = expected.iter().all(|(key, _)| {
@@ -3943,16 +3987,13 @@ fn prepare_pull_job_resources(
                     format!("job step `{step_name}` does not exist"),
                 )
             })?;
-        let RemoteServiceConfig::Planetscale {
-            organization,
-            database,
-            base_branch,
-            ..
-        } = &service.remote;
+        let organization = service.remote.organization();
+        let database = service.remote.database();
+        let base_branch = service.remote.base_branch();
         let expected = [
-            ("organization", organization.as_str()),
-            ("database", database.as_str()),
-            ("base_branch", base_branch.as_str()),
+            ("organization", organization),
+            ("database", database),
+            ("base_branch", base_branch),
             ("canonical", canonical),
             ("staging", staging.as_str()),
         ];
@@ -4098,7 +4139,7 @@ mod tests {
 
     use async_trait::async_trait;
     use repobox_core::config::{
-        BootstrapConfig, DatabaseEnvConfig, LocalServiceConfig, ServiceKind,
+        BootstrapConfig, DatabaseEnvConfig, LocalServiceConfig, RemoteServiceConfig, ServiceKind,
     };
     use repobox_core::provider::{
         ConnectionUrls, Database, DatabaseRole, Organization, ProviderCapabilities,
@@ -4138,7 +4179,7 @@ mod tests {
     #[async_trait]
     impl DatabaseProvider for FakeProvider {
         fn name(&self) -> &'static str {
-            "fake"
+            "planetscale"
         }
 
         async fn validate_auth(&self) -> Result<ProviderCapabilities> {
@@ -4378,12 +4419,7 @@ mod tests {
             local: LocalServiceConfig {
                 compose_service: Some("postgres".to_owned()),
             },
-            remote: RemoteServiceConfig::Planetscale {
-                organization: "test-org".to_owned(),
-                database: "app".to_owned(),
-                base_branch: "main".to_owned(),
-                cluster_size: "auto-smallest".to_owned(),
-            },
+            remote: RemoteServiceConfig::planetscale("test-org", "app", "main", "auto-smallest"),
             bootstrap: BootstrapConfig {
                 mode: BootstrapMode::Empty,
             },
@@ -4392,6 +4428,56 @@ mod tests {
                 direct: "DIRECT_DATABASE_URL".to_owned(),
             },
         }
+    }
+
+    fn set_remote_identity(
+        remote: &mut RemoteServiceConfig,
+        organization: Option<&str>,
+        database: Option<&str>,
+        base_branch: Option<&str>,
+    ) {
+        let database_field = if remote.provider_name() == "xata" {
+            "project"
+        } else {
+            "database"
+        };
+        let mut value = serde_json::to_value(&*remote).unwrap();
+        let object = value.as_object_mut().unwrap();
+        if let Some(organization) = organization {
+            object.insert(
+                "organization".to_owned(),
+                serde_json::Value::String(organization.to_owned()),
+            );
+        }
+        if let Some(database) = database {
+            object.insert(
+                database_field.to_owned(),
+                serde_json::Value::String(database.to_owned()),
+            );
+        }
+        if let Some(base_branch) = base_branch {
+            object.insert(
+                "base_branch".to_owned(),
+                serde_json::Value::String(base_branch.to_owned()),
+            );
+        }
+        *remote = serde_json::from_value(value).unwrap();
+    }
+
+    fn set_remote_xata(remote: &mut RemoteServiceConfig) {
+        let mut value = serde_json::to_value(&*remote).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.insert(
+            "provider".to_owned(),
+            serde_json::Value::String("xata".to_owned()),
+        );
+        object.insert(
+            "project".to_owned(),
+            serde_json::Value::String("prj_test".to_owned()),
+        );
+        object.remove("database");
+        object.remove("cluster_size");
+        *remote = serde_json::from_value(value).unwrap();
     }
 
     fn test_config() -> RepoboxConfig {
@@ -4403,13 +4489,11 @@ mod tests {
     fn two_service_config() -> RepoboxConfig {
         let mut config = RepoboxConfig::new_compose("test", vec![PathBuf::from("compose.yml")]);
         let mut first = test_service();
-        let RemoteServiceConfig::Planetscale { database, .. } = &mut first.remote;
-        "app-a".clone_into(database);
+        set_remote_identity(&mut first.remote, None, Some("app-a"), None);
         first.env.pooled = "DATABASE_A_URL".to_owned();
         first.env.direct = "DIRECT_DATABASE_A_URL".to_owned();
         let mut second = test_service();
-        let RemoteServiceConfig::Planetscale { database, .. } = &mut second.remote;
-        "app-b".clone_into(database);
+        set_remote_identity(&mut second.remote, None, Some("app-b"), None);
         second.env.pooled = "DATABASE_B_URL".to_owned();
         second.env.direct = "DIRECT_DATABASE_B_URL".to_owned();
         config.services.insert("a".to_owned(), first);
@@ -4651,14 +4735,37 @@ mod tests {
             "db".to_owned(),
             test_binding("db", "previous-database", &canonical),
         );
-        let RemoteServiceConfig::Planetscale { database, .. } =
-            &mut config.services.get_mut("db").unwrap().remote;
-        *database = "new-database".to_owned();
+        set_remote_identity(
+            &mut config.services.get_mut("db").unwrap().remote,
+            None,
+            Some("new-database"),
+            None,
+        );
 
         let error = environment_variables(&config, &record, &credentials).unwrap_err();
 
         assert_eq!(error.code, "environment_binding_config_mismatch");
         assert!(error.message.contains("new-database"));
+    }
+
+    #[test]
+    fn runtime_variables_reject_ready_binding_from_previous_provider() {
+        let mut config = test_config();
+        let canonical = provider_branch_name(config.project.id, "feature").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let credentials = CredentialStore::new(temp.path().join("credentials.json"));
+        let mut record = EnvironmentRecord::new("feature", &canonical);
+        record.status = EnvironmentStatus::Ready;
+        record
+            .databases
+            .insert("db".to_owned(), test_binding("db", "app", &canonical));
+        let remote = &mut config.services.get_mut("db").unwrap().remote;
+        set_remote_xata(remote);
+        set_remote_identity(remote, None, Some("app"), None);
+
+        let error = environment_variables(&config, &record, &credentials).unwrap_err();
+
+        assert_eq!(error.code, "environment_binding_config_mismatch");
     }
 
     #[tokio::test]
@@ -4677,13 +4784,12 @@ mod tests {
         state.environments.insert("feature".to_owned(), environment);
         state_store.save(&state).unwrap();
         let state_before = std::fs::read(&state_path).unwrap();
-        let RemoteServiceConfig::Planetscale {
-            organization,
-            database,
-            ..
-        } = &mut config.services.get_mut("db").unwrap().remote;
-        *organization = "replacement-org".to_owned();
-        *database = "replacement-app".to_owned();
+        set_remote_identity(
+            &mut config.services.get_mut("db").unwrap().remote,
+            Some("replacement-org"),
+            Some("replacement-app"),
+            None,
+        );
         let provider = FakeProvider::default();
         let credentials = CredentialStore::new(temp.path().join("credentials.json"));
         let jobs = JobStore::new(temp.path().join("jobs.jsonl"));
@@ -4730,13 +4836,12 @@ mod tests {
         state.environments.insert("feature".to_owned(), environment);
         state_store.save(&state).unwrap();
         let state_before = std::fs::read(&state_path).unwrap();
-        let RemoteServiceConfig::Planetscale {
-            organization,
-            database,
-            ..
-        } = &mut config.services.get_mut("db").unwrap().remote;
-        *organization = "replacement-org".to_owned();
-        *database = "replacement-app".to_owned();
+        set_remote_identity(
+            &mut config.services.get_mut("db").unwrap().remote,
+            Some("replacement-org"),
+            Some("replacement-app"),
+            None,
+        );
         let provider = FakeProvider::default();
         let credentials = CredentialStore::new(temp.path().join("credentials.json"));
         let jobs = JobStore::new(temp.path().join("jobs.jsonl"));
@@ -4765,6 +4870,47 @@ mod tests {
         assert_eq!(provider_state.create_branch_calls, 0);
         assert!(provider_state.delete_branch_calls.is_empty());
         assert!(provider_state.rename_branch_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ensure_rejects_provider_mismatch_before_state_or_job_mutation() {
+        let mut config = test_config();
+        set_remote_xata(&mut config.services.get_mut("db").unwrap().remote);
+        let provider = FakeProvider::default();
+        let temp = tempfile::tempdir().unwrap();
+        let state_path = temp.path().join("state.json");
+        let state_store = StateStore::new(&state_path);
+        let jobs = JobStore::new(temp.path().join("jobs.jsonl"));
+        let credentials = CredentialStore::new(temp.path().join("credentials.json"));
+        let output = Output::new(false, ColorChoice::Never);
+        let mut manager = EnvironmentManager::new(
+            &config,
+            temp.path(),
+            &provider,
+            &credentials,
+            state_store,
+            jobs.clone(),
+            &output,
+        );
+
+        let error = manager
+            .ensure("feature", &ProvisionOptions::default())
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code, "provider_operation_unsupported");
+        assert!(
+            error
+                .message
+                .contains("configured for database provider `xata`")
+        );
+        assert!(!state_path.exists());
+        assert!(jobs.list().unwrap().is_empty());
+        let provider_state = provider.state.lock().unwrap();
+        assert_eq!(provider_state.database_list_calls, 0);
+        assert_eq!(provider_state.branch_list_calls, 0);
+        assert_eq!(provider_state.create_database_calls, 0);
+        assert_eq!(provider_state.create_branch_calls, 0);
     }
 
     #[test]
@@ -5351,9 +5497,12 @@ mod tests {
         );
         job.status = JobStatus::Degraded;
         checkpoint_pull_test_phase(&mut job, &config, &canonical, "credentialed");
-        let RemoteServiceConfig::Planetscale { database, .. } =
-            &mut config.services.get_mut("db").unwrap().remote;
-        *database = "replacement-app".to_owned();
+        set_remote_identity(
+            &mut config.services.get_mut("db").unwrap().remote,
+            None,
+            Some("replacement-app"),
+            None,
+        );
 
         let provider = FakeProvider::default();
         let temp = tempfile::tempdir().unwrap();
@@ -5976,13 +6125,12 @@ mod tests {
             .insert("db".to_owned(), test_binding("db", "app", &canonical));
         state.environments.insert("feature".to_owned(), environment);
         state_store.save(&state).unwrap();
-        let RemoteServiceConfig::Planetscale {
-            organization,
-            database,
-            ..
-        } = &mut config.services.get_mut("db").unwrap().remote;
-        *organization = "replacement-org".to_owned();
-        *database = "replacement-app".to_owned();
+        set_remote_identity(
+            &mut config.services.get_mut("db").unwrap().remote,
+            Some("replacement-org"),
+            Some("replacement-app"),
+            None,
+        );
         let output = Output::new(false, ColorChoice::Never);
         let mut manager = EnvironmentManager::new(
             &config,
@@ -6883,15 +7031,12 @@ mod tests {
     fn bootstrap_marker_changes_with_remote_target_identity() {
         let original = test_service();
         let mut moved = original.clone();
-        let RemoteServiceConfig::Planetscale {
-            organization,
-            database,
-            base_branch,
-            ..
-        } = &mut moved.remote;
-        *organization = "another-org".to_owned();
-        *database = "another-database".to_owned();
-        *base_branch = "production".to_owned();
+        set_remote_identity(
+            &mut moved.remote,
+            Some("another-org"),
+            Some("another-database"),
+            Some("production"),
+        );
 
         assert_ne!(
             bootstrap_service_marker("db", &original),

@@ -126,10 +126,32 @@ Every entry under `services` is one PostgreSQL data service.
 - `primary` may be true for at most one service. Init assigns `DATABASE_URL` and `DIRECT_DATABASE_URL` to the primary; additional services receive normalized service prefixes.
 - `local.compose_service` names the service removed from transient Compose. It is
   required under the Compose runtime driver and optional under the native runtime driver.
-- `remote.provider` must be `planetscale`.
-- `remote.organization`, `database`, and `base_branch` identify the source database.
-- `remote.cluster_size` is a provider SKU or `auto-smallest`. Automatic selection considers eligible numeric SKUs and chooses the smallest. It minimizes initial cost; it does not estimate the memory required to import or query the configured data.
+- `remote.provider` is the tagged discriminator and must be `planetscale` or `xata`.
+- For `provider: planetscale`, `remote.organization`, `database`, and
+  `base_branch` identify the source database. `base_branch` defaults to `main`.
+- For `provider: planetscale`, `remote.cluster_size` is a provider SKU or
+  `auto-smallest` (the default). Automatic selection considers eligible numeric
+  SKUs and chooses the smallest. It minimizes initial cost; it does not estimate
+  the memory required to import or query the configured data.
+- For `provider: xata`, `remote.organization` is the Xata organization slug and
+  `remote.project` is the Xata project identifier. Both are required.
+- Xata defaults are `base_branch: preprod`, `region: us-west-2`,
+  `instance_type: xata.small`, `postgres_version: "18"`, and `replicas: 1`.
+  Set any of these fields explicitly when the project requires a different Xata
+  branch configuration.
+- The v1 schema accepts Xata configuration ahead of runtime client selection.
+  Until the provider factory is available, provider operations fail closed with
+  `provider_operation_unsupported`; they never fall through to PlanetScale.
 - `env.pooled` and `env.direct` are unique, valid process environment names.
+
+An Xata remote block with all defaults applied looks like:
+
+```yaml
+remote:
+  provider: xata
+  organization: repobox-sandbox
+  project: prj_example
+```
 
 Repobox applies `remote.cluster_size` when it creates a database or environment
 branch. Changing the field does not resize an existing PlanetScale database.
