@@ -809,7 +809,8 @@ fn generate_service_config(
 ) -> Result<GeneratedServiceConfigPlan> {
     let rewrites = collect_service_config_rewrites(table)?;
     let target_path = target_dir.join(SERVICE_CONFIG_OUTPUT_FILE);
-    validate_service_config_paths(source_path, state_root, &target_path)?;
+    let validated_state_root =
+        validate_service_config_paths(source_path, state_root, &target_path)?;
 
     let source = fs::read_to_string(source_path).map_err(|error| {
         RepoboxError::new(
@@ -848,7 +849,13 @@ fn generate_service_config(
         .with_suggestion("Validate the manifest tier overrides, then retry the stack command.")
     })?;
 
-    write_service_config_private(state_root, target_dir, &target_path, rendered.as_bytes())?;
+    write_service_config_private(
+        state_root,
+        &validated_state_root,
+        target_dir,
+        &target_path,
+        rendered.as_bytes(),
+    )?;
 
     Ok(GeneratedServiceConfigPlan {
         target_path,
@@ -860,7 +867,7 @@ fn validate_service_config_paths(
     source_path: &Path,
     state_root: &Path,
     target_path: &Path,
-) -> Result<()> {
+) -> Result<PathBuf> {
     let invalid = |message: String| {
         RepoboxError::new(
             ErrorKind::Usage,
@@ -940,7 +947,7 @@ fn validate_service_config_paths(
                 .to_owned(),
         ));
     }
-    Ok(())
+    Ok(resolved_state_root)
 }
 
 fn resolve_with_existing_ancestor(path: &Path) -> std::io::Result<PathBuf> {
@@ -1081,6 +1088,7 @@ fn insert_service_config_path(attachments: &mut AttachmentPlan, path: &Path) -> 
 #[cfg(not(unix))]
 fn write_service_config_private(
     _state_root: &Path,
+    _validated_state_root: &Path,
     target_dir: &Path,
     path: &Path,
     bytes: &[u8],
@@ -1123,16 +1131,25 @@ fn write_service_config_private(
 #[cfg(unix)]
 fn write_service_config_private(
     state_root: &Path,
+    validated_state_root: &Path,
     target_dir: &Path,
     path: &Path,
     bytes: &[u8],
 ) -> Result<()> {
-    write_service_config_private_unix(state_root, target_dir, path, bytes, || {})
+    write_service_config_private_unix(
+        state_root,
+        validated_state_root,
+        target_dir,
+        path,
+        bytes,
+        || {},
+    )
 }
 
 #[cfg(unix)]
 fn write_service_config_private_unix<F>(
     state_root: &Path,
+    validated_state_root: &Path,
     target_dir: &Path,
     path: &Path,
     bytes: &[u8],
@@ -1188,10 +1205,11 @@ where
     }
 
     let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW;
-    // Traverse the lexical state root itself with O_NOFOLLOW. Canonicalizing it
-    // here would reopen the validation-to-write race: an attacker could swap a
-    // validated ancestor for a symlink and make us pin the symlink destination.
-    let state_fd = open_absolute_directory(state_root, flags).map_err(|error| {
+    // Traverse the exact path resolved during validation with O_NOFOLLOW.
+    // Re-resolving the lexical state root here would reopen the
+    // validation-to-write race, while traversing the lexical path directly
+    // would reject stable platform aliases such as macOS `/var` -> `/private/var`.
+    let state_fd = open_absolute_directory(validated_state_root, flags).map_err(|error| {
         service_config_write_error(state_root, "pin its trusted state root", error)
     })?;
     let relative_target = target_dir.strip_prefix(state_root).map_err(|error| {
@@ -1897,14 +1915,16 @@ mod tests {
         let target_path = target.join(SERVICE_CONFIG_OUTPUT_FILE);
         fs::create_dir_all(&target).expect("create validated target state directory");
 
-        super::validate_service_config_paths(&source, &state_root, &target_path)
-            .expect("validate original state root");
+        let validated_state_root =
+            super::validate_service_config_paths(&source, &state_root, &target_path)
+                .expect("validate original state root");
         fs::rename(&state_root, directory.path().join("parked-state"))
             .expect("park validated state root");
         symlink(&backend, &state_root).expect("swap state root to repository symlink");
 
         let error = super::write_service_config_private(
             &state_root,
+            &validated_state_root,
             &target,
             &target_path,
             b"storage:\n  tier: platform\n",
@@ -1929,9 +1949,12 @@ mod tests {
         let parked = state_root.join("pinned-workspaces");
         let outside = directory.path().join("outside-state");
         fs::create_dir_all(&outside).expect("create swap destination");
+        let validated_state_root =
+            fs::canonicalize(&state_root).expect("resolve validated state root");
 
         super::write_service_config_private_unix(
             &state_root,
+            &validated_state_root,
             &target,
             &target_path,
             b"storage:\n  tier: platform\n",
@@ -1971,11 +1994,14 @@ mod tests {
         let state_root = directory.path().join("xdg-state");
         let target = state_root.join("workspaces/workspace/environment");
         let target_path = target.join(SERVICE_CONFIG_OUTPUT_FILE);
+        let validated_state_root =
+            super::resolve_with_existing_ancestor(&state_root).expect("resolve state root");
         let barrier = Arc::new(Barrier::new(8));
         let mut writers = Vec::new();
         for writer in 0..8 {
             let barrier = Arc::clone(&barrier);
             let state_root = state_root.clone();
+            let validated_state_root = validated_state_root.clone();
             let target = target.clone();
             let target_path = target_path.clone();
             writers.push(std::thread::spawn(move || {
@@ -1983,6 +2009,7 @@ mod tests {
                 barrier.wait();
                 super::write_service_config_private(
                     &state_root,
+                    &validated_state_root,
                     &target,
                     &target_path,
                     contents.as_bytes(),
