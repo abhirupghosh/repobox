@@ -117,6 +117,71 @@ pub enum RemoteServiceConfig {
         #[serde(default = "default_cluster_size")]
         cluster_size: String,
     },
+    Xata {
+        organization: String,
+        project: String,
+        #[serde(default = "default_xata_base_branch")]
+        base_branch: String,
+        #[serde(default = "default_xata_region")]
+        region: String,
+        #[serde(default = "default_xata_instance_type")]
+        instance_type: String,
+        #[serde(default = "default_xata_postgres_version")]
+        postgres_version: String,
+        #[serde(default = "default_xata_replicas")]
+        replicas: u32,
+    },
+}
+
+impl RemoteServiceConfig {
+    pub fn provider_name(&self) -> &'static str {
+        match self {
+            Self::Planetscale { .. } => "planetscale",
+            Self::Xata { .. } => "xata",
+        }
+    }
+
+    pub fn organization(&self) -> &str {
+        match self {
+            Self::Planetscale { organization, .. } | Self::Xata { organization, .. } => {
+                organization
+            }
+        }
+    }
+
+    pub fn database(&self) -> &str {
+        match self {
+            Self::Planetscale { database, .. } => database,
+            Self::Xata { project, .. } => project,
+        }
+    }
+
+    pub fn base_branch(&self) -> &str {
+        match self {
+            Self::Planetscale { base_branch, .. } | Self::Xata { base_branch, .. } => base_branch,
+        }
+    }
+
+    pub fn cluster_size(&self) -> Option<&str> {
+        match self {
+            Self::Planetscale { cluster_size, .. } => Some(cluster_size),
+            Self::Xata { .. } => None,
+        }
+    }
+
+    pub fn planetscale(
+        organization: impl Into<String>,
+        database: impl Into<String>,
+        base_branch: impl Into<String>,
+        cluster_size: impl Into<String>,
+    ) -> Self {
+        Self::Planetscale {
+            organization: organization.into(),
+            database: database.into(),
+            base_branch: base_branch.into(),
+            cluster_size: cluster_size.into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -177,6 +242,26 @@ fn default_base_branch() -> String {
 
 fn default_cluster_size() -> String {
     "auto-smallest".to_owned()
+}
+
+fn default_xata_base_branch() -> String {
+    "preprod".to_owned()
+}
+
+fn default_xata_region() -> String {
+    "us-west-2".to_owned()
+}
+
+fn default_xata_instance_type() -> String {
+    "xata.small".to_owned()
+}
+
+fn default_xata_postgres_version() -> String {
+    "18".to_owned()
+}
+
+fn default_xata_replicas() -> u32 {
+    1
 }
 
 fn default_compose_files() -> Vec<PathBuf> {
@@ -446,10 +531,74 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_yaml() {
+    fn planetscale_round_trips_yaml_unchanged() {
         let config = sample();
         let yaml = config.to_yaml().unwrap();
         assert_eq!(RepoboxConfig::from_yaml(&yaml).unwrap(), config);
+        let remote = &config.services["db"].remote;
+        assert_eq!(remote.provider_name(), "planetscale");
+        assert_eq!(remote.organization(), "acme");
+        assert_eq!(remote.database(), "demo");
+        assert_eq!(remote.base_branch(), "main");
+        assert_eq!(remote.cluster_size(), Some("auto-smallest"));
+    }
+
+    #[test]
+    fn xata_remote_parses_with_defaults() {
+        let yaml = r#"
+version: 1
+project:
+  id: 018f2c9a-1234-7123-8123-123456789abc
+  name: demo
+runtime:
+  driver: native
+  native:
+    command: ["true"]
+services:
+  db:
+    kind: postgres
+    primary: true
+    local: {}
+    remote:
+      provider: xata
+      organization: repobox-sandbox
+      project: prj_demo
+    env:
+      pooled: DATABASE_URL
+      direct: DIRECT_DATABASE_URL
+"#;
+
+        let config = RepoboxConfig::from_yaml(yaml).unwrap();
+        let remote = &config.services["db"].remote;
+        assert_eq!(remote.provider_name(), "xata");
+        assert_eq!(remote.organization(), "repobox-sandbox");
+        assert_eq!(remote.database(), "prj_demo");
+        assert_eq!(remote.base_branch(), "preprod");
+        assert_eq!(remote.cluster_size(), None);
+        assert!(matches!(
+            remote,
+            RemoteServiceConfig::Xata {
+                region,
+                instance_type,
+                postgres_version,
+                replicas: 1,
+                ..
+            } if region == "us-west-2"
+                && instance_type == "xata.small"
+                && postgres_version == "18"
+        ));
+    }
+
+    #[test]
+    fn unknown_remote_provider_is_rejected() {
+        let yaml = sample()
+            .to_yaml()
+            .unwrap()
+            .replace("provider: planetscale", "provider: unknown");
+        assert_eq!(
+            RepoboxConfig::from_yaml(&yaml).unwrap_err().code,
+            "config_parse_failed"
+        );
     }
 
     #[test]
