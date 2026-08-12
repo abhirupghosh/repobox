@@ -835,6 +835,11 @@ fn expand_template_value(
 
         let (literal, placeholder_and_rest) = remainder.split_at(open);
         output.push_str(literal);
+        if let Some(length) = json_literal_prefix_length(placeholder_and_rest) {
+            output.push_str(&placeholder_and_rest[..length]);
+            remainder = &placeholder_and_rest[length..];
+            continue;
+        }
         if literal.ends_with('$') {
             let Some(close) = placeholder_and_rest.find('}') else {
                 output.push_str(placeholder_and_rest);
@@ -904,6 +909,20 @@ fn expand_template_value(
         value: output,
         was_template,
     })
+}
+
+#[allow(dead_code)]
+fn json_literal_prefix_length(input: &str) -> Option<usize> {
+    if !matches!(input.as_bytes().first(), Some(b'{' | b'[')) {
+        return None;
+    }
+    let mut values = serde_json::Deserializer::from_str(input).into_iter::<serde_json::Value>();
+    match values.next()? {
+        Ok(serde_json::Value::Object(_) | serde_json::Value::Array(_)) => {
+            Some(values.byte_offset())
+        }
+        _ => None,
+    }
 }
 
 #[allow(dead_code)]
@@ -1606,6 +1625,7 @@ mod tests {
         let cases = [
             r#"{"key":"value"}"#,
             r#"{"nested":{"template":"{missing}"}}"#,
+            r#"data={"nested":{"template":"{missing}"}}"#,
             r"item-[0-9]{2,4}",
             "${HOME}/bin",
         ];
