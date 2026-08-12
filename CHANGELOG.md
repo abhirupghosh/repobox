@@ -14,11 +14,17 @@ All notable changes to Repobox will be documented here.
 - OS credential storage with an explicit permission-restricted fallback, secret redaction, and transient process-environment injection.
 - Optional streaming local Postgres import with extension preflight/replay and no dump file.
 - Versioned JSON/JSONL envelopes, schema snapshots, mutation undo metadata, stable exits, recursive agent-context manifest, and concrete help examples for every command.
+- Additive `config schema --workspace` output and a committed workspace-manifest
+  schema snapshot.
 - Linux/macOS x86_64/arm64 CI and release workflows, checksums, attestations, crates.io publication, and Homebrew tap automation.
 - Architecture, configuration, agent-contract, feature-specification, security, and live-provider-smoke documentation.
 
 ### Changed
 
+- Widened the public, externally implementable `DatabaseProvider` trait with stable defaults for
+  provider-specific operations and a required branch creation timestamp. Under D6, this public and
+  wire-contract break ships in the next pre-1.0 minor release, 0.2.0; the coordinated release owns
+  the workspace version bump.
 - Moved canonical GitHub source and Homebrew distribution ownership to the
   `abhirupghosh` organization.
 - Extended provider readiness budgets to tolerate observed PlanetScale

@@ -8,6 +8,7 @@ mod git;
 mod initialize;
 mod output;
 mod secrets;
+mod stack;
 mod tui;
 
 use std::future::Future;
