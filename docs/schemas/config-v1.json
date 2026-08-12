@@ -177,6 +177,48 @@
             "database"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "base_branch": {
+              "default": "preprod",
+              "type": "string"
+            },
+            "instance_type": {
+              "default": "xata.small",
+              "type": "string"
+            },
+            "organization": {
+              "type": "string"
+            },
+            "postgres_version": {
+              "default": "18",
+              "type": "string"
+            },
+            "project": {
+              "type": "string"
+            },
+            "provider": {
+              "const": "xata",
+              "type": "string"
+            },
+            "region": {
+              "default": "us-west-2",
+              "type": "string"
+            },
+            "replicas": {
+              "default": 1,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "provider",
+            "organization",
+            "project"
+          ],
+          "type": "object"
         }
       ]
     },
