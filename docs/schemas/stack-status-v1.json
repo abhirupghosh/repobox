@@ -1,0 +1,229 @@
+{
+  "$defs": {
+    "BindingHealth": {
+      "description": "The observed health of a binding at status time.",
+      "enum": [
+        "unknown",
+        "starting",
+        "healthy",
+        "unhealthy",
+        "not_applicable"
+      ],
+      "type": "string"
+    },
+    "BindingKind": {
+      "description": "Whether a binding names a code service or a piece of state.",
+      "enum": [
+        "code",
+        "state"
+      ],
+      "type": "string"
+    },
+    "BindingMode": {
+      "description": "The resolved mode of a single binding (§3.3).",
+      "enum": [
+        "shared",
+        "local",
+        "branch",
+        "hosted",
+        "off"
+      ],
+      "type": "string"
+    },
+    "GuardApplication": {
+      "description": "A guard that fired on a binding, forcing its mode and explaining why.",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/GuardCode"
+        },
+        "forced_mode": {
+          "$ref": "#/$defs/BindingMode"
+        },
+        "override_command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "requested_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BindingMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "code",
+        "forced_mode",
+        "requested_mode",
+        "reason",
+        "override_command"
+      ],
+      "type": "object"
+    },
+    "GuardCode": {
+      "description": "The five named guards (§3.3) that can force a binding's mode.",
+      "enum": [
+        "shared_temporal_refused",
+        "migration_against_shared_data_refused",
+        "redis_never_shared",
+        "nats_required_for_outbox",
+        "shared_frontend_is_shared"
+      ],
+      "type": "string"
+    },
+    "IsolationPlan": {
+      "description": "The isolation namespace and the env vars that project it (§3.2).",
+      "properties": {
+        "namespace": {
+          "type": "string"
+        },
+        "namespace_env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "namespace",
+        "namespace_env"
+      ],
+      "type": "object"
+    },
+    "ModeSource": {
+      "description": "Where a binding's resolved mode came from (§2 'Agents').",
+      "enum": [
+        "flag",
+        "env",
+        "guard",
+        "manifest"
+      ],
+      "type": "string"
+    },
+    "StackStatusBinding": {
+      "description": "A binding as observed by `repobox stack status`.",
+      "properties": {
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "guard": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GuardApplication"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "health": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "health_state": {
+          "$ref": "#/$defs/BindingHealth"
+        },
+        "kind": {
+          "$ref": "#/$defs/BindingKind"
+        },
+        "member": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "$ref": "#/$defs/BindingMode"
+        },
+        "mode_source": {
+          "$ref": "#/$defs/ModeSource"
+        },
+        "name": {
+          "type": "string"
+        },
+        "namespace": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pid": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "publishes": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "member",
+        "kind",
+        "mode",
+        "mode_source",
+        "url",
+        "health",
+        "namespace",
+        "guard",
+        "publishes",
+        "health_state",
+        "pid",
+        "detail"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The live status of a workspace's stack.",
+  "properties": {
+    "bindings": {
+      "items": {
+        "$ref": "#/$defs/StackStatusBinding"
+      },
+      "type": "array"
+    },
+    "environment": {
+      "type": "string"
+    },
+    "isolation": {
+      "$ref": "#/$defs/IsolationPlan"
+    },
+    "workspace": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "workspace",
+    "environment",
+    "bindings",
+    "isolation"
+  ],
+  "title": "StackStatus",
+  "type": "object"
+}
