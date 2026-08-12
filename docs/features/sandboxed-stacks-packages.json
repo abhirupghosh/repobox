@@ -2347,7 +2347,7 @@
     {
      "file": "crates/repobox/src/environment.rs",
      "action": "edit",
-     "detail": "Update only the existing Branch test constructor to provide a deterministic required created_at value; do not change environment behavior or production logic."
+     "detail": "Update the existing Branch test constructor with deterministic required created_at. Replace the four production free-function `connection_urls(...)` calls with dynamic dispatch through the active `DatabaseProvider` so future Xata overrides are honored; preserve PlanetScale behavior and add a provider-override regression."
     },
     {
      "file": "docs/architecture.md",
@@ -2400,7 +2400,8 @@
    ],
    "agent_brief": "repobox's `DatabaseProvider` trait (crates/repobox-core/src/provider.rs) is shaped around PlanetScale: organizations, cluster sizes, backups, and control-plane roles. Xata has none of those (its runtime role is set by SQL, and its listing is project-scoped), and `Branch` has no timestamp, which a prune-by-age reaper requires. Widen the trait so a partial provider is expressible: add `created_at: Option<DateTime<Utc>>` to `Branch`, give the nine PlanetScale-only methods default bodies that return a new stable `provider_operation_unsupported` error (ErrorKind::Usage, with a suggestion), and promote `connection_urls` to a trait method whose default delegates to the existing free function. PlanetScale must keep overriding everything so its behaviour is unchanged. Document the capability matrix in docs/architecture.md and the new code in docs/agent-contract.md. Additive only \u2014 no field removals, no code renames.",
    "corrections": [
-    "SOURCE CORRECTION: Branch currently has no created_at; the nearby required timestamp belongs to Backup. Add required Branch.created_at: DateTime<Utc> (never Option/default), map PlanetScale BranchResponse.created_at, and update only the existing environment test constructor. This intentional public/wire break is covered by D6's next pre-1.0 minor 0.2.0 decision and must be called out in CHANGELOG. This correction overrides the drafted Option field and every contrary sentence in agent_brief.",
+    "SOURCE CORRECTION: Branch currently has no created_at; the nearby required timestamp belongs to Backup. Add required Branch.created_at: DateTime<Utc> (never Option/default), map PlanetScale BranchResponse.created_at, and update the existing environment test constructor. This intentional public/wire break is covered by D6's next pre-1.0 minor 0.2.0 decision and must be called out in CHANGELOG. This correction overrides the drafted Option field and every contrary sentence in agent_brief.",
+    "DISPATCH CORRECTION: promoting connection_urls without routing active environment workflows through the trait would bypass the future Xata override. P2-1 owns replacement of the four existing production free-function calls in environment.rs with active-provider dispatch plus a regression proving an override is used. No other environment behavior is in scope.",
     "Published-crate API change: add the CHANGELOG compatibility entry and D6 next-version decision. Do not edit the workspace version or Cargo.lock in this package; the coordinated release package performs the actual 0.2.0 bump.",
     "D6 RESOLVED: DatabaseProvider stays public/implementable (sealed-trait rejected); ship in the next pre-1.0 minor 0.2.0 with the Unreleased breaking-change note.",
     "AX-4 is the sole error-catalog owner: depend on AX-4 and construct unsupported defaults only through StackErrorCode::ProviderOperationUnsupported. P2-1 must not edit docs/agent-contract.md or stack_errors.rs."
