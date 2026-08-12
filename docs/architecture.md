@@ -23,6 +23,8 @@ project UUID + normalized environment slug + collision-resistant hash
 
 This identity is stable across repository moves and clones that retain `.repobox.yml`. It is bounded for provider naming rules and avoids collisions between slugs such as `feature/a` and `feature-a`.
 
+Sandbox namespaces (`namespace_prefix`) reuse this identical digest and the same `rbx-` prefix as provider branch names (D2, P0-3 ADR) rather than minting a separate one — a keyspace prefix, an S3 prefix, and a data branch name are provably the same identity for the same `(project_id, environment)` pair.
+
 ## Create flow
 
 ```mermaid
