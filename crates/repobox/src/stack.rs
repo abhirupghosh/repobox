@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -833,10 +833,7 @@ fn generate_service_config(
         .with_suggestion("Validate the manifest tier overrides, then retry the stack command.")
     })?;
 
-    fs::create_dir_all(target_dir).map_err(|error| {
-        service_config_write_error(target_dir, "create its state directory", error)
-    })?;
-    write_service_config_private(&target_path, rendered.as_bytes())?;
+    write_service_config_private(state_root, target_dir, &target_path, rendered.as_bytes())?;
 
     Ok(GeneratedServiceConfigPlan {
         target_path,
@@ -1060,7 +1057,16 @@ fn insert_service_config_path(attachments: &mut AttachmentPlan, path: &Path) -> 
     Ok(())
 }
 
-fn write_service_config_private(path: &Path, bytes: &[u8]) -> Result<()> {
+#[cfg(not(unix))]
+fn write_service_config_private(
+    _state_root: &Path,
+    target_dir: &Path,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<()> {
+    fs::create_dir_all(target_dir).map_err(|error| {
+        service_config_write_error(target_dir, "create its state directory", error)
+    })?;
     let parent = path.parent().ok_or_else(|| {
         RepoboxError::new(
             ErrorKind::Runtime,
@@ -1084,6 +1090,160 @@ fn write_service_config_private(path: &Path, bytes: &[u8]) -> Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temporary);
+        return Err(service_config_write_error(path, "write it", error));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_service_config_private(
+    state_root: &Path,
+    target_dir: &Path,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<()> {
+    write_service_config_private_unix(state_root, target_dir, path, bytes, || {})
+}
+
+#[cfg(unix)]
+fn write_service_config_private_unix<F>(
+    state_root: &Path,
+    target_dir: &Path,
+    path: &Path,
+    bytes: &[u8],
+    after_target_pinned: F,
+) -> Result<()>
+where
+    F: FnOnce(),
+{
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    #[cfg(target_os = "linux")]
+    const O_CLOEXEC: i32 = 0o2_000_000;
+    #[cfg(target_os = "linux")]
+    const O_DIRECTORY: i32 = 0o200_000;
+    #[cfg(target_os = "linux")]
+    const O_NOFOLLOW: i32 = 0o400_000;
+    #[cfg(target_os = "macos")]
+    const O_CLOEXEC: i32 = 0x1000000;
+    #[cfg(target_os = "macos")]
+    const O_DIRECTORY: i32 = 0x100000;
+    #[cfg(target_os = "macos")]
+    const O_NOFOLLOW: i32 = 0x100;
+
+    #[cfg(target_os = "linux")]
+    fn fd_path(fd: i32) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{fd}"))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn fd_path(fd: i32) -> PathBuf {
+        PathBuf::from(format!("/dev/fd/{fd}"))
+    }
+
+    fn open_directory(path: &Path, flags: i32) -> std::io::Result<std::fs::File> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).custom_flags(flags);
+        options.open(path)
+    }
+
+    fn open_or_create_directory(
+        parent: &std::fs::File,
+        name: &std::ffi::OsStr,
+        flags: i32,
+    ) -> std::io::Result<std::fs::File> {
+        let child = fd_path(parent.as_raw_fd()).join(name);
+        match open_directory(&child, flags) {
+            Ok(directory) => Ok(directory),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match fs::create_dir(&child) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
+                }
+                open_directory(&child, flags)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn open_absolute_directory(path: &Path, flags: i32) -> std::io::Result<std::fs::File> {
+        let mut current = open_directory(Path::new("/"), flags)?;
+        for part in path.components() {
+            match part {
+                std::path::Component::RootDir => {}
+                std::path::Component::Normal(name) => {
+                    current = open_or_create_directory(&current, name, flags)?;
+                }
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "state path is not normalized",
+                    ));
+                }
+            }
+        }
+        Ok(current)
+    }
+
+    let flags = O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW;
+    let resolved_state_root = resolve_with_existing_ancestor(state_root).map_err(|error| {
+        service_config_write_error(state_root, "pin its trusted state root", error)
+    })?;
+    let state_fd = open_absolute_directory(&resolved_state_root, flags).map_err(|error| {
+        service_config_write_error(state_root, "pin its trusted state root", error)
+    })?;
+    let relative_target = target_dir.strip_prefix(state_root).map_err(|error| {
+        service_config_write_error(
+            target_dir,
+            "confine its state directory",
+            std::io::Error::other(error),
+        )
+    })?;
+    let mut target_fd = state_fd;
+    for part in relative_target.components() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(service_config_write_error(
+                target_dir,
+                "confine its state directory",
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "target path is not normalized",
+                ),
+            ));
+        };
+        target_fd = open_or_create_directory(&target_fd, name, flags).map_err(|error| {
+            service_config_write_error(target_dir, "open its state directory", error)
+        })?;
+    }
+
+    after_target_pinned();
+
+    let temporary_name = format!(".{SERVICE_CONFIG_OUTPUT_FILE}.{}.tmp", Uuid::new_v4());
+    let pinned_target = fd_path(target_fd.as_raw_fd());
+    let temporary = pinned_target.join(temporary_name);
+    let output = pinned_target.join(
+        path.file_name()
+            .expect("validated service config target has a filename"),
+    );
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(O_CLOEXEC | O_NOFOLLOW);
+    let mut file = options.open(&temporary).map_err(|error| {
+        service_config_write_error(path, "create its private temporary file", error)
+    })?;
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, &output)?;
         Ok(())
     })();
     if let Err(error) = result {
@@ -1698,6 +1858,110 @@ mod tests {
         assert_eq!(dry_run_error.code, "generated_config_inside_repository");
         assert_eq!(error.code, "generated_config_inside_repository");
         assert!(!outside.join("workspace/environment").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_config_write_stays_in_pinned_directory_during_ancestor_swap() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempdir().expect("generated config tempdir");
+        let state_root = directory.path().join("xdg-state");
+        let workspaces = state_root.join("workspaces");
+        let target = workspaces.join("workspace/environment");
+        fs::create_dir_all(&target).expect("create target state directory");
+        let target_path = target.join(SERVICE_CONFIG_OUTPUT_FILE);
+        let parked = state_root.join("pinned-workspaces");
+        let outside = directory.path().join("outside-state");
+        fs::create_dir_all(&outside).expect("create swap destination");
+
+        super::write_service_config_private_unix(
+            &state_root,
+            &target,
+            &target_path,
+            b"storage:\n  tier: platform\n",
+            || {
+                fs::rename(&workspaces, &parked).expect("move pinned ancestor");
+                symlink(&outside, &workspaces).expect("swap lexical ancestor to symlink");
+            },
+        )
+        .expect("write through pinned target directory");
+
+        let pinned_target = parked.join("workspace/environment");
+        assert_eq!(
+            fs::read_to_string(pinned_target.join(SERVICE_CONFIG_OUTPUT_FILE))
+                .expect("read atomically renamed output"),
+            "storage:\n  tier: platform\n"
+        );
+        assert!(!outside.join("workspace/environment").exists());
+        assert!(
+            fs::read_dir(&pinned_target)
+                .expect("read pinned target")
+                .all(|entry| !entry
+                    .expect("read target entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")),
+            "successful atomic rename must leave no temporary file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_config_concurrent_writes_remain_atomic_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Barrier};
+
+        let directory = tempdir().expect("generated config tempdir");
+        let state_root = directory.path().join("xdg-state");
+        let target = state_root.join("workspaces/workspace/environment");
+        let target_path = target.join(SERVICE_CONFIG_OUTPUT_FILE);
+        let barrier = Arc::new(Barrier::new(8));
+        let mut writers = Vec::new();
+        for writer in 0..8 {
+            let barrier = Arc::clone(&barrier);
+            let state_root = state_root.clone();
+            let target = target.clone();
+            let target_path = target_path.clone();
+            writers.push(std::thread::spawn(move || {
+                let contents = format!("storage:\n  writer: {writer}\n");
+                barrier.wait();
+                super::write_service_config_private(
+                    &state_root,
+                    &target,
+                    &target_path,
+                    contents.as_bytes(),
+                )
+                .expect("concurrent atomic write");
+            }));
+        }
+        for writer in writers {
+            writer.join().expect("writer thread");
+        }
+
+        let contents = fs::read_to_string(&target_path).expect("read final config");
+        assert!(
+            (0..8).any(|writer| contents == format!("storage:\n  writer: {writer}\n")),
+            "final config must be one complete writer result"
+        );
+        assert_eq!(
+            fs::metadata(&target_path)
+                .expect("generated config metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(
+            fs::read_dir(&target)
+                .expect("read target")
+                .all(|entry| !entry
+                    .expect("read target entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")),
+            "concurrent writes must leave no temporary files"
+        );
     }
 
     #[test]
