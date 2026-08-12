@@ -847,9 +847,7 @@ fn expand_template_value(
 
         let Some(close) = placeholder_and_rest.find('}') else {
             let reference = &placeholder_and_rest[1..];
-            if !looks_like_template_reference(reference)
-                && !looks_like_malformed_template_reference(reference)
-            {
+            if !looks_like_unknown_placeholder(reference) {
                 output.push_str(placeholder_and_rest);
                 break;
             }
@@ -874,18 +872,17 @@ fn expand_template_value(
             "url" => current.wire.url.as_deref(),
             "namespace" => Some(namespace),
             reference => reference.strip_suffix(".url").and_then(|binding_name| {
-                (!binding_name.is_empty())
-                    .then(|| bindings_by_name.get(binding_name).copied())
-                    .flatten()
-                    .filter(|binding| binding.wire.mode != BindingMode::Off)
-                    .and_then(|binding| binding.wire.url.as_deref())
+                (!binding_name.is_empty()
+                    && current.consumes.iter().any(|name| name == binding_name))
+                .then(|| bindings_by_name.get(binding_name).copied())
+                .flatten()
+                .filter(|binding| binding.wire.mode != BindingMode::Off)
+                .and_then(|binding| binding.wire.url.as_deref())
             }),
         };
 
         let Some(replacement) = replacement else {
-            if looks_like_template_reference(placeholder)
-                || looks_like_malformed_template_reference(placeholder)
-            {
+            if looks_like_unknown_placeholder(placeholder) {
                 return Err(unknown_template_reference(
                     current,
                     env_name,
@@ -939,6 +936,15 @@ fn looks_like_malformed_template_reference(reference: &str) -> bool {
 }
 
 #[allow(dead_code)]
+fn looks_like_unknown_placeholder(reference: &str) -> bool {
+    looks_like_template_reference(reference)
+        || looks_like_malformed_template_reference(reference)
+        || reference
+            .chars()
+            .any(|character| character.is_ascii_alphabetic() || matches!(character, '_' | '.'))
+}
+
+#[allow(dead_code)]
 fn unknown_template_reference(
     binding: &ResolvedBinding,
     env_name: &str,
@@ -956,6 +962,7 @@ fn validate_consumes_acyclic(table: &BindingTable) -> Result<()> {
     let bindings = table
         .bindings
         .iter()
+        .filter(|binding| binding.wire.mode != BindingMode::Off)
         .map(|binding| (binding.wire.name.as_str(), binding))
         .collect::<BTreeMap<_, _>>();
     let mut states = BTreeMap::<&str, u8>::new();
@@ -1565,6 +1572,8 @@ mod tests {
             "{url}}",
             "{api..url}",
             "{.url}",
+            "{api/url}",
+            "{api url}",
         ];
 
         for template in cases {
@@ -1639,6 +1648,52 @@ mod tests {
         let error = expand_templates(&table).expect_err("api -> web -> api must fail");
         assert_catalog_error(error.clone(), StackErrorCode::BindingCycleDetected);
         assert!(error.message.contains("api -> web -> api"));
+    }
+
+    #[test]
+    fn inactive_bindings_do_not_create_consumes_cycles() {
+        let yaml = workspace_yaml_with_binding_consume("api", "web");
+        let config = WorkspaceConfig::from_yaml(&yaml).expect("cycle is otherwise valid YAML");
+        let table = resolve_modes(
+            &config,
+            "feature/inactive-consumes-cycle",
+            &ModeSelections {
+                flags: BTreeMap::from([
+                    ("api".to_owned(), BindingMode::Off),
+                    ("web".to_owned(), BindingMode::Off),
+                ]),
+                env: BTreeMap::new(),
+            },
+            false,
+        )
+        .expect("modes resolve before expansion");
+
+        expand_templates(&table).expect("inactive cycle must not reject active attachment plan");
+    }
+
+    #[test]
+    fn cross_binding_template_requires_declared_consume() {
+        let mut config = workspace_config();
+        let web = config.bindings.get_mut("web").expect("web binding");
+        web.consumes.clear();
+        web.env.insert(
+            "API_REFERENCE".to_owned(),
+            EnvValueConfig {
+                value: Some("{api.url}/v1".to_owned()),
+                generated: None,
+                build_arg: false,
+            },
+        );
+        let table = resolve_modes(
+            &config,
+            "feature/undeclared-template-reference",
+            &ModeSelections::default(),
+            false,
+        )
+        .expect("modes resolve before expansion");
+
+        let error = expand_templates(&table).expect_err("undeclared reference must fail");
+        assert_catalog_error(error, StackErrorCode::UnknownTemplateReference);
     }
 
     #[test]
