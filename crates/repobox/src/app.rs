@@ -2166,7 +2166,13 @@ async fn agent_context(output: &Output, repository: &Path, schemas: bool) -> Res
                     }
                     None => repository.rfind('@').map_or_else(
                         || repository.to_owned(),
-                        |at| repository[at + 1..].to_owned(),
+                        |at| {
+                            if repository[..at].contains(':') {
+                                repository[at + 1..].to_owned()
+                            } else {
+                                repository.to_owned()
+                            }
+                        },
                     ),
                 }
             };
