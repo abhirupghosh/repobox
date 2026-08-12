@@ -91,9 +91,11 @@ Repobox asks Docker Compose to resolve the repository's files, profiles, interpo
 1. remove configured remote PostgreSQL services;
 2. remove dependencies on those services;
 3. inject configured pooled/direct URLs into remaining services;
-4. serialize the transient model and pass it as `docker compose -f -` stdin.
+4. serialize the transient model and pass it as `docker compose -f -` stdin for every lifecycle
+   verb: up, stop, restart, status, and logs.
 
-Source Compose and env files stay untouched. Credentials do not appear in a temporary file or command-line argument.
+The transient model is never written to disk. Source Compose and env files stay untouched.
+Credentials do not appear in a temporary file or command-line argument.
 
 ## Secret boundary
 
