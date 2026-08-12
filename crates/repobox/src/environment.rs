@@ -12,8 +12,7 @@ use repobox_core::identity::provider_branch_name;
 use repobox_core::jobs::{JobKind, JobRecord, JobStatus, JobStore, StepStatus};
 use repobox_core::output::{DryRunPlan, PlannedCall};
 use repobox_core::provider::{
-    Backup, Branch, CreateBranchRequest, CreateDatabaseRequest, CreateRoleRequest,
-    DatabaseProvider, connection_urls,
+    Backup, Branch, CreateBranchRequest, CreateDatabaseRequest, CreateRoleRequest, DatabaseProvider,
 };
 use repobox_core::state::{
     DatabaseBinding, EnvironmentRecord, EnvironmentStatus, ProjectState, StateStore,
@@ -1609,7 +1608,7 @@ impl<'a> EnvironmentManager<'a> {
                 "PlanetScale did not return the one-time password for a new role",
             ));
         }
-        let urls = connection_urls(&role)?;
+        let urls = self.provider.connection_urls(&role)?;
         self.replay_extensions_from_base(
             organization,
             database,
@@ -1908,7 +1907,7 @@ impl<'a> EnvironmentManager<'a> {
                 inherited_roles: vec!["postgres".to_owned()],
             })
             .await?;
-        let urls = connection_urls(&role)?;
+        let urls = self.provider.connection_urls(&role)?;
         self.credentials.store_database_urls(
             credential_key,
             urls.pooled.as_str(),
@@ -2001,6 +2000,18 @@ impl<'a> EnvironmentManager<'a> {
                 "automatic local Postgres import currently requires Docker Compose",
             ));
         };
+        let compose_service = service.local.compose_service.as_deref().ok_or_else(|| {
+            RepoboxError::new(
+                ErrorKind::Usage,
+                "compose_service_required",
+                format!(
+                    "service `{service_name}` must set local.compose_service for a Compose import"
+                ),
+            )
+            .with_suggestion(format!(
+                "Set `services.{service_name}.local.compose_service` to its Docker Compose service name."
+            ))
+        })?;
         let RemoteServiceConfig::Planetscale {
             organization,
             database,
@@ -2097,14 +2108,14 @@ impl<'a> EnvironmentManager<'a> {
             })
             .await?;
         let import_result = async {
-            let direct = connection_urls(&role)?.direct;
+            let direct = self.provider.connection_urls(&role)?.direct;
             let remote = RemoteDatabaseRef {
                 organization,
                 database,
                 branch: base_branch,
             };
             self.copy_compose_database(
-                &service.local.compose_service,
+                compose_service,
                 &compose.files,
                 &compose.profiles,
                 &direct,
@@ -2419,7 +2430,7 @@ impl<'a> EnvironmentManager<'a> {
                 inherited_roles: vec!["postgres".to_owned()],
             })
             .await?;
-        let source_url = connection_urls(&source_role)?.direct;
+        let source_url = self.provider.connection_urls(&source_role)?.direct;
         let replay = async {
             let output = run_psql(
                 &source_url,
@@ -4089,7 +4100,9 @@ mod tests {
     use repobox_core::config::{
         BootstrapConfig, DatabaseEnvConfig, LocalServiceConfig, ServiceKind,
     };
-    use repobox_core::provider::{Database, DatabaseRole, Organization, ProviderCapabilities};
+    use repobox_core::provider::{
+        ConnectionUrls, Database, DatabaseRole, Organization, ProviderCapabilities,
+    };
 
     use super::*;
     use crate::cli::ColorChoice;
@@ -4112,6 +4125,8 @@ mod tests {
         rename_branch_calls: Vec<(String, String)>,
         delete_branch_calls: Vec<(String, String)>,
         delete_role_calls: usize,
+        connection_url_calls: usize,
+        connection_urls_override: Option<ConnectionUrls>,
         cancel_after_delete: Option<OperationCancellation>,
     }
 
@@ -4295,6 +4310,15 @@ mod tests {
             state.roles.retain(|role| role.id != role_id);
             Ok(())
         }
+
+        fn connection_urls(&self, role: &DatabaseRole) -> Result<ConnectionUrls> {
+            let mut state = self.state.lock().unwrap();
+            state.connection_url_calls += 1;
+            if let Some(urls) = &state.connection_urls_override {
+                return Ok(urls.clone());
+            }
+            repobox_core::provider::connection_urls(role)
+        }
     }
 
     fn provider_not_found(kind: &str) -> RepoboxError {
@@ -4321,6 +4345,7 @@ mod tests {
             state: if ready { "ready" } else { "pending" }.to_owned(),
             ready,
             production: false,
+            created_at: chrono::DateTime::UNIX_EPOCH,
         }
     }
 
@@ -4351,7 +4376,7 @@ mod tests {
             kind: ServiceKind::Postgres,
             primary: true,
             local: LocalServiceConfig {
-                compose_service: "postgres".to_owned(),
+                compose_service: Some("postgres".to_owned()),
             },
             remote: RemoteServiceConfig::Planetscale {
                 organization: "test-org".to_owned(),
@@ -4544,6 +4569,44 @@ mod tests {
         let state = provider.state.lock().unwrap();
         assert!(state.create_role_names.is_empty());
         assert_eq!(state.delete_role_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn pull_role_uses_provider_connection_url_override() {
+        let config = test_config();
+        let canonical = provider_branch_name(config.project.id, "feature").unwrap();
+        let staging = format!("{canonical}-next-test");
+        let provider = FakeProvider::default();
+        let expected_pooled = Url::parse("postgresql://override.example:7432/app").unwrap();
+        let expected_direct = Url::parse("postgresql://override.example:7433/app").unwrap();
+        provider.state.lock().unwrap().connection_urls_override = Some(ConnectionUrls {
+            pooled: expected_pooled.clone(),
+            direct: expected_direct.clone(),
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let credentials = CredentialStore::new(temp.path().join("credentials.json"));
+        let key = CredentialStore::database_key(config.project.id, &staging, "db");
+        let output = Output::new(false, ColorChoice::Never);
+        let manager = EnvironmentManager::new(
+            &config,
+            temp.path(),
+            &provider,
+            &credentials,
+            StateStore::new(temp.path().join("state.json")),
+            JobStore::new(temp.path().join("jobs.jsonl")),
+            &output,
+        );
+
+        manager
+            .ensure_pull_role("test-org", "app", &staging, &canonical, "db", &key)
+            .await
+            .unwrap();
+
+        let (pooled, direct) = credentials.database_urls(&key).unwrap();
+        assert_eq!(pooled, expected_pooled.as_str());
+        assert_eq!(direct, expected_direct.as_str());
+        assert_eq!(provider.state.lock().unwrap().connection_url_calls, 1);
+        credentials.remove_database_urls(&key).unwrap();
     }
 
     #[test]
