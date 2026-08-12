@@ -13,6 +13,29 @@ Repobox v0.1 is a local control plane. Application processes stay on the develop
 
 Dependency direction is inward: adapters depend on `repobox-core`; core has no dependency on a concrete provider, runtime, TUI, or CLI.
 
+## Database providers
+
+`DatabaseProvider` remains a public, externally implementable trait. Its branch-oriented core is
+required, while provider-specific control-plane operations have stable defaults so an adapter does
+not need to emulate PlanetScale concepts that its service does not expose.
+
+| Method | PlanetScale | Branch-capable provider baseline |
+|---|---:|---:|
+| `validate_auth` | Supported | Required |
+| `list_databases` | Supported | Required |
+| `list_branches`, `get_branch` | Supported | Required |
+| `create_branch`, `rename_branch`, `delete_branch` | Supported | Required |
+| `connection_urls` | Explicit override | Default URL construction |
+| `list_organizations` | Supported | Optional |
+| `list_cluster_sizes` | Supported | Optional |
+| `create_database`, `delete_database` | Supported | Optional |
+| `list_backups`, `create_backup` | Supported | Optional |
+| `list_roles`, `create_role`, `delete_role` | Supported | Optional |
+
+An optional operation that is not overridden fails with the stable
+`provider_operation_unsupported` code, Usage exit 2, and an actionable suggestion. It never returns
+an empty result that could be mistaken for provider state.
+
 ## Environment identity
 
 The local environment name resolves from `--environment`, `REPOBOX_ENV`, then the current Git branch. Provider branch names derive from:
@@ -22,6 +45,8 @@ project UUID + normalized environment slug + collision-resistant hash
 ```
 
 This identity is stable across repository moves and clones that retain `.repobox.yml`. It is bounded for provider naming rules and avoids collisions between slugs such as `feature/a` and `feature-a`.
+
+Sandbox namespaces (`namespace_prefix`) reuse this identical digest and the same `rbx-` prefix as provider branch names (D2, P0-3 ADR) rather than minting a separate one — a keyspace prefix, an S3 prefix, and a data branch name are provably the same identity for the same `(project_id, environment)` pair.
 
 ## Create flow
 
@@ -66,9 +91,11 @@ Repobox asks Docker Compose to resolve the repository's files, profiles, interpo
 1. remove configured remote PostgreSQL services;
 2. remove dependencies on those services;
 3. inject configured pooled/direct URLs into remaining services;
-4. serialize the transient model and pass it as `docker compose -f -` stdin.
+4. serialize the transient model and pass it as `docker compose -f -` stdin for every lifecycle
+   verb: up, stop, restart, status, and logs.
 
-Source Compose and env files stay untouched. Credentials do not appear in a temporary file or command-line argument.
+The transient model is never written to disk. Source Compose and env files stay untouched.
+Credentials do not appear in a temporary file or command-line argument.
 
 ## Secret boundary
 

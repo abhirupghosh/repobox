@@ -25,6 +25,11 @@ pub enum StackErrorCode {
     BindingCycleDetected,
     StackStateInvalid,
     ProviderBranchListingUnavailable,
+    ProviderOperationUnsupported,
+    SecretSourceUnavailable,
+    SecretBundleFailed,
+    SecretSourceUnauthorized,
+    SharedDatabaseCredentialUnproven,
 }
 
 impl StackErrorCode {
@@ -50,6 +55,11 @@ impl StackErrorCode {
         Self::BindingCycleDetected,
         Self::StackStateInvalid,
         Self::ProviderBranchListingUnavailable,
+        Self::ProviderOperationUnsupported,
+        Self::SecretSourceUnavailable,
+        Self::SecretBundleFailed,
+        Self::SecretSourceUnauthorized,
+        Self::SharedDatabaseCredentialUnproven,
     ];
 
     /// The stable `snake_case` value carried in a JSON error envelope.
@@ -75,22 +85,29 @@ impl StackErrorCode {
             Self::BindingCycleDetected => "binding_cycle_detected",
             Self::StackStateInvalid => "stack_state_invalid",
             Self::ProviderBranchListingUnavailable => "provider_branch_listing_unavailable",
+            Self::ProviderOperationUnsupported => "provider_operation_unsupported",
+            Self::SecretSourceUnavailable => "secret_source_unavailable",
+            Self::SecretBundleFailed => "secret_bundle_failed",
+            Self::SecretSourceUnauthorized => "secret_source_unauthorized",
+            Self::SharedDatabaseCredentialUnproven => "shared_database_credential_unproven",
         }
     }
 
     /// The frozen error kind, and therefore exit code, for this refusal.
     pub const fn kind(self) -> ErrorKind {
         match self {
-            Self::WorkspaceManifestNotFound | Self::UnknownBinding | Self::StackNotRunning => {
-                ErrorKind::NotFound
-            }
+            Self::WorkspaceManifestNotFound
+            | Self::UnknownBinding
+            | Self::StackNotRunning
+            | Self::SecretSourceUnavailable => ErrorKind::NotFound,
             Self::WorkspaceManifestInvalid
             | Self::IllegalModeForKind
             | Self::ConflictingModeFlags
             | Self::SharedFrontendIsShared
             | Self::WriteEscalationRequiresApproval
             | Self::UnknownTemplateReference
-            | Self::BindingCycleDetected => ErrorKind::Usage,
+            | Self::BindingCycleDetected
+            | Self::ProviderOperationUnsupported => ErrorKind::Usage,
             Self::SharedTemporalRefused
             | Self::MigrationAgainstSharedDataRefused
             | Self::RedisNeverShared
@@ -98,10 +115,12 @@ impl StackErrorCode {
             | Self::BuildArgChangeRequiresRebuild
             | Self::LocalPortUnavailable
             | Self::BaseEnvironmentAttachOnly
-            | Self::StackStateInvalid => ErrorKind::Conflict,
-            Self::SecretsBundleUnavailable | Self::ProviderBranchListingUnavailable => {
-                ErrorKind::Runtime
-            }
+            | Self::StackStateInvalid
+            | Self::SharedDatabaseCredentialUnproven => ErrorKind::Conflict,
+            Self::SecretsBundleUnavailable
+            | Self::ProviderBranchListingUnavailable
+            | Self::SecretBundleFailed => ErrorKind::Runtime,
+            Self::SecretSourceUnauthorized => ErrorKind::Authentication,
         }
     }
 
@@ -165,6 +184,21 @@ impl StackErrorCode {
             }
             Self::ProviderBranchListingUnavailable => {
                 "Retry `repobox stack list --remote --json` and confirm complete provider timestamps before running prune."
+            }
+            Self::ProviderOperationUnsupported => {
+                "Run `repobox agent-context --json` to inspect the configured provider, then choose an operation that provider supports."
+            }
+            Self::SecretSourceUnavailable => {
+                "Run `infisical login` or configure a Railway token, then retry `repobox stack up`."
+            }
+            Self::SecretBundleFailed => {
+                "Verify the configured Infisical or Railway bundle path, then retry `repobox stack up --json --no-input`."
+            }
+            Self::SecretSourceUnauthorized => {
+                "Run `infisical login` or refresh the configured Railway token, then retry `repobox stack up`."
+            }
+            Self::SharedDatabaseCredentialUnproven => {
+                "Run `infisical secrets get XATA_PREPROD_RO_URL --env=preprod --path=/repobox --plain >/dev/null`, then retry `repobox stack up --shared postgres`."
             }
         }
     }
@@ -283,6 +317,20 @@ mod tests {
             (
                 StackErrorCode::ProviderBranchListingUnavailable,
                 ErrorKind::Runtime,
+            ),
+            (
+                StackErrorCode::ProviderOperationUnsupported,
+                ErrorKind::Usage,
+            ),
+            (StackErrorCode::SecretSourceUnavailable, ErrorKind::NotFound),
+            (StackErrorCode::SecretBundleFailed, ErrorKind::Runtime),
+            (
+                StackErrorCode::SecretSourceUnauthorized,
+                ErrorKind::Authentication,
+            ),
+            (
+                StackErrorCode::SharedDatabaseCredentialUnproven,
+                ErrorKind::Conflict,
             ),
         ];
 

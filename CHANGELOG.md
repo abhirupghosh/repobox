@@ -21,6 +21,13 @@ All notable changes to Repobox will be documented here.
 
 ### Changed
 
+- Made `local.compose_service` optional for native runtimes while retaining its
+  requirement for Compose, honored explicitly configured Compose files during
+  detection, and detected `docker-compose.services.yml` and `.yaml` by default.
+- Widened the public, externally implementable `DatabaseProvider` trait with stable defaults for
+  provider-specific operations and a required branch creation timestamp. Under D6, this public and
+  wire-contract break ships in the next pre-1.0 minor release, 0.2.0; the coordinated release owns
+  the workspace version bump.
 - Moved canonical GitHub source and Homebrew distribution ownership to the
   `abhirupghosh` organization.
 - Extended provider readiness budgets to tolerate observed PlanetScale
