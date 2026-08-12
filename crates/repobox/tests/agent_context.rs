@@ -186,6 +186,10 @@ fn workspace_block_contains_no_values() {
             "example.invalid:platform",
         ),
         (
+            "git@example.invalid:platform",
+            "git@example.invalid:platform",
+        ),
+        (
             "https://example.invalid/platform?access_token=secret-token",
             "https://example.invalid/platform",
         ),
