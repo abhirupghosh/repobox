@@ -1,0 +1,555 @@
+{
+  "$defs": {
+    "BindingConfig": {
+      "additionalProperties": false,
+      "description": "A code service binding (for example `api`, `worker`, or `web`).\n\n`publishes` inverts the wiring: a service declares the environment variables\nby which *others* reach it, so adding a member never requires editing an\nedge list.",
+      "properties": {
+        "consumes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "env": {
+          "additionalProperties": {
+            "$ref": "#/$defs/EnvValueConfig"
+          },
+          "type": "object"
+        },
+        "local": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LocalRecipe"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "member": {
+          "type": "string"
+        },
+        "publishes": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "role": {
+          "$ref": "#/$defs/BindingRole"
+        },
+        "shared": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SharedEndpoint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "member",
+        "role"
+      ],
+      "type": "object"
+    },
+    "BindingMode": {
+      "description": "The five-valued service-mixing axis. Legality depends on the service kind:\nstateful dependencies accept `shared | branch | local | off`.",
+      "enum": [
+        "shared",
+        "local",
+        "branch",
+        "hosted",
+        "off"
+      ],
+      "type": "string"
+    },
+    "BindingRole": {
+      "description": "The role a binding plays, which drives role-derived guards downstream.",
+      "enum": [
+        "http",
+        "queue_consumer"
+      ],
+      "type": "string"
+    },
+    "EnvValueConfig": {
+      "additionalProperties": false,
+      "description": "A single environment variable produced by a binding's `env` block.",
+      "properties": {
+        "build_arg": {
+          "default": false,
+          "description": "Marks a value baked in at build time (compiled into a bundle or a\nDocker `ARG`), so restarting with a new value silently has no effect.",
+          "type": "boolean"
+        },
+        "generated": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GeneratedSecretConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "value": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "GeneratedSecretConfig": {
+      "additionalProperties": false,
+      "description": "A deterministically generated secret value.",
+      "properties": {
+        "bytes": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stable_per_environment": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "bytes"
+      ],
+      "type": "object"
+    },
+    "GitConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "base_branch": {
+          "default": "main",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "LocalRecipe": {
+      "additionalProperties": false,
+      "description": "How to run a binding locally.",
+      "properties": {
+        "exec": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "health": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "exec"
+      ],
+      "type": "object"
+    },
+    "MemberConfig": {
+      "additionalProperties": false,
+      "description": "One repository participating in the workspace.",
+      "properties": {
+        "git": {
+          "$ref": "#/$defs/GitConfig",
+          "default": {
+            "base_branch": "main"
+          }
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "repo",
+        "path"
+      ],
+      "type": "object"
+    },
+    "SecretPaths": {
+      "additionalProperties": false,
+      "description": "Per-member paths within the secret store.",
+      "properties": {
+        "backend": {
+          "type": "string"
+        },
+        "frontend": {
+          "type": "string"
+        },
+        "tooling": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "backend",
+        "frontend",
+        "tooling"
+      ],
+      "type": "object"
+    },
+    "SecretSource": {
+      "description": "The secret store a workspace pulls from.",
+      "enum": [
+        "infisical",
+        "railway"
+      ],
+      "type": "string"
+    },
+    "SecretsConfig": {
+      "additionalProperties": false,
+      "description": "The workspace secrets block: where to fetch from and what to override.",
+      "properties": {
+        "generated_stable": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "overrides": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "paths": {
+          "$ref": "#/$defs/SecretPaths"
+        },
+        "source": {
+          "$ref": "#/$defs/SecretSource"
+        }
+      },
+      "required": [
+        "source",
+        "paths"
+      ],
+      "type": "object"
+    },
+    "SharedEndpoint": {
+      "additionalProperties": false,
+      "description": "The shared (deployed) endpoint a binding points at when not run locally.",
+      "properties": {
+        "health": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "StateBindingConfig": {
+      "additionalProperties": false,
+      "description": "A stateful dependency binding (for example `postgres`, `redis`, or `blob`).",
+      "properties": {
+        "branch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StateBranchConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "default_mode": {
+          "$ref": "#/$defs/BindingMode"
+        },
+        "env": {
+          "additionalProperties": {
+            "$ref": "#/$defs/StateEnvBinding"
+          },
+          "type": "object"
+        },
+        "local": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StateLocalConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "namespace_env": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "off": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StateOffConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "preflight": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "shared": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StateSharedConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "default_mode"
+      ],
+      "type": "object"
+    },
+    "StateBranchConfig": {
+      "additionalProperties": false,
+      "description": "The branch-mode configuration for a stateful dependency.",
+      "properties": {
+        "base_branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "database": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "StateEnvBinding": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/StateEnvBindingDetail"
+        }
+      ],
+      "description": "How a single environment variable maps onto a stateful dependency.\n\nAccepts either the shorthand string form (`REDIS_URL: url`) or the detailed\nmap form (`ALEMBIC_DATABASE_URL: { direct: true, refuse_when_shared: true }`)."
+    },
+    "StateEnvBindingDetail": {
+      "additionalProperties": false,
+      "description": "The detailed map form of a [`StateEnvBinding`].",
+      "properties": {
+        "direct": {
+          "default": false,
+          "type": "boolean"
+        },
+        "refuse_when_shared": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "StateLocalConfig": {
+      "additionalProperties": false,
+      "description": "The local-container configuration for a stateful dependency.",
+      "properties": {
+        "args": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "image": {
+          "type": "string"
+        },
+        "port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "image",
+        "port"
+      ],
+      "type": "object"
+    },
+    "StateOffConfig": {
+      "additionalProperties": false,
+      "description": "The off-mode configuration for a stateful dependency.",
+      "properties": {
+        "tier_override": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TierOverride"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "StateSharedConfig": {
+      "additionalProperties": false,
+      "description": "The shared-mode configuration for a stateful dependency.",
+      "properties": {
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "database": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "TierOverride": {
+      "additionalProperties": false,
+      "description": "A tier rewrite applied when a stateful dependency is switched off.",
+      "properties": {
+        "storage": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "WorkspaceDataConfig": {
+      "additionalProperties": false,
+      "description": "Workspace-wide data defaults.",
+      "properties": {
+        "base_environment": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "base_environment"
+      ],
+      "type": "object"
+    },
+    "WorkspaceIdentity": {
+      "additionalProperties": false,
+      "description": "Stable identity that namespaces all durable local state for the workspace.",
+      "properties": {
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Top-level `repobox.workspace.yml` document.",
+  "properties": {
+    "bindings": {
+      "additionalProperties": {
+        "$ref": "#/$defs/BindingConfig"
+      },
+      "type": "object"
+    },
+    "data": {
+      "$ref": "#/$defs/WorkspaceDataConfig"
+    },
+    "members": {
+      "items": {
+        "$ref": "#/$defs/MemberConfig"
+      },
+      "type": "array"
+    },
+    "secrets": {
+      "$ref": "#/$defs/SecretsConfig"
+    },
+    "state": {
+      "additionalProperties": {
+        "$ref": "#/$defs/StateBindingConfig"
+      },
+      "type": "object"
+    },
+    "version": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "workspace": {
+      "$ref": "#/$defs/WorkspaceIdentity"
+    }
+  },
+  "required": [
+    "version",
+    "workspace",
+    "members",
+    "data",
+    "bindings",
+    "state",
+    "secrets"
+  ],
+  "title": "WorkspaceConfig",
+  "type": "object"
+}
