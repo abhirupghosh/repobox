@@ -35,6 +35,18 @@ impl RepoboxPaths {
         self.state_dir.join("projects").join(project_id.to_string())
     }
 
+    /// Durable state for one workspace environment.
+    ///
+    /// Environment names may contain Git-style separators such as `/`; turn
+    /// those into a single path component so no generated artifact can escape
+    /// the workspace's state directory.
+    pub fn workspace_state(&self, workspace_id: Uuid, environment: &str) -> PathBuf {
+        self.state_dir
+            .join("workspaces")
+            .join(workspace_id.to_string())
+            .join(slugify_environment(environment))
+    }
+
     pub fn jobs(&self, project_id: Uuid) -> PathBuf {
         self.project_state(project_id).join("jobs.jsonl")
     }
@@ -56,5 +68,66 @@ impl RepoboxPaths {
             std::fs::create_dir_all(parent)?;
         }
         Ok(())
+    }
+}
+
+fn slugify_environment(value: &str) -> String {
+    let mut output = String::new();
+    let mut previous_dash = false;
+    for character in value.chars().flat_map(char::to_lowercase) {
+        if character.is_ascii_alphanumeric() {
+            output.push(character);
+            previous_dash = false;
+        } else if !previous_dash && !output.is_empty() {
+            output.push('-');
+            previous_dash = true;
+        }
+    }
+    while output.ends_with('-') {
+        output.pop();
+    }
+    if output.is_empty() {
+        "env".to_owned()
+    } else {
+        output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn workspace_state_stays_under_state_directory() {
+        let directory = tempdir().expect("state tempdir");
+        let paths = RepoboxPaths {
+            config_dir: directory.path().join("config"),
+            state_dir: directory.path().join("state"),
+            cache_dir: directory.path().join("cache"),
+        };
+        let workspace_id =
+            Uuid::parse_str("0a6d2cb9-23ea-4b7f-a74f-70855a32e680").expect("workspace UUID");
+
+        let state = paths.workspace_state(workspace_id, "feature/Config Rewrite");
+
+        assert!(state.starts_with(&paths.state_dir));
+        assert_eq!(
+            state,
+            paths
+                .state_dir
+                .join("workspaces")
+                .join(workspace_id.to_string())
+                .join("feature-config-rewrite")
+        );
+        assert_eq!(
+            state
+                .strip_prefix(&paths.state_dir)
+                .expect("state path prefix")
+                .components()
+                .count(),
+            3
+        );
     }
 }

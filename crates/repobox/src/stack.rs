@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use repobox_core::identity::{namespace_prefix, validate_environment_name};
@@ -9,12 +11,17 @@ use repobox_core::stack::{
 };
 use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::workspace::{
-    self, BindingRole, EnvValueConfig, StateEnvBinding, WorkspaceConfig,
+    self, BindingRole, EnvValueConfig, StateEnvBinding, TierOverride, WorkspaceConfig,
 };
 use repobox_core::{ErrorKind, RepoboxError, Result};
+use uuid::Uuid;
 
 use crate::cli::{Cli, StackCommand, StackUpArgs};
 use crate::output::Output;
+
+pub(crate) const SERVICE_CONFIG_SOURCE_FILE: &str = "neura.config.deploy.yaml";
+pub(crate) const SERVICE_CONFIG_OUTPUT_FILE: &str = "neura.config.yaml";
+pub(crate) const SERVICE_CONFIG_ENV: &str = "NEURA_CONFIG_PATH";
 
 /// A discovered, parsed workspace and the local paths used for its durable state.
 #[derive(Clone, Debug)]
@@ -50,6 +57,7 @@ pub(crate) struct ResolvedBinding {
     publish_templates: BTreeMap<String, String>,
     attachment_env: BTreeMap<String, AttachmentConfig>,
     build_arg_names: BTreeSet<String>,
+    off_tier_override: Option<TierOverride>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -97,6 +105,17 @@ pub(crate) struct AttachmentPlan {
     templates: BTreeMap<String, String>,
     build_arg_names: BTreeSet<String>,
     generated: BTreeMap<String, repobox_core::workspace::GeneratedSecretConfig>,
+}
+
+/// Secret-free description of the generated service configuration.
+///
+/// Only rewrite paths are retained for dry-run/status output. Their values
+/// remain internal manifest descriptors and are never exposed by this plan.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
+pub(crate) struct GeneratedServiceConfigPlan {
+    target_path: PathBuf,
+    rewrite_names: Vec<String>,
 }
 
 /// Inputs at the two user-controlled precedence levels. Keeping these maps
@@ -332,6 +351,7 @@ fn resolve_modes(
             publish_templates: binding.publishes.clone(),
             attachment_env,
             build_arg_names,
+            off_tier_override: None,
         });
     }
 
@@ -364,6 +384,10 @@ fn resolve_modes(
             publish_templates: BTreeMap::new(),
             attachment_env,
             build_arg_names: BTreeSet::new(),
+            off_tier_override: binding
+                .off
+                .as_ref()
+                .and_then(|config| config.tier_override.clone()),
         });
     }
 
@@ -740,6 +764,235 @@ fn expand_templates(table: &BindingTable) -> Result<AttachmentPlan> {
     })
 }
 
+/// Plan the generated service config without reading or writing its contents.
+///
+/// This is the dry-run seam: callers can report the target path and rewrite
+/// names while the manifest-provided rewrite values remain private.
+#[allow(dead_code)]
+fn plan_service_config(
+    table: &BindingTable,
+    target_dir: &Path,
+) -> Result<GeneratedServiceConfigPlan> {
+    let rewrites = collect_service_config_rewrites(table)?;
+    Ok(GeneratedServiceConfigPlan {
+        target_path: target_dir.join(SERVICE_CONFIG_OUTPUT_FILE),
+        rewrite_names: rewrites.into_keys().collect(),
+    })
+}
+
+/// Copy the committed service config into state and apply mode-driven rewrites.
+#[allow(dead_code)]
+fn generate_service_config(
+    table: &BindingTable,
+    source_path: &Path,
+    target_dir: &Path,
+) -> Result<GeneratedServiceConfigPlan> {
+    let rewrites = collect_service_config_rewrites(table)?;
+    let target_path = target_dir.join(SERVICE_CONFIG_OUTPUT_FILE);
+    if source_path
+        .parent()
+        .is_some_and(|repository| target_path.starts_with(repository))
+    {
+        return Err(RepoboxError::new(
+            ErrorKind::Usage,
+            "generated_config_inside_repository",
+            "generated service configuration must be written outside the member repository",
+        )
+        .with_suggestion("Use RepoboxPaths::workspace_state as the generated-config target."));
+    }
+
+    let source = fs::read_to_string(source_path).map_err(|error| {
+        RepoboxError::new(
+            ErrorKind::Runtime,
+            "service_config_read_failed",
+            format!(
+                "could not read committed service configuration {}: {error}",
+                source_path.display()
+            ),
+        )
+        .with_suggestion(format!(
+            "Ensure the member repository contains {SERVICE_CONFIG_SOURCE_FILE}."
+        ))
+    })?;
+    let mut document: serde_yaml_ng::Value = serde_yaml_ng::from_str(&source).map_err(|error| {
+        RepoboxError::new(
+            ErrorKind::Usage,
+            "service_config_invalid",
+            format!(
+                "committed service configuration {} is invalid YAML: {error}",
+                source_path.display()
+            ),
+        )
+        .with_suggestion("Fix the committed deploy configuration, then retry the stack command.")
+    })?;
+    for (rewrite, value) in &rewrites {
+        apply_service_config_rewrite(&mut document, rewrite, value.clone())?;
+    }
+    let rendered = serde_yaml_ng::to_string(&document).map_err(|error| {
+        RepoboxError::new(
+            ErrorKind::Runtime,
+            "service_config_render_failed",
+            format!("could not render generated service configuration: {error}"),
+        )
+        .with_suggestion("Validate the manifest tier overrides, then retry the stack command.")
+    })?;
+
+    fs::create_dir_all(target_dir).map_err(|error| {
+        service_config_write_error(target_dir, "create its state directory", error)
+    })?;
+    write_service_config_private(&target_path, rendered.as_bytes())?;
+
+    Ok(GeneratedServiceConfigPlan {
+        target_path,
+        rewrite_names: rewrites.into_keys().collect(),
+    })
+}
+
+/// Add the generated config's frozen protocol variable to resolved values.
+///
+/// `dry_run` deliberately selects planning rather than materialization, so the
+/// returned plan is reportable without touching the filesystem.
+#[allow(dead_code)]
+fn prepare_service_config(
+    table: &BindingTable,
+    attachments: &mut AttachmentPlan,
+    source_path: &Path,
+    target_dir: &Path,
+    dry_run: bool,
+) -> Result<GeneratedServiceConfigPlan> {
+    let plan = if dry_run {
+        plan_service_config(table, target_dir)?
+    } else {
+        generate_service_config(table, source_path, target_dir)?
+    };
+    insert_service_config_path(attachments, &plan.target_path)?;
+    Ok(plan)
+}
+
+fn collect_service_config_rewrites(
+    table: &BindingTable,
+) -> Result<BTreeMap<String, serde_yaml_ng::Value>> {
+    let mut rewrites = BTreeMap::new();
+    for binding in &table.bindings {
+        if binding.wire.kind != BindingKind::State || binding.wire.mode != BindingMode::Off {
+            continue;
+        }
+        let Some(tier_override) = &binding.off_tier_override else {
+            continue;
+        };
+        if let Some(storage_tier) = &tier_override.storage {
+            let name = "storage.tier".to_owned();
+            let value = serde_yaml_ng::Value::String(storage_tier.clone());
+            if rewrites
+                .insert(name.clone(), value.clone())
+                .is_some_and(|previous| previous != value)
+            {
+                return Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
+                    "multiple active state bindings declare conflicting `{name}` rewrites"
+                )));
+            }
+        }
+    }
+    Ok(rewrites)
+}
+
+fn apply_service_config_rewrite(
+    document: &mut serde_yaml_ng::Value,
+    rewrite: &str,
+    value: serde_yaml_ng::Value,
+) -> Result<()> {
+    let root = document.as_mapping_mut().ok_or_else(|| {
+        RepoboxError::new(
+            ErrorKind::Usage,
+            "service_config_invalid",
+            "committed service configuration must contain a YAML mapping at its root",
+        )
+        .with_suggestion("Fix the committed deploy configuration, then retry the stack command.")
+    })?;
+    let storage_key = serde_yaml_ng::Value::String("storage".to_owned());
+    let storage = root
+        .entry(storage_key)
+        .or_insert_with(|| serde_yaml_ng::Value::Mapping(serde_yaml_ng::Mapping::default()));
+    let storage = storage.as_mapping_mut().ok_or_else(|| {
+        RepoboxError::new(
+            ErrorKind::Usage,
+            "service_config_rewrite_invalid",
+            format!("cannot apply `{rewrite}` because `storage` is not a YAML mapping"),
+        )
+        .with_suggestion("Fix the committed deploy configuration, then retry the stack command.")
+    })?;
+    storage.insert(serde_yaml_ng::Value::String("tier".to_owned()), value);
+    Ok(())
+}
+
+fn insert_service_config_path(attachments: &mut AttachmentPlan, path: &Path) -> Result<()> {
+    if attachments.values.contains_key(SERVICE_CONFIG_ENV)
+        || attachments.templates.contains_key(SERVICE_CONFIG_ENV)
+        || attachments.generated.contains_key(SERVICE_CONFIG_ENV)
+    {
+        return Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
+            "environment variable `{SERVICE_CONFIG_ENV}` conflicts with the generated service-config protocol"
+        )));
+    }
+    let path = path.to_str().ok_or_else(|| {
+        RepoboxError::new(
+            ErrorKind::Runtime,
+            "service_config_path_invalid",
+            "generated service configuration path is not valid UTF-8",
+        )
+        .with_suggestion("Use a UTF-8-compatible XDG state directory path.")
+    })?;
+    attachments
+        .values
+        .insert(SERVICE_CONFIG_ENV.to_owned(), path.to_owned());
+    Ok(())
+}
+
+fn write_service_config_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        RepoboxError::new(
+            ErrorKind::Runtime,
+            "service_config_path_invalid",
+            "generated service configuration has no parent directory",
+        )
+    })?;
+    let temporary = parent.join(format!(
+        ".{SERVICE_CONFIG_OUTPUT_FILE}.{}.tmp",
+        Uuid::new_v4()
+    ));
+    let result = (|| -> std::io::Result<()> {
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temporary);
+        return Err(service_config_write_error(path, "write it", error));
+    }
+    Ok(())
+}
+
+fn service_config_write_error(path: &Path, operation: &str, error: std::io::Error) -> RepoboxError {
+    RepoboxError::new(
+        ErrorKind::Runtime,
+        "service_config_write_failed",
+        format!(
+            "could not {operation} for generated service configuration {}: {error}",
+            path.display()
+        ),
+    )
+    .with_suggestion("Fix XDG state-directory permissions, then retry the stack command.")
+}
+
 #[allow(dead_code)]
 fn claim_attachment_name(
     claimed_names: &mut BTreeMap<String, String>,
@@ -1053,6 +1306,7 @@ pub async fn dispatch(
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
+    use std::path::{Path, PathBuf};
 
     use repobox_core::stack::{BindingMode, GuardCode, ModeSource};
     use repobox_core::stack_errors::StackErrorCode;
@@ -1064,8 +1318,10 @@ mod tests {
 
     use super::{
         AttachmentConfig, BindingTable, GuardOutcome, GuardSeverity, ModeSelections,
-        ResolvedBinding, WorkspaceContext, environment_mode_selections, expand_templates,
-        explicit_mode_selections, resolve_modes, validate_explicit_mode_flags,
+        ResolvedBinding, SERVICE_CONFIG_ENV, SERVICE_CONFIG_OUTPUT_FILE,
+        SERVICE_CONFIG_SOURCE_FILE, WorkspaceContext, environment_mode_selections,
+        expand_templates, explicit_mode_selections, generate_service_config,
+        prepare_service_config, resolve_modes, validate_explicit_mode_flags,
     };
     use crate::cli::{EnvironmentSelector, StackUpArgs};
 
@@ -1107,6 +1363,153 @@ mod tests {
 
     fn workspace_config() -> WorkspaceConfig {
         WorkspaceConfig::from_yaml(WORKSPACE_FIXTURE).expect("parse workspace fixture")
+    }
+
+    fn generated_config_table(blob_mode: BindingMode) -> BindingTable {
+        let mut selections = ModeSelections::default();
+        selections.flags.insert("blob".to_owned(), blob_mode);
+        resolve_modes(
+            &workspace_config(),
+            "feature/generated-config",
+            &selections,
+            false,
+        )
+        .expect("resolve generated-config modes")
+    }
+
+    fn write_source_service_config(repository: &Path) -> PathBuf {
+        fs::create_dir_all(repository).expect("create member repository");
+        let source = repository.join(SERVICE_CONFIG_SOURCE_FILE);
+        fs::write(
+            &source,
+            "storage:\n  tier: customer\n  access_key: ${S3_ACCESS_KEY}\nlogging:\n  level: info\n",
+        )
+        .expect("write committed service config");
+        source
+    }
+
+    #[test]
+    fn generated_config_applies_off_tier_rewrite_outside_member_repositories() {
+        let directory = tempdir().expect("generated config tempdir");
+        let backend = directory.path().join("workspace/backend");
+        let frontend = directory.path().join("workspace/frontend");
+        fs::create_dir_all(&frontend).expect("create frontend repository");
+        let source = write_source_service_config(&backend);
+        let state = directory
+            .path()
+            .join("xdg-state/workspaces/workspace/environment");
+        let table = generated_config_table(BindingMode::Off);
+        let mut attachments = expand_templates(&table).expect("expand attachment plan");
+
+        let plan = prepare_service_config(&table, &mut attachments, &source, &state, false)
+            .expect("generate service config");
+
+        assert_eq!(plan.target_path, state.join(SERVICE_CONFIG_OUTPUT_FILE));
+        assert_eq!(plan.rewrite_names, vec!["storage.tier"]);
+        assert!(!plan.target_path.starts_with(&backend));
+        assert!(!plan.target_path.starts_with(&frontend));
+        assert_eq!(
+            attachments.values.get(SERVICE_CONFIG_ENV),
+            Some(&plan.target_path.display().to_string())
+        );
+        let generated: serde_yaml_ng::Value = serde_yaml_ng::from_str(
+            &fs::read_to_string(&plan.target_path).expect("read generated service config"),
+        )
+        .expect("parse generated service config");
+        assert_eq!(generated["storage"]["tier"].as_str(), Some("platform"));
+        assert_eq!(
+            generated["storage"]["access_key"].as_str(),
+            Some("${S3_ACCESS_KEY}")
+        );
+    }
+
+    #[test]
+    fn generated_config_leaves_tier_unchanged_when_blob_is_shared() {
+        let directory = tempdir().expect("generated config tempdir");
+        let source = write_source_service_config(&directory.path().join("workspace/backend"));
+        let state = directory
+            .path()
+            .join("xdg-state/workspaces/workspace/environment");
+        let table = generated_config_table(BindingMode::Shared);
+
+        let plan = generate_service_config(&table, &source, &state)
+            .expect("generate service config without tier rewrite");
+
+        assert!(plan.rewrite_names.is_empty());
+        let generated: serde_yaml_ng::Value = serde_yaml_ng::from_str(
+            &fs::read_to_string(&plan.target_path).expect("read generated service config"),
+        )
+        .expect("parse generated service config");
+        assert_eq!(generated["storage"]["tier"].as_str(), Some("customer"));
+    }
+
+    #[test]
+    fn generated_config_dry_run_reports_names_and_writes_nothing() {
+        let directory = tempdir().expect("generated config tempdir");
+        let source = directory
+            .path()
+            .join("missing-member")
+            .join(SERVICE_CONFIG_SOURCE_FILE);
+        let state = directory
+            .path()
+            .join("xdg-state/workspaces/workspace/environment");
+        let table = generated_config_table(BindingMode::Off);
+        let mut attachments = expand_templates(&table).expect("expand attachment plan");
+
+        let plan = prepare_service_config(&table, &mut attachments, &source, &state, true)
+            .expect("plan generated service config");
+
+        assert_eq!(plan.rewrite_names, vec!["storage.tier"]);
+        assert_eq!(plan.target_path, state.join(SERVICE_CONFIG_OUTPUT_FILE));
+        assert_eq!(
+            attachments.values.get(SERVICE_CONFIG_ENV),
+            Some(&plan.target_path.display().to_string())
+        );
+        assert!(
+            !state.exists(),
+            "dry-run must not create the state directory"
+        );
+        assert!(
+            !plan.target_path.exists(),
+            "dry-run must not write the artifact"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_config_output_is_private_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().expect("generated config tempdir");
+        let source = write_source_service_config(&directory.path().join("workspace/backend"));
+        let state = directory
+            .path()
+            .join("xdg-state/workspaces/workspace/environment");
+        let table = generated_config_table(BindingMode::Off);
+
+        let plan = generate_service_config(&table, &source, &state)
+            .expect("generate private service config");
+
+        let mode = fs::metadata(plan.target_path)
+            .expect("generated config metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn generated_config_refuses_repository_target() {
+        let directory = tempdir().expect("generated config tempdir");
+        let backend = directory.path().join("workspace/backend");
+        let source = write_source_service_config(&backend);
+        let table = generated_config_table(BindingMode::Off);
+
+        let error = generate_service_config(&table, &source, &backend.join(".repobox"))
+            .expect_err("repository target must be refused");
+
+        assert_eq!(error.code, "generated_config_inside_repository");
+        assert!(!backend.join(".repobox").exists());
     }
 
     fn workspace_yaml_without_state(name: &str) -> String {
