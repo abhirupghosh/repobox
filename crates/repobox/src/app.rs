@@ -2327,7 +2327,7 @@ fn help(output: &Output, args: &HelpArgs) -> Result<()> {
         ),
         "stack" => (
             "stack",
-            "`repobox.workspace.yml` is discovered upward from `--repo PATH`, must declare version 1, and is strict: remove unknown fields named by a validation error. Workspace bindings use shared, local, branch, hosted, or off mode: code bindings allow shared/local/hosted/off, while state bindings allow shared/local/branch/off. Resolution precedence is flag > env > guard > manifest; REPOBOX_LOCAL and REPOBOX_BRANCH supply env selections. `repobox stack status --json` reports each binding's mode_source and guard.code. Migrations are refused while postgres is shared. `repobox stack up --dry-run --json` emits the resolved plan and exits without mutation.",
+            "`repobox.workspace.yml` is discovered upward from `--repo PATH`, must declare version 1, and is strict: remove unknown fields named by a validation error. Run `repobox config schema --workspace --json` for the committed workspace contract. Workspace bindings use shared, local, branch, hosted, or off mode: code bindings allow shared/local/hosted/off and default to shared, while state bindings allow shared/local/branch/off and declare their manifest fallback with `default_mode`. Resolution precedence is flag > env > guard > manifest; REPOBOX_LOCAL and REPOBOX_BRANCH supply env selections. `repobox stack status --json` reports each binding's mode_source and guard.code. Migrations are refused while postgres is shared. `repobox stack up --dry-run --json` emits the resolved plan and exits without mutation.",
         ),
         unknown => {
             return Err(RepoboxError::new(
