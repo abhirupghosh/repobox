@@ -2138,6 +2138,178 @@ async fn agent_context(output: &Output, repository: &Path, schemas: bool) -> Res
     } else {
         serde_json::Value::Null
     };
+    let workspace = match repobox_core::workspace::discover(repository) {
+        Some(manifest_path) => {
+            let config = WorkspaceConfig::load(&manifest_path)?;
+            let code_modes = [
+                repobox_core::stack::BindingMode::Shared,
+                repobox_core::stack::BindingMode::Local,
+                repobox_core::stack::BindingMode::Hosted,
+                repobox_core::stack::BindingMode::Off,
+            ];
+            let state_modes = [
+                repobox_core::stack::BindingMode::Shared,
+                repobox_core::stack::BindingMode::Branch,
+                repobox_core::stack::BindingMode::Local,
+                repobox_core::stack::BindingMode::Off,
+            ];
+            let safe_repository = |repository: &str| {
+                let component_end = repository.find(['?', '#']).unwrap_or(repository.len());
+                let repository = &repository[..component_end];
+                match repository.split_once("://") {
+                    Some((scheme, remainder)) => {
+                        let authority_end = remainder.find('/').unwrap_or(remainder.len());
+                        match remainder[..authority_end].rfind('@') {
+                            Some(at) => format!("{scheme}://{}", &remainder[at + 1..]),
+                            None => repository.to_owned(),
+                        }
+                    }
+                    None => repository.rfind('@').map_or_else(
+                        || repository.to_owned(),
+                        |at| {
+                            if repository[..at].contains(':') {
+                                repository[at + 1..].to_owned()
+                            } else {
+                                repository.to_owned()
+                            }
+                        },
+                    ),
+                }
+            };
+
+            let members = config
+                .members
+                .iter()
+                .map(|member| {
+                    serde_json::json!({
+                        "name": member.name,
+                        "repo": safe_repository(&member.repo),
+                        "path": member.path,
+                        "base_branch": member.git.base_branch,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let mut bindings = config
+                .bindings
+                .iter()
+                .map(|(name, binding)| {
+                    serde_json::json!({
+                        "name": name,
+                        "member": binding.member,
+                        "kind": repobox_core::stack::BindingKind::Code,
+                        "default_mode": repobox_core::stack::BindingMode::Shared,
+                        "legal_modes": code_modes,
+                        "role": binding.role,
+                        "namespace_env": null,
+                        "publishes": binding.publishes.keys().collect::<Vec<_>>(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            bindings.extend(config.state.iter().map(|(name, binding)| {
+                let default_mode = match binding.default_mode {
+                    repobox_core::workspace::BindingMode::Shared => {
+                        repobox_core::stack::BindingMode::Shared
+                    }
+                    repobox_core::workspace::BindingMode::Local => {
+                        repobox_core::stack::BindingMode::Local
+                    }
+                    repobox_core::workspace::BindingMode::Branch => {
+                        repobox_core::stack::BindingMode::Branch
+                    }
+                    repobox_core::workspace::BindingMode::Hosted => {
+                        repobox_core::stack::BindingMode::Hosted
+                    }
+                    repobox_core::workspace::BindingMode::Off => {
+                        repobox_core::stack::BindingMode::Off
+                    }
+                };
+                serde_json::json!({
+                    "name": name,
+                    "member": null,
+                    "kind": repobox_core::stack::BindingKind::State,
+                    "default_mode": default_mode,
+                    "legal_modes": state_modes,
+                    "role": null,
+                    "namespace_env": binding.namespace_env,
+                    "publishes": [],
+                })
+            }));
+            bindings.sort_by(|left, right| left["name"].as_str().cmp(&right["name"].as_str()));
+
+            let code_names = config.bindings.keys().cloned().collect::<Vec<_>>();
+            let state_names = config.state.keys().cloned().collect::<Vec<_>>();
+            let mut all_names = code_names
+                .iter()
+                .chain(state_names.iter())
+                .cloned()
+                .collect::<Vec<_>>();
+            all_names.sort();
+            let environment = match std::env::var("REPOBOX_ENV")
+                .ok()
+                .filter(|value| !value.is_empty())
+            {
+                Some(environment) => environment,
+                None => crate::git::current_environment(repository)
+                    .await
+                    .unwrap_or_else(|_| config.data.base_environment.clone()),
+            };
+            let guards = [
+                (
+                    repobox_core::stack::GuardCode::SharedTemporalRefused,
+                    "a local queue consumer forces temporal to local",
+                ),
+                (
+                    repobox_core::stack::GuardCode::MigrationAgainstSharedDataRefused,
+                    "migrations are refused while postgres is shared",
+                ),
+                (
+                    repobox_core::stack::GuardCode::RedisNeverShared,
+                    "redis cannot be shared until the shared service requires authentication",
+                ),
+                (
+                    repobox_core::stack::GuardCode::NatsRequiredForOutbox,
+                    "a local outbox forces nats to local",
+                ),
+                (
+                    repobox_core::stack::GuardCode::SharedFrontendIsShared,
+                    "a shared frontend is never repointed to a local api",
+                ),
+            ]
+            .map(|(code, rule)| serde_json::json!({"code": code.as_str(), "rule": rule}));
+
+            serde_json::json!({
+                "manifest_path": manifest_path,
+                "id": config.workspace.id,
+                "name": config.workspace.name,
+                "base_environment": config.data.base_environment,
+                "environment": environment,
+                "members": members,
+                "bindings": bindings,
+                "legal_local": all_names,
+                "legal_branch": state_names,
+                "legal_shared": all_names,
+                "legal_hosted": code_names,
+                "legal_off": all_names,
+                "guards": guards,
+                "mode_precedence": [
+                    repobox_core::stack::ModeSource::Flag,
+                    repobox_core::stack::ModeSource::Env,
+                    repobox_core::stack::ModeSource::Guard,
+                    repobox_core::stack::ModeSource::Manifest,
+                ],
+            })
+        }
+        None => serde_json::Value::Null,
+    };
+    let mut recommended_sequence = vec![
+        "repobox auth status --json --no-input",
+        "repobox config detect --json",
+        "repobox status --json",
+        recommended_run,
+    ];
+    if !workspace.is_null() {
+        recommended_sequence.push("repobox stack up --dry-run --json --no-input");
+    }
     let data = serde_json::json!({
         "schema_version": 1,
         "tool": {"name": "repobox", "version": env!("CARGO_PKG_VERSION")},
@@ -2166,12 +2338,7 @@ async fn agent_context(output: &Output, repository: &Path, schemas: bool) -> Res
                 "6": "permission"
             }
         },
-        "recommended_sequence": [
-            "repobox auth status --json --no-input",
-            "repobox config detect --json",
-            "repobox status --json",
-            recommended_run
-        ],
+        "recommended_sequence": recommended_sequence,
         "runtime_guidance": {
             "driver": runtime_driver,
             "detach_supported": detach_supported,
@@ -2198,10 +2365,13 @@ async fn agent_context(output: &Output, repository: &Path, schemas: bool) -> Res
             {"name": "NO_COLOR", "secret": false, "purpose": "disable ANSI styling"},
             {"name": "XDG_CONFIG_HOME", "secret": false, "purpose": "user configuration root"},
             {"name": "XDG_STATE_HOME", "secret": false, "purpose": "durable state and jobs root"},
-            {"name": "XDG_CACHE_HOME", "secret": false, "purpose": "cache root"}
+            {"name": "XDG_CACHE_HOME", "secret": false, "purpose": "cache root"},
+            {"name": "REPOBOX_LOCAL", "secret": false, "purpose": "comma-separated bindings to run from the working tree"},
+            {"name": "REPOBOX_BRANCH", "secret": false, "purpose": "comma-separated stateful services to branch"}
         ],
-        "mutations": ["init", "run (first environment)", "pull", "env create", "env delete", "env prune", "service restart", "config update"],
+        "mutations": ["init", "run (first environment)", "pull", "env create", "env delete", "env prune", "service restart", "config update", "stack up", "stack down", "stack prune"],
         "project": project,
+        "workspace": workspace,
         "schemas": schemas.then(contract_schemas),
     });
     output.data("agent-context", &data)
