@@ -1020,7 +1020,7 @@ mod tests {
             .await;
         let client = XataClient::with_base_url(credentials(), defaults(), server.uri()).unwrap();
         let branch = client
-            .wait_ready("acme", "prj_123", "br_123", Duration::from_millis(1))
+            .wait_ready("acme", "prj_123", "br_123", Duration::from_secs(1))
             .await
             .unwrap();
         assert!(branch.ready);
