@@ -11,6 +11,7 @@ use repobox_core::redaction::SecretRedactor;
 use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::{RepoboxError, Result};
 use serde::Serialize;
+use serde::de::{Error as _, MapAccess, Visitor};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
@@ -145,7 +146,36 @@ fn parse_nul_environment(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
 }
 
 fn parse_railway_json(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
-    serde_json::from_slice(bytes)
+    struct UniqueVariables;
+
+    impl<'de> Visitor<'de> for UniqueVariables {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an object with unique string variable names and values")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut entries: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut variables = BTreeMap::new();
+            while let Some((name, value)) = entries.next_entry::<String, String>()? {
+                if variables.insert(name, value).is_some() {
+                    return Err(A::Error::custom("duplicate environment variable"));
+                }
+            }
+            Ok(variables)
+        }
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let variables = serde::de::Deserializer::deserialize_map(&mut deserializer, UniqueVariables)
+        .and_then(|variables| {
+            deserializer.end()?;
+            Ok(variables)
+        });
+    variables
         .map_err(|_| bundle_failed(RAILWAY_SOURCE, "returned an invalid variables JSON object"))
 }
 
@@ -254,6 +284,8 @@ enum CaptureError {
 struct ManagedSourceChild {
     child: Child,
     #[cfg(unix)]
+    group_leader: Child,
+    #[cfg(unix)]
     process_group: Option<nix::unistd::Pid>,
     active: bool,
 }
@@ -261,23 +293,41 @@ struct ManagedSourceChild {
 impl ManagedSourceChild {
     #[cfg(unix)]
     fn spawn(mut command: Command, source: &str) -> Result<Self> {
-        command.kill_on_drop(true).process_group(0);
-        let mut child = command
+        // A dedicated sentinel owns the process-group ID. The credential source can then be
+        // reaped for its exit status while the sentinel prevents PGID reuse until cleanup.
+        let mut leader_command = Command::new("sleep");
+        leader_command
+            .arg("2147483647")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+        let mut group_leader = leader_command
             .spawn()
             .map_err(|error| source_unavailable(source, &error))?;
-        let Some(process_group) = child
+        let Some(process_group) = group_leader
             .id()
             .and_then(|id| i32::try_from(id).ok())
             .map(nix::unistd::Pid::from_raw)
         else {
-            let _ = child.start_kill();
+            let _ = group_leader.start_kill();
             return Err(bundle_failed(
                 source,
                 "could not establish an isolated process group",
             ));
         };
+        command
+            .kill_on_drop(true)
+            .process_group(process_group.as_raw());
+        let child = command.spawn().map_err(|error| {
+            let _ = nix::sys::signal::killpg(process_group, nix::sys::signal::Signal::SIGKILL);
+            let _ = group_leader.start_kill();
+            source_unavailable(source, &error)
+        })?;
         Ok(Self {
             child,
+            group_leader,
             process_group: Some(process_group),
             active: true,
         })
@@ -297,16 +347,23 @@ impl ManagedSourceChild {
         self.child.wait().await.map_err(|_| CaptureError::Io)
     }
 
-    fn finish(&mut self) -> io::Result<()> {
-        let result = self.kill_process_group();
-        if result.is_ok() {
-            self.active = false;
-            #[cfg(unix)]
-            {
-                self.process_group = None;
+    async fn finish(&mut self) -> io::Result<()> {
+        self.kill_process_group()?;
+        #[cfg(unix)]
+        {
+            match self.group_leader.start_kill() {
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+                Err(error) => return Err(error),
+                Ok(()) => {}
             }
+            self.group_leader.wait().await?;
         }
-        result
+        self.active = false;
+        #[cfg(unix)]
+        {
+            self.process_group = None;
+        }
+        Ok(())
     }
 
     async fn terminate(&mut self) -> io::Result<()> {
@@ -316,14 +373,25 @@ impl ManagedSourceChild {
             result => result,
         };
         let wait_result = self.child.wait().await.map(|_| ());
-        if process_group_result.is_ok() {
-            self.active = false;
-            #[cfg(unix)]
-            {
-                self.process_group = None;
-            }
+        // On failure, `?` keeps the sentinel alive and unreaped so Drop can retry killpg
+        // without a PGID reuse window. The direct source was still killed and reaped above.
+        process_group_result?;
+        #[cfg(unix)]
+        let leader_result = match self.group_leader.start_kill() {
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            result => result,
+        };
+        #[cfg(unix)]
+        let leader_wait_result = self.group_leader.wait().await.map(|_| ());
+        self.active = false;
+        #[cfg(unix)]
+        {
+            self.process_group = None;
         }
-        process_group_result.and(child_result).and(wait_result)
+        let result = child_result.and(wait_result);
+        #[cfg(unix)]
+        let result = result.and(leader_result).and(leader_wait_result);
+        result
     }
 
     #[cfg(unix)]
@@ -353,6 +421,8 @@ impl Drop for ManagedSourceChild {
         }
         let _ = self.kill_process_group();
         let _ = self.child.start_kill();
+        #[cfg(unix)]
+        let _ = self.group_leader.start_kill();
     }
 }
 
@@ -401,7 +471,7 @@ async fn capture_source_output_with_policy(
 
     match capture {
         Ok(Ok((status, stdout, stderr))) => {
-            child.finish().map_err(|_| {
+            child.finish().await.map_err(|_| {
                 bundle_failed(source, "could not clean up its isolated process group")
             })?;
             Ok(SourceOutput {
@@ -561,6 +631,12 @@ mod tests {
     }
 
     #[test]
+    fn railway_json_parser_rejects_duplicate_variables() {
+        let error = parse_railway_json(br#"{"TOKEN":"one","TOKEN":"two"}"#).unwrap_err();
+        assert_eq!(error.code, "secret_bundle_failed");
+    }
+
+    #[test]
     fn bundle_paths_match_the_provisioned_contract() {
         assert_eq!(API_BUNDLE_PATH, "/api");
         assert_eq!(FRONTEND_BUNDLE_PATH, "/frontend");
@@ -689,6 +765,51 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("secret-source grandchild {pid} survived process-tree cleanup");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn successful_wait_keeps_group_identity_until_cleanup() {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("exit 0");
+        let mut child = ManagedSourceChild::spawn(command, INFISICAL_SOURCE).unwrap();
+        let group_leader = child.group_leader.id().expect("spawned group leader pid");
+
+        let status = child.wait().await.unwrap();
+
+        assert!(status.success());
+        assert_eq!(child.child.id(), None);
+        assert_eq!(child.group_leader.id(), Some(group_leader));
+        child.finish().await.unwrap();
+        assert_eq!(child.group_leader.id(), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn successful_source_kills_detached_pipe_closing_grandchild() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_path = temp.path().join("successful-grandchild.pid");
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "sleep 30 </dev/null >/dev/null 2>&1 & grandchild=$!; printf '%s' \"$grandchild\" > \"$1\"; exit 0",
+                "sh",
+            ])
+            .arg(&pid_path);
+
+        let output = capture_source_output_with_policy(
+            command,
+            INFISICAL_SOURCE,
+            Duration::from_secs(2),
+            1024,
+            1024,
+        )
+        .await
+        .unwrap();
+
+        assert!(output.status.success());
+        assert_process_is_dead(recorded_pid(&pid_path).await).await;
     }
 
     #[cfg(unix)]
