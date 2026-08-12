@@ -2043,6 +2043,10 @@
     {
      "path": "crates/repobox-core/Cargo.toml",
      "why": "serde_yaml_ng availability"
+    },
+    {
+     "path": "Cargo.toml",
+     "why": "workspace nix dependency already supplies safe Unix process APIs; P1B-6 needs its fs feature for portable no-follow directory-relative writes"
     }
    ],
    "changes": [
@@ -2065,6 +2069,11 @@
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
      "detail": "Tests using tempfile: rewrite applied when blob is off, absent when blob is shared, output path never inside either repository, file mode 0600 on unix."
+    },
+    {
+     "file": "Cargo.toml",
+     "action": "edit",
+     "detail": "Add only nix's existing `fs` feature to the workspace dependency so safe openat/mkdirat/renameat APIs can pin XDG directories on Linux and macOS without unsafe code. Do not change the nix version or any workspace member/release array."
     }
    ],
    "acceptance": [
@@ -2092,7 +2101,8 @@
    "agent_brief": "Implement the generated-artifact half of the design's section 3.5. Add a RepoboxPaths::workspace_state helper next to the existing project_state/jobs/state helpers, then generate a per-environment copy of the workspace member's committed deploy config with per-dependency tier rewrites applied, driven by ResolvedBinding.wire.mode plus its non-secret manifest descriptors rather than by flags. Never serialize the internal BindingTable or consume resolved secret values. The manifest declares tier overrides per state binding per mode (for example storage tier platform when blob is off, which skips S3 validation at boot). Write the generated config 0600 under the XDG state dir, never inside a repository, and export its path through the manifest-declared env var. Under --dry-run, plan only: report the target path and rewrite names, never values, and write nothing.",
    "corrections": [
     "The design freezes this artifact as a Neura Phase-1 protocol, not a generic manifest extension. Define source `neura.config.deploy.yaml`, output `neura.config.yaml`, and env `NEURA_CONFIG_PATH` as named constants in stack.rs. This correction overrides the drafted brief/change wording that said the env name comes from the manifest; WorkspaceConfig and its fixture remain out of scope.",
-    "The state binding's existing tier_override remains manifest-driven. Only the three artifact protocol identifiers are constants; do not hardcode tier names or rewrite values."
+    "The state binding's existing tier_override remains manifest-driven. Only the three artifact protocol identifiers are constants; do not hardcode tier names or rewrite values.",
+    "FILESYSTEM SAFETY CORRECTION: generated config writes must resist ancestor-symlink swaps between validation and rename on Linux and macOS. P1B-6 may edit root Cargo.toml only to enable the existing nix dependency's `fs` feature, then use safe no-follow directory-relative APIs in stack.rs. Cargo.lock should remain byte-identical because the nix version is unchanged; any lockfile delta or unsafe block is out of scope. Add Linux/macOS-compatible swap and concurrency regressions."
    ]
   },
   {
