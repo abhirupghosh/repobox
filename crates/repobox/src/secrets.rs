@@ -98,11 +98,23 @@ pub fn dry_run_summary(variables: &BTreeMap<String, String>) -> SecretBundleSumm
 }
 
 fn parse_nul_environment(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
+    if bytes.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    if bytes.last() != Some(&b'\0') {
+        return Err(bundle_failed(
+            INFISICAL_SOURCE,
+            "returned a partial environment record without a trailing NUL",
+        ));
+    }
     let mut variables = BTreeMap::new();
-    for entry in bytes
-        .split(|byte| *byte == b'\0')
-        .filter(|entry| !entry.is_empty())
-    {
+    for entry in bytes[..bytes.len().saturating_sub(1)].split(|byte| *byte == b'\0') {
+        if entry.is_empty() {
+            return Err(bundle_failed(
+                INFISICAL_SOURCE,
+                "returned an empty environment record",
+            ));
+        }
         let Some(separator) = entry.iter().position(|byte| *byte == b'=') else {
             return Err(bundle_failed(
                 INFISICAL_SOURCE,
@@ -119,7 +131,15 @@ fn parse_nul_environment(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
         }
         let value = std::str::from_utf8(&entry[separator + 1..])
             .map_err(|_| bundle_failed(INFISICAL_SOURCE, "returned a non-UTF-8 variable value"))?;
-        variables.insert(name.to_owned(), value.to_owned());
+        if variables
+            .insert(name.to_owned(), value.to_owned())
+            .is_some()
+        {
+            return Err(bundle_failed(
+                INFISICAL_SOURCE,
+                "returned a duplicate environment variable",
+            ));
+        }
     }
     Ok(variables)
 }
@@ -166,17 +186,28 @@ fn remove_inherited_environment(
     // needed to launch the CLI. Remove unchanged passthrough values, but fail closed if the
     // bundle attempts to override a runtime/authentication key: silently dropping that value
     // would violate wholesale materialization, while accepting it could redirect later tools.
-    for (name, inherited_value) in inherited {
-        let Some(returned_value) = variables.get(name) else {
-            continue;
+    let reserved_names = variables
+        .keys()
+        .filter(|name| infisical_needs_environment(OsStr::new(name)))
+        .cloned()
+        .collect::<Vec<_>>();
+    for name in reserved_names {
+        let returned_value = variables
+            .get(&name)
+            .expect("reserved name was collected from this map");
+        let Some(inherited_value) = inherited.get(&name) else {
+            return Err(bundle_failed(
+                INFISICAL_SOURCE,
+                "returned an unsafe runtime or authentication variable override",
+            ));
         };
-        if returned_value != inherited_value {
+        if returned_value.as_bytes() != inherited_value.as_bytes() {
             return Err(bundle_failed(
                 INFISICAL_SOURCE,
                 "returned an unsafe runtime or authentication variable override",
             ));
         }
-        variables.remove(name);
+        variables.remove(&name);
     }
     Ok(())
 }
@@ -220,6 +251,111 @@ enum CaptureError {
     LimitExceeded,
 }
 
+struct ManagedSourceChild {
+    child: Child,
+    #[cfg(unix)]
+    process_group: Option<nix::unistd::Pid>,
+    active: bool,
+}
+
+impl ManagedSourceChild {
+    #[cfg(unix)]
+    fn spawn(mut command: Command, source: &str) -> Result<Self> {
+        command.kill_on_drop(true).process_group(0);
+        let mut child = command
+            .spawn()
+            .map_err(|error| source_unavailable(source, &error))?;
+        let Some(process_group) = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .map(nix::unistd::Pid::from_raw)
+        else {
+            let _ = child.start_kill();
+            return Err(bundle_failed(
+                source,
+                "could not establish an isolated process group",
+            ));
+        };
+        Ok(Self {
+            child,
+            process_group: Some(process_group),
+            active: true,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn spawn(_command: Command, source: &str) -> Result<Self> {
+        // Until this target has a process-tree primitive equivalent to a Unix process group,
+        // do not start a credential-bearing source that could leave grandchildren behind.
+        Err(bundle_failed(
+            source,
+            "cannot safely supervise a secret-source process tree on this platform",
+        ))
+    }
+
+    async fn wait(&mut self) -> std::result::Result<ExitStatus, CaptureError> {
+        self.child.wait().await.map_err(|_| CaptureError::Io)
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        let result = self.kill_process_group();
+        if result.is_ok() {
+            self.active = false;
+            #[cfg(unix)]
+            {
+                self.process_group = None;
+            }
+        }
+        result
+    }
+
+    async fn terminate(&mut self) -> io::Result<()> {
+        let process_group_result = self.kill_process_group();
+        let child_result = match self.child.start_kill() {
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            result => result,
+        };
+        let wait_result = self.child.wait().await.map(|_| ());
+        if process_group_result.is_ok() {
+            self.active = false;
+            #[cfg(unix)]
+            {
+                self.process_group = None;
+            }
+        }
+        process_group_result.and(child_result).and(wait_result)
+    }
+
+    #[cfg(unix)]
+    fn kill_process_group(&self) -> io::Result<()> {
+        let Some(process_group) = self.process_group else {
+            return Ok(());
+        };
+        match nix::sys::signal::killpg(process_group, nix::sys::signal::Signal::SIGKILL) {
+            Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
+            Err(error) => Err(io::Error::from_raw_os_error(error as i32)),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn kill_process_group(&self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "secret-source process-tree supervision is unavailable",
+        ))
+    }
+}
+
+impl Drop for ManagedSourceChild {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let _ = self.kill_process_group();
+        let _ = self.child.start_kill();
+    }
+}
+
 async fn capture_source_output(command: Command, source: &str) -> Result<SourceOutput> {
     capture_source_output_with_policy(
         command,
@@ -242,21 +378,21 @@ async fn capture_source_output_with_policy(
     // malformed source cannot hang the stack command or exhaust memory with secret-bearing data.
     command.kill_on_drop(true);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .map_err(|error| source_unavailable(source, &error))?;
+    let mut child = ManagedSourceChild::spawn(command, source)?;
     let stdout = child
+        .child
         .stdout
         .take()
         .expect("piped source stdout is available");
     let stderr = child
+        .child
         .stderr
         .take()
         .expect("piped source stderr is available");
 
     let capture = timeout(command_timeout, async {
         tokio::try_join!(
-            async { child.wait().await.map_err(|_| CaptureError::Io) },
+            child.wait(),
             read_capped(stdout, max_stdout_bytes),
             read_capped(stderr, max_stderr_bytes),
         )
@@ -264,24 +400,29 @@ async fn capture_source_output_with_policy(
     .await;
 
     match capture {
-        Ok(Ok((status, stdout, stderr))) => Ok(SourceOutput {
-            status,
-            stdout,
-            stderr,
-        }),
+        Ok(Ok((status, stdout, stderr))) => {
+            child.finish().map_err(|_| {
+                bundle_failed(source, "could not clean up its isolated process group")
+            })?;
+            Ok(SourceOutput {
+                status,
+                stdout,
+                stderr,
+            })
+        }
         Ok(Err(CaptureError::LimitExceeded)) => {
-            terminate_child(&mut child).await;
+            terminate_child(&mut child, source).await?;
             Err(bundle_failed(
                 source,
                 "returned output larger than the safety limit",
             ))
         }
         Ok(Err(CaptureError::Io)) => {
-            terminate_child(&mut child).await;
+            terminate_child(&mut child, source).await?;
             Err(bundle_failed(source, "output could not be captured safely"))
         }
         Err(_) => {
-            terminate_child(&mut child).await;
+            terminate_child(&mut child, source).await?;
             Err(bundle_failed(
                 source,
                 "timed out while materializing the bundle",
@@ -306,9 +447,11 @@ async fn read_capped<R: AsyncRead + Unpin>(
     Ok(bytes)
 }
 
-async fn terminate_child(child: &mut Child) {
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+async fn terminate_child(child: &mut ManagedSourceChild, source: &str) -> Result<()> {
+    child
+        .terminate()
+        .await
+        .map_err(|_| bundle_failed(source, "could not terminate its process tree safely"))
 }
 
 fn ensure_source_succeeded(
@@ -397,6 +540,20 @@ mod tests {
     }
 
     #[test]
+    fn nul_environment_parser_rejects_partial_and_duplicate_records() {
+        for malformed in [
+            &b"ALPHA=one"[..],
+            &b"ALPHA=one\0TOKEN=partial"[..],
+            &b"ALPHA=one\0ALPHA=two\0"[..],
+            &b"\0ALPHA=one\0"[..],
+            &b"ALPHA=one\0\0"[..],
+        ] {
+            let error = parse_nul_environment(malformed).unwrap_err();
+            assert_eq!(error.code, "secret_bundle_failed");
+        }
+    }
+
+    #[test]
     fn railway_json_parser_accepts_string_variables() {
         let parsed = parse_railway_json(br#"{"ALPHA":"one","TOKEN":"part=two"}"#).unwrap();
         assert_eq!(parsed.get("ALPHA").map(String::as_str), Some("one"));
@@ -459,6 +616,12 @@ mod tests {
         let error = remove_inherited_environment(&mut overridden, &inherited).unwrap_err();
         assert_eq!(error.code, "secret_bundle_failed");
         assert!(!error.message.contains(secret));
+
+        let mut absent_on_host =
+            BTreeMap::from([("INFISICAL_UNEXPECTED_AUTH".to_owned(), secret.to_owned())]);
+        let error = remove_inherited_environment(&mut absent_on_host, &inherited).unwrap_err();
+        assert_eq!(error.code, "secret_bundle_failed");
+        assert!(!error.message.contains(secret));
     }
 
     #[tokio::test]
@@ -488,6 +651,96 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code, "secret_bundle_failed");
         assert!(error.message.contains("timed out"));
+    }
+
+    #[cfg(unix)]
+    fn source_with_grandchild(pid_path: &std::path::Path) -> Command {
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "sleep 30 & grandchild=$!; printf '%s' \"$grandchild\" > \"$1\"; wait \"$grandchild\"",
+                "sh",
+            ])
+            .arg(pid_path);
+        command
+    }
+
+    #[cfg(unix)]
+    async fn recorded_pid(pid_path: &std::path::Path) -> i32 {
+        for _ in 0..100 {
+            if let Ok(pid) = std::fs::read_to_string(pid_path)
+                && let Ok(pid) = pid.parse::<i32>()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("secret-source grandchild did not record its pid");
+    }
+
+    #[cfg(unix)]
+    async fn assert_process_is_dead(pid: i32) {
+        let pid = nix::unistd::Pid::from_raw(pid);
+        for _ in 0..100 {
+            if nix::sys::signal::kill(pid, None) == Err(nix::errno::Errno::ESRCH) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("secret-source grandchild {pid} survived process-tree cleanup");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_kills_credential_bearing_grandchild() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_path = temp.path().join("timeout-grandchild.pid");
+        let error = capture_source_output_with_policy(
+            source_with_grandchild(&pid_path),
+            INFISICAL_SOURCE,
+            Duration::from_millis(250),
+            1024,
+            1024,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "secret_bundle_failed");
+        assert!(error.message.contains("timed out"));
+        assert_process_is_dead(recorded_pid(&pid_path).await).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_capture_future_kills_credential_bearing_grandchild() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_path = temp.path().join("cancelled-grandchild.pid");
+        let command = source_with_grandchild(&pid_path);
+        let capture = tokio::spawn(async move {
+            capture_source_output_with_policy(
+                command,
+                INFISICAL_SOURCE,
+                Duration::from_secs(30),
+                1024,
+                1024,
+            )
+            .await
+        });
+        let grandchild_pid = recorded_pid(&pid_path).await;
+        capture.abort();
+        let _ = capture.await;
+        assert_process_is_dead(grandchild_pid).await;
+    }
+
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn unsupported_process_tree_supervision_fails_before_spawn() {
+        let command = Command::new("credential-bearing-source");
+        let error = capture_source_output(command, INFISICAL_SOURCE)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "secret_bundle_failed");
+        assert!(error.message.contains("cannot safely supervise"));
     }
 
     #[tokio::test]
