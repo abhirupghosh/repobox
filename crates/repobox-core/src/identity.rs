@@ -145,4 +145,24 @@ mod tests {
             provider_branch_name(id, "feature/a").unwrap()
         );
     }
+
+    #[test]
+    fn namespace_prefix_truncates_long_environments_to_the_bound() {
+        // Exercise the 63-char truncation branch itself: a short slug never
+        // forces `slug.chars().take(slug_len)` to drop anything, so a name
+        // whose slug far exceeds the budget is required to prove the bound
+        // actually holds (and that identity with provider_branch_name is
+        // preserved across the truncated path).
+        let id = Uuid::parse_str("3f5430e0-ee14-48cf-aa6c-633343533e5f").unwrap();
+        let environment =
+            "feature/this-is-a-very-long-environment-branch-name-that-exceeds-the-limit";
+        let name = namespace_prefix(id, environment).unwrap();
+        assert!(
+            name.len() <= MAX_PROVIDER_BRANCH_LEN,
+            "unbounded name: {name} ({} chars)",
+            name.len()
+        );
+        assert!(name.starts_with("rbx-3f5430e0-"));
+        assert_eq!(name, provider_branch_name(id, environment).unwrap());
+    }
 }
