@@ -37,6 +37,7 @@ pub(crate) struct BranchResponse {
     pub ready: bool,
     #[serde(default)]
     pub production: bool,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Deserialize)]
