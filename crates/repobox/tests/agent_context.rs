@@ -53,10 +53,14 @@ fn agent_context(repository: &Path) -> Value {
 
 fn contains_url_credentials(value: &Value) -> bool {
     match value {
-        Value::String(value) => value.split_once("://").is_some_and(|(_, remainder)| {
-            let authority = remainder.split('/').next().unwrap_or(remainder);
-            authority.contains(':') && authority.contains('@')
-        }),
+        Value::String(value) => {
+            value.split_once("://").is_some_and(|(_, remainder)| {
+                let authority = remainder.split('/').next().unwrap_or(remainder);
+                authority.contains(':') && authority.contains('@')
+            }) || value
+                .split_once('@')
+                .is_some_and(|(userinfo, _)| userinfo.contains(':'))
+        }
         Value::Array(values) => values.iter().any(contains_url_credentials),
         Value::Object(values) => values.values().any(contains_url_credentials),
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
@@ -147,26 +151,34 @@ fn workspace_block_contains_no_values() {
     }
     assert!(!contains_url_credentials(workspace));
 
-    let credential_repository = tempfile::tempdir().unwrap();
     let raw_manifest = fs::read_to_string(repository.join("repobox.workspace.yml")).unwrap();
-    fs::write(
-        credential_repository.path().join("repobox.workspace.yml"),
-        raw_manifest.replace(
-            "abhirupghosh/platform,",
-            "https://user:password@example.invalid/platform,",
+    for (locator, expected) in [
+        (
+            "https://user:password@example.invalid/platform",
+            "https://example.invalid/platform",
         ),
-    )
-    .unwrap();
-    let credential_context = agent_context(credential_repository.path());
-    let credential_workspace = &credential_context["data"]["workspace"];
-    assert!(!contains_url_credentials(credential_workspace));
-    assert!(
-        credential_workspace["members"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|member| member["repo"] == "https://example.invalid/platform")
-    );
+        (
+            "user:password@example.invalid:platform",
+            "example.invalid:platform",
+        ),
+    ] {
+        let credential_repository = tempfile::tempdir().unwrap();
+        fs::write(
+            credential_repository.path().join("repobox.workspace.yml"),
+            raw_manifest.replace("abhirupghosh/platform,", &format!("{locator},")),
+        )
+        .unwrap();
+        let credential_context = agent_context(credential_repository.path());
+        let credential_workspace = &credential_context["data"]["workspace"];
+        assert!(!contains_url_credentials(credential_workspace));
+        assert!(
+            credential_workspace["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|member| member["repo"] == expected)
+        );
+    }
 }
 
 #[test]
