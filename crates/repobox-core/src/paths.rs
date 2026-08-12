@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{ErrorKind, RepoboxError, Result};
@@ -44,7 +45,7 @@ impl RepoboxPaths {
         self.state_dir
             .join("workspaces")
             .join(workspace_id.to_string())
-            .join(slugify_environment(environment))
+            .join(environment_state_component(workspace_id, environment))
     }
 
     pub fn jobs(&self, project_id: Uuid) -> PathBuf {
@@ -69,6 +70,14 @@ impl RepoboxPaths {
         }
         Ok(())
     }
+}
+
+fn environment_state_component(workspace_id: Uuid, environment: &str) -> String {
+    // Match the identity module's stable discriminator input so lossy slugs
+    // cannot make distinct environments share durable state.
+    let digest = Sha256::digest(format!("{workspace_id}:{environment}").as_bytes());
+    let discriminator = hex::encode(&digest[..4]);
+    format!("{}-{discriminator}", slugify_environment(environment))
 }
 
 fn slugify_environment(value: &str) -> String {
@@ -119,7 +128,10 @@ mod tests {
                 .state_dir
                 .join("workspaces")
                 .join(workspace_id.to_string())
-                .join("feature-config-rewrite")
+                .join(environment_state_component(
+                    workspace_id,
+                    "feature/Config Rewrite"
+                ))
         );
         assert_eq!(
             state
@@ -128,6 +140,26 @@ mod tests {
                 .components()
                 .count(),
             3
+        );
+    }
+
+    #[test]
+    fn workspace_state_disambiguates_lossy_slugs_and_case() {
+        let directory = tempdir().expect("state tempdir");
+        let paths = RepoboxPaths {
+            config_dir: directory.path().join("config"),
+            state_dir: directory.path().join("state"),
+            cache_dir: directory.path().join("cache"),
+        };
+        let workspace_id = Uuid::new_v4();
+
+        assert_ne!(
+            paths.workspace_state(workspace_id, "a/b"),
+            paths.workspace_state(workspace_id, "a-b")
+        );
+        assert_ne!(
+            paths.workspace_state(workspace_id, "Feature/API"),
+            paths.workspace_state(workspace_id, "feature/api")
         );
     }
 }
