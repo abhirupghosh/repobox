@@ -291,6 +291,8 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 ## Compatibility
 
 - `schema_version: 1` is the compatibility boundary for output and config.
+- Making a previously required config field optional is widening writer acceptance and is
+  backward-compatible within schema version 1; this ruling applies to `local.compose_service`.
 - Additive fields and commands are allowed in v0.x; consumers must ignore unknown response fields.
 - Field removal, semantic reuse, or exit-code reassignment requires a major version.
 - Committed schemas under `docs/schemas/` are regenerated and diffed in CI.

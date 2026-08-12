@@ -31,7 +31,8 @@ pub struct InitResult {
 #[derive(Clone, Debug, Serialize)]
 pub struct InitializedService {
     pub name: String,
-    pub local_service: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_service: Option<String>,
     pub provider: String,
     pub organization: String,
     pub database: String,
@@ -144,7 +145,7 @@ pub async fn initialize(
                 kind: ServiceKind::Postgres,
                 primary: is_primary,
                 local: LocalServiceConfig {
-                    compose_service: local_service,
+                    compose_service: Some(local_service),
                 },
                 remote: RemoteServiceConfig::Planetscale {
                     organization: organization.clone(),
