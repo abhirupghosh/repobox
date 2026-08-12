@@ -20,6 +20,16 @@ repobox
 ├── pull
 ├── status
 ├── logs
+├── stack
+│   ├── up
+│   ├── down
+│   ├── status
+│   ├── url
+│   ├── exec
+│   ├── list
+│   ├── prune
+│   ├── logs
+│   └── restart
 ├── auth
 │   ├── login
 │   ├── status
@@ -55,6 +65,10 @@ repobox
 ├── agent-context
 └── help
 ```
+
+Stack commands discover the nearest `repobox.workspace.yml` by walking upward from
+`--repo PATH` (or the current directory). Use
+`repobox config schema --workspace --json` to inspect its strict versioned contract.
 
 All help pages include concrete examples. Long prose is available through `repobox help setup|agents|data|connections|environment|environments|formatting|config|exit-codes|stack`.
 
