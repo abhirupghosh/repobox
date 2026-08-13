@@ -19,6 +19,7 @@ use repobox_core::workspace::{
 };
 use repobox_core::{ErrorKind, RepoboxError, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::cli::{Cli, StackCommand, StackUpArgs};
@@ -161,7 +162,7 @@ struct PersistedStackState {
 /// Persistent same-inode advisory lock for every lifecycle journal operation.
 struct StackStateReservation {
     _path: PathBuf,
-    _lock: nix::fcntl::Flock<fs::File>,
+    lock: Option<nix::fcntl::Flock<fs::File>>,
 }
 
 impl StackStateReservation {
@@ -215,17 +216,18 @@ impl StackStateReservation {
         };
         Ok(Self {
             _path: path,
-            _lock: lock,
+            lock: Some(lock),
         })
     }
 
-    fn mark_spawn_started(&mut self) -> Result<()> {
-        Ok(())
+    fn release(&mut self) {
+        self.lock.take();
     }
-    fn release(&mut self) -> Result<()> {
-        Ok(())
-    }
-    fn retain_crash_evidence(&mut self) {}
+}
+
+fn with_stack_lock<T>(state_path: &Path, action: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _reservation = StackStateReservation::acquire(state_path)?;
+    action()
 }
 
 /// Secret-free values contributed by the resolved workspace bindings.
@@ -2413,6 +2415,85 @@ fn write_stack_state(path: &Path, state: &PersistedStackState) -> Result<()> {
     write_result
 }
 
+fn launch_token_digest(token: &str) -> String {
+    use std::fmt::Write as _;
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .fold(String::with_capacity(64), |mut output, byte| {
+            let _ = write!(output, "{byte:02x}");
+            output
+        })
+}
+
+pub(crate) fn register_stack_supervisor(path: &Path, binding: &str, token: &str) -> Result<()> {
+    with_stack_lock(path, || {
+        let mut state = read_stack_state(path)?;
+        let process = state
+            .processes
+            .iter_mut()
+            .find(|process| process.binding == binding)
+            .ok_or_else(|| invalid_stack_state("supervisor binding has no launch intent"))?;
+        if process.phase != PersistedProcessPhase::Pending
+            || process.launch_token_sha256 != launch_token_digest(token)
+        {
+            return Err(invalid_stack_state(
+                "supervisor launch token did not match its intent",
+            ));
+        }
+        let pid = std::process::id();
+        process.phase = PersistedProcessPhase::SupervisorRegistered;
+        process.supervisor_pid = Some(pid);
+        process.process_group_id = Some(
+            i32::try_from(pid)
+                .map_err(|_| invalid_stack_state("supervisor pid exceeds platform range"))?,
+        );
+        process.supervisor_start_identity = Some(process_start_identity(pid)?);
+        write_stack_state(path, &state)
+    })
+}
+
+pub(crate) async fn await_stack_launch_authorization(path: &Path, binding: &str) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + STACK_LOCK_TIMEOUT;
+    loop {
+        let authorized = with_stack_lock(path, || {
+            let state = read_stack_state(path)?;
+            Ok(state.launch_complete
+                && state.processes.iter().any(|process| {
+                    process.binding == binding
+                        && process.phase == PersistedProcessPhase::SupervisorRegistered
+                }))
+        })?;
+        if authorized {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(invalid_stack_state(
+                "supervisor launch gate was not authorized",
+            ));
+        }
+        tokio::time::sleep(STACK_LOCK_BACKOFF).await;
+    }
+}
+
+pub(crate) fn record_stack_workload(path: &Path, binding: &str, workload_pid: u32) -> Result<()> {
+    with_stack_lock(path, || {
+        let mut state = read_stack_state(path)?;
+        let process = state
+            .processes
+            .iter_mut()
+            .find(|process| process.binding == binding)
+            .ok_or_else(|| invalid_stack_state("workload binding has no supervisor"))?;
+        if process.phase != PersistedProcessPhase::SupervisorRegistered || !state.launch_complete {
+            return Err(invalid_stack_state("workload launch was not authorized"));
+        }
+        process.phase = PersistedProcessPhase::Running;
+        process.workload_pid = Some(workload_pid);
+        process.workload_start_identity = Some(process_start_identity(workload_pid)?);
+        process.started_at_unix_ms = Some(unix_time_ms()?);
+        write_stack_state(path, &state)
+    })
+}
+
 fn remove_stack_state(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -2574,12 +2655,10 @@ fn verify_persisted_process_owner(process: &PersistedProcessState) -> Result<()>
     match observed_process_start_identity(pid)? {
         Some(identity) if identity == start_identity => Ok(()),
         Some(_) => Err(invalid_stack_state(format!(
-            "process {} identity changed; refusing to signal process group {}",
-            pid, group
+            "process {pid} identity changed; refusing to signal process group {group}"
         ))),
         None => Err(invalid_stack_state(format!(
-            "process {} identity is unavailable; ownership of process group {} cannot be proven, so it was not signalled",
-            pid, group
+            "process {pid} identity is unavailable; ownership of process group {group} cannot be proven, so it was not signalled"
         ))),
     }
 }
@@ -3072,11 +3151,39 @@ pub async fn dispatch(
 
             let recipes = local_exec_recipes(&context, &table)?;
             let recorded_at_unix_ms = unix_time_ms()?;
+            let launches = recipes
+                .into_iter()
+                .map(|(binding, working_directory, argv)| {
+                    let token = Uuid::new_v4().to_string();
+                    (binding, working_directory, argv, token)
+                })
+                .collect::<Vec<_>>();
+            let pending_state = PersistedStackState {
+                state_version: STACK_STATE_VERSION,
+                launch_complete: false,
+                status: sanitize_status(stack_status_from_table(&table, &BTreeMap::new())),
+                processes: launches
+                    .iter()
+                    .map(|(binding, _, _, token)| PersistedProcessState {
+                        binding: binding.clone(),
+                        launch_token_sha256: launch_token_digest(token),
+                        phase: PersistedProcessPhase::Pending,
+                        supervisor_pid: None,
+                        process_group_id: None,
+                        supervisor_start_identity: None,
+                        workload_pid: None,
+                        workload_start_identity: None,
+                        started_at_unix_ms: None,
+                    })
+                    .collect(),
+                recorded_at_unix_ms,
+            };
+            write_stack_state(&state_path, &pending_state)?;
+            state_reservation.release();
             let mut processes = tokio::task::JoinSet::new();
             let mut spawned_receivers = Vec::new();
             let output_lock = std::sync::Arc::new(std::sync::Mutex::new(()));
-            state_reservation.mark_spawn_started()?;
-            for (binding, working_directory, argv) in recipes {
+            for (binding, working_directory, argv, launch_token) in launches {
                 let recorded_binding = binding.clone();
                 let process_output = output.clone();
                 let variables = environment.variables.clone();
@@ -3085,7 +3192,8 @@ pub async fn dispatch(
                 let process_output_lock = output_lock.clone();
                 let detach = args.detach;
                 let (spawned_sender, spawned_receiver) = tokio::sync::oneshot::channel();
-                spawned_receivers.push((recorded_binding, spawned_receiver));
+                spawned_receivers.push((recorded_binding.clone(), spawned_receiver));
+                let supervisor_state_path = state_path.clone();
                 processes.spawn(async move {
                     {
                         let _guard = process_output_lock
@@ -3106,6 +3214,11 @@ pub async fn dispatch(
                             output_lock: process_output_lock.clone(),
                             detach,
                             spawned: Some(spawned_sender),
+                            supervisor: Some(crate::app::StackSupervisorLaunch {
+                                state_path: supervisor_state_path,
+                                binding: recorded_binding,
+                                launch_token,
+                            }),
                         },
                     )
                     .await;
@@ -3119,9 +3232,7 @@ pub async fn dispatch(
                     result
                 });
             }
-            let mut persisted_processes = Vec::new();
             let mut spawned_processes = Vec::new();
-            let mut observations = BTreeMap::new();
             let mut spawn_error = None;
             for (binding, receiver) in spawned_receivers {
                 let Ok(spawned) = receiver.await else {
@@ -3140,71 +3251,43 @@ pub async fn dispatch(
                     continue;
                 };
                 spawned_processes.push((spawned.pid, spawned.process_group_id));
-                let start_identity = match process_start_identity(spawned.pid) {
-                    Ok(identity) => identity,
-                    Err(error) => {
-                        spawn_error.get_or_insert(error);
-                        continue;
-                    }
-                };
-                persisted_processes.push(PersistedProcessState {
-                    binding: binding.clone(),
-                    launch_token_sha256: "0".repeat(64),
-                    phase: PersistedProcessPhase::Running,
-                    supervisor_pid: Some(spawned.pid),
-                    process_group_id: Some(spawned.process_group_id),
-                    supervisor_start_identity: Some(start_identity.clone()),
-                    workload_pid: Some(spawned.pid),
-                    workload_start_identity: Some(start_identity),
-                    started_at_unix_ms: Some(recorded_at_unix_ms),
-                });
-                observations.insert(
-                    binding,
-                    BindingObservation {
-                        health: BindingHealth::Healthy,
-                        pid: Some(spawned.pid),
-                        detail: None,
-                    },
-                );
+                let _ = binding;
             }
             if let Some(error) = spawn_error {
                 cancellation.cancel();
                 let cleanup = force_cleanup_spawned_processes(&spawned_processes).await;
                 while processes.join_next().await.is_some() {}
-                if let Err(cleanup_error) = cleanup {
-                    state_reservation.retain_crash_evidence();
-                    return Err(cleanup_error);
-                }
+                cleanup?;
                 return Err(error);
             }
-            let state = PersistedStackState {
-                state_version: STACK_STATE_VERSION,
-                launch_complete: true,
-                status: sanitize_status(stack_status_from_table(&table, &observations)),
-                processes: persisted_processes,
-                recorded_at_unix_ms,
+            let registration_deadline = tokio::time::Instant::now() + STACK_LOCK_TIMEOUT;
+            let state = loop {
+                let mut state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
+                if state
+                    .processes
+                    .iter()
+                    .all(|process| process.phase == PersistedProcessPhase::SupervisorRegistered)
+                {
+                    state.launch_complete = true;
+                    write_stack_state(&state_path, &state)?;
+                    break state;
+                }
+                if tokio::time::Instant::now() >= registration_deadline {
+                    spawn_error = Some(invalid_stack_state(
+                        "timed out waiting for supervisor registration",
+                    ));
+                    break state;
+                }
+                tokio::time::sleep(STACK_LOCK_BACKOFF).await;
             };
-            if let Err(error) = write_stack_state(&state_path, &state) {
+            if let Some(error) = spawn_error {
                 cancellation.cancel();
                 let cleanup = force_cleanup_spawned_processes(&spawned_processes).await;
                 while processes.join_next().await.is_some() {}
-                if let Err(cleanup_error) = cleanup {
-                    state_reservation.retain_crash_evidence();
-                    return Err(cleanup_error);
-                }
+                cleanup?;
                 return Err(error);
             }
-            if let Err(error) = state_reservation.release() {
-                cancellation.cancel();
-                let cleanup = force_cleanup_spawned_processes(&spawned_processes).await;
-                while processes.join_next().await.is_some() {}
-                if let Err(cleanup_error) = cleanup {
-                    state_reservation.retain_crash_evidence();
-                    return Err(cleanup_error);
-                }
-                remove_stack_state(&state_path)?;
-                return Err(error);
-            }
+            let _ = state;
             while let Some(result) = processes.join_next().await {
                 match result {
                     Ok(Ok(())) => {}
@@ -3311,6 +3394,7 @@ pub async fn dispatch(
                     output_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
                     detach: false,
                     spawned: None,
+                    supervisor: None,
                 },
             )
             .await?;
@@ -3759,9 +3843,10 @@ mod tests {
             .expect("first up reserves stack state");
         let lock_path = directory.path().join("stack/state.lock");
         #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        #[cfg(unix)]
-        let inode = fs::metadata(&lock_path).expect("lock metadata").ino();
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&lock_path).expect("lock metadata").ino()
+        };
         let error = super::StackStateReservation::acquire(&state_path)
             .err()
             .expect("concurrent up must be rejected");
@@ -3770,13 +3855,16 @@ mod tests {
         drop(first);
         let mut second = super::StackStateReservation::acquire(&state_path)
             .expect("reservation is released when the first attempt exits");
-        second.release().expect("release second reservation");
+        second.release();
         assert!(lock_path.exists(), "persistent lock inode was removed");
         #[cfg(unix)]
-        assert_eq!(
-            fs::metadata(&lock_path).expect("lock metadata").ino(),
-            inode
-        );
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                fs::metadata(&lock_path).expect("lock metadata").ino(),
+                inode
+            );
+        }
     }
 
     #[cfg(unix)]
