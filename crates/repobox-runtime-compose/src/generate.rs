@@ -114,7 +114,21 @@ pub fn generate_project(spec: &GeneratedComposeSpec) -> Result<String> {
                 "Use a non-empty service name containing only letters, digits, dots, underscores, or hyphens.",
             ));
         }
-        if generated.image.is_none() && generated.build.is_none() {
+        let has_image = generated
+            .image
+            .as_deref()
+            .is_some_and(|image| !image.trim().is_empty());
+        if generated.image.is_some() && !has_image {
+            return Err(topology_error(
+                "compose_generate_invalid_image",
+                format!(
+                    "generated Compose service `{}` has an empty image reference",
+                    generated.name
+                ),
+                "Provide a non-empty image reference or omit image and provide an absolute build context.",
+            ));
+        }
+        if !has_image && generated.build.is_none() {
             return Err(topology_error(
                 "compose_generate_missing_service_source",
                 format!(
@@ -431,6 +445,11 @@ mod tests {
         missing_source.services[1].image = None;
         let error = generate_project(&missing_source).expect_err("missing source must fail");
         assert_eq!(error.code, "compose_generate_missing_service_source");
+
+        let mut empty_image = fixture();
+        empty_image.services[1].image = Some("  ".to_owned());
+        let error = generate_project(&empty_image).expect_err("empty image must fail");
+        assert_eq!(error.code, "compose_generate_invalid_image");
     }
 
     #[test]
