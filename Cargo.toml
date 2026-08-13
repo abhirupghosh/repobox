@@ -2,6 +2,7 @@
 members = [
   "crates/repobox-core",
   "crates/repobox-provider-planetscale",
+  "crates/repobox-provider-xata",
   "crates/repobox-runtime-compose",
   "crates/repobox",
 ]

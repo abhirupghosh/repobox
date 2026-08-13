@@ -577,6 +577,7 @@ jobs:
           artifacts=(
             "target/package/repobox-core-$version.crate"
             "target/package/repobox-provider-planetscale-$version.crate"
+            "target/package/repobox-provider-xata-$version.crate"
             "target/package/repobox-runtime-compose-$version.crate"
             "target/package/repobox-$version.crate"
           )
@@ -774,6 +775,7 @@ jobs:
           packages=(
             repobox-core
             repobox-provider-planetscale
+            repobox-provider-xata
             repobox-runtime-compose
             repobox
           )
