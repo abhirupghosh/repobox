@@ -22,13 +22,27 @@ pub enum RuntimeChildControl {
     NativeIsolated,
 }
 
-/// Describes whether Repobox still needs to deliver an interrupt to a child.
+/// Proof of how an interrupt reached a managed child.
+///
+/// Callers can request forwarding through [`Self::FORWARD`]. The
+/// foreground-already-signaled proof is intentionally issued only by this crate after its
+/// terminal signal future completes, so callers cannot accidentally skip signal delivery.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum InterruptDelivery {
-    /// Repobox must forward the interrupt to the managed child.
+pub struct InterruptDelivery(InterruptDeliveryKind);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InterruptDeliveryKind {
     Forward,
-    /// The terminal already delivered the signal to the foreground child.
     ForegroundAlreadySignaled,
+}
+
+impl InterruptDelivery {
+    /// Repobox must forward the interrupt to the managed child.
+    pub const FORWARD: Self = Self(InterruptDeliveryKind::Forward);
+
+    fn foreground_already_signaled() -> Self {
+        Self(InterruptDeliveryKind::ForegroundAlreadySignaled)
+    }
 }
 
 impl RuntimeChildControl {
@@ -133,7 +147,11 @@ pub struct ManagedRuntimeChild {
 
 impl ManagedRuntimeChild {
     /// Starts managing a spawned child under the requested control policy.
-    pub fn new(child: Child, control: RuntimeChildControl) -> Self {
+    ///
+    /// On Unix, native control modes are accepted only when the child's actual process group
+    /// matches the requested policy. This fail-closed validation prevents a caller from claiming
+    /// isolated cleanup for an unisolated child or foreground delivery for an isolated child.
+    pub async fn new(child: Child, control: RuntimeChildControl) -> Result<Self> {
         #[cfg(unix)]
         let process_group = control
             .isolates_process_group()
@@ -141,13 +159,117 @@ impl ManagedRuntimeChild {
             .flatten()
             .and_then(|id| i32::try_from(id).ok())
             .map(nix::unistd::Pid::from_raw);
-        Self {
+        let managed = Self {
             child,
             #[cfg(unix)]
             process_group,
             control,
             active: true,
+        };
+        if let Err(error) = managed.validate_control_policy() {
+            return Err(managed.reject_invalid_control_policy(error).await);
         }
+        Ok(managed)
+    }
+
+    async fn reject_invalid_control_policy(
+        mut self,
+        validation_error: RepoboxError,
+    ) -> RepoboxError {
+        #[cfg(unix)]
+        let actual_isolated_group = self
+            .child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .map(nix::unistd::Pid::from_raw)
+            .and_then(|pid| {
+                nix::unistd::getpgid(Some(pid))
+                    .ok()
+                    .filter(|actual_group| *actual_group == pid)
+            });
+        #[cfg(unix)]
+        let signal_result = if let Some(group) = actual_isolated_group {
+            match nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL) {
+                Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
+                Err(error) => Err(std::io::Error::from_raw_os_error(error as i32)),
+            }
+        } else {
+            self.start_kill_child_only()
+        };
+        #[cfg(not(unix))]
+        let signal_result = self.start_kill_child_only();
+
+        let wait_result = self.child.wait().await;
+        if wait_result.is_ok() {
+            self.active = false;
+            #[cfg(unix)]
+            {
+                self.process_group = None;
+            }
+        }
+        match (signal_result, wait_result) {
+            (Ok(()), Ok(_)) => validation_error,
+            (signal, wait) => native_runtime_cleanup_incomplete(
+                format!(
+                    "{}; invalid-policy cleanup failed (signal: {}; reap: {})",
+                    validation_error.message,
+                    cleanup_result_label(signal),
+                    cleanup_result_label(wait.map(|_| ())),
+                ),
+                "the rejected child or its descendants may remain",
+            ),
+        }
+    }
+
+    fn start_kill_child_only(&mut self) -> std::io::Result<()> {
+        match self.child.start_kill() {
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+            result => result,
+        }
+    }
+
+    #[cfg(unix)]
+    fn validate_control_policy(&self) -> Result<()> {
+        if self.control == RuntimeChildControl::Immediate {
+            return Ok(());
+        }
+        let Some(pid) = self
+            .child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .map(nix::unistd::Pid::from_raw)
+        else {
+            return Err(native_runtime_cleanup_incomplete(
+                "managed child has no valid process identity",
+                "the requested process-group policy could not be confirmed",
+            ));
+        };
+        let actual_group = nix::unistd::getpgid(Some(pid)).map_err(|error| {
+            native_runtime_cleanup_incomplete(
+                format!("failed to inspect managed child process group: {error}"),
+                "the requested process-group policy could not be confirmed",
+            )
+        })?;
+        let expected_group = match self.control {
+            RuntimeChildControl::NativeIsolated => pid,
+            RuntimeChildControl::NativeForeground => nix::unistd::getpgrp(),
+            RuntimeChildControl::Immediate => unreachable!("handled above"),
+        };
+        if actual_group != expected_group {
+            return Err(native_runtime_cleanup_incomplete(
+                format!(
+                    "managed child process group {actual_group} does not match expected group {expected_group} for {:?}",
+                    self.control
+                ),
+                "the requested process-group policy was rejected before supervision",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn validate_control_policy(&self) -> Result<()> {
+        Ok(())
     }
 
     /// Takes the child's piped standard output, if configured and not already taken.
@@ -253,12 +375,12 @@ pub async fn stop_interrupted_runtime(
     delivery: InterruptDelivery,
 ) -> Result<(std::process::ExitStatus, bool)> {
     let control = child.control;
-    let graceful = match delivery {
-        InterruptDelivery::Forward => child.send_graceful_interrupt().map_err(|error| {
+    let graceful = match delivery.0 {
+        InterruptDeliveryKind::Forward => child.send_graceful_interrupt().map_err(|error| {
             native_runtime_cleanup_io_error(control, "deliver interrupt", error)
         })?,
-        InterruptDelivery::ForegroundAlreadySignaled => {
-            debug_assert_eq!(child.control, RuntimeChildControl::NativeForeground);
+        InterruptDeliveryKind::ForegroundAlreadySignaled => {
+            assert_eq!(child.control, RuntimeChildControl::NativeForeground);
             true
         }
     };
@@ -299,7 +421,7 @@ pub async fn wait_native_runtime_child(
     cancellation: &OperationCancellation,
     control: RuntimeChildControl,
 ) -> Result<(std::process::ExitStatus, bool)> {
-    let mut child = ManagedRuntimeChild::new(child, control);
+    let mut child = ManagedRuntimeChild::new(child, control).await?;
     let foreground_signal = foreground_ctrl_c(control);
     tokio::pin!(foreground_signal);
     tokio::select! {
@@ -310,7 +432,7 @@ pub async fn wait_native_runtime_child(
             })?;
             let (status, forced) = stop_interrupted_runtime(
                 &mut child,
-                InterruptDelivery::ForegroundAlreadySignaled,
+                InterruptDelivery::foreground_already_signaled(),
             ).await?;
             if forced {
                 return Err(native_runtime_forced_cleanup_incomplete(control));
@@ -331,12 +453,12 @@ pub async fn wait_native_runtime_child(
                                 error,
                             )
                         })?;
-                        InterruptDelivery::ForegroundAlreadySignaled
+                        InterruptDelivery::foreground_already_signaled()
                     }
-                    Err(_) => InterruptDelivery::Forward,
+                    Err(_) => InterruptDelivery::FORWARD,
                 }
             } else {
-                InterruptDelivery::Forward
+                InterruptDelivery::FORWARD
             };
             let (status, forced) =
                 stop_interrupted_runtime(&mut child, delivery).await?;
@@ -418,6 +540,13 @@ pub fn native_runtime_cleanup_incomplete(
     )
 }
 
+fn cleanup_result_label(result: std::io::Result<()>) -> String {
+    match result {
+        Ok(()) => "ok".to_owned(),
+        Err(error) => error.to_string(),
+    }
+}
+
 /// Waits for an optional cooperative-cancellation signal forever when none is supplied.
 pub async fn cancellation_requested(cancellation: Option<&OperationCancellation>) {
     if let Some(cancellation) = cancellation {
@@ -434,12 +563,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     use std::time::Duration;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     use tokio::process::Command;
 
+    #[cfg(unix)]
+    use super::stop_interrupted_runtime;
     use super::{
-        ManagedRuntimeChild, OperationCancellation, RuntimeChildControl, native_child_control,
-        native_inherits_stdin, native_runtime_cleanup_io_error,
+        InterruptDelivery, ManagedRuntimeChild, OperationCancellation, RuntimeChildControl,
+        native_child_control, native_inherits_stdin, native_runtime_cleanup_io_error,
     };
     #[cfg(target_os = "linux")]
     use super::{configure_native_process_group, wait_native_runtime_child};
@@ -503,6 +634,66 @@ mod tests {
             ManagedRuntimeChild::take_stdout;
         let _: fn(&mut ManagedRuntimeChild) -> Option<tokio::process::ChildStderr> =
             ManagedRuntimeChild::take_stderr;
+        let _ = InterruptDelivery::FORWARD;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn isolated_control_rejects_unisolated_child() {
+        let mut command = Command::new("sleep");
+        command.arg("30").kill_on_drop(true);
+        let child = command.spawn().unwrap();
+
+        let error = ManagedRuntimeChild::new(child, RuntimeChildControl::NativeIsolated)
+            .await
+            .err()
+            .expect("an unisolated child must not be managed as an isolated process group");
+
+        assert_eq!(error.code, "native_runtime_cleanup_incomplete");
+        assert!(error.message.contains("does not match expected group"));
+        assert!(error.suggestion.is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn foreground_control_rejects_isolated_child() {
+        let mut command = Command::new("sleep");
+        command.arg("30").kill_on_drop(true);
+        configure_native_process_group(&mut command, RuntimeChildControl::NativeIsolated);
+        let child = command.spawn().unwrap();
+        let child_pid = nix::unistd::Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap());
+
+        let error = ManagedRuntimeChild::new(child, RuntimeChildControl::NativeForeground)
+            .await
+            .err()
+            .expect("an isolated child must not be managed as a foreground child");
+
+        assert_eq!(error.code, "native_runtime_cleanup_incomplete");
+        assert!(error.message.contains("does not match expected group"));
+        assert!(error.suggestion.is_some());
+        assert_eq!(
+            nix::sys::signal::kill(child_pid, None),
+            Err(nix::errno::Errno::ESRCH),
+            "rejected isolated child was not killed and reaped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn immediate_child_remains_a_valid_bounded_log_follower_lifecycle() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30"]).kill_on_drop(true);
+        let child = command.spawn().unwrap();
+        let mut child = ManagedRuntimeChild::new(child, RuntimeChildControl::Immediate)
+            .await
+            .unwrap();
+
+        let (status, forced) = stop_interrupted_runtime(&mut child, InterruptDelivery::FORWARD)
+            .await
+            .unwrap();
+
+        assert!(!status.success());
+        assert!(!forced);
     }
 
     #[cfg(target_os = "linux")]
