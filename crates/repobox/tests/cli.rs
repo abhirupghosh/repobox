@@ -246,7 +246,11 @@ fn json_version_uses_the_stable_envelope() {
         .args(["--json", "--version"])
         .output()
         .unwrap();
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["schema_version"], 1);
     assert_eq!(value["command"], "version");
@@ -838,4 +842,363 @@ fn init_dry_run_writes_nothing() {
     assert!(!repository.path().join(".repobox.yml").exists());
     assert!(!repository.path().join("CLAUDE.md").exists());
     assert!(!repository.path().join("AGENTS.md").exists());
+}
+
+const STACK_TEST_WORKSPACE_ID: &str = "8d7ae74e-346e-4e25-842d-8ac16e724abb";
+const STACK_TEST_ENVIRONMENT: &str = "feature/lifecycle-test";
+
+fn lifecycle_workspace() -> tempfile::TempDir {
+    let repository = tempfile::tempdir().unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["-c", "init.defaultBranch=main", "init"])
+            .current_dir(repository.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args(["checkout", "-b", STACK_TEST_ENVIRONMENT])
+            .current_dir(repository.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::create_dir(repository.path().join("bin")).unwrap();
+    let infisical = repository.path().join("bin/infisical");
+    fs::write(
+        &infisical,
+        "#!/bin/sh\nprintf 'BUNDLE_VALUE=bundle-secret\\0'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&infisical, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        repository.path().join("repobox.workspace.yml"),
+        format!(
+            r#"version: 1
+workspace:
+  id: {STACK_TEST_WORKSPACE_ID}
+  name: lifecycle-test
+members:
+  - name: app
+    repo: abhirupghosh/lifecycle-test
+    path: .
+    git: {{ base_branch: main }}
+data:
+  base_environment: preprod
+bindings:
+  api:
+    member: app
+    role: http
+    local:
+      exec: [sh, -c, "trap 'exit 0' TERM INT; while :; do sleep 1; done"]
+      url: "http://url-user:url-password@127.0.0.1:18080/?token=query-secret#fragment-secret"
+      health: /health
+    publishes:
+      API_URL: "{{url}}"
+state: {{}}
+secrets:
+  source: infisical
+  paths: {{ backend: /api, frontend: /frontend, tooling: /repobox }}
+  generated_stable: []
+  overrides: {{}}
+"#
+        ),
+    )
+    .unwrap();
+    repository
+}
+
+fn lifecycle_state_path(repository: &Path) -> PathBuf {
+    let workspace_id = uuid::Uuid::parse_str(STACK_TEST_WORKSPACE_ID).unwrap();
+    isolated_paths(repository)
+        .workspace_state(workspace_id, STACK_TEST_ENVIRONMENT)
+        .join("stack/state.json")
+}
+
+fn lifecycle_command(repository: &Path) -> Command {
+    let mut command = isolated_command(repository);
+    command.env("REPOBOX_ENV", STACK_TEST_ENVIRONMENT);
+    command
+}
+
+fn start_lifecycle_stack(repository: &Path) -> serde_json::Value {
+    let output = lifecycle_command(repository)
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--local",
+            "api",
+            "--detach",
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&fs::read(lifecycle_state_path(repository)).unwrap()).unwrap()
+}
+
+fn persisted_pid(state: &serde_json::Value) -> u32 {
+    u32::try_from(state["processes"][0]["pid"].as_u64().unwrap()).unwrap()
+}
+
+fn process_exists(pid: u32) -> bool {
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap()),
+        None,
+    )
+    .is_ok()
+}
+
+fn force_stop_process(state: &serde_json::Value) {
+    let process_group =
+        i32::try_from(state["processes"][0]["process_group_id"].as_i64().unwrap()).unwrap();
+    let _ = nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(process_group),
+        nix::sys::signal::Signal::SIGKILL,
+    );
+}
+
+#[test]
+fn stack_down_stops_children() {
+    let repository = lifecycle_workspace();
+    let state = start_lifecycle_stack(repository.path());
+    let pid = persisted_pid(&state);
+    assert!(process_exists(pid));
+
+    lifecycle_command(repository.path())
+        .args([
+            "stack",
+            "down",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--dry-run",
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .assert()
+        .success();
+    assert!(process_exists(pid), "dry-run signalled the stack child");
+    assert!(
+        lifecycle_state_path(repository.path()).exists(),
+        "dry-run removed durable state"
+    );
+
+    let output = lifecycle_command(repository.path())
+        .args([
+            "stack",
+            "down",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!lifecycle_state_path(repository.path()).exists());
+    for _ in 0..100 {
+        if !process_exists(pid) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("stack child {pid} remained alive after down");
+}
+
+#[test]
+fn stack_status_shape() {
+    let repository = lifecycle_workspace();
+    let state = start_lifecycle_stack(repository.path());
+    let output = lifecycle_command(repository.path())
+        .args([
+            "stack",
+            "status",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    force_stop_process(&state);
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["command"], "stack status");
+    let binding = &value["data"]["bindings"][0];
+    for key in ["name", "mode", "mode_source", "url", "health_state"] {
+        assert!(binding.get(key).is_some(), "missing status field {key}");
+    }
+    assert_eq!(binding["mode"], "local");
+    assert_eq!(binding["mode_source"], "flag");
+}
+
+#[test]
+fn stack_status_stale_pid() {
+    let repository = lifecycle_workspace();
+    let state = start_lifecycle_stack(repository.path());
+    force_stop_process(&state);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let output = lifecycle_command(repository.path())
+        .args([
+            "stack",
+            "status",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["data"]["bindings"][0]["health_state"], "unhealthy");
+    assert!(
+        value["data"]["bindings"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("no longer running")
+    );
+}
+
+#[test]
+fn stack_down_refuses_reused_pid() {
+    let repository = lifecycle_workspace();
+    let mut state = start_lifecycle_stack(repository.path());
+    let pid = persisted_pid(&state);
+    state["processes"][0]["start_identity"] = serde_json::json!("forged-start-identity");
+    fs::write(
+        lifecycle_state_path(repository.path()),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+    let output = lifecycle_command(repository.path())
+        .args([
+            "stack",
+            "down",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5));
+    assert!(
+        process_exists(pid),
+        "identity mismatch signalled the process"
+    );
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "stack_state_invalid");
+    force_stop_process(&state);
+}
+
+#[test]
+fn stack_state_invalid_is_non_mutating_conflict() {
+    let repository = lifecycle_workspace();
+    let path = lifecycle_state_path(repository.path());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    for invalid in [
+        b"not-json".to_vec(),
+        serde_json::to_vec(&serde_json::json!({
+            "state_version": 99,
+            "status": {
+                "workspace": "test",
+                "environment": STACK_TEST_ENVIRONMENT,
+                "bindings": [],
+                "isolation": {"namespace": "rbx-test", "namespace_env": {}}
+            },
+            "processes": [],
+            "recorded_at_unix_ms": 1
+        }))
+        .unwrap(),
+    ] {
+        fs::write(&path, &invalid).unwrap();
+        let output = lifecycle_command(repository.path())
+            .args([
+                "stack",
+                "down",
+                "--environment",
+                STACK_TEST_ENVIRONMENT,
+                "--yes",
+                "--json",
+                "--no-input",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(5));
+        assert_eq!(fs::read(&path).unwrap(), invalid);
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"]["code"], "stack_state_invalid");
+    }
+}
+
+#[test]
+fn stack_state_is_atomic_private_and_secret_free() {
+    let repository = lifecycle_workspace();
+    let state = start_lifecycle_stack(repository.path());
+    let path = lifecycle_state_path(repository.path());
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::read_dir(path.parent().unwrap()).unwrap().count(),
+        1,
+        "atomic write left a temporary state artifact"
+    );
+    let contents = fs::read_to_string(&path).unwrap();
+    for sentinel in [
+        "bundle-secret",
+        "url-user",
+        "url-password",
+        "query-secret",
+        "fragment-secret",
+        "environment_variables",
+        "attachment_env",
+        "argv",
+    ] {
+        assert!(
+            !contents.contains(sentinel),
+            "persisted sentinel {sentinel}"
+        );
+    }
+    assert!(state["status"]["bindings"][0]["url"].is_null());
+    force_stop_process(&state);
+}
+
+#[test]
+fn stack_url_json_reads_sanitized_snapshot() {
+    let repository = lifecycle_workspace();
+    let state = start_lifecycle_stack(repository.path());
+    let output = lifecycle_command(repository.path())
+        .args(["stack", "url", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    force_stop_process(&state);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["command"], "stack url");
+    assert_eq!(value["data"]["urls"], serde_json::json!({}));
 }
