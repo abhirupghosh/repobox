@@ -57,7 +57,7 @@ The reviewers' biggest structural finding: three tracks drafted independently ha
 |---|---|
 | `crates/repobox/src/cli.rs` stack grammar (incl. `--remote/--older-than/--hosted/--image`, `logs`, `restart`) | **P1A-5** — later packages edit help text only; mode flags are explicit-only Clap inputs, never environment defaults |
 | `crates/repobox/src/stack.rs` | Created by **P1A-5**; serialized edit chain includes **P1A-6 → P1B-1 → P1B-2 → P1B-3 → P1B-7 → P1B-8 → P1B-9** and is enforced by `depends_on` |
-| `crates/repobox/src/main.rs` module declarations + private pre-Clap entrypoint | Preserve the serialized **P1B-9 → P2-5 → P2-6** chain: P1B-9 owns the private supervisor route; P2-5 and P2-6 may only append `mod stamp;` and `mod preflight;` respectively. Later P3-6/P4-3 registrations start from merged main or add an explicit dependency; they never overwrite the private route. |
+| `crates/repobox/src/main.rs` module declarations + private pre-Clap entrypoint | Enforced serialized chain **P1B-9 → P2-5 → P2-6 → P4-3**: P1B-9 owns the private supervisor route; P2-5, P2-6, and deferred P4-3 may only append `mod stamp;`, `mod preflight;`, and `mod hosted;` respectively. P3-6's later registration starts from merged main and never overwrites the private route. |
 | Wire types (`BindingMode`, `ModeSource`, `GuardCode`, `StackPlan`, `StackStatus`) in `crates/repobox-core/src/stack.rs` | **AX-3** — everyone else imports |
 | `namespace_prefix` in `identity.rs` | **P1A-2** |
 | `WorkspaceConfig` home | **P1A-3** — `crates/repobox-core/src/workspace.rs` (ratified; not `config.rs`) |
