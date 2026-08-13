@@ -4480,7 +4480,7 @@
      "command": "cargo test -p repobox --test cli --locked committed_schema_snapshots_match_the_binary"
     },
     {
-     "check": "All nine new error codes are documented in the agent contract.",
+     "check": "All eight new error codes are documented in the agent contract.",
      "command": "for c in railway_cli_missing railway_environment_duplicate_failed railway_variable_write_failed railway_deploy_failed railway_domain_unresolved hosted_healthcheck_timeout hosted_environment_delete_identity_missing hosted_delete_protected_environment; do grep -q \"$c\" docs/agent-contract.md || { echo \"missing $c\"; exit 1; }; done"
     },
     {
