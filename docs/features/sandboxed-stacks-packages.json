@@ -3792,7 +3792,8 @@
     "P1A-5",
     "P1B-3",
     "P3-4",
-    "P3-5"
+    "P3-5",
+    "P3-7"
    ],
    "context": [
     {
@@ -3805,7 +3806,11 @@
     },
     {
      "path": "crates/repobox/src/stack.rs",
-     "why": "Track P1's internal BindingTable contains ResolvedBinding rows. Select local instances from ResolvedBinding.wire (name/member/mode) and receive each final environment from P1B-7 StackEnvironment; never serialize or persist internal manifest metadata."
+     "why": "Track P1's internal BindingTable contains ResolvedBinding rows. This package is the serialized owner of the narrow adapter that selects local runtime instances, consumes P3-7's GeneratedComposeSpec types for container runtimes, and receives each final environment from P1B-7 StackEnvironment; never serialize or persist internal manifest metadata."
+    },
+    {
+     "path": "crates/repobox-runtime-compose/src/generate.rs",
+     "why": "P3-7's pure, secret-free GeneratedComposeSpec-to-YAML library. Consume its public types and generator here; do not duplicate generation or names-only enforcement in the CLI crate."
     },
     {
      "path": "crates/repobox/src/cli.rs",
@@ -3835,6 +3840,11 @@
      "file": "crates/repobox/src/main.rs",
      "action": "edit",
      "detail": "Register `mod supervisor;`."
+    },
+    {
+     "file": "crates/repobox/src/stack.rs",
+     "action": "edit",
+     "detail": "Serialized integration owner after the P1 stack.rs chain. Once this package has selected each local binding's actual RuntimeDriver identity, add the narrow resolver-private adapter that constructs P3-7 `GeneratedComposeSpec` values for the container instances only. Resolve member checkout paths from WorkspaceContext into absolute `build.context` values; obtain environment and build-argument NAMES from existing resolver metadata while concrete VALUES remain exclusively in the P1B-7 StackEnvironment passed to the driver; write `<workspace state dir>/<environment>/compose.generated.yml` with `RepoboxPaths::ensure_parent`; and include that path in the files passed to `ComposeRuntime::new`. Do not change mode resolution, guard behavior, manifest parsing, or public BindingTable serialization."
     },
     {
      "file": "crates/repobox/src/app.rs",
@@ -3879,8 +3889,8 @@
     }
    ],
    "out_of_scope": [
-    "The binding resolver, ResolvedBinding metadata, manifest parsing, guards, and `stack exec`/`list`/`prune` (track P1/P2 own them) \u2014 consume ResolvedBinding.wire plus P1B-7 StackEnvironment, do not modify or serialize resolver internals.",
-    "Generating compose YAML for container recipes (P3-7).",
+    "Binding resolver algorithms, ResolvedBinding shape, manifest parsing, guards, and `stack exec`/`list`/`prune` (track P1/P2 own them) \u2014 the narrow stack.rs adapter may consume existing ResolvedBinding and P1B-7 StackEnvironment data for runtime construction, but must not modify resolver semantics or serialize/persist resolver internals.",
+    "Implementing compose YAML serialization or names-only validation (P3-7 owns the generator); this package only consumes P3-7's public generation API.",
     "The TUI (P3-8) \u2014 in this package the human path may reuse the existing single-pane dashboard fed by merged logs.",
     "Changing `repobox run`'s single-runtime behavior or its JSON events."
    ],
@@ -3888,13 +3898,14 @@
    "size": "L",
    "corrections": [
     "Size L. stack logs/restart verbs now exist in P1A-5's grammar. Hosted bindings: skip drivers reporting stop-unsupported (see P4-2 correction). Regenerate docs/cli-audit.{json,md} in the same PR.",
-    "Resolver boundary: select runtime identity and mode only from ResolvedBinding.wire; obtain final environment values only from P1B-7 StackEnvironment. Never serialize or persist BindingTable/ResolvedBinding or treat manifest descriptors as resolved env values."
+    "Resolver boundary: select runtime identity and mode only from ResolvedBinding.wire; obtain final environment values only from P1B-7 StackEnvironment. Never serialize or persist BindingTable/ResolvedBinding or treat manifest descriptors as resolved env values.",
+    "CONTRACT AMENDMENT (2026-08-13): P3-6 depends on P3-7 and is the serialized stack.rs integration owner for generated Compose. Consume P3-7's public GeneratedComposeSpec/generate_project API only after the supervisor has selected the actual container RuntimeDriver; keep secret values exclusively in StackEnvironment and never in the generated file."
    ]
   },
   {
    "id": "P3-7",
    "title": "Multi-member Compose generation with absolute build contexts and secret-free build args",
-   "goal": "repobox can generate a single `compose.generated.yml` covering containerized local bindings across several workspace members, with absolute per-member `build.context`, per-binding `build.args`, and no secret values written to disk.",
+   "goal": "The repobox-runtime-compose library can deterministically generate one secret-free Compose YAML document for several workspace members, rejecting relative build contexts and emitting environment/build-argument names only; runtime selection and file wiring are deferred to P3-6.",
    "repo": "repobox",
    "depends_on": [
     "P1A-3",
@@ -3909,10 +3920,6 @@
     {
      "path": "crates/repobox-runtime-compose/src/driver.rs",
      "why": "`transformed_yaml` (line 46) shows the `serde_yaml_ng::to_string` + `compose_transform_failed` error convention to match; `ComposeRuntime::new` (line 26) shows how a file list becomes a runtime."
-    },
-    {
-     "path": "crates/repobox-core/src/paths.rs",
-     "why": "`RepoboxPaths` and `project_state(project_id)`; the generated file belongs under the workspace state directory described in the design doc section 3.5. Check whether track P1 already added a workspace-scoped helper before adding one."
     },
     {
      "path": "docs/architecture.md",
@@ -3938,11 +3945,6 @@
      "file": "crates/repobox-runtime-compose/src/generate.rs",
      "action": "create",
      "detail": "Unit tests in the same file: a snapshot test comparing the output of a two-member, two-service spec (one `build`, one `image`) against an inline expected YAML string; `relative_build_context_is_rejected` asserting kind Usage and code `compose_generate_relative_context`; `generated_file_contains_no_values` asserting the emitted string contains no `=` inside the environment/args lists and none of a supplied set of fake secret values; `output_is_deterministic` asserting two generations of the same spec are byte-identical."
-    },
-    {
-     "file": "crates/repobox/src/app.rs",
-     "action": "edit",
-     "detail": "Add a helper that turns the P1 binding table's containerized `local` bindings into a `GeneratedComposeSpec` (resolving each member's checkout path from the workspace manifest into an absolute `build.context`, collecting `build_arg: true` env names into `build.args`, and all other env names into `environment_keys`), writes the YAML to `<workspace state dir>/<environment>/compose.generated.yml` with `RepoboxPaths::ensure_parent`, and appends that path to the file list handed to `ComposeRuntime::new`. The concrete env VALUES continue to travel only through the process environment repobox passes to `docker compose`, never through the file."
     },
     {
      "file": "docs/architecture.md",
@@ -3974,12 +3976,17 @@
    ],
    "out_of_scope": [
     "`COMPOSE_NAMES` detection in crates/repobox-runtime-compose/src/detect.rs (track P1's small unblocking fix).",
+    "Any BindingTable/ResolvedBinding access, runtime selection, state-directory write, ComposeRuntime file-list wiring, or edit to crates/repobox/src/app.rs or crates/repobox/src/stack.rs (P3-6 owns the serialized integration after this generator lands).",
     "Building or pushing images, and any registry work (Phase 4).",
     "The `transform_project` removal pass and its inputs (P3-1/P3-2).",
     "Generating `neura.config.yaml` or any Neura-specific artifact (track P1)."
    ],
-   "agent_brief": "Phase 3 needs one compose file that spans several workspace members (a backend checkout and a frontend checkout live at different absolute paths), which the existing code cannot express: repobox only ever consumes compose files that already exist inside one repository. Add `crates/repobox-runtime-compose/src/generate.rs` with a `GeneratedComposeSpec` -> YAML function. Two properties are load-bearing. First, every `build.context` must be absolute, because the generated file lives in the XDG state directory and relative contexts would resolve against the wrong root; reject a relative context with `ErrorKind::Usage` and code `compose_generate_relative_context` rather than silently normalizing. Second, and non-negotiable: the file must contain no secret VALUES. docs/architecture.md 'Secret boundary' says state files carry identifiers but not passwords. Emit `environment:` and `build.args:` as sorted lists of bare key names (`- DATABASE_URL`, `- HARNESS_REPO_TOKEN`), which Docker Compose resolves from the process environment repobox already passes via `.envs(..)` when it invokes `docker compose`. Values therefore reach containers without ever touching disk, exactly as the existing `-f -` stdin path does.\n\nModel the emitted document on `crates/repobox-runtime-compose/src/model.rs` (`ComposeProject`, `ComposeService`, `ComposeEnvironment::List`, and the `extra` map for `build`/`ports`/`command`) and match the serialization convention in `transformed_yaml` (driver.rs:46). Make output deterministic \u2014 sorted services, sorted lists \u2014 so it can be snapshot-tested and diffed. Then, in crates/repobox/src/app.rs, add the caller that turns the P1 binding table's containerized `local` bindings into a spec: resolve each member's checkout path from the workspace manifest to an absolute `build.context`, route env names marked `build_arg: true` in the manifest (design doc section 3.4 \u2014 `NEXT_PUBLIC_*`, `HARNESS_REPO_TOKEN`) into `build.args` and the rest into `environment_keys`, write the YAML under the workspace state directory as `compose.generated.yml` using `RepoboxPaths::ensure_parent`, and append that path to the file list given to `ComposeRuntime::new`. Check whether track P1 already added a workspace-scoped path helper to crates/repobox-core/src/paths.rs before adding one yourself.\n\nTests go in generate.rs and need no Docker: an inline snapshot for a two-member spec (one `build`, one `image`), `relative_build_context_is_rejected`, `output_is_deterministic` (two runs byte-identical), and `generated_file_contains_no_values` (feed the spec alongside a set of fake secret strings and assert none appear in the output, and that no environment entry contains `=`). Update the 'Durable files' section of docs/architecture.md to list the generated file and its names-only guarantee. Gate with `cargo test -p repobox-runtime-compose generate::`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo test --workspace --all-targets --locked`, and `scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas`.",
-   "size": "M"
+   "agent_brief": "Phase 3 needs a deterministic Compose document that can span several workspace members. This package owns only the pure repobox-runtime-compose generation library and its architecture documentation; P3-6 owns BindingTable access, runtime selection, state-directory writes, and ComposeRuntime wiring. Add crates/repobox-runtime-compose/src/generate.rs with the binding-specified GeneratedComposeSpec, GeneratedService, and GeneratedBuild types plus generate_project. Reject every relative build.context with ErrorKind::Usage and code compose_generate_relative_context. Emit environment and build.args as sorted lists of bare key names only, never KEY=value or any concrete secret value. Model serialization on model.rs and transformed_yaml, sorting services and all lists so output is byte-deterministic. Do not import the CLI resolver, write compose.generated.yml, choose a runtime, or edit app.rs/stack.rs; P3-6 consumes this package's public API after its runtime/container mapping exists. Keep the required inline snapshot, relative-context, no-values, and determinism tests in generate.rs; update docs/architecture.md with the eventual durable file and names-only guarantee; run every acceptance command and scripts/verify-package.sh.",
+   "size": "M",
+   "corrections": [
+    "CONTRACT AMENDMENT (2026-08-13): P3-7 is a pure repobox-runtime-compose generator package. The drafted app.rs BindingTable helper, state-directory write, and ComposeRuntime file-list wiring are void; P3-6 owns that serialized integration after this package lands.",
+    "Do not edit crates/repobox/src/app.rs or crates/repobox/src/stack.rs in P3-7. The implementation fence is exactly crates/repobox-runtime-compose/src/generate.rs, crates/repobox-runtime-compose/src/lib.rs, and docs/architecture.md."
+   ]
   },
   {
    "id": "P3-8",
