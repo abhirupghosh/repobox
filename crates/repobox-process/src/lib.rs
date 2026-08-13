@@ -36,6 +36,12 @@ struct RuntimeLogRelease(Option<Box<dyn FnOnce() + Send + Sync>>);
 
 impl Drop for RuntimeLogRelease {
     fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl RuntimeLogRelease {
+    fn release(&mut self) {
         if let Some(release) = self.0.take() {
             release();
         }
@@ -80,7 +86,9 @@ impl RuntimeLogStream {
 
     /// Waits for the stream child to exit without separating it from its release guard.
     pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        self.child.wait().await
+        let status = self.child.wait().await?;
+        self.release_on_drop.release();
+        Ok(status)
     }
 
     /// Stops an interrupted stream under its validated child-control policy.
@@ -88,7 +96,9 @@ impl RuntimeLogStream {
         &mut self,
         delivery: InterruptDelivery,
     ) -> Result<(std::process::ExitStatus, bool)> {
-        stop_interrupted_runtime(&mut self.child, delivery).await
+        let result = stop_interrupted_runtime(&mut self.child, delivery).await?;
+        self.release_on_drop.release();
+        Ok(result)
     }
 
     /// Returns the validated policy controlling interruption and cleanup.
@@ -843,6 +853,33 @@ mod tests {
 
         drop(stream);
         assert!(released.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn reaped_log_stream_releases_reservation_while_retained() {
+        let released = Arc::new(AtomicBool::new(false));
+        let release_flag = Arc::clone(&released);
+        let child = tokio::process::Command::new("rustc")
+            .arg("--version")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stream = RuntimeLogStream::new(
+            child,
+            RuntimeChildControl::Immediate,
+            false,
+            "test",
+            "test_logs_failed",
+            "test logs",
+        )
+        .await
+        .unwrap()
+        .with_release_on_drop(move || release_flag.store(true, Ordering::SeqCst));
+
+        stream.wait().await.unwrap();
+        assert!(released.load(Ordering::SeqCst));
+        assert_eq!(stream.diagnostic_service, "test");
     }
 
     #[test]
