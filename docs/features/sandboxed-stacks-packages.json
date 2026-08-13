@@ -5521,7 +5521,7 @@
     },
     {
      "check": "The full-stack golden proves both requested services are local with flag provenance and their fixture-defined local URLs.",
-     "command": "jq -e '(.data.bindings | length > 0) and ([.data.bindings[] | select(.name==\"web\" and .mode==\"local\" and .mode_source==\"flag\" and .url==\"http://127.0.0.1:3517\")] | length == 1) and ([.data.bindings[] | select(.name==\"api\" and .mode==\"local\" and .mode_source==\"flag\" and .url==\"http://127.0.0.1:8000\")] | length == 1) and ([.data.warnings[]? | select(.code==\"shared_frontend_is_shared\")] | length == 0)' crates/repobox/tests/golden/stack_plan_full_stack.json"
+     "command": "jq -e '(.data.bindings | length > 0) and (.data.warnings | type == \"array\") and ([.data.bindings[] | select(.name==\"web\" and .mode==\"local\" and .mode_source==\"flag\" and .url==\"http://127.0.0.1:3517\")] | length == 1) and ([.data.bindings[] | select(.name==\"api\" and .mode==\"local\" and .mode_source==\"flag\" and .url==\"http://127.0.0.1:8000\")] | length == 1) and ([.data.warnings[] | select(.code==\"shared_frontend_is_shared\")] | length == 0)' crates/repobox/tests/golden/stack_plan_full_stack.json"
     },
     {
      "check": "The not-running status golden is the stable exit-3 error envelope, while the URL golden is a successful read envelope.",
