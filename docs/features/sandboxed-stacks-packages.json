@@ -5577,7 +5577,8 @@
     "AX-5",
     "AX-6",
     "P1A-5",
-    "P1B-10"
+    "P1B-10",
+    "P2-7"
    ],
    "context": [
     {
@@ -5865,64 +5866,6 @@
    ]
   },
   {
-   "id": "P0-9",
-   "title": "Prove shared preprod Xata app-role credential provenance",
-   "goal": "Prove and record that the dedicated `preprod:/repobox:XATA_PREPROD_APP_URL` secret reaches the intended Xata preprod branch as a bounded, non-admin, write-capable login before P1B-10 may consume it.",
-   "repo": "platform",
-   "depends_on": [
-    "P0-1"
-   ],
-   "context": [
-    {
-     "path": "apps/api/src/app/db/engine.py",
-     "why": "The application-standard asyncpg path establishes the required Xata ssl=True connection behavior; never use libpq."
-    },
-    {
-     "path": "docs/runbooks/db-provider-cutover.md",
-     "why": "Authoritative non-secret Xata preprod topology and branch identity used to prove the connection target."
-    },
-    {
-     "path": "docs/runbooks/xata-sandbox-credentials.md",
-     "why": "Existing credential provenance record; append only the new app-role source/key and redacted verification facts when proof succeeds."
-    }
-   ],
-   "changes": [],
-   "acceptance": [
-    {
-     "check": "the shared runtime seam injects the dedicated credential without printing it; a named personal-override lookup is not evidence",
-     "command": "infisical run --env=preprod --path=/repobox --secret-overriding=false -- sh -c 'test -n \"${XATA_PREPROD_APP_URL:-}\"'"
-    },
-    {
-     "check": "one issue evidence comment records the reviewed program hash, bounded exit-0 command, target correlation, role safety, and rollback-only write proof",
-     "command": "gh issue view 127 -R abhirupghosh/repobox --json comments --jq '[.comments[].body | select(contains(\"P0-9 VERIFIED EVIDENCE\") and test(\"program_sha256=[0-9a-f]{64}\") and contains(\"command_exit=0 connect_timeout=10s command_timeout=10s overall_timeout=40s\") and contains(\"shared_runtime_presence=PASS secret_overriding=false\") and contains(\"target_correlated=PASS asyncpg_ssl=true\") and contains(\"role_matches_credential=PASS login=true superuser=false bypassrls=false replication=false createdb=false createrole=false\") and contains(\"transactional_write_rolled_back=PASS persistent_probe_absent=PASS\"))] | length == 1' | grep -qx true"
-    },
-    {
-     "check": "the shared source remains present without personal overrides when the evidence is verified",
-     "command": "infisical run --env=preprod --path=/repobox --secret-overriding=false -- sh -c 'test -n \"${XATA_PREPROD_APP_URL:-}\"'"
-    },
-    {
-     "check": "the tracking issue remains open until a human verifies the evidence and closes it manually",
-     "command": "test \"$(gh issue view 127 -R abhirupghosh/repobox --json state --jq .state)\" = CLOSED"
-    }
-   ],
-   "out_of_scope": [
-    "Any repobox Rust code, package binding other than consuming this completed prerequisite, or application behavior",
-    "Creating, altering, granting, rotating, or deleting the app role or another credential",
-    "Any secret key other than preprod:/repobox:XATA_PREPROD_APP_URL",
-    "psql, libpq, psycopg, psycopg2, pg8000, URL-role inference, or unbounded probes",
-    "Persistent database objects, committed secret values, raw URLs, passwords, or credential-bearing logs"
-   ],
-   "size": "S",
-   "agent_brief": "This is an issue-only manual credential-proof gate with no branch, file edit, or PR. Read exactly preprod:/repobox:XATA_PREPROD_APP_URL from the shared runtime without printing it, then use the neura-api locked runtime and asyncpg ssl=True under bounded connect, command, and overall timeouts. Correlate authoritative Xata control-plane preprod identity, prove the session role matches the credential username and has LOGIN with all five elevated flags false, and prove write capability through a transaction-scoped temporary write followed by rollback plus an independent absence check. Post only the binding-required redacted evidence markers to issue #127 and close it manually only if every assertion passes. Any ambiguity or failure blocks P1B-10.",
-   "corrections": [
-    "MANUAL COMPLETION GATE: P0-9 is issue-only: changes[] is intentionally empty, with no branch, file edit, or PR. The orchestrator runs a reviewed fixed stdin program through exactly `infisical run --env=preprod --path=/repobox --secret-overriding=false -- uv run --frozen --project . --package neura-api python -`; it uses Xata HTTPS control-plane metadata for target correlation, asyncpg.connect with ssl=True and bounded connect/command/overall timeouts, pg_roles/current_user checks, and a transaction-scoped temporary create/insert/count/rollback followed by an independent to_regclass absence check. The full non-secret program is attached in the same issue comment as its sha256, command, real exit code, and exact PASS markers required by acceptance[]. Before closing #127, the human closer recomputes the sha256 from that attached body/artifact and confirms it matches the marker. P1B-10 cannot dispatch while #127 is open or any fact is unverified.",
-    "XATA CONNECTIVITY OVERRIDE: asyncpg with ssl=True through the locked neura-api uv runtime is mandatory. Never use psql/libpq or an ambient Python dependency.",
-    "NON-MUTATION OVERRIDE: the capability proof is transaction-scoped and rolled back, then absence is independently verified. Do not create a durable table/row or change grants/role properties.",
-    "PROVENANCE OVERRIDE: existence, a named `infisical secrets get` result, personal overrides, URL text, username, hostname, or successful connection alone is insufficient. The shared `infisical run --env=preprod --path=/repobox --secret-overriding=false` runtime must inject the exact key, and the authoritative branch identity, matching session role, role flags, and rollback-only write proof must all agree.",
-    "STATUS 2026-08-13: BLOCKED. Shared folder listing and the production `infisical run` seam do not expose XATA_PREPROD_APP_URL. A personal candidate was invalid and was not promoted. Do not dispatch P1B-10, encode the candidate, or close #127 until shared provisioning exists and every acceptance proof passes."
-   ]
-  },
-  {
    "id": "P1B-10",
    "title": "Provenance-safe shared database write escalation",
    "goal": "Make `repobox stack up --write` a real, one-invocation escalation from the provisioned shared-Postgres read-only credential to the existing preprod app-role credential, with explicit approval, provenance, dry-run, and migration-safety guarantees.",
@@ -5930,11 +5873,14 @@
    "depends_on": [
     "AX-4",
     "AX-6",
-    "P0-9",
     "P1B-7",
     "P1B-9"
    ],
    "context": [
+    {
+     "path": "https://github.com/abhirupghosh/repobox/issues/127",
+     "why": "External manual credential-proof gate; P1B-10 must STOP while #127 is open or its structured shared-only evidence is incomplete."
+    },
     {
      "path": "docs/features/sandboxed-stacks.md",
      "why": "The shared-data flow and data-plane table define read-only by default, confirmation-gated `--write`, and the unconditional shared-mode ALEMBIC_DATABASE_URL refusal."
@@ -6005,6 +5951,10 @@
    ],
    "acceptance": [
     {
+     "check": "external credential gate #127 is CLOSED with one complete shared-only evidence comment",
+     "command": "test \"$(gh issue view 127 -R abhirupghosh/repobox --json state --jq .state)\" = CLOSED && gh issue view 127 -R abhirupghosh/repobox --json comments --jq '[.comments[].body | select(contains(\"P0-9 VERIFIED EVIDENCE\") and test(\"program_sha256=[0-9a-f]{64}\") and contains(\"command_exit=0 connect_timeout=10s command_timeout=10s overall_timeout=40s\") and contains(\"shared_runtime_presence=PASS secret_overriding=false\") and contains(\"target_correlated=PASS asyncpg_ssl=true\") and contains(\"role_matches_credential=PASS login=true superuser=false bypassrls=false replication=false createdb=false createrole=false\") and contains(\"transactional_write_rolled_back=PASS persistent_probe_absent=PASS\"))] | length == 1' | grep -qx true && infisical run --env=preprod --path=/repobox --secret-overriding=false -- sh -c 'test -n \"${XATA_PREPROD_APP_URL:-}\"'"
+    },
+    {
      "check": "write escalation is provenance-bound, invocation-local, and never URL-inferred",
      "command": "cargo test -p repobox --all-targets -- stack::tests::shared_write_escalation_uses_only_proven_app_url"
     },
@@ -6049,10 +5999,10 @@
     "docs/cli-audit.json and docs/cli-audit.md; this package corrects existing help semantics but adds no command or flag"
    ],
    "size": "M",
-   "agent_brief": "Implement the shipped design's missing `stack up --write` behavior. Treat the flag as a one-invocation privilege escalation only when postgres resolves shared. Require --yes or an affirmative TTY confirmation before fetching anything; fail non-interactive/unapproved use with write_escalation_requires_approval. Fetch exactly preprod:/repobox:XATA_PREPROD_APP_URL through the existing bounded Infisical bundle seam, consume P0-9's verified source/path/key contract rather than inspecting the URL, replace only shared DATABASE_URL, and redact it everywhere. Shared mode never receives ALEMBIC_DATABASE_URL. Dry-run is completely offline and reports only preprod:/repobox:XATA_PREPROD_APP_URL in the existing secret-free plan. Correct only the existing flag's help text, add hermetic adversarial tests, and run every acceptance plus verify-package.",
+   "agent_brief": "Implement the shipped design's missing `stack up --write` behavior. STOP unless external credential gate #127 is CLOSED with the exact structured evidence required by acceptance[]. Treat the flag as a one-invocation privilege escalation only when postgres resolves shared. Require --yes or an affirmative TTY confirmation before fetching anything; fail non-interactive/unapproved use with write_escalation_requires_approval. Fetch exactly preprod:/repobox:XATA_PREPROD_APP_URL through the existing bounded Infisical bundle seam, consume external gate #127's verified source/path/key contract rather than inspecting the URL, replace only shared DATABASE_URL, and redact it everywhere. Shared mode never receives ALEMBIC_DATABASE_URL. Dry-run is completely offline and reports only preprod:/repobox:XATA_PREPROD_APP_URL in the existing secret-free plan. Correct only the existing flag's help text, add hermetic adversarial tests, and run every acceptance plus verify-package.",
    "corrections": [
     "DISCOVERY REPAIR (2026-08-13): the existing --write help incorrectly promises manifest persistence and no code reads StackUpArgs.write. This package supersedes that behavior: --write is never persistence; it is one-invocation shared-Postgres app-role escalation only.",
-    "PROVENANCE OVERRIDE: P0-9 must be manually completed first. The only authorized app-role source is Infisical environment preprod, bundle path /repobox, key XATA_PREPROD_APP_URL. Source, path, and key must be explicit inputs to the existing source seam and verified before replacement. `/api:DATABASE_URL`, any WRITE_URL alias, URL parsing, and connection behavior are never accepted as provenance.",
+    "EXTERNAL GATE OVERRIDE: issue #127 is not a package and has no branch, file edit, or PR. P1B-10 MUST STOP while #127 is open or unless exactly one structured VERIFIED EVIDENCE comment and shared-only runtime presence satisfy the first acceptance command. The human closer recomputes the attached fixed program's SHA-256 before closing. PROVENANCE OVERRIDE: external gate #127 must be manually completed first. The only authorized app-role source is Infisical environment preprod, bundle path /repobox, key XATA_PREPROD_APP_URL. Source, path, and key must be explicit inputs to the existing source seam and verified before replacement. `/api:DATABASE_URL`, any WRITE_URL alias, URL parsing, and connection behavior are never accepted as provenance.",
     "APPROVAL OVERRIDE: approval precedes secret fetch and launch. --yes approves; otherwise an interactive TTY must affirm. --no-input or non-TTY without --yes, and interactive decline, use write_escalation_requires_approval and perform no source/network/mutation.",
     "DRY-RUN OVERRIDE: --dry-run --json neither fetches nor prompts. It reports only the secret-free EnvAssignment source descriptor preprod:/repobox:XATA_PREPROD_APP_URL and zero concrete values. No schema edit is authorized.",
     "MIGRATION SAFETY OVERRIDE: ALEMBIC_DATABASE_URL remains absent whenever postgres is shared, including approved --write. Do not weaken migration_against_shared_data_refused.",
