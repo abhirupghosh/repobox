@@ -2995,8 +2995,8 @@
    "size": "M",
    "context": [
     {
-     "path": "/tmp/repobox-research/platform/scripts/db_preflight.py",
-     "why": "the --json document shape and exit semantics"
+     "path": "../platform/scripts/db_preflight.py",
+     "why": "the canonical sibling-backend --json document shape and exit semantics"
     },
     {
      "path": "crates/repobox-core/src/redaction.rs",
@@ -3009,6 +3009,10 @@
     {
      "path": "crates/repobox/src/stamp.rs",
      "why": "sibling SQL-gate module and its call ordering"
+    },
+    {
+     "path": "crates/repobox/src/main.rs",
+     "why": "serialized module registration after P1B-9 and P2-5"
     },
     {
      "path": "docs/agent-contract.md",
@@ -3045,6 +3049,11 @@
      "file": "crates/repobox/src/preflight.rs",
      "action": "edit",
      "detail": "Tests using a fixture script that emits a passing document, a failing document, malformed output, and a nonzero exit with an empty body."
+    },
+    {
+     "file": "crates/repobox/src/main.rs",
+     "action": "edit",
+     "detail": "Preserve P1B-9's private pre-Clap supervisor route and P2-5's `mod stamp;` registration byte-for-byte, append only `mod preflight;` among the module declarations, and make no other main.rs change."
     },
     {
      "file": "docs/agent-contract.md",
