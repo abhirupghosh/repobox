@@ -143,6 +143,14 @@ struct PersistedStackState {
     recorded_at_unix_ms: u64,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StackStateReservationOwner {
+    pid: u32,
+    start_identity: String,
+    may_have_spawned: bool,
+}
+
 /// An atomic, process-local reservation for installing durable stack state.
 ///
 /// The state file itself cannot be used as the reservation because readers
@@ -151,6 +159,7 @@ struct PersistedStackState {
 /// preventing concurrent `stack up` calls from orphaning one another.
 struct StackStateReservation {
     path: PathBuf,
+    owner: StackStateReservationOwner,
     active: bool,
 }
 
@@ -169,20 +178,142 @@ impl StackStateReservation {
             ))
         })?;
         let path = parent.join("state.lock");
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        let owner = StackStateReservationOwner {
+            pid: std::process::id(),
+            start_identity: process_start_identity(std::process::id())?,
+            may_have_spawned: false,
+        };
+        loop {
+            let temporary = parent.join(format!(".state-lock-{}.tmp", Uuid::new_v4()));
+            let install_result = (|| -> Result<bool> {
+                let mut options = fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut file = options.open(&temporary).map_err(|error| {
+                    invalid_stack_state(format!(
+                        "could not create stack reservation candidate {}: {error}",
+                        temporary.display()
+                    ))
+                })?;
+                serde_json::to_writer(&mut file, &owner).map_err(|error| {
+                    invalid_stack_state(format!(
+                        "could not encode stack reservation owner: {error}"
+                    ))
+                })?;
+                file.write_all(b"\n").map_err(|error| {
+                    invalid_stack_state(format!(
+                        "could not finish stack reservation owner: {error}"
+                    ))
+                })?;
+                file.sync_all().map_err(|error| {
+                    invalid_stack_state(format!("could not sync stack reservation owner: {error}"))
+                })?;
+                match fs::hard_link(&temporary, &path) {
+                    Ok(()) => Ok(true),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                    Err(error) => Err(invalid_stack_state(format!(
+                        "could not reserve durable stack state {}: {error}",
+                        path.display()
+                    ))),
+                }
+            })();
+            let _ = fs::remove_file(&temporary);
+            if install_result? {
+                return Ok(Self {
+                    path,
+                    owner,
+                    active: true,
+                });
+            }
+
+            let existing = fs::read(&path).map_err(|error| {
+                invalid_stack_state(format!(
+                    "could not inspect stack state reservation {}: {error}",
+                    path.display()
+                ))
+            })?;
+            let existing: StackStateReservationOwner =
+                serde_json::from_slice(&existing).map_err(|error| {
+                    invalid_stack_state(format!(
+                        "stack state reservation {} is corrupt: {error}",
+                        path.display()
+                    ))
+                })?;
+            if observed_process_start_identity(existing.pid)?.as_deref()
+                == Some(existing.start_identity.as_str())
+            {
+                return Err(invalid_stack_state(format!(
+                    "another stack up process ({}) owns reservation {}",
+                    existing.pid,
+                    path.display()
+                )));
+            }
+            if existing.may_have_spawned && !state_path.exists() {
+                return Err(invalid_stack_state(format!(
+                    "abandoned stack reservation {} may have spawned processes without durable state; refusing automatic recovery",
+                    path.display()
+                )));
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(invalid_stack_state(format!(
+                        "could not remove abandoned stack state reservation {}: {error}",
+                        path.display()
+                    )));
+                }
+            }
         }
-        options.open(&path).map_err(|error| {
+    }
+
+    fn mark_spawn_started(&mut self) -> Result<()> {
+        self.owner.may_have_spawned = true;
+        let parent = self.path.parent().ok_or_else(|| {
             invalid_stack_state(format!(
-                "could not reserve durable stack state {}: {error}",
-                path.display()
+                "stack reservation path {} has no parent",
+                self.path.display()
             ))
         })?;
-        Ok(Self { path, active: true })
+        let temporary = parent.join(format!(".state-lock-{}.tmp", Uuid::new_v4()));
+        let write_result = (|| -> Result<()> {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temporary).map_err(|error| {
+                invalid_stack_state(format!(
+                    "could not create stack reservation update {}: {error}",
+                    temporary.display()
+                ))
+            })?;
+            serde_json::to_writer(&mut file, &self.owner).map_err(|error| {
+                invalid_stack_state(format!("could not encode stack reservation owner: {error}"))
+            })?;
+            file.write_all(b"\n").map_err(|error| {
+                invalid_stack_state(format!("could not finish stack reservation owner: {error}"))
+            })?;
+            file.sync_all().map_err(|error| {
+                invalid_stack_state(format!("could not sync stack reservation owner: {error}"))
+            })?;
+            fs::rename(&temporary, &self.path).map_err(|error| {
+                invalid_stack_state(format!(
+                    "could not atomically update stack reservation {}: {error}",
+                    self.path.display()
+                ))
+            })
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        write_result
     }
 
     fn release(mut self) -> Result<()> {
@@ -2506,6 +2637,17 @@ fn signal_process_group(process_group_id: i32, signal: nix::sys::signal::Signal)
     }
 }
 
+#[cfg(unix)]
+fn process_group_is_alive(process_group_id: i32) -> Result<bool> {
+    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(-process_group_id), None) {
+        Ok(()) | Err(nix::errno::Errno::EPERM) => Ok(true),
+        Err(nix::errno::Errno::ESRCH) => Ok(false),
+        Err(error) => Err(invalid_stack_state(format!(
+            "could not inspect verified process group {process_group_id}: {error}"
+        ))),
+    }
+}
+
 #[cfg(not(unix))]
 fn signal_process_group(process_group_id: i32, _signal: ()) -> Result<()> {
     Err(invalid_stack_state(format!(
@@ -2532,9 +2674,7 @@ async fn stop_persisted_processes(state: &PersistedStackState) -> Result<()> {
         loop {
             let mut remaining = Vec::new();
             for process in &state.processes {
-                if observed_process_start_identity(process.pid)?.as_deref()
-                    == Some(process.start_identity.as_str())
-                {
+                if process_group_is_alive(process.process_group_id)? {
                     remaining.push(process);
                 }
             }
@@ -2552,9 +2692,7 @@ async fn stop_persisted_processes(state: &PersistedStackState) -> Result<()> {
                 loop {
                     let mut still_running = false;
                     for process in &state.processes {
-                        if observed_process_start_identity(process.pid)?.as_deref()
-                            == Some(process.start_identity.as_str())
-                        {
+                        if process_group_is_alive(process.process_group_id)? {
                             still_running = true;
                             break;
                         }
@@ -2914,7 +3052,7 @@ pub async fn dispatch(
             }
             let state_path = stack_state_path(&context, &table.environment);
             ensure_process_lifecycle_supported()?;
-            let state_reservation = StackStateReservation::acquire(&state_path)?;
+            let mut state_reservation = StackStateReservation::acquire(&state_path)?;
             ensure_stack_state_absent(&state_path)?;
             let (base_bundle, tooling_bundle) = materialize_stack_bundles(&context.config).await?;
             let cached_master =
@@ -2944,6 +3082,7 @@ pub async fn dispatch(
             let mut processes = tokio::task::JoinSet::new();
             let mut spawned_receivers = Vec::new();
             let output_lock = std::sync::Arc::new(std::sync::Mutex::new(()));
+            state_reservation.mark_spawn_started()?;
             for (binding, working_directory, argv) in recipes {
                 let recorded_binding = binding.clone();
                 let process_output = output.clone();
@@ -3618,6 +3757,91 @@ mod tests {
             .expect("reservation is released when the first attempt exits");
         second.release().expect("release second reservation");
         assert!(!directory.path().join("stack/state.lock").exists());
+    }
+
+    #[test]
+    fn stack_state_reservation_reclaims_an_abandoned_owner() {
+        let directory = tempdir().expect("create temporary state directory");
+        let state_path = directory.path().join("stack/state.json");
+        let lock_path = directory.path().join("stack/state.lock");
+        fs::create_dir_all(lock_path.parent().expect("lock parent")).expect("create lock parent");
+        fs::write(
+            &lock_path,
+            serde_json::to_vec(&super::StackStateReservationOwner {
+                pid: u32::try_from(i32::MAX).expect("positive pid sentinel"),
+                start_identity: "unavailable-owner".to_owned(),
+                may_have_spawned: false,
+            })
+            .expect("encode abandoned owner"),
+        )
+        .expect("write abandoned reservation");
+
+        let reservation = super::StackStateReservation::acquire(&state_path)
+            .expect("abandoned reservation is reclaimed");
+        reservation.release().expect("release replacement owner");
+        assert!(!lock_path.exists());
+    }
+
+    #[test]
+    fn stack_state_reservation_fails_closed_after_spawn_may_have_started() {
+        let directory = tempdir().expect("create temporary state directory");
+        let state_path = directory.path().join("stack/state.json");
+        let lock_path = directory.path().join("stack/state.lock");
+        fs::create_dir_all(lock_path.parent().expect("lock parent")).expect("create lock parent");
+        fs::write(
+            &lock_path,
+            serde_json::to_vec(&super::StackStateReservationOwner {
+                pid: u32::try_from(i32::MAX).expect("positive pid sentinel"),
+                start_identity: "unavailable-owner".to_owned(),
+                may_have_spawned: true,
+            })
+            .expect("encode abandoned owner"),
+        )
+        .expect("write abandoned reservation");
+
+        let error = super::StackStateReservation::acquire(&state_path)
+            .err()
+            .expect("unsafe crash window must fail closed");
+        assert_eq!(error.code, "stack_state_invalid");
+        assert!(lock_path.exists(), "crash evidence was removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leader_exit_does_not_hide_surviving_process_group_members() {
+        use std::os::unix::process::CommandExt;
+
+        let directory = tempdir().expect("create descendant marker directory");
+        let marker = directory.path().join("descendant.pid");
+        let script = format!(
+            "(trap '' TERM; while :; do sleep 1; done) & echo $! > {}; trap 'exit 0' TERM; wait",
+            marker.display()
+        );
+        let mut child = std::process::Command::new("sh");
+        child.arg("-c").arg(script).process_group(0);
+        let child = child.spawn().expect("spawn isolated process group");
+        let leader_pid = i32::try_from(child.id()).expect("leader pid fits i32");
+        for _ in 0..100 {
+            if marker.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(marker.exists(), "descendant did not start");
+        super::signal_process_group(leader_pid, nix::sys::signal::Signal::SIGTERM)
+            .expect("signal process group");
+        let waiter = std::thread::spawn(move || {
+            let mut child = child;
+            child.wait().expect("reap process-group leader")
+        });
+        let leader_status = waiter.join().expect("join leader waiter");
+        assert!(leader_status.success());
+        assert!(
+            super::process_group_is_alive(leader_pid).expect("inspect surviving group"),
+            "missing leader was mistaken for an empty process group"
+        );
+        super::signal_process_group(leader_pid, nix::sys::signal::Signal::SIGKILL)
+            .expect("clean surviving descendant");
     }
 
     #[test]
