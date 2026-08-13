@@ -19,14 +19,14 @@ use repobox_core::{ErrorKind, RepoboxError, Result};
 use repobox_process::configure_native_process_group;
 use repobox_process::{
     InterruptDelivery, RuntimeChildControl, RuntimeLogDriver, RuntimeLogOptions, RuntimeLogStream,
-    cancellation_requested, native_child_control, native_inherits_stdin,
-    native_runtime_forced_cleanup_incomplete, wait_native_runtime_child,
+    cancellation_requested, native_runtime_forced_cleanup_incomplete,
 };
 use repobox_provider_planetscale::{
     PlanetScaleClient, PlanetScaleCredentials, PlanetScaleDeviceAuth,
 };
 use repobox_provider_xata::{XataClient, XataCredentials, XataDefaults};
 use repobox_runtime_compose::{ComposeRuntime, detect_configuration};
+use repobox_runtime_native::NativeRuntime;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command as TokioCommand;
@@ -388,41 +388,25 @@ async fn run_project(
                     "Run without --detach, or configure Docker Compose for managed background services.",
                 ));
             }
-            let (program, arguments) = native.command.split_first().ok_or_else(|| {
-                RepoboxError::new(
-                    ErrorKind::Usage,
-                    "native_command_required",
-                    "native runtime command is empty",
-                )
-            })?;
-            let mut command = TokioCommand::new(program);
-            command
-                .args(arguments)
-                .current_dir(context.repository.join(&native.working_directory))
-                .envs(&variables);
-            command.kill_on_drop(true);
-            let child_control = native_child_control(native.interactive, output.json());
-            #[cfg(unix)]
-            configure_native_process_group(&mut command, child_control);
+            let runtime = NativeRuntime::new(
+                environment.clone(),
+                native,
+                &context.repository,
+                output.json(),
+            )?;
+            runtime.start(&variables, false).await?;
             if output.json() {
-                let child = command
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()?;
                 output.stream(
                     "runtime_started",
                     &serde_json::json!({"environment": environment, "runtime": "native"}),
                 )?;
-                let stream = RuntimeLogStream::new(
-                    child,
-                    child_control,
-                    false,
-                    "native",
-                    "native_runtime_failed",
-                    "native runtime",
-                )
-                .await?;
+                let stream = runtime
+                    .take_log_stream(&RuntimeLogOptions {
+                        service: None,
+                        follow: true,
+                        tail: 200,
+                    })
+                    .await?;
                 stream_log_child(
                     output,
                     stream,
@@ -439,29 +423,7 @@ async fn run_project(
                     &serde_json::json!({"environment": environment, "runtime": "native"}),
                 );
             }
-            let child = command
-                .stdin(if native_inherits_stdin(native.interactive, false) {
-                    Stdio::inherit()
-                } else {
-                    Stdio::null()
-                })
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .spawn()?;
-            let (status, interrupted) =
-                wait_native_runtime_child(child, cancellation, child_control).await?;
-            if interrupted {
-                return Ok(());
-            }
-            if status.success() {
-                Ok(())
-            } else {
-                Err(RepoboxError::new(
-                    ErrorKind::Runtime,
-                    "native_runtime_failed",
-                    format!("native command exited with {status}"),
-                ))
-            }
+            runtime.wait_for_exit(cancellation).await
         }
     }
 }
