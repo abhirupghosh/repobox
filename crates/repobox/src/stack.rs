@@ -2620,6 +2620,20 @@ fn process_start_identity(pid: u32) -> Result<String> {
     })
 }
 
+fn verify_persisted_process_owner(process: &PersistedProcessState) -> Result<()> {
+    match observed_process_start_identity(process.pid)? {
+        Some(identity) if identity == process.start_identity => Ok(()),
+        Some(_) => Err(invalid_stack_state(format!(
+            "process {} identity changed; refusing to signal process group {}",
+            process.pid, process.process_group_id
+        ))),
+        None => Err(invalid_stack_state(format!(
+            "process {} identity is unavailable; ownership of process group {} cannot be proven, so it was not signalled",
+            process.pid, process.process_group_id
+        ))),
+    }
+}
+
 fn status_with_liveness(mut state: PersistedStackState) -> Result<StackStatus> {
     let processes = state
         .processes
@@ -2683,13 +2697,7 @@ fn signal_process_group(process_group_id: i32, _signal: ()) -> Result<()> {
 
 async fn stop_persisted_processes(state: &PersistedStackState) -> Result<()> {
     for process in &state.processes {
-        let identity = process_start_identity(process.pid)?;
-        if identity != process.start_identity {
-            return Err(invalid_stack_state(format!(
-                "process {} identity changed; refusing to signal process group {}",
-                process.pid, process.process_group_id
-            )));
-        }
+        verify_persisted_process_owner(process)?;
     }
     #[cfg(unix)]
     {
@@ -3877,6 +3885,55 @@ mod tests {
         assert!(
             super::process_group_is_alive(leader_pid).expect("inspect surviving group"),
             "missing leader was mistaken for an empty process group"
+        );
+        super::signal_process_group(leader_pid, nix::sys::signal::Signal::SIGKILL)
+            .expect("clean surviving descendant");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_leader_never_authorizes_signalling_surviving_descendants() {
+        use std::os::unix::process::CommandExt;
+
+        let directory = tempdir().expect("create descendant marker directory");
+        let marker = directory.path().join("descendant.pid");
+        let script = format!(
+            "(trap '' TERM; while :; do sleep 1; done) & echo $! > {}; trap 'exit 0' TERM; wait",
+            marker.display()
+        );
+        let mut child = std::process::Command::new("sh");
+        child.arg("-c").arg(script).process_group(0);
+        let mut child = child.spawn().expect("spawn isolated process group");
+        let leader_pid = i32::try_from(child.id()).expect("leader pid fits i32");
+        let recorded = super::PersistedProcessState {
+            binding: "api".to_owned(),
+            pid: child.id(),
+            process_group_id: leader_pid,
+            start_identity: super::process_start_identity(child.id())
+                .expect("record leader identity"),
+            started_at_unix_ms: 1,
+        };
+        for _ in 0..100 {
+            if marker.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(marker.exists(), "descendant did not start");
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(leader_pid),
+            nix::sys::signal::Signal::SIGTERM,
+        )
+        .expect("stop leader only");
+        let status = child.wait().expect("reap process-group leader");
+        assert!(status.success());
+
+        let error = super::verify_persisted_process_owner(&recorded)
+            .expect_err("missing recorded leader must fail closed");
+        assert_eq!(error.code, "stack_state_invalid");
+        assert!(
+            super::process_group_is_alive(leader_pid).expect("inspect surviving group"),
+            "ownership failure unexpectedly signalled the descendant"
         );
         super::signal_process_group(leader_pid, nix::sys::signal::Signal::SIGKILL)
             .expect("clean surviving descendant");
