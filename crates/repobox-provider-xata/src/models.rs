@@ -50,9 +50,7 @@ pub(crate) struct BranchStatus {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BranchConfiguration {
     pub image: String,
-    #[allow(dead_code)] // Pinned for later explicit branch resizing.
     pub instance_type: String,
-    #[allow(dead_code)] // Child branches currently inherit with zero replicas.
     pub replicas: u8,
 }
 
