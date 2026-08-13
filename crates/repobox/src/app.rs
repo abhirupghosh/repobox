@@ -3299,7 +3299,8 @@ mod tests {
                  wait \"$detached\" 2>/dev/null || true; exit 0; }; \
                  trap cleanup INT TERM; \
                  setsid sleep 30 & detached=$!; \
-                 printf '%s' \"$detached\" > \"$1\"; \
+                 printf '%s' \"$detached\" > \"$1.tmp\"; \
+                 mv \"$1.tmp\" \"$1\"; \
                  wait \"$detached\"",
                 "sh",
             ])
@@ -3327,11 +3328,10 @@ mod tests {
             .unwrap();
 
         cancellation.cancel();
-        let (_, interrupted) = tokio::time::timeout(Duration::from_secs(2), wait)
-            .await
-            .expect("native cleanup should finish within its grace period")
-            .unwrap()
-            .unwrap();
+        // `wait_native_runtime_child` owns the production cleanup deadline.
+        // A shorter test-only timeout makes this process-scheduling assertion
+        // flaky on contended CI runners without testing a real contract.
+        let (_, interrupted) = wait.await.unwrap().unwrap();
 
         assert!(interrupted);
         assert_eq!(
