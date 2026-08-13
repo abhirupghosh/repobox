@@ -18,9 +18,9 @@ use repobox_core::{ErrorKind, RepoboxError, Result};
 #[cfg(unix)]
 use repobox_process::configure_native_process_group;
 use repobox_process::{
-    InterruptDelivery, ManagedRuntimeChild, RuntimeChildControl, cancellation_requested,
-    native_child_control, native_inherits_stdin, native_runtime_forced_cleanup_incomplete,
-    stop_interrupted_runtime, wait_native_runtime_child,
+    InterruptDelivery, RuntimeChildControl, RuntimeLogDriver, RuntimeLogOptions, RuntimeLogStream,
+    cancellation_requested, native_child_control, native_inherits_stdin,
+    native_runtime_forced_cleanup_incomplete, wait_native_runtime_child,
 };
 use repobox_provider_planetscale::{
     PlanetScaleClient, PlanetScaleCredentials, PlanetScaleDeviceAuth,
@@ -414,18 +414,22 @@ async fn run_project(
                     "runtime_started",
                     &serde_json::json!({"environment": environment, "runtime": "native"}),
                 )?;
+                let stream = RuntimeLogStream::new(
+                    child,
+                    child_control,
+                    false,
+                    "native",
+                    "native_runtime_failed",
+                    "native runtime",
+                )
+                .await?;
                 stream_log_child(
                     output,
-                    child,
+                    stream,
                     LogStreamOptions {
                         interruptible: true,
-                        stderr_service: "native",
-                        compose_format: false,
-                        failure_code: "native_runtime_failed",
-                        process_label: "native runtime",
                         redactor: runtime_redactor(&variables),
                         cancellation: Some(cancellation.clone()),
-                        child_control,
                         output_lock: None,
                     },
                 )
@@ -470,9 +474,15 @@ async fn dashboard(
     cancellation: &OperationCancellation,
 ) -> Result<()> {
     let redactor = runtime_redactor(variables);
-    let mut child = runtime.spawn_logs(None, true, 200).await?;
-    let stdout = child.stdout.take().expect("logs stdout is piped");
-    let stderr = child.stderr.take().expect("logs stderr is piped");
+    let mut stream = runtime
+        .take_log_stream(&RuntimeLogOptions {
+            service: None,
+            follow: true,
+            tail: 200,
+        })
+        .await?;
+    let stdout = stream.take_stdout().expect("logs stdout is piped");
+    let stderr = stream.take_stderr().expect("logs stderr is piped");
     let (sender, receiver) = mpsc::channel(2_000);
     let stdout_sender = sender.clone();
     let stdout_redactor = redactor.clone();
@@ -490,12 +500,13 @@ async fn dashboard(
         }
     });
     let stderr_sender = sender.clone();
+    let diagnostic_service = stream.diagnostic_service;
     tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if stderr_sender
                 .send(DashboardEvent::Log {
-                    service: "docker".to_owned(),
+                    service: diagnostic_service.to_owned(),
                     line: redactor.redact(&line),
                 })
                 .await
@@ -507,7 +518,7 @@ async fn dashboard(
     });
     let exit_sender = sender;
     tokio::spawn(async move {
-        let code = child.wait().await.ok().and_then(|status| status.code());
+        let code = stream.wait().await.ok().and_then(|status| status.code());
         let _ = exit_sender
             .send(DashboardEvent::ProcessExited { code })
             .await;
@@ -546,19 +557,20 @@ async fn run_compose_json(
         "runtime_started",
         &serde_json::json!({"environment": environment, "runtime": "compose"}),
     )?;
-    let child = runtime.spawn_logs(None, true, 200).await?;
+    let stream = runtime
+        .take_log_stream(&RuntimeLogOptions {
+            service: None,
+            follow: true,
+            tail: 200,
+        })
+        .await?;
     let logs_result = stream_log_child(
         output,
-        child,
+        stream,
         LogStreamOptions {
             interruptible: true,
-            stderr_service: "docker",
-            compose_format: true,
-            failure_code: "compose_logs_failed",
-            process_label: "Docker Compose logs",
             redactor: runtime_redactor(variables),
             cancellation: Some(cancellation.clone()),
-            child_control: RuntimeChildControl::Immediate,
             output_lock: None,
         },
     )
@@ -581,19 +593,20 @@ async fn run_compose_plain(
     cancellation: &OperationCancellation,
 ) -> Result<()> {
     runtime.start(variables, true).await?;
-    let child = runtime.spawn_logs(None, true, 200).await?;
+    let stream = runtime
+        .take_log_stream(&RuntimeLogOptions {
+            service: None,
+            follow: true,
+            tail: 200,
+        })
+        .await?;
     let logs_result = stream_log_child(
         output,
-        child,
+        stream,
         LogStreamOptions {
             interruptible: true,
-            stderr_service: "docker",
-            compose_format: true,
-            failure_code: "compose_logs_failed",
-            process_label: "Docker Compose logs",
             redactor: runtime_redactor(variables),
             cancellation: Some(cancellation.clone()),
-            child_control: RuntimeChildControl::Immediate,
             output_lock: None,
         },
     )
@@ -687,19 +700,20 @@ async fn logs(
     let environment = context.environment(environment_name).await?;
     let variables = available_runtime_variables(&context, &environment)?;
     let runtime = compose_runtime(&context, &environment, &BTreeMap::new()).await?;
-    let child = runtime.spawn_logs(service, follow, tail).await?;
+    let stream = runtime
+        .take_log_stream(&RuntimeLogOptions {
+            service: service.map(str::to_owned),
+            follow,
+            tail,
+        })
+        .await?;
     stream_log_child(
         output,
-        child,
+        stream,
         LogStreamOptions {
             interruptible: follow,
-            stderr_service: "docker",
-            compose_format: true,
-            failure_code: "compose_logs_failed",
-            process_label: "Docker Compose logs",
             redactor: runtime_redactor(&variables),
             cancellation: None,
-            child_control: RuntimeChildControl::Immediate,
             output_lock: None,
         },
     )
@@ -708,24 +722,18 @@ async fn logs(
 
 struct LogStreamOptions {
     interruptible: bool,
-    stderr_service: &'static str,
-    compose_format: bool,
-    failure_code: &'static str,
-    process_label: &'static str,
     redactor: repobox_core::redaction::SecretRedactor,
     cancellation: Option<OperationCancellation>,
-    child_control: RuntimeChildControl,
     output_lock: Option<std::sync::Arc<std::sync::Mutex<()>>>,
 }
 
 async fn stream_log_child(
     output: &Output,
-    child: tokio::process::Child,
+    mut stream: RuntimeLogStream,
     options: LogStreamOptions,
 ) -> Result<()> {
-    let mut child = ManagedRuntimeChild::new(child, options.child_control).await?;
-    let stdout = child.take_stdout().expect("logs stdout is piped");
-    let stderr = child.take_stderr().expect("logs stderr is piped");
+    let stdout = stream.take_stdout().expect("logs stdout is piped");
+    let stderr = stream.take_stderr().expect("logs stderr is piped");
     let (sender, mut receiver) = mpsc::unbounded_channel::<(bool, String)>();
     let stdout_sender = sender.clone();
     tokio::spawn(async move {
@@ -769,8 +777,8 @@ async fn stream_log_child(
         let line = redact_runtime_log_line(&options.redactor, &line);
         if output.json() {
             let (service, line) = if is_stderr {
-                (options.stderr_service.to_owned(), line)
-            } else if options.compose_format {
+                (stream.diagnostic_service.to_owned(), line)
+            } else if stream.compose_format {
                 parse_compose_log(&line)
             } else {
                 ("native".to_owned(), line)
@@ -796,22 +804,20 @@ async fn stream_log_child(
     }
 
     let (status, forced) = if interrupted {
-        stop_interrupted_runtime(&mut child, InterruptDelivery::FORWARD).await?
+        stream.stop_interrupted(InterruptDelivery::FORWARD).await?
     } else {
-        (child.wait().await?, false)
+        (stream.wait().await?, false)
     };
     if forced {
-        return Err(native_runtime_forced_cleanup_incomplete(
-            options.child_control,
-        ));
+        return Err(native_runtime_forced_cleanup_incomplete(stream.control()));
     }
     if interrupted || status.success() {
         Ok(())
     } else {
         Err(RepoboxError::new(
             ErrorKind::Runtime,
-            options.failure_code,
-            format!("{} exited with {status}", options.process_label),
+            stream.failure_code,
+            format!("{} exited with {status}", stream.process_label),
         ))
     }
 }
@@ -2623,18 +2629,22 @@ pub(crate) async fn run_stack_process(
         drop(child);
         return Ok(());
     }
+    let stream = RuntimeLogStream::new(
+        child,
+        child_control,
+        false,
+        "stack",
+        "native_runtime_failed",
+        "stack exec process",
+    )
+    .await?;
     stream_log_child(
         output,
-        child,
+        stream,
         LogStreamOptions {
             interruptible: true,
-            stderr_service: "stack",
-            compose_format: false,
-            failure_code: "native_runtime_failed",
-            process_label: "stack exec process",
             redactor,
             cancellation: Some(cancellation.clone()),
-            child_control,
             output_lock: Some(options.output_lock),
         },
     )
