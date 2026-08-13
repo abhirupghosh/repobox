@@ -5916,7 +5916,9 @@
    "depends_on": [
     "P0-1",
     "P1B-9",
-    "AX-6"
+    "AX-6",
+    "P2-6",
+    "P2-7"
    ],
    "size": "M",
    "goal": "The single scripted run that proves the experiment succeeded. scripts/certify-stack.sh executes all three design flows against REAL preprod, then replays them headless as an agent would, asserting isolation, refusal guards, cleanup, agent parity, and time budgets. P1-EXIT depends on this passing.",
@@ -5952,7 +5954,7 @@
      "command": "scripts/certify-stack.sh --flow frontend"
     },
     {
-     "check": "B. backend+branch: Xata branch created+stamped; db_preflight --mode quick passes; alembic head applied ON BRANCH; marker row exists on branch AND absent from preprod (RO psql); preprod row-snapshot unchanged; migration refused in shared mode (migration_against_shared_data_refused); temporal forced local (mode_source=guard); down+prune deletes ONLY the stamped sandbox branch",
+     "check": "B. backend+branch: Xata branch created+stamped; db_preflight --mode quick passes; alembic head applied ON BRANCH; marker row exists on branch AND absent from preprod (read-only asyncpg with ssl=True); preprod row-snapshot unchanged; migration refused in shared mode (migration_against_shared_data_refused); temporal forced local (mode_source=guard); down+prune deletes ONLY the stamped sandbox branch",
      "command": "scripts/certify-stack.sh --flow backend"
     },
     {
@@ -5973,11 +5975,12 @@
     "Phase 3/4 modes (containers, hosted, image)",
     "branch_smoke.sh/db_preflight.py edits"
    ],
-   "agent_brief": "Build the certification harness that defines \"the experiment worked\". Reuse branch_smoke.sh patterns (timing rows, teardown traps, Xata lifecycle) rather than reinventing. The marker-row technique: insert a uniquely-named row through the running stack, then prove its presence/absence on each side of the branch boundary with direct psql (RO role for preprod). Every flow must tear down completely on failure (trap), and the final summary must be machine-readable (--json) so a CI wrapper or agent can gate on it.",
+   "agent_brief": "Build the certification harness that defines \"the experiment worked\". Reuse branch_smoke.sh patterns (timing rows, teardown traps, Xata lifecycle) rather than reinventing. The marker-row technique: insert a uniquely-named row through the running stack, then prove its presence/absence on each side of the branch boundary with direct asyncpg connections using ssl=True (the read-only role for preprod). Every flow must tear down completely on failure (trap), and the final summary must be machine-readable (--json) so a CI wrapper or agent can gate on it.",
    "corrections": [
     "Added 2026-08-10 (user decision): gates Phase 1 \u2014 P1-EXIT now depends on this package.",
-    "XATA CONNECTIVITY FINDING (verified 2026-08-10 on a dev laptop): psql/libpq HANGS on Xata pgwire's TLS handshake (TCP+SSLRequest succeed, handshake stalls; PGGSSENCMODE=disable does not help). asyncpg with ssl=True connects instantly. Every acceptance check and tooling path that shells to `psql` must instead use the app's asyncpg engine or a python asyncpg probe. Xata control plane over HTTPS 443 (`xata` CLI, org API key) works fine.",
-    "Marker-row isolation checks must use asyncpg (not psql) for the read-only preprod probe \u2014 see the XATA CONNECTIVITY FINDING."
+    "DEPENDENCY REPAIR (2026-08-13): Flow B requires P2-6 and P2-7 before dispatch. Those edges transitively require the Xata provider factory, P0-7F provider-portable role provisioning, the P2-5 identity stamp, and the P1B-9 lifecycle; certification must consume, not recreate or bypass, those implementations in the platform harness.",
+    "XATA CONNECTIVITY FINDING (verified 2026-08-10 on a dev laptop): Xata pgwire connections from a developer laptop must use asyncpg with ssl=True through the app's locked runtime; other PostgreSQL client paths hang during the TLS handshake and are forbidden. Xata control plane over HTTPS 443 (`xata` CLI, org API key) works fine.",
+    "Marker-row isolation checks must use asyncpg with ssl=True for the read-only preprod probe \u2014 see the XATA CONNECTIVITY FINDING."
    ]
   }
  ]
