@@ -2585,18 +2585,23 @@ fn ensure_stack_state_absent(path: &Path) -> Result<()> {
                     .iter()
                     .all(|process| process.phase == PersistedProcessPhase::Pending);
             let no_registered_processes = state.processes.is_empty();
-            let conclusively_gone = state.processes.iter().all(|process| {
-                let supervisor_gone = process.supervisor_pid.is_none_or(|pid| {
-                    observed_process_start_identity(pid)
-                        .ok()
-                        .flatten()
-                        .is_none()
-                });
-                let group_gone = process
-                    .process_group_id
-                    .is_none_or(|group| process_group_is_alive(group).is_ok_and(|alive| !alive));
-                supervisor_gone && group_gone
-            });
+            let conclusively_gone = state
+                .processes
+                .iter()
+                .map(|process| -> Result<bool> {
+                    let supervisor_gone = match process.supervisor_pid {
+                        Some(pid) => observed_process_start_identity(pid)?.is_none(),
+                        None => true,
+                    };
+                    let group_gone = match process.process_group_id {
+                        Some(group) => !process_group_is_alive(group)?,
+                        None => true,
+                    };
+                    Ok(supervisor_gone && group_gone)
+                })
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .all(std::convert::identity);
             if intent_only || no_registered_processes || conclusively_gone {
                 remove_stack_state(path)
             } else {
