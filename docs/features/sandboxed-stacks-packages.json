@@ -3792,7 +3792,9 @@
     "P1A-5",
     "P1B-3",
     "P3-4",
-    "P3-5"
+    "P3-5",
+    "P2-7",
+    "P3-7"
    ],
    "context": [
     {
@@ -3805,7 +3807,11 @@
     },
     {
      "path": "crates/repobox/src/stack.rs",
-     "why": "Track P1's internal BindingTable contains ResolvedBinding rows. Select local instances from ResolvedBinding.wire (name/member/mode) and receive each final environment from P1B-7 StackEnvironment; never serialize or persist internal manifest metadata."
+     "why": "Track P1's internal BindingTable contains ResolvedBinding rows. This package is the serialized owner of the narrow adapter that selects local runtime instances, consumes P3-7's GeneratedComposeSpec types for container runtimes, and receives each final environment from P1B-7 StackEnvironment; never serialize or persist internal manifest metadata."
+    },
+    {
+     "path": "crates/repobox-runtime-compose/src/generate.rs",
+     "why": "P3-7's pure, secret-free GeneratedComposeSpec-to-YAML library. Consume its public types and generator here; do not duplicate generation or names-only enforcement in the CLI crate."
     },
     {
      "path": "crates/repobox/src/cli.rs",
@@ -3835,6 +3841,11 @@
      "file": "crates/repobox/src/main.rs",
      "action": "edit",
      "detail": "Register `mod supervisor;`."
+    },
+    {
+     "file": "crates/repobox/src/stack.rs",
+     "action": "edit",
+     "detail": "Serialized integration owner after the P1 stack.rs chain. Once this package has selected each local binding's actual RuntimeDriver identity, add the narrow resolver-private adapter that constructs P3-7 `GeneratedComposeSpec` values for the container instances only. Resolve member checkout paths from WorkspaceContext into absolute `build.context` values; obtain environment and build-argument NAMES from existing resolver metadata while concrete VALUES remain exclusively in the P1B-7 StackEnvironment passed to the driver; write `<workspace state dir>/<environment>/compose.generated.yml` with `RepoboxPaths::ensure_parent`; and include that path in the files passed to `ComposeRuntime::new`. Do not change mode resolution, guard behavior, manifest parsing, or public BindingTable serialization."
     },
     {
      "file": "crates/repobox/src/app.rs",
@@ -3879,8 +3890,8 @@
     }
    ],
    "out_of_scope": [
-    "The binding resolver, ResolvedBinding metadata, manifest parsing, guards, and `stack exec`/`list`/`prune` (track P1/P2 own them) \u2014 consume ResolvedBinding.wire plus P1B-7 StackEnvironment, do not modify or serialize resolver internals.",
-    "Generating compose YAML for container recipes (P3-7).",
+    "Binding resolver algorithms, ResolvedBinding shape, manifest parsing, guards, and `stack exec`/`list`/`prune` (track P1/P2 own them) \u2014 the narrow stack.rs adapter may consume existing ResolvedBinding and P1B-7 StackEnvironment data for runtime construction, but must not modify resolver semantics or serialize/persist resolver internals.",
+    "Implementing compose YAML serialization or names-only validation (P3-7 owns the generator); this package only consumes P3-7's public generation API.",
     "The TUI (P3-8) \u2014 in this package the human path may reuse the existing single-pane dashboard fed by merged logs.",
     "Changing `repobox run`'s single-runtime behavior or its JSON events."
    ],
@@ -3888,13 +3899,14 @@
    "size": "L",
    "corrections": [
     "Size L. stack logs/restart verbs now exist in P1A-5's grammar. Hosted bindings: skip drivers reporting stop-unsupported (see P4-2 correction). Regenerate docs/cli-audit.{json,md} in the same PR.",
-    "Resolver boundary: select runtime identity and mode only from ResolvedBinding.wire; obtain final environment values only from P1B-7 StackEnvironment. Never serialize or persist BindingTable/ResolvedBinding or treat manifest descriptors as resolved env values."
+    "Resolver boundary: select runtime identity and mode only from ResolvedBinding.wire; obtain final environment values only from P1B-7 StackEnvironment. Never serialize or persist BindingTable/ResolvedBinding or treat manifest descriptors as resolved env values.",
+    "CONTRACT AMENDMENT (2026-08-13): P3-6 depends on both P2-7 and P3-7, preserving the declared P1B-9 -> P2-7 -> P3-6 stack.rs edit chain, and is the serialized stack.rs integration owner for generated Compose. Consume P3-7's public GeneratedComposeSpec/generate_project API only after the supervisor has selected the actual container RuntimeDriver; keep secret values exclusively in StackEnvironment and never in the generated file."
    ]
   },
   {
    "id": "P3-7",
    "title": "Multi-member Compose generation with absolute build contexts and secret-free build args",
-   "goal": "repobox can generate a single `compose.generated.yml` covering containerized local bindings across several workspace members, with absolute per-member `build.context`, per-binding `build.args`, and no secret values written to disk.",
+   "goal": "The repobox-runtime-compose library can deterministically generate one secret-free Compose YAML document for several workspace members, rejecting relative build contexts and emitting environment/build-argument names only; runtime selection and file wiring are deferred to P3-6.",
    "repo": "repobox",
    "depends_on": [
     "P1A-3",
@@ -3911,10 +3923,6 @@
      "why": "`transformed_yaml` (line 46) shows the `serde_yaml_ng::to_string` + `compose_transform_failed` error convention to match; `ComposeRuntime::new` (line 26) shows how a file list becomes a runtime."
     },
     {
-     "path": "crates/repobox-core/src/paths.rs",
-     "why": "`RepoboxPaths` and `project_state(project_id)`; the generated file belongs under the workspace state directory described in the design doc section 3.5. Check whether track P1 already added a workspace-scoped helper before adding one."
-    },
-    {
      "path": "docs/architecture.md",
      "why": "'Secret boundary': config, state, jobs, agent guides, dry-run plans, and normal logs contain identifiers but not passwords. This is the hard constraint that forces bare-key environment and build-arg lists in the generated file."
     },
@@ -3927,7 +3935,7 @@
     {
      "file": "crates/repobox-runtime-compose/src/generate.rs",
      "action": "create",
-     "detail": "New module with `pub struct GeneratedComposeSpec { pub project_name: String, pub services: Vec<GeneratedService> }` and `pub struct GeneratedService { pub name: String, pub member: String, pub image: Option<String>, pub build: Option<GeneratedBuild>, pub command: Option<Vec<String>>, pub ports: Vec<String>, pub environment_keys: Vec<String>, pub depends_on: Vec<String> }` with `pub struct GeneratedBuild { pub context: PathBuf, pub dockerfile: Option<PathBuf>, pub args: Vec<String> }`. `pub fn generate_project(spec: &GeneratedComposeSpec) -> Result<String>` emits YAML via `serde_yaml_ng`, writing `environment` and `build.args` as sorted lists of BARE KEY NAMES only (never `KEY=value`), sorting services and every list for deterministic output. Errors: `compose_generate_relative_context` (ErrorKind::Usage) when a `build.context` is not absolute; `compose_generate_empty` (Usage) when the service list is empty; `compose_generate_failed` (Runtime) wrapping a serialization error."
+     "detail": "New module with `pub struct GeneratedComposeSpec { pub project_name: String, pub services: Vec<GeneratedService> }` and `pub struct GeneratedService { pub name: String, pub member: String, pub image: Option<String>, pub build: Option<GeneratedBuild>, pub command: Option<Vec<String>>, pub ports: Vec<String>, pub environment_keys: Vec<String>, pub depends_on: Vec<String> }` with `pub struct GeneratedBuild { pub context: PathBuf, pub dockerfile: Option<PathBuf>, pub args: Vec<String> }`. `pub fn generate_project(spec: &GeneratedComposeSpec) -> Result<String>` emits YAML via `serde_yaml_ng`, writing `environment` and `build.args` as sorted lists of BARE KEY NAMES only (never `KEY=value`), sorting services and every list for deterministic output. Before serialization, validate every environment_keys/build.args entry against the portable environment-name grammar `[A-Za-z_][A-Za-z0-9_]*`; reject `KEY=value`, empty names, and every other invalid spelling with `compose_generate_invalid_environment_key` (ErrorKind::Usage) and suggestion `Pass bare environment variable names such as DATABASE_URL; never KEY=value.` The error may identify the service and list (`environment` or `build.args`) but MUST NOT echo the rejected input because text after `=` may be a secret. Other errors: `compose_generate_relative_context` (Usage) when a `build.context` is not absolute; `compose_generate_empty` (Usage) when the service list is empty; `compose_generate_failed` (Runtime) wrapping a serialization error."
     },
     {
      "file": "crates/repobox-runtime-compose/src/lib.rs",
@@ -3937,12 +3945,7 @@
     {
      "file": "crates/repobox-runtime-compose/src/generate.rs",
      "action": "create",
-     "detail": "Unit tests in the same file: a snapshot test comparing the output of a two-member, two-service spec (one `build`, one `image`) against an inline expected YAML string; `relative_build_context_is_rejected` asserting kind Usage and code `compose_generate_relative_context`; `generated_file_contains_no_values` asserting the emitted string contains no `=` inside the environment/args lists and none of a supplied set of fake secret values; `output_is_deterministic` asserting two generations of the same spec are byte-identical."
-    },
-    {
-     "file": "crates/repobox/src/app.rs",
-     "action": "edit",
-     "detail": "Add a helper that turns the P1 binding table's containerized `local` bindings into a `GeneratedComposeSpec` (resolving each member's checkout path from the workspace manifest into an absolute `build.context`, collecting `build_arg: true` env names into `build.args`, and all other env names into `environment_keys`), writes the YAML to `<workspace state dir>/<environment>/compose.generated.yml` with `RepoboxPaths::ensure_parent`, and appends that path to the file list handed to `ComposeRuntime::new`. The concrete env VALUES continue to travel only through the process environment repobox passes to `docker compose`, never through the file."
+     "detail": "Unit tests in the same file: a snapshot test comparing the output of a two-member, two-service spec (one `build`, one `image`) against an inline expected YAML string; `relative_build_context_is_rejected` asserting kind Usage and code `compose_generate_relative_context`; `invalid_environment_and_build_arg_keys_are_rejected` table-testing `KEY=value`, empty, leading-digit, whitespace, punctuation, and non-ASCII inputs in BOTH environment_keys and build.args, asserting Usage/code/suggestion and that the rejected input/value is absent from message and suggestion; `generated_file_contains_no_values` asserting the emitted string contains no `=` inside the environment/args lists and none of a supplied set of fake secret values; `output_is_deterministic` asserting two generations of the same spec are byte-identical."
     },
     {
      "file": "docs/architecture.md",
@@ -3957,7 +3960,11 @@
     },
     {
      "check": "A relative build context is rejected with the documented usage code",
-     "command": "cargo test -p repobox-runtime-compose relative_build_context_is_rejected -- --exact"
+     "command": "cargo test -p repobox-runtime-compose generate::tests::relative_build_context_is_rejected -- --exact"
+    },
+    {
+     "check": "Environment and build-argument entries fail closed unless they are bare portable environment names, without echoing rejected input",
+     "command": "cargo test -p repobox-runtime-compose generate::tests::invalid_environment_and_build_arg_keys_are_rejected -- --exact"
     },
     {
      "check": "The generator never emits an inline environment value (no `KEY=` form is constructed in the module)",
@@ -3974,12 +3981,18 @@
    ],
    "out_of_scope": [
     "`COMPOSE_NAMES` detection in crates/repobox-runtime-compose/src/detect.rs (track P1's small unblocking fix).",
+    "Any BindingTable/ResolvedBinding access, runtime selection, state-directory write, ComposeRuntime file-list wiring, or edit to crates/repobox/src/app.rs or crates/repobox/src/stack.rs (P3-6 owns the serialized integration after this generator lands).",
     "Building or pushing images, and any registry work (Phase 4).",
     "The `transform_project` removal pass and its inputs (P3-1/P3-2).",
     "Generating `neura.config.yaml` or any Neura-specific artifact (track P1)."
    ],
-   "agent_brief": "Phase 3 needs one compose file that spans several workspace members (a backend checkout and a frontend checkout live at different absolute paths), which the existing code cannot express: repobox only ever consumes compose files that already exist inside one repository. Add `crates/repobox-runtime-compose/src/generate.rs` with a `GeneratedComposeSpec` -> YAML function. Two properties are load-bearing. First, every `build.context` must be absolute, because the generated file lives in the XDG state directory and relative contexts would resolve against the wrong root; reject a relative context with `ErrorKind::Usage` and code `compose_generate_relative_context` rather than silently normalizing. Second, and non-negotiable: the file must contain no secret VALUES. docs/architecture.md 'Secret boundary' says state files carry identifiers but not passwords. Emit `environment:` and `build.args:` as sorted lists of bare key names (`- DATABASE_URL`, `- HARNESS_REPO_TOKEN`), which Docker Compose resolves from the process environment repobox already passes via `.envs(..)` when it invokes `docker compose`. Values therefore reach containers without ever touching disk, exactly as the existing `-f -` stdin path does.\n\nModel the emitted document on `crates/repobox-runtime-compose/src/model.rs` (`ComposeProject`, `ComposeService`, `ComposeEnvironment::List`, and the `extra` map for `build`/`ports`/`command`) and match the serialization convention in `transformed_yaml` (driver.rs:46). Make output deterministic \u2014 sorted services, sorted lists \u2014 so it can be snapshot-tested and diffed. Then, in crates/repobox/src/app.rs, add the caller that turns the P1 binding table's containerized `local` bindings into a spec: resolve each member's checkout path from the workspace manifest to an absolute `build.context`, route env names marked `build_arg: true` in the manifest (design doc section 3.4 \u2014 `NEXT_PUBLIC_*`, `HARNESS_REPO_TOKEN`) into `build.args` and the rest into `environment_keys`, write the YAML under the workspace state directory as `compose.generated.yml` using `RepoboxPaths::ensure_parent`, and append that path to the file list given to `ComposeRuntime::new`. Check whether track P1 already added a workspace-scoped path helper to crates/repobox-core/src/paths.rs before adding one yourself.\n\nTests go in generate.rs and need no Docker: an inline snapshot for a two-member spec (one `build`, one `image`), `relative_build_context_is_rejected`, `output_is_deterministic` (two runs byte-identical), and `generated_file_contains_no_values` (feed the spec alongside a set of fake secret strings and assert none appear in the output, and that no environment entry contains `=`). Update the 'Durable files' section of docs/architecture.md to list the generated file and its names-only guarantee. Gate with `cargo test -p repobox-runtime-compose generate::`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo test --workspace --all-targets --locked`, and `scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas`.",
-   "size": "M"
+   "agent_brief": "Phase 3 needs a deterministic Compose document that can span several workspace members. This package owns only the pure repobox-runtime-compose generation library and its architecture documentation; P3-6 owns BindingTable access, runtime selection, state-directory writes, and ComposeRuntime wiring. Add crates/repobox-runtime-compose/src/generate.rs with the binding-specified GeneratedComposeSpec, GeneratedService, and GeneratedBuild types plus generate_project. Reject every relative build.context with ErrorKind::Usage and code compose_generate_relative_context. Emit environment and build.args as sorted lists of bare key names only, never KEY=value or any concrete secret value. Validate both input lists against [A-Za-z_][A-Za-z0-9_]* before serialization and fail with Usage code compose_generate_invalid_environment_key plus the binding-specified suggestion; never echo rejected input because text after an equals sign may be a secret. Model serialization on model.rs and transformed_yaml, sorting services and all lists so output is byte-deterministic. Do not import the CLI resolver, write compose.generated.yml, choose a runtime, or edit app.rs/stack.rs; P3-6 consumes this package's public API after its runtime/container mapping exists. Keep the required inline snapshot, relative-context, no-values, and determinism tests in generate.rs; update docs/architecture.md with the eventual durable file and names-only guarantee; run every acceptance command and scripts/verify-package.sh.",
+   "size": "M",
+   "corrections": [
+    "CONTRACT AMENDMENT (2026-08-13): P3-7 is a pure repobox-runtime-compose generator package. The drafted app.rs BindingTable helper, state-directory write, and ComposeRuntime file-list wiring are void; P3-6 owns that serialized integration after this package lands.",
+    "Do not edit crates/repobox/src/app.rs or crates/repobox/src/stack.rs in P3-7. The implementation fence is exactly crates/repobox-runtime-compose/src/generate.rs, crates/repobox-runtime-compose/src/lib.rs, and docs/architecture.md.",
+    "SECURITY CORRECTION: names-only is enforced at the generator boundary, not trusted to callers. Validate every environment_keys and build.args entry as `[A-Za-z_][A-Za-z0-9_]*`; reject KEY=value or any invalid spelling with Usage code compose_generate_invalid_environment_key and the binding-specified suggestion, without echoing the rejected input."
+   ]
   },
   {
    "id": "P3-8",
@@ -5605,7 +5618,7 @@
     "P1B-7",
     "P1B-8"
    ],
-   "goal": "Close the Phase-1 lifecycle gap with a secret-free persisted StackStatus snapshot plus verified process identity metadata, enabling safe stack down, live status, and URL lookup without serializing internal resolver state or environment values.",
+   "goal": "Close the Phase-1 lifecycle gap with a secret-free, crash-recoverable lifecycle journal plus a verified persistent supervisor identity for every exec process group, enabling safe down, status, and URL lookup.",
    "context": [
     {
      "path": "crates/repobox/src/stack.rs",
@@ -5614,6 +5627,10 @@
     {
      "path": "crates/repobox/src/app.rs",
      "why": "existing run/stop lifecycle and state handling"
+    },
+    {
+     "path": "crates/repobox/src/main.rs",
+     "why": "private pre-clap supervisor entrypoint required for crash-safe self-registration; not a public CLI verb"
     },
     {
      "path": "crates/repobox-core/src/paths.rs",
@@ -5636,22 +5653,27 @@
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Define #[derive(Clone, Debug, Deserialize, Serialize)] #[serde(deny_unknown_fields)] PersistedProcessState { binding: String, pid: u32, process_group_id: i32, start_identity: String, started_at_unix_ms: u64 } and PersistedStackState { state_version: u32, status: repobox_core::stack::StackStatus, processes: Vec<PersistedProcessState>, recorded_at_unix_ms: u64 }; writers set state_version=1 and readers reject every other version. The snapshot is secret-free: never include BindingTable/ResolvedBinding, role/attachment metadata, argv, environment values, secret material, or credential-bearing URLs."
+     "detail": "Replace the v1 snapshot with a #[serde(deny_unknown_fields)] state_version=2 lifecycle journal. Each binding has launch_token_sha256 (the lowercase SHA-256 digest of a random raw launch token), a pending/supervisor_registered/running phase, optional verified persistent supervisor pid/process-group/start identity, optional verified direct-workload pid/start identity, and optional started_at_unix_ms; validation permits only exact field combinations for each phase. Persist launch_complete plus sanitized StackStatus. The raw launch token is stdin-only and must never be persisted or logged. This is the only durable lifecycle model; never persist BindingTable/ResolvedBinding, role/attachment metadata, argv, environment values, provider secrets, or credential-bearing URLs."
     },
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Atomically persist PersistedStackState with a same-directory temp+rename and mode 0600 under state/<project>/stack/<environment>.json after all supervised exec children have recorded pid/process-group/start identity. Corrupt JSON, unsupported state_version, or an unavailable identity is StackErrorCode::StackStateInvalid (Conflict, catalog suggestion) and must return before signalling or mutating state. Missing state alone is StackErrorCode::StackNotRunning."
+     "detail": "Use a persistent adjacent mode-0600 state.lock acquired with the existing safe nix advisory exclusive nonblocking lock API; never unlink/replace its inode. Every lifecycle journal reader/writer, including supervisors and top-level up/status/down, handles EWOULDBLOCK with bounded retry, short backoff, and one shared timeout. A supervisor lock timeout exits that supervisor without spawning workload and leaves its intent recoverable. A parent launch/readiness timeout may clean only supervisors whose pid/start identity is already durably registered and byte-verified, using the ordinary TERM/grace/reverify/SIGKILL protocol; it never signals an unverified target or workload, and retains the journal whenever cleanup is unconfirmed. While locked, atomically write a mode-0600 v2 journal with launch_complete=false and every launch_token_sha256 intent, then release. Spawn the current repobox executable in private supervisor mode and deliver the raw token, argv, and environment only through a complete anonymous-stdin payload. Each supervisor independently locks, SHA-256 hashes the raw token, constant-time verifies the digest against its intent, derives its identity, atomically self-registers, and reports registration before spawning workload. After every supervisor registers, parent atomically sets launch_complete=true and releases each start gate. On a gate release, gate EOF, or parent disappearance, the supervisor must re-lock and start workload only when its own phase is supervisor_registered and launch_complete=true; otherwise it atomically unregisters/clears its intent and exits without workload. Only after that recheck may it spawn; it atomically records direct-workload identity immediately afterward. A crash in that final spawn-to-record interval remains recoverable through verified supervisor/group identity. Intent-only state is reclaimable; partial state with supervisors is readable by status/down. Corrupt, unsupported, or unverifiable state is StackStateInvalid before signalling/mutation; missing state alone is StackNotRunning."
     },
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Add a cfg-gated process_start_identity(pid): on Linux parse field 22 (starttime ticks) from /proc/<pid>/stat after the final ')' delimiter; on macOS call the safe libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid, 0) wrapper and encode pbi_start_tvsec/pbi_start_tvusec. Other targets and read/parse failures return StackStateInvalid and never permit signalling. Down verifies the freshly derived identity byte-for-byte before SIGTERM/process-group wait/SIGKILL; mismatch degrades status and refuses to signal. Before persistence, sanitize every StackStatus URL with the existing url crate: allow only http/https, reject/set null when username/password exists, and strip query plus fragment. URL lookup reads only this sanitized snapshot."
+     "detail": "The private supervisor is long-lived process-group leader/reaper and never interpolates argv into shell source. Workload children inherit its group. On graceful TERM, the supervisor idempotently suppresses self-recursion, forwards TERM to the group so descendants receive it, and remains alive unconditionally for the full grace interval; do not claim or depend on detecting every other group member with a killpg probe. Down byte-verifies supervisor identity before signalling its PID for TERM, waits the bounded grace interval, byte-verifies the same supervisor again, sends group SIGKILL, and confirms group absence through ESRCH before clearing state. Mismatch/unavailable identity degrades status and never permits signalling. Retain portable identity: Linux /proc stat field 22; macOS safe libproc BSDInfo start timeval. Before every journal write sanitize StackStatus url and publishes as already specified. Force every persisted StackBinding.health free-form string to null; persist health only through the existing StackStatusBinding.health_state BindingHealth enum. Never persist a health detail, manifest health path, URL-like health value, response/error text, path segment, or other opaque string."
     },
     {
      "file": "crates/repobox/src/app.rs",
      "action": "edit",
-     "detail": "Wire Up persistence plus Down/Status/Url dispatch arms to the stack.rs lifecycle helpers. Down emits the result envelope with undo fields; --dry-run performs no signal, state write, rename, or removal."
+     "detail": "Wire Up persistence plus Down/Status/Url dispatch arms and implement the supervisor/workload launch seam. Private payload fields are transient and redacted from errors/logs. Down emits the result envelope with undo fields; --dry-run performs no launch, signal, state write, rename, or removal."
+    },
+    {
+     "file": "crates/repobox/src/main.rs",
+     "action": "edit",
+     "detail": "Before public clap parsing, recognize only the private internal-supervisor marker emitted by stack.rs and route it to the supervisor entrypoint. It is not a public CLI verb and never appears in help/schemas. Process arguments may identify only marker, state path, and binding; launch_token, argv, and environment travel exclusively through inherited stdin. Ordinary invocations retain the existing clap path."
     },
     {
      "file": "crates/repobox/tests/cli.rs",
@@ -5695,8 +5717,32 @@
      "command": "cargo test -p repobox --test cli stack_state_invalid_is_non_mutating_conflict"
     },
     {
-     "check": "state write is atomic/private and strips environment, secret, credential-URL, query-token, and fragment sentinels",
+     "check": "state write is atomic/private and strips environment, raw launch-token, secret, credential-URL, query-token, and fragment sentinels",
      "command": "cargo test -p repobox --test cli stack_state_is_atomic_private_and_secret_free"
+    },
+    {
+     "check": "concurrent stale-lock reclaimers cannot replace or bypass a live reservation inode",
+     "command": "cargo test -p repobox --all-targets -- stack::tests::stack_state_reservation_is_same_inode_and_exclusive"
+    },
+    {
+     "check": "contender lock timeout starts no workload; coordinator timeout cleans only verified supervisors and retains state when cleanup is unconfirmed",
+     "command": "cargo test -p repobox --all-targets -- stack::tests::stack_state_lock_contention_is_bounded_and_recoverable"
+    },
+    {
+     "check": "crash injection at every launch transition, including after journal flip before each gate release and gate EOF, starts no unauthorized workload and leaves recoverable state",
+     "command": "cargo test -p repobox --test cli stack_crash_journal_is_incrementally_recoverable"
+    },
+    {
+     "check": "workload-leader exit and a TERM-ignoring grandchild remain recoverable; supervisor survives the full grace period before reverified group SIGKILL",
+     "command": "cargo test -p repobox --test cli stack_down_recovers_descendants_after_workload_exit"
+    },
+    {
+     "check": "missing or reused supervisor identity is never signalled",
+     "command": "cargo test -p repobox --test cli stack_down_refuses_unverified_supervisor"
+    },
+    {
+     "check": "health persists only BindingHealth health_state, forces free-form health null, and cannot retain response, error, credential, query, fragment, path-segment, or opaque secret sentinels",
+     "command": "cargo test -p repobox --test cli stack_state_sanitizes_health_metadata"
     },
     {
      "check": "format, lint, and full tests pass",
@@ -5711,14 +5757,20 @@
     "serializing or persisting BindingTable, ResolvedBinding, AttachmentConfig, raw manifest metadata, argv, or environment values",
     "new public schemas or edits to AX-3 stack-status-v1.json"
    ],
-   "size": "M",
-   "agent_brief": "Implement Phase-1 stack down/status/url using only PersistedStackState: state_version, an AX-3 StackStatus snapshot, and pid/process-group/start identity/timestamps. Use AX-4 StackStateInvalid for corrupt JSON, unsupported versions, or unavailable identities, and StackNotRunning only for missing state. Derive identity portably: Linux /proc/<pid>/stat field 22 after the final ')'; macOS the safe libproc 0.14.11 pidinfo::<BSDInfo> wrapper over PROC_PIDTBSDINFO, preserving the start timeval. Verify it byte-for-byte before signalling. Do not use raw FFI or weaken the workspace unsafe-code prohibition. Sanitize persisted URLs through the url crate: http/https only, no userinfo, query, or fragment; otherwise null. Never persist internal resolver/attachment/env/secret/argv data. Test non-mutating invalid-state behavior, Linux/macOS identity seams, URL sentinels, atomic 0600 writes, stale/reused PIDs, and full gates.",
+   "size": "L",
+   "agent_brief": "Implement the v2 crash-recoverable lifecycle journal plus a private persistent supervisor per process group. Persist only SHA-256 launch-token digests under a persistent same-inode lock; every lock user has bounded EWOULDBLOCK retry and fail-closed timeout. Raw token/argv/environment are stdin-only and never logged. Each supervisor verifies its digest and self-registers before workload spawn. After every registration, parent flips launch_complete and releases gates; on release or EOF each supervisor re-locks and starts only if registered plus launch_complete, else unregisters/exits. Partial journals support status/down. Supervisor survives the full TERM grace interval; down re-verifies before group KILL and confirms ESRCH. Never signal unavailable/mismatched identity. Force free-form StackBinding.health null and persist only structured health_state BindingHealth. Test every crash transition, lock contention/races, missing/reused leaders, TERM-ignoring descendants, raw-token and health sentinels, and full gates.",
    "corrections": [
     "Added by synthesis: reviewers found the Phase-1 exit criterion (\"all three developer flows work\") unreachable \u2014 no P1 package implemented down/status/url.",
     "PersistedStackState is the only durable lifecycle model: AX-3 StackStatus snapshot plus process identity metadata, never internal resolver state or environment/secret values.",
     "Depends directly on AX-4: corrupt/unsupported/unverifiable durable state is StackErrorCode::StackStateInvalid (Conflict); missing state alone is StackNotRunning. AX-4 PR #85 must carry the catalog amendment before dispatch.",
     "Portable identity and URL contract is binding: Linux proc stat field 22; macOS PROC_PIDTBSDINFO start timeval via the safe libproc 0.14.11 pidinfo::<BSDInfo> wrapper; no signal on unavailable/mismatch. Persist only sanitized http/https URLs without userinfo/query/fragment.",
-    "MACOS SAFETY CORRECTION: the original raw nix::libc::proc_pidinfo instruction is impossible under the workspace-wide unsafe_code = \"forbid\" lint. It is superseded by the safe libproc 0.14.11 wrapper. P1B-9 may edit crates/repobox/Cargo.toml only to add libproc under target cfg(target_os = \"macos\") dependencies and Cargo.lock only for Cargo-generated libproc dependency entries. Raw FFI, any allow/expect lint, root workspace dependency edits, and unrelated lockfile churn remain out of scope."
+    "MACOS SAFETY CORRECTION: the original raw nix::libc::proc_pidinfo instruction is impossible under the workspace-wide unsafe_code = \"forbid\" lint. It is superseded by the safe libproc 0.14.11 wrapper. P1B-9 may edit crates/repobox/Cargo.toml only to add libproc under target cfg(target_os = \"macos\") dependencies and Cargo.lock only for Cargo-generated libproc dependency entries. Raw FFI, any allow/expect lint, root workspace dependency edits, and unrelated lockfile churn remain out of scope.",
+    "LIFECYCLE SAFETY CORRECTION: workload leaders are not durable group ownership. Use a private persistent repobox supervisor as group leader/reaper, self-journal its verified identity before workload spawn, retain it through graceful termination, and verify it immediately before every signal. Blind killpg after unavailable/mismatched identity remains forbidden. main.rs is added only for this private pre-clap entrypoint; no public verb/help/schema change.",
+    "CRASH RECOVERY CORRECTION: use a persistent same-inode mode-0600 advisory lock, v2 pending launch intents containing only launch_token_sha256, and supervisor self-registration before workload spawn. Raw token/argv/environment travel only through anonymous stdin and must never be persisted or logged. On gate release/EOF/parent loss, re-lock and start only for supervisor_registered plus launch_complete=true; otherwise unregister and exit. Intent-only state is reclaimable; partial verified state supports status/down.",
+    "SECRET-FREE HEALTH CORRECTION: health is untrusted metadata. Force persisted StackBinding.health to null and persist only StackStatusBinding.health_state's existing BindingHealth enum. Never persist any free-form health detail, manifest health path, URL, path segment, response/error text, or opaque health string.",
+    "LOCK CONTENTION CORRECTION: every state.lock user retries EWOULDBLOCK with bounded backoff under one timeout. A timed-out supervisor exits without workload. A timed-out launch coordinator may signal only durably registered, byte-verified supervisors through the ordinary shutdown protocol; it never signals an unverified target or workload and retains the journal if cleanup is unconfirmed.",
+    "TERMINATION CORRECTION: do not infer complete group membership or shutdown from killpg probes. The supervisor remains alive for the full graceful interval; down re-verifies its identity before group SIGKILL and confirms ESRCH before removing state. Acceptance must include a TERM-ignoring grandchild.",
+    "SIZE/SPLIT CORRECTION: P1B-9 is L after this safety repair. Implement in one PR but in reviewable commits: journal/lock protocol first, private supervisor protocol second, lifecycle integration third, then adversarial crash/concurrency/secret tests. Do not dispatch these commits as separate packages or PRs."
    ]
   },
   {

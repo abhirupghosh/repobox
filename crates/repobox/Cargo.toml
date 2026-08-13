@@ -27,6 +27,7 @@ keyring.workspace = true
 ratatui.workspace = true
 repobox-core = { path = "../repobox-core", version = "0.1.0" }
 repobox-provider-planetscale = { path = "../repobox-provider-planetscale", version = "0.1.0" }
+repobox-provider-xata = { path = "../repobox-provider-xata", version = "0.1.0" }
 repobox-runtime-compose = { path = "../repobox-runtime-compose", version = "0.1.0" }
 reqwest.workspace = true
 rpassword.workspace = true
