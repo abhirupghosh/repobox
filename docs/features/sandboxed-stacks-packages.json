@@ -433,6 +433,36 @@
      "file": "docs/runbooks/local-preprod-e2e-testing.md",
      "action": "edit",
      "detail": "Set frontmatter `status: superseded`, add a top banner stating preprod Postgres moved to Xata on 2026-08-05 and the TCP-proxy steps no longer apply, pointing at db-provider-cutover.md."
+    },
+    {
+     "file": "docs.html/cardinal/SETUP.html",
+     "action": "edit",
+     "detail": "Apply the SETUP.md hostname corrections and matching metadata/changelog update to its manifest-declared HTML pair so docs pair coupling passes."
+    },
+    {
+     "file": "packages/neura-cli-core/src/neura_cli_core/config_store.py",
+     "action": "edit",
+     "detail": "Review-driven runtime correction: repoint the built-in preprod origin to the resolving public host and re-resolve persisted built-in environment labels on load so stale preprod snapshots self-heal; preserve raw URLs and unknown labels verbatim."
+    },
+    {
+     "file": "packages/neura-cli-core/src/neura_cli_core/login.py",
+     "action": "edit",
+     "detail": "Review-driven runtime correction: update the preprod login recovery hint to the resolving public host."
+    },
+    {
+     "file": "packages/neura-cli-core/tests/test_config_cmd.py",
+     "action": "edit",
+     "detail": "Update the config-command expectations for the canonical preprod origin."
+    },
+    {
+     "file": "packages/neura-cli-core/tests/test_config_store.py",
+     "action": "edit",
+     "detail": "Add regression coverage for canonical preprod resolution, stale persisted built-in label self-healing, and preservation of raw URLs and unknown labels."
+    },
+    {
+     "file": "packages/neura-cli-core/tests/test_login_diagnostics.py",
+     "action": "edit",
+     "detail": "Update login diagnostic expectations for the canonical preprod origin."
     }
    ],
    "acceptance": [
@@ -451,6 +481,18 @@
     {
      "check": "docs pair coupling still validates for the changed diff",
      "command": "uv run --package neura-cli-admin neura-admin docs check --since origin/main --format json"
+    },
+    {
+     "check": "the CLI runtime and login hint use the resolving preprod host",
+     "command": "grep -Fq '\"preprod\": \"https://api.preprod.abhirupghosh.com\"' packages/neura-cli-core/src/neura_cli_core/config_store.py && grep -Fq 'https://api.preprod.abhirupghosh.com' packages/neura-cli-core/src/neura_cli_core/login.py"
+    },
+    {
+     "check": "the review-driven CLI regressions pass",
+     "command": "uv run --package neura-cli-core pytest packages/neura-cli-core/tests/test_config_cmd.py packages/neura-cli-core/tests/test_config_store.py packages/neura-cli-core/tests/test_login_diagnostics.py -q"
+    },
+    {
+     "check": "the review-driven CLI files pass lint",
+     "command": "uv run ruff check packages/neura-cli-core/src/neura_cli_core/config_store.py packages/neura-cli-core/src/neura_cli_core/login.py packages/neura-cli-core/tests/test_config_cmd.py packages/neura-cli-core/tests/test_config_store.py packages/neura-cli-core/tests/test_login_diagnostics.py"
     }
    ],
    "out_of_scope": [
@@ -461,7 +503,12 @@
     "Changing production hostnames"
    ],
    "size": "S",
-   "agent_brief": "Two verified documentation defects. First: `preprod.api.abhirupghosh.com` does not resolve; the real public host is `api.preprod.abhirupghosh.com` (confirmed in `neura-frontend/scripts/serve.sh:112`). Fix it in `SETUP.md` lines 457, 987, 1053 and `docs/architecture/environments.md` line 112, and mirror every edit into `docs.html/architecture/environments.html` in the same commit \u2014 the docs harness enforces same-diff md/html pair coupling. Second: `docs/runbooks/local-preprod-e2e-testing.md` documents a Railway TCP proxy to a Railway-hosted preprod Postgres; preprod moved to Xata on 2026-08-05 per `docs/runbooks/db-provider-cutover.md`. Set its frontmatter `status: superseded` and add a banner pointing at the cutover runbook. Do not delete it. Leave the gmail runbooks and ADR-0021's historical quote alone."
+   "agent_brief": "Two verified documentation defects. First: `preprod.api.abhirupghosh.com` does not resolve; the real public host is `api.preprod.abhirupghosh.com` (confirmed in `neura-frontend/scripts/serve.sh:112`). Fix it in `SETUP.md` lines 457, 987, 1053 and `docs/architecture/environments.md` line 112, and mirror every edit into `docs.html/architecture/environments.html` in the same commit \u2014 the docs harness enforces same-diff md/html pair coupling. Second: `docs/runbooks/local-preprod-e2e-testing.md` documents a Railway TCP proxy to a Railway-hosted preprod Postgres; preprod moved to Xata on 2026-08-05 per `docs/runbooks/db-provider-cutover.md`. Set its frontmatter `status: superseded` and add a banner pointing at the cutover runbook. Do not delete it. Leave the gmail runbooks and ADR-0021's historical quote alone.",
+   "corrections": [
+    "REVIEW-DRIVEN FENCE AMENDMENT (2026-08-13): PR abhirupghosh/platform#520 correctly exposed that a docs-only hostname correction left the shipped built-in preprod selector, persisted named-environment configurations, and login recovery hint targeting the non-resolving host. The six additional files in changes[] are binding and supersede the drafted docs-only brief; do not expand beyond the resulting exact ten-file fence.",
+    "Persisted built-in environment labels must resolve through the current ENV_ORIGINS mapping on load so old preprod configurations self-heal. Raw URL configurations and unknown labels must remain verbatim, and loading must not write the config file.",
+    "docs.html/cardinal/SETUP.html is the manifest-declared pair for SETUP.md and is required in the same diff; this is not permission to edit any other documentation pair."
+   ]
   },
   {
    "id": "P0-5",
