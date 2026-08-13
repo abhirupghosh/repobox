@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output, Stdio};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use repobox_core::runtime::{RuntimeDetection, RuntimeDriver, RuntimeServiceStatus, RuntimeStatus};
 use repobox_core::{ErrorKind, RepoboxError, Result};
+use repobox_process::{RuntimeChildControl, RuntimeLogDriver, RuntimeLogOptions, RuntimeLogStream};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
@@ -38,6 +40,7 @@ pub struct ComposeRuntime {
     remote_services: BTreeSet<String>,
     environment_by_service: BTreeMap<String, BTreeMap<String, String>>,
     global_environment: BTreeMap<String, String>,
+    active_log_streams: Arc<Mutex<BTreeSet<RuntimeLogOptions>>>,
 }
 
 impl ComposeRuntime {
@@ -58,6 +61,7 @@ impl ComposeRuntime {
             remote_services,
             environment_by_service,
             global_environment,
+            active_log_streams: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }
 
@@ -105,7 +109,7 @@ impl ComposeRuntime {
         &self.project_name
     }
 
-    pub async fn spawn_logs(
+    async fn spawn_log_child(
         &self,
         service: Option<&str>,
         follow: bool,
@@ -151,6 +155,37 @@ impl ComposeRuntime {
         })?;
         drop(stdin);
         Ok(child)
+    }
+
+    fn reserve_log_stream(
+        &self,
+        options: &RuntimeLogOptions,
+    ) -> Result<impl FnOnce() + Send + Sync + 'static> {
+        let mut active = self.active_log_streams.lock().map_err(|_| {
+            RepoboxError::new(
+                ErrorKind::Runtime,
+                "compose_logs_state_unavailable",
+                "Docker Compose log-stream state is unavailable",
+            )
+            .with_suggestion("Retry the log request after the current Repobox process exits.")
+        })?;
+        if !active.insert(options.clone()) {
+            return Err(RepoboxError::new(
+                ErrorKind::Runtime,
+                "compose_logs_already_active",
+                "an identical Docker Compose log stream is already active",
+            )
+            .with_suggestion(
+                "Wait for or cancel the active log stream before requesting the same service, follow, and tail options again.",
+            ));
+        }
+        let active_log_streams = Arc::clone(&self.active_log_streams);
+        let options = options.clone();
+        Ok(move || {
+            if let Ok(mut active) = active_log_streams.lock() {
+                active.remove(&options);
+            }
+        })
     }
 
     async fn compose_with_stdin(
@@ -487,6 +522,10 @@ impl RuntimeDriver for ComposeRuntime {
         "compose"
     }
 
+    fn instance(&self) -> &str {
+        &self.project_name
+    }
+
     async fn detect(&self, repository: &Path) -> Result<RuntimeDetection> {
         if self.files.is_empty() {
             detect_repository(repository).await
@@ -539,6 +578,7 @@ impl RuntimeDriver for ComposeRuntime {
                     .get("Health")
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned),
+                instance: Some(self.project_name.clone()),
             });
         }
         Ok(RuntimeStatus {
@@ -557,6 +597,39 @@ impl RuntimeDriver for ComposeRuntime {
 
     async fn restart(&self, service: Option<&str>) -> Result<()> {
         self.restart_internal(service, false).await
+    }
+}
+
+#[async_trait]
+impl RuntimeLogDriver for ComposeRuntime {
+    async fn take_log_stream(&self, options: &RuntimeLogOptions) -> Result<RuntimeLogStream> {
+        let release = self.reserve_log_stream(options)?;
+        let child = match self
+            .spawn_log_child(options.service.as_deref(), options.follow, options.tail)
+            .await
+        {
+            Ok(child) => child,
+            Err(error) => {
+                release();
+                return Err(error);
+            }
+        };
+        match RuntimeLogStream::new(
+            child,
+            RuntimeChildControl::Immediate,
+            true,
+            "docker",
+            "compose_logs_failed",
+            "Docker Compose logs",
+        )
+        .await
+        {
+            Ok(stream) => Ok(stream.with_release_on_drop(release)),
+            Err(error) => {
+                release();
+                Err(error)
+            }
+        }
     }
 }
 
@@ -589,6 +662,54 @@ fn parse_status_values(stdout: &str) -> Result<Vec<serde_json::Value>> {
 mod tests {
     use super::*;
     use crate::model::{ComposeEnvironment, ComposeService};
+
+    #[test]
+    fn compose_log_stream_policy_rejects_only_concurrent_identical_requests() {
+        let runtime = ComposeRuntime::new(
+            ".",
+            Vec::new(),
+            Vec::new(),
+            "rbx-test",
+            BTreeSet::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
+        let options = RuntimeLogOptions {
+            service: Some("api".to_owned()),
+            follow: true,
+            tail: 200,
+        };
+
+        let release = runtime.reserve_log_stream(&options).unwrap();
+        let Err(error) = runtime.reserve_log_stream(&options) else {
+            panic!("identical concurrent stream must be rejected");
+        };
+        assert_eq!(error.code, "compose_logs_already_active");
+        assert!(error.suggestion.is_some());
+
+        let distinct = RuntimeLogOptions {
+            service: Some("worker".to_owned()),
+            ..options.clone()
+        };
+        let release_distinct = runtime.reserve_log_stream(&distinct).unwrap();
+        release_distinct();
+        release();
+        assert!(runtime.reserve_log_stream(&options).is_ok());
+    }
+
+    #[test]
+    fn compose_runtime_uses_project_name_as_instance_identity() {
+        let runtime = ComposeRuntime::new(
+            ".",
+            Vec::new(),
+            Vec::new(),
+            "rbx-test",
+            BTreeSet::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
+        assert_eq!(runtime.instance(), "rbx-test");
+    }
 
     #[test]
     fn transformation_removes_remote_db_and_injects_process_environment() {
