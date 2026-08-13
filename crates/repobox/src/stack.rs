@@ -166,6 +166,25 @@ struct PersistedStackState {
     recorded_at_unix_ms: u64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct StackInvocationIdentity {
+    recorded_at_unix_ms: u64,
+    launch_intents: Vec<(String, String)>,
+}
+
+impl PersistedStackState {
+    fn invocation_identity(&self) -> StackInvocationIdentity {
+        StackInvocationIdentity {
+            recorded_at_unix_ms: self.recorded_at_unix_ms,
+            launch_intents: self
+                .processes
+                .iter()
+                .map(|process| (process.binding.clone(), process.launch_token_sha256.clone()))
+                .collect(),
+        }
+    }
+}
+
 /// Persistent same-inode advisory lock for every lifecycle journal operation.
 struct StackStateReservation {
     _path: PathBuf,
@@ -2574,6 +2593,43 @@ fn remove_stack_state(path: &Path) -> Result<()> {
     }
 }
 
+/// Read a lifecycle journal only when it still belongs to the invocation
+/// whose processes were observed by the caller.
+///
+/// The caller must hold the persistent adjacent state lock. The journal may
+/// legitimately have been replaced while process shutdown was in progress;
+/// in that case the replacement is reported as a non-match.
+fn read_stack_state_if_invocation_matches(
+    path: &Path,
+    expected: &StackInvocationIdentity,
+) -> Result<Option<PersistedStackState>> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(_) => {
+            let current = read_stack_state(path)?;
+            if current.invocation_identity() != *expected {
+                return Ok(None);
+            }
+            Ok(Some(current))
+        }
+        Err(error) => Err(invalid_stack_state(format!(
+            "could not inspect durable stack state {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn remove_stack_state_if_invocation_matches(
+    path: &Path,
+    expected: &StackInvocationIdentity,
+) -> Result<bool> {
+    if read_stack_state_if_invocation_matches(path, expected)?.is_none() {
+        return Ok(false);
+    }
+    remove_stack_state(path)?;
+    Ok(true)
+}
+
 fn ensure_stack_state_absent(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -2628,8 +2684,16 @@ fn ensure_process_lifecycle_supported() -> Result<()> {
     }
 }
 
-async fn cleanup_registered_supervisors(path: &Path) -> Result<()> {
-    let mut registered = with_stack_lock(path, || read_stack_state(path))?;
+async fn cleanup_registered_supervisors(
+    path: &Path,
+    expected: &StackInvocationIdentity,
+) -> Result<()> {
+    let Some(mut registered) = with_stack_lock(path, || {
+        read_stack_state_if_invocation_matches(path, expected)
+    })?
+    else {
+        return Ok(());
+    };
     registered
         .processes
         .retain(|process| process.phase != PersistedProcessPhase::Pending);
@@ -2639,7 +2703,9 @@ async fn cleanup_registered_supervisors(path: &Path) -> Result<()> {
         // missing journal and exit without ever starting their workload.
         stop_persisted_processes(&registered).await?;
     }
-    with_stack_lock(path, || remove_stack_state(path))
+    with_stack_lock(path, || {
+        remove_stack_state_if_invocation_matches(path, expected).map(|_| ())
+    })
 }
 
 fn registered_process_state(mut state: PersistedStackState) -> PersistedStackState {
@@ -3298,6 +3364,7 @@ pub async fn dispatch(
                     .collect(),
                 recorded_at_unix_ms,
             };
+            let invocation_identity = pending_state.invocation_identity();
             write_stack_state(&state_path, &pending_state)?;
             crash_stack_coordinator_at("pending_journal");
             state_reservation.release();
@@ -3382,7 +3449,8 @@ pub async fn dispatch(
                 launch_authorizations.push((binding, authorization));
             }
             if let Some(error) = spawn_error {
-                let cleanup = cleanup_registered_supervisors(&state_path).await;
+                let cleanup =
+                    cleanup_registered_supervisors(&state_path, &invocation_identity).await;
                 cancellation.cancel();
                 while processes.join_next().await.is_some() {}
                 cleanup?;
@@ -3417,7 +3485,8 @@ pub async fn dispatch(
                 tokio::time::sleep(STACK_LOCK_BACKOFF).await;
             };
             if let Some(error) = spawn_error {
-                let cleanup = cleanup_registered_supervisors(&state_path).await;
+                let cleanup =
+                    cleanup_registered_supervisors(&state_path, &invocation_identity).await;
                 cancellation.cancel();
                 while processes.join_next().await.is_some() {}
                 cleanup?;
@@ -3433,7 +3502,8 @@ pub async fn dispatch(
                 }
             }
             if let Some(error) = spawn_error {
-                let cleanup = cleanup_registered_supervisors(&state_path).await;
+                let cleanup =
+                    cleanup_registered_supervisors(&state_path, &invocation_identity).await;
                 cancellation.cancel();
                 while processes.join_next().await.is_some() {}
                 cleanup?;
@@ -3456,7 +3526,8 @@ pub async fn dispatch(
                     let error = invalid_stack_state(
                         "timed out waiting for supervised workloads to become durable",
                     );
-                    let cleanup = cleanup_registered_supervisors(&state_path).await;
+                    let cleanup =
+                        cleanup_registered_supervisors(&state_path, &invocation_identity).await;
                     cancellation.cancel();
                     while processes.join_next().await.is_some() {}
                     cleanup?;
@@ -3469,14 +3540,16 @@ pub async fn dispatch(
                 match result {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
-                        let cleanup = cleanup_registered_supervisors(&state_path).await;
+                        let cleanup =
+                            cleanup_registered_supervisors(&state_path, &invocation_identity).await;
                         cancellation.cancel();
                         while processes.join_next().await.is_some() {}
                         cleanup?;
                         return Err(error);
                     }
                     Err(error) => {
-                        let cleanup = cleanup_registered_supervisors(&state_path).await;
+                        let cleanup =
+                            cleanup_registered_supervisors(&state_path, &invocation_identity).await;
                         cancellation.cancel();
                         while processes.join_next().await.is_some() {}
                         cleanup?;
@@ -3489,7 +3562,10 @@ pub async fn dispatch(
                 }
             }
             if !args.detach {
-                with_stack_lock(&state_path, || remove_stack_state(&state_path))?;
+                with_stack_lock(&state_path, || {
+                    remove_stack_state_if_invocation_matches(&state_path, &invocation_identity)
+                        .map(|_| ())
+                })?;
             }
             output.stream_mutation(
                 &plan,
@@ -3587,6 +3663,7 @@ pub async fn dispatch(
             let environment = selected_environment(repository, args.environment.as_deref()).await?;
             let state_path = stack_state_path(&context, &environment);
             let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
+            let invocation_identity = state.invocation_identity();
             let registered = registered_process_state(state.clone());
             for process in &registered.processes {
                 verify_persisted_process_owner(process)?;
@@ -3595,7 +3672,10 @@ pub async fn dispatch(
                 if !registered.processes.is_empty() {
                     stop_persisted_processes(&registered).await?;
                 }
-                with_stack_lock(&state_path, || remove_stack_state(&state_path))?;
+                with_stack_lock(&state_path, || {
+                    remove_stack_state_if_invocation_matches(&state_path, &invocation_identity)
+                        .map(|_| ())
+                })?;
             }
             output.mutation(
                 "stack down",
@@ -4016,6 +4096,111 @@ mod tests {
         ] {
             assert!(!serialized.contains(forbidden), "persisted {forbidden}");
         }
+    }
+
+    fn assert_old_cleanup_preserves_replacement_journal() {
+        let directory = tempdir().expect("create temporary state directory");
+        let state_path = directory.path().join("stack/state.json");
+        let status = super::sanitize_status(stack_status_from_table(
+            &status_table_with_private_metadata(),
+            &BTreeMap::new(),
+        ));
+        let old = super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            launch_complete: false,
+            status: status.clone(),
+            processes: vec![super::PersistedProcessState {
+                binding: "api".to_owned(),
+                launch_token_sha256: "0".repeat(64),
+                phase: super::PersistedProcessPhase::Pending,
+                supervisor_pid: None,
+                process_group_id: None,
+                supervisor_start_identity: None,
+                workload_pid: None,
+                workload_start_identity: None,
+                started_at_unix_ms: None,
+            }],
+            recorded_at_unix_ms: 1,
+        };
+        let replacement = super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            launch_complete: false,
+            status,
+            processes: vec![super::PersistedProcessState {
+                binding: "api".to_owned(),
+                launch_token_sha256: "1".repeat(64),
+                phase: super::PersistedProcessPhase::Pending,
+                supervisor_pid: None,
+                process_group_id: None,
+                supervisor_start_identity: None,
+                workload_pid: None,
+                workload_start_identity: None,
+                started_at_unix_ms: None,
+            }],
+            recorded_at_unix_ms: 2,
+        };
+        let old_identity = old.invocation_identity();
+        let mut progressed_old = old.clone();
+        progressed_old.launch_complete = true;
+        progressed_old.processes[0].phase = super::PersistedProcessPhase::Running;
+        progressed_old.processes[0].supervisor_pid = Some(4242);
+        progressed_old.processes[0].process_group_id = Some(4242);
+        progressed_old.processes[0].supervisor_start_identity =
+            Some("linux-starttime:123".to_owned());
+        progressed_old.processes[0].workload_pid = Some(4243);
+        progressed_old.processes[0].workload_start_identity =
+            Some("linux-starttime:124".to_owned());
+        progressed_old.processes[0].started_at_unix_ms = Some(3);
+        assert_eq!(
+            old_identity,
+            progressed_old.invocation_identity(),
+            "lifecycle transitions changed the invocation identity"
+        );
+
+        super::with_stack_lock(&state_path, || super::write_stack_state(&state_path, &old))
+            .expect("write old invocation");
+        // This deterministic replacement models a second `stack up` winning
+        // the state lock after the old cleanup released it to wait for exit.
+        super::with_stack_lock(&state_path, || {
+            super::write_stack_state(&state_path, &replacement)
+        })
+        .expect("install replacement invocation");
+
+        let removed = super::with_stack_lock(&state_path, || {
+            super::remove_stack_state_if_invocation_matches(&state_path, &old_identity)
+        })
+        .expect("compare-and-remove old invocation");
+        assert!(!removed, "old cleanup removed the replacement journal");
+        assert_eq!(
+            super::with_stack_lock(&state_path, || { super::read_stack_state(&state_path) })
+                .expect("replacement journal remains")
+                .invocation_identity(),
+            replacement.invocation_identity()
+        );
+
+        let replacement_identity = replacement.invocation_identity();
+        assert!(
+            super::with_stack_lock(&state_path, || {
+                super::remove_stack_state_if_invocation_matches(&state_path, &replacement_identity)
+            })
+            .expect("remove owned replacement invocation")
+        );
+        assert!(!state_path.exists());
+    }
+
+    #[test]
+    fn failed_launch_cleanup_does_not_delete_replacement_journal() {
+        assert_old_cleanup_preserves_replacement_journal();
+    }
+
+    #[test]
+    fn stack_down_cleanup_does_not_delete_replacement_journal() {
+        assert_old_cleanup_preserves_replacement_journal();
+    }
+
+    #[test]
+    fn natural_exit_cleanup_does_not_delete_replacement_journal() {
+        assert_old_cleanup_preserves_replacement_journal();
     }
 
     #[test]
