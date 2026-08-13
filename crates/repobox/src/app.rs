@@ -1160,7 +1160,11 @@ async fn auth(cli: &Cli, output: &Output, repository: &Path, command: AuthComman
     match command {
         AuthCommand::Login(args) => auth_login(cli, output, &store, &args).await,
         AuthCommand::Status => {
-            let context = ProjectContext::load(repository).ok();
+            let context = match ProjectContext::load(repository) {
+                Ok(context) => Some(context),
+                Err(error) if error.code == "config_not_found" => None,
+                Err(error) => return Err(error),
+            };
             let provider_name = context
                 .as_ref()
                 .and_then(|context| configured_remote(&context.config))
@@ -2118,10 +2122,14 @@ async fn doctor(output: &Output, repository: &Path, online: bool) -> Result<()> 
         .ok()
         .and_then(|context| configured_remote(&context.config))
         .map_or("planetscale", RemoteServiceConfig::provider_name);
-    let credential_status = credentials.status()?;
+    let credential_status = if selected_provider == "planetscale" {
+        Some(credentials.status()?)
+    } else {
+        None
+    };
     checks.push(serde_json::json!({
         "name": "planetscale_credentials",
-        "ok": selected_provider != "planetscale" || credential_status.configured,
+        "ok": selected_provider != "planetscale" || credential_status.as_ref().is_some_and(|status| status.configured),
         "detail": credential_status,
     }));
     let xata_status = if selected_provider == "xata" {
@@ -2134,7 +2142,12 @@ async fn doctor(output: &Output, repository: &Path, online: bool) -> Result<()> 
         "ok": selected_provider != "xata" || xata_status.as_ref().is_some_and(|status| status.configured),
         "detail": xata_status,
     }));
-    if online && selected_provider == "planetscale" && credential_status.configured {
+    if online
+        && selected_provider == "planetscale"
+        && credential_status
+            .as_ref()
+            .is_some_and(|status| status.configured)
+    {
         let context = config.as_ref().map_err(Clone::clone)?;
         let valid = provider(&context.config, &credentials)?
             .validate_auth()
@@ -2934,7 +2947,36 @@ fn provider_remote(config: &RepoboxConfig) -> Result<Option<&RemoteServiceConfig
             "Configure every services.*.remote.provider as planetscale or every one as xata.",
         ));
     }
+    if let Some(first @ RemoteServiceConfig::Xata { .. }) = first
+        && config.services.values().any(|service| {
+            matches!(&service.remote, remote @ RemoteServiceConfig::Xata { .. }
+                if xata_defaults_signature(remote) != xata_defaults_signature(first))
+        })
+    {
+        return Err(RepoboxError::new(
+            ErrorKind::Usage,
+            "xata_provider_defaults_mismatch",
+            "one Repobox project cannot use multiple Xata sizing profiles",
+        )
+        .with_suggestion(
+            "Configure every Xata service with the same region, instance_type, postgres_version, and replicas.",
+        ));
+    }
     Ok(first)
+}
+
+fn xata_defaults_signature(remote: &RemoteServiceConfig) -> (&str, &str, &str, u32) {
+    let RemoteServiceConfig::Xata {
+        region,
+        instance_type,
+        postgres_version,
+        replicas,
+        ..
+    } = remote
+    else {
+        unreachable!("Xata defaults signatures are built only from Xata configuration")
+    };
+    (region, instance_type, postgres_version, *replicas)
 }
 
 fn xata_defaults(remote: &RemoteServiceConfig) -> Result<XataDefaults> {
@@ -3365,6 +3407,55 @@ services:
             panic!("mixed providers must be rejected");
         };
         assert_eq!(error.code, "mixed_database_providers_unsupported");
+        assert_eq!(error.kind, ErrorKind::Usage);
+        assert!(error.suggestion.is_some());
+    }
+
+    #[test]
+    fn inconsistent_xata_defaults_fail_before_provider_construction() {
+        let config = RepoboxConfig::from_yaml(
+            r#"
+version: 1
+project:
+  id: 018f2c9a-1234-7123-8123-123456789abc
+  name: demo
+runtime:
+  driver: native
+  native:
+    command: ["true"]
+services:
+  primary:
+    kind: postgres
+    primary: true
+    local: {}
+    remote:
+      provider: xata
+      organization: repobox-sandbox
+      project: prj_primary
+      replicas: 1
+    env:
+      pooled: DATABASE_URL
+      direct: DIRECT_DATABASE_URL
+  analytics:
+    kind: postgres
+    primary: false
+    local: {}
+    remote:
+      provider: xata
+      organization: repobox-sandbox
+      project: prj_analytics
+      replicas: 2
+    env:
+      pooled: ANALYTICS_DATABASE_URL
+      direct: ANALYTICS_DIRECT_DATABASE_URL
+"#,
+        )
+        .unwrap();
+
+        let Err(error) = planning_provider(&config) else {
+            panic!("inconsistent Xata defaults must be rejected");
+        };
+        assert_eq!(error.code, "xata_provider_defaults_mismatch");
         assert_eq!(error.kind, ErrorKind::Usage);
         assert!(error.suggestion.is_some());
     }
