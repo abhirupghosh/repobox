@@ -22,7 +22,7 @@ use repobox_provider_planetscale::{
 };
 use repobox_provider_xata::{XataClient, XataCredentials, XataDefaults};
 use repobox_runtime_compose::{ComposeRuntime, detect_configuration};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command as TokioCommand;
 use tokio::sync::mpsc;
@@ -2812,6 +2812,37 @@ fn runtime_redactor(
 pub(crate) struct StackProcessOptions {
     pub(crate) inherit_stdin: bool,
     pub(crate) output_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    pub(crate) detach: bool,
+    pub(crate) spawned: Option<tokio::sync::oneshot::Sender<SpawnedStackProcess>>,
+    pub(crate) supervisor: Option<StackSupervisorLaunch>,
+}
+
+#[derive(Clone)]
+pub(crate) struct StackSupervisorLaunch {
+    pub(crate) state_path: std::path::PathBuf,
+    pub(crate) binding: String,
+    pub(crate) launch_token: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StackSupervisorPayload {
+    launch_token: String,
+    working_directory: std::path::PathBuf,
+    argv: Vec<String>,
+    variables: BTreeMap<String, String>,
+    crash_stage: Option<String>,
+}
+
+fn crash_stack_lifecycle_at(stage: &str, configured: Option<&str>) {
+    if cfg!(debug_assertions) && configured == Some(stage) {
+        std::process::exit(86);
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SpawnedStackProcess {
+    pub(crate) authorization: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 pub(crate) async fn run_stack_process(
@@ -2823,6 +2854,18 @@ pub(crate) async fn run_stack_process(
     cancellation: &OperationCancellation,
     options: StackProcessOptions,
 ) -> Result<()> {
+    if let Some(supervisor) = options.supervisor {
+        return spawn_stack_supervisor(
+            working_directory,
+            argv,
+            variables,
+            cancellation,
+            options.detach,
+            options.spawned,
+            supervisor,
+        )
+        .await;
+    }
     let (program, arguments) = argv.split_first().ok_or_else(|| {
         RepoboxError::new(
             ErrorKind::Usage,
@@ -2843,13 +2886,21 @@ pub(crate) async fn run_stack_process(
         } else {
             Stdio::null()
         })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stdout(if options.detach {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .stderr(if options.detach {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .kill_on_drop(!options.detach);
     let child_control = RuntimeChildControl::NativeIsolated;
     #[cfg(unix)]
     configure_native_process_group(&mut command, child_control);
-    let child = command.spawn().map_err(|error| {
+    let mut child = command.spawn().map_err(|error| {
         RepoboxError::new(
             ErrorKind::Runtime,
             "native_runtime_failed",
@@ -2860,6 +2911,46 @@ pub(crate) async fn run_stack_process(
         )
         .with_suggestion("Verify the member path and executable, then retry the stack command.")
     })?;
+    let pid = child.id().ok_or_else(|| {
+        RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "spawned stack process did not expose a process identifier",
+        )
+        .with_suggestion("Retry `repobox stack up`; no durable stack state was written.")
+    })?;
+    let process_group_id = i32::try_from(pid).map_err(|_| {
+        RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "spawned stack process identifier does not fit the platform process-group type",
+        )
+        .with_suggestion("Retry `repobox stack up`; no durable stack state was written.")
+    })?;
+    if let Some(spawned) = options.spawned
+        && spawned
+            .send(SpawnedStackProcess {
+                authorization: None,
+            })
+            .is_err()
+    {
+        #[cfg(unix)]
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(process_group_id),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        let _ = child.start_kill();
+        return Err(RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "stack supervisor stopped before recording the spawned process",
+        )
+        .with_suggestion("Retry `repobox stack up`; no durable stack state was written."));
+    }
+    if options.detach {
+        drop(child);
+        return Ok(());
+    }
     stream_log_child(
         output,
         child,
@@ -2876,6 +2967,278 @@ pub(crate) async fn run_stack_process(
         },
     )
     .await
+}
+
+async fn spawn_stack_supervisor(
+    working_directory: &Path,
+    argv: &[String],
+    variables: &BTreeMap<String, String>,
+    cancellation: &OperationCancellation,
+    detach: bool,
+    spawned: Option<tokio::sync::oneshot::Sender<SpawnedStackProcess>>,
+    launch: StackSupervisorLaunch,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let executable = std::env::current_exe().map_err(|error| {
+        RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            format!("could not locate repobox supervisor executable: {error}"),
+        )
+    })?;
+    let mut command = TokioCommand::new(executable);
+    command
+        .arg("__repobox-stack-supervisor")
+        .arg(&launch.state_path)
+        .arg(&launch.binding)
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(name, _)| stack_process_needs_runtime_environment(name)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(!detach);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn().map_err(|error| {
+        RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            format!("could not start private stack supervisor: {error}"),
+        )
+    })?;
+    let mut payload = serde_json::to_vec(&StackSupervisorPayload {
+        launch_token: launch.launch_token,
+        working_directory: working_directory.to_path_buf(),
+        argv: argv.to_vec(),
+        variables: variables.clone(),
+        crash_stage: if cfg!(debug_assertions) {
+            std::env::var("REPOBOX_TEST_STACK_CRASH_STAGE").ok()
+        } else {
+            None
+        },
+    })
+    .map_err(|_| {
+        RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "could not encode private supervisor payload",
+        )
+    })?;
+    let mut stdin = child.stdin.take().ok_or_else(|| {
+        RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "private supervisor stdin unavailable",
+        )
+    })?;
+    payload.push(b'\n');
+    stdin.write_all(&payload).await.map_err(|_| {
+        RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "could not deliver private supervisor payload",
+        )
+    })?;
+    let (authorize, authorization) = tokio::sync::oneshot::channel();
+    if let Some(sender) = spawned
+        && sender
+            .send(SpawnedStackProcess {
+                authorization: Some(authorize),
+            })
+            .is_err()
+    {
+        let _ = stdin.shutdown().await;
+        let _ = child.wait().await;
+        return Err(RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "stack coordinator stopped before supervisor authorization",
+        ));
+    }
+    let authorized = tokio::select! {
+        result = authorization => result.is_ok(),
+        () = cancellation.cancelled() => false,
+    };
+    if authorized {
+        stdin.write_all(b"G").await.map_err(|_| {
+            RepoboxError::new(
+                ErrorKind::Runtime,
+                "native_runtime_failed",
+                "could not release private supervisor launch gate",
+            )
+        })?;
+    }
+    stdin.shutdown().await.map_err(|_| {
+        RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "could not finish private supervisor payload",
+        )
+    })?;
+    if !authorized {
+        let _ = child.wait().await;
+        return Ok(());
+    }
+    if detach {
+        drop(child);
+        return Ok(());
+    }
+    tokio::select! {
+        status = child.wait() => status.map_err(|error| RepoboxError::new(ErrorKind::Runtime, "native_runtime_failed", format!("stack supervisor wait failed: {error}"))).map(|_| ()),
+        () = cancellation.cancelled() => { let _ = child.start_kill(); let _ = child.wait().await; Ok(()) }
+    }
+}
+
+pub(crate) async fn run_private_stack_supervisor(state_path: &Path, binding: &str) -> Result<()> {
+    use std::io::{BufRead as _, Read as _};
+    const MAX_PAYLOAD: u64 = 16 * 1024 * 1024;
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let mut payload_line = Vec::new();
+    std::io::Read::by_ref(&mut input)
+        .take(MAX_PAYLOAD)
+        .read_until(b'\n', &mut payload_line)
+        .map_err(|_| {
+            RepoboxError::new(
+                ErrorKind::Runtime,
+                "native_runtime_failed",
+                "invalid private supervisor payload",
+            )
+        })?;
+    let payload: StackSupervisorPayload = serde_json::from_slice(&payload_line).map_err(|_| {
+        RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "invalid private supervisor payload",
+        )
+    })?;
+    crate::stack::register_stack_supervisor(state_path, binding, &payload.launch_token)?;
+    crash_stack_lifecycle_at("supervisor_registered", payload.crash_stage.as_deref());
+    let mut gate = [0_u8; 1];
+    if input.read_exact(&mut gate).is_err() || gate != *b"G" {
+        crate::stack::unregister_stack_supervisor(state_path, binding)?;
+        return Ok(());
+    }
+    crash_stack_lifecycle_at("supervisor_gate_released", payload.crash_stage.as_deref());
+    if let Err(error) = crate::stack::await_stack_launch_authorization(state_path, binding).await {
+        let _ = crate::stack::unregister_stack_supervisor(state_path, binding);
+        return Err(error);
+    }
+    #[cfg(unix)]
+    let mut terminate =
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(signal) => signal,
+            Err(error) => {
+                crate::stack::unregister_stack_supervisor(state_path, binding)?;
+                return Err(RepoboxError::new(
+                    ErrorKind::Runtime,
+                    "native_runtime_failed",
+                    format!("supervisor signal handler failed: {error}"),
+                ));
+            }
+        };
+    #[cfg(target_os = "linux")]
+    if let Err(error) = nix::sys::prctl::set_child_subreaper(true) {
+        crate::stack::unregister_stack_supervisor(state_path, binding)?;
+        return Err(RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            format!("private supervisor could not become a child reaper: {error}"),
+        ));
+    }
+    if cfg!(debug_assertions) && payload.crash_stage.as_deref() == Some("workload_spawn_failure") {
+        crate::stack::unregister_stack_supervisor(state_path, binding)?;
+        return Err(RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "injected private supervisor workload spawn failure",
+        ));
+    }
+    let Some((program, arguments)) = payload.argv.split_first() else {
+        crate::stack::unregister_stack_supervisor(state_path, binding)?;
+        return Err(RepoboxError::new(
+            ErrorKind::Usage,
+            "native_command_required",
+            "stack supervisor received an empty command",
+        ));
+    };
+    let Ok(mut child) = TokioCommand::new(program)
+        .args(arguments)
+        .current_dir(payload.working_directory)
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(name, _)| stack_process_needs_runtime_environment(name)))
+        .envs(payload.variables)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        crate::stack::unregister_stack_supervisor(state_path, binding)?;
+        return Err(RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "private supervisor could not start workload",
+        ));
+    };
+    let Some(workload_pid) = child.id() else {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        crate::stack::unregister_stack_supervisor(state_path, binding)?;
+        return Err(RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "workload pid unavailable",
+        ));
+    };
+    if cfg!(debug_assertions)
+        && payload.crash_stage.as_deref() == Some("workload_spawn_before_record")
+    {
+        #[cfg(unix)]
+        let _ = nix::sys::signal::killpg(nix::unistd::getpgrp(), nix::sys::signal::Signal::SIGKILL);
+        unreachable!("SIGKILL must terminate the injected supervisor process group");
+    }
+    if let Err(error) = crate::stack::record_stack_workload(state_path, binding, workload_pid) {
+        #[cfg(unix)]
+        let _ = nix::sys::signal::killpg(nix::unistd::getpgrp(), nix::sys::signal::Signal::SIGKILL);
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Err(error);
+    }
+    #[cfg(unix)]
+    {
+        tokio::select! {
+            _ = child.wait() => {},
+            _ = terminate.recv() => {
+                // The Tokio handler keeps SIGTERM non-fatal for this process,
+                // so forwarding to the whole group reaches descendants without
+                // recursively terminating the persistent supervisor.
+                let _ = nix::sys::signal::killpg(
+                    nix::unistd::getpgrp(),
+                    nix::sys::signal::Signal::SIGTERM,
+                );
+            }
+        }
+        loop {
+            loop {
+                match nix::sys::wait::waitpid(
+                    nix::unistd::Pid::from_raw(-1),
+                    Some(nix::sys::wait::WaitPidFlag::WNOHANG),
+                ) {
+                    Ok(nix::sys::wait::WaitStatus::StillAlive) | Err(nix::errno::Errno::ECHILD) => {
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.wait().await;
+        Ok(())
+    }
 }
 
 #[cfg(unix)]
