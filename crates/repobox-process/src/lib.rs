@@ -4,12 +4,104 @@
 use std::os::unix::process::ExitStatusExt;
 use std::time::Duration;
 
+use async_trait::async_trait;
+use repobox_core::runtime::RuntimeDriver;
 use repobox_core::{ErrorKind, RepoboxError, Result};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::watch;
 
 const NATIVE_RUNTIME_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(10);
 const FOREGROUND_SIGNAL_PROPAGATION_GRACE_PERIOD: Duration = Duration::from_millis(50);
+
+/// Selects one runtime log stream without exposing a concrete runtime adapter.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct RuntimeLogOptions {
+    pub service: Option<String>,
+    pub follow: bool,
+    pub tail: usize,
+}
+
+/// A live runtime log process plus the metadata required by Repobox's stream renderer.
+pub struct RuntimeLogStream {
+    child: ManagedRuntimeChild,
+    pub compose_format: bool,
+    pub diagnostic_service: &'static str,
+    pub failure_code: &'static str,
+    pub process_label: &'static str,
+    release_on_drop: RuntimeLogRelease,
+}
+
+#[derive(Default)]
+struct RuntimeLogRelease(Option<Box<dyn FnOnce() + Send + Sync>>);
+
+impl Drop for RuntimeLogRelease {
+    fn drop(&mut self) {
+        if let Some(release) = self.0.take() {
+            release();
+        }
+    }
+}
+
+impl RuntimeLogStream {
+    /// Wraps a newly spawned log process under the requested child-control policy.
+    pub async fn new(
+        child: Child,
+        control: RuntimeChildControl,
+        compose_format: bool,
+        diagnostic_service: &'static str,
+        failure_code: &'static str,
+        process_label: &'static str,
+    ) -> Result<Self> {
+        Ok(Self {
+            child: ManagedRuntimeChild::new(child, control).await?,
+            compose_format,
+            diagnostic_service,
+            failure_code,
+            process_label,
+            release_on_drop: RuntimeLogRelease::default(),
+        })
+    }
+
+    /// Runs a driver-owned release callback when the stream is reaped or dropped.
+    pub fn with_release_on_drop(mut self, release: impl FnOnce() + Send + Sync + 'static) -> Self {
+        self.release_on_drop.0 = Some(Box::new(release));
+        self
+    }
+
+    /// Takes the stream's piped standard output, if it has not already been taken.
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.take_stdout()
+    }
+
+    /// Takes the stream's piped standard error, if it has not already been taken.
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.take_stderr()
+    }
+
+    /// Waits for the stream child to exit without separating it from its release guard.
+    pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child.wait().await
+    }
+
+    /// Stops an interrupted stream under its validated child-control policy.
+    pub async fn stop_interrupted(
+        &mut self,
+        delivery: InterruptDelivery,
+    ) -> Result<(std::process::ExitStatus, bool)> {
+        stop_interrupted_runtime(&mut self.child, delivery).await
+    }
+
+    /// Returns the validated policy controlling interruption and cleanup.
+    pub fn control(&self) -> RuntimeChildControl {
+        self.child.control()
+    }
+}
+
+/// Object-safe process extension for runtime adapters that can provide live logs.
+#[async_trait]
+pub trait RuntimeLogDriver: RuntimeDriver {
+    async fn take_log_stream(&self, options: &RuntimeLogOptions) -> Result<RuntimeLogStream>;
+}
 
 /// Selects how Repobox controls a child process during interruption and cleanup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -280,6 +372,11 @@ impl ManagedRuntimeChild {
     /// Takes the child's piped standard error, if configured and not already taken.
     pub fn take_stderr(&mut self) -> Option<ChildStderr> {
         self.child.stderr.take()
+    }
+
+    /// Returns the validated policy controlling interruption and cleanup.
+    pub fn control(&self) -> RuntimeChildControl {
+        self.control
     }
 
     /// Waits for the child and marks it inactive so dropping the wrapper does not signal it.
@@ -558,8 +655,12 @@ pub async fn cancellation_requested(cancellation: Option<&OperationCancellation>
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
     #[cfg(target_os = "linux")]
     use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     #[cfg(target_os = "linux")]
     use std::time::Duration;
 
@@ -570,10 +671,179 @@ mod tests {
     use super::stop_interrupted_runtime;
     use super::{
         InterruptDelivery, ManagedRuntimeChild, OperationCancellation, RuntimeChildControl,
-        native_child_control, native_inherits_stdin, native_runtime_cleanup_io_error,
+        RuntimeLogDriver, RuntimeLogOptions, RuntimeLogStream, native_child_control,
+        native_inherits_stdin, native_runtime_cleanup_io_error,
     };
     #[cfg(target_os = "linux")]
     use super::{configure_native_process_group, wait_native_runtime_child};
+    use repobox_core::runtime::{RuntimeDetection, RuntimeDriver, RuntimeStatus};
+    use repobox_core::{ErrorKind, RepoboxError, Result};
+
+    #[derive(Default)]
+    struct FakeLogDriver;
+
+    #[derive(Default)]
+    struct FakeNativeLogDriver {
+        workload: Mutex<Option<tokio::process::Child>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RuntimeDriver for FakeLogDriver {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+
+        async fn detect(&self, _repository: &Path) -> Result<RuntimeDetection> {
+            Ok(RuntimeDetection::default())
+        }
+
+        async fn status(&self) -> Result<RuntimeStatus> {
+            Ok(RuntimeStatus {
+                running: false,
+                services: Vec::new(),
+            })
+        }
+
+        async fn start(
+            &self,
+            _environment: &BTreeMap<String, String>,
+            _detach: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stop(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn restart(&self, _service: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RuntimeLogDriver for FakeLogDriver {
+        async fn take_log_stream(&self, _options: &RuntimeLogOptions) -> Result<RuntimeLogStream> {
+            Err(RepoboxError::new(
+                ErrorKind::Runtime,
+                "fake_log_unavailable",
+                "the fake driver has no process",
+            ))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RuntimeDriver for FakeNativeLogDriver {
+        fn name(&self) -> &'static str {
+            "native"
+        }
+
+        async fn detect(&self, _repository: &Path) -> Result<RuntimeDetection> {
+            Ok(RuntimeDetection::default())
+        }
+
+        async fn status(&self) -> Result<RuntimeStatus> {
+            Ok(RuntimeStatus {
+                running: self.workload.lock().unwrap().is_some(),
+                services: Vec::new(),
+            })
+        }
+
+        async fn start(
+            &self,
+            _environment: &BTreeMap<String, String>,
+            _detach: bool,
+        ) -> Result<()> {
+            let child = tokio::process::Command::new("rustc")
+                .arg("--version")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            *self.workload.lock().unwrap() = Some(child);
+            Ok(())
+        }
+
+        async fn stop(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn restart(&self, _service: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RuntimeLogDriver for FakeNativeLogDriver {
+        async fn take_log_stream(&self, _options: &RuntimeLogOptions) -> Result<RuntimeLogStream> {
+            let child = self.workload.lock().unwrap().take().ok_or_else(|| {
+                RepoboxError::new(
+                    ErrorKind::Runtime,
+                    "native_log_stream_already_taken",
+                    "the native workload log stream was already transferred",
+                )
+                .with_suggestion("Start a new native workload before requesting another stream.")
+            })?;
+            RuntimeLogStream::new(
+                child,
+                RuntimeChildControl::Immediate,
+                false,
+                "native",
+                "native_runtime_failed",
+                "native runtime",
+            )
+            .await
+        }
+    }
+
+    #[test]
+    fn runtime_log_driver_is_object_safe() {
+        let driver: Box<dyn RuntimeLogDriver> = Box::new(FakeLogDriver);
+        assert_eq!(driver.instance(), "fake");
+    }
+
+    #[tokio::test]
+    async fn native_log_lifecycle_transfers_the_workload_child_once() {
+        let driver = FakeNativeLogDriver::default();
+        driver.start(&BTreeMap::new(), false).await.unwrap();
+        let options = RuntimeLogOptions {
+            service: None,
+            follow: true,
+            tail: 200,
+        };
+
+        let mut stream = driver.take_log_stream(&options).await.unwrap();
+        let error = driver.take_log_stream(&options).await.err().unwrap();
+        assert_eq!(error.code, "native_log_stream_already_taken");
+        assert!(error.suggestion.is_some());
+        stream.wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn log_stream_releases_driver_reservation_on_drop() {
+        let released = Arc::new(AtomicBool::new(false));
+        let release_flag = Arc::clone(&released);
+        let child = tokio::process::Command::new("rustc")
+            .arg("--version")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stream = RuntimeLogStream::new(
+            child,
+            RuntimeChildControl::Immediate,
+            false,
+            "test",
+            "test_logs_failed",
+            "test logs",
+        )
+        .await
+        .unwrap()
+        .with_release_on_drop(move || release_flag.store(true, Ordering::SeqCst));
+
+        drop(stream);
+        assert!(released.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn interactive_native_human_output_stays_in_foreground_process_group() {
