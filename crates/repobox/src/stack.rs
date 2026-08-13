@@ -2579,12 +2579,25 @@ fn ensure_stack_state_absent(path: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Ok(_) => {
             let state = read_stack_state(path)?;
-            if !state.launch_complete
+            let intent_only = !state.launch_complete
                 && state
                     .processes
                     .iter()
-                    .all(|process| process.phase == PersistedProcessPhase::Pending)
-            {
+                    .all(|process| process.phase == PersistedProcessPhase::Pending);
+            let no_registered_processes = state.processes.is_empty();
+            let conclusively_gone = state.processes.iter().all(|process| {
+                let supervisor_gone = process.supervisor_pid.is_none_or(|pid| {
+                    observed_process_start_identity(pid)
+                        .ok()
+                        .flatten()
+                        .is_none()
+                });
+                let group_gone = process
+                    .process_group_id
+                    .is_none_or(|group| process_group_is_alive(group).is_ok_and(|alive| !alive));
+                supervisor_gone && group_gone
+            });
+            if intent_only || no_registered_processes || conclusively_gone {
                 remove_stack_state(path)
             } else {
                 Err(invalid_stack_state(format!(
@@ -2754,8 +2767,34 @@ fn status_with_liveness(mut state: PersistedStackState) -> Result<StackStatus> {
             Some(identity)
                 if process.supervisor_start_identity.as_deref() == Some(identity.as_str()) =>
             {
-                row.health_state = BindingHealth::Healthy;
-                row.detail = None;
+                if let (Some(workload_pid), Some(workload_identity)) = (
+                    process.workload_pid,
+                    process.workload_start_identity.as_deref(),
+                ) {
+                    match observed_process_start_identity(workload_pid)? {
+                        Some(identity) if identity == workload_identity => {
+                            row.health_state = BindingHealth::Healthy;
+                            row.detail = None;
+                        }
+                        Some(_) => {
+                            row.health_state = BindingHealth::Unhealthy;
+                            row.detail = Some(
+                                "workload identity mismatch; supervisor retained for cleanup"
+                                    .to_owned(),
+                            );
+                        }
+                        None => {
+                            row.health_state = BindingHealth::Unhealthy;
+                            row.detail = Some(
+                                "workload is no longer running; supervisor retained for cleanup"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                } else {
+                    row.health_state = BindingHealth::Starting;
+                    row.detail = None;
+                }
             }
             Some(_) => {
                 row.health_state = BindingHealth::Unhealthy;
@@ -3226,6 +3265,7 @@ pub async fn dispatch(
                     (binding, working_directory, argv, token)
                 })
                 .collect::<Vec<_>>();
+            let expected_processes = launches.len();
             let pending_state = PersistedStackState {
                 state_version: STACK_STATE_VERSION,
                 launch_complete: false,
@@ -3338,20 +3378,21 @@ pub async fn dispatch(
             }
             let registration_deadline = tokio::time::Instant::now() + STACK_LOCK_TIMEOUT;
             let state = loop {
-                let registered =
-                    with_stack_lock(&state_path, || {
-                        let mut state = read_stack_state(&state_path)?;
-                        if state.processes.iter().all(|process| {
+                let registered = with_stack_lock(&state_path, || {
+                    let mut state = read_stack_state(&state_path)?;
+                    if state.processes.len() == expected_processes
+                        && state.processes.iter().all(|process| {
                             process.phase == PersistedProcessPhase::SupervisorRegistered
-                        }) {
-                            state.launch_complete = true;
-                            write_stack_state(&state_path, &state)?;
-                            crash_stack_coordinator_at("launch_complete_before_gate");
-                            Ok(Some(state))
-                        } else {
-                            Ok(None)
-                        }
-                    })?;
+                        })
+                    {
+                        state.launch_complete = true;
+                        write_stack_state(&state_path, &state)?;
+                        crash_stack_coordinator_at("launch_complete_before_gate");
+                        Ok(Some(state))
+                    } else {
+                        Ok(None)
+                    }
+                })?;
                 if let Some(state) = registered {
                     break state;
                 }
@@ -3390,10 +3431,11 @@ pub async fn dispatch(
             loop {
                 let running = with_stack_lock(&state_path, || {
                     let state = read_stack_state(&state_path)?;
-                    Ok(state
-                        .processes
-                        .iter()
-                        .all(|process| process.phase == PersistedProcessPhase::Running))
+                    Ok(state.processes.len() == expected_processes
+                        && state
+                            .processes
+                            .iter()
+                            .all(|process| process.phase == PersistedProcessPhase::Running))
                 })?;
                 if running {
                     break;
