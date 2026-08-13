@@ -160,6 +160,7 @@ struct PersistedProcessState {
 #[serde(deny_unknown_fields)]
 struct PersistedStackState {
     state_version: u32,
+    invocation_id: String,
     launch_complete: bool,
     status: StackStatus,
     processes: Vec<PersistedProcessState>,
@@ -168,19 +169,13 @@ struct PersistedStackState {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct StackInvocationIdentity {
-    recorded_at_unix_ms: u64,
-    launch_intents: Vec<(String, String)>,
+    invocation_id: String,
 }
 
 impl PersistedStackState {
     fn invocation_identity(&self) -> StackInvocationIdentity {
         StackInvocationIdentity {
-            recorded_at_unix_ms: self.recorded_at_unix_ms,
-            launch_intents: self
-                .processes
-                .iter()
-                .map(|process| (process.binding.clone(), process.launch_token_sha256.clone()))
-                .collect(),
+            invocation_id: self.invocation_id.clone(),
         }
     }
 }
@@ -2355,6 +2350,13 @@ fn validate_persisted_state(state: &PersistedStackState) -> Result<()> {
             state.state_version
         )));
     }
+    let valid_invocation_id = Uuid::parse_str(&state.invocation_id)
+        .is_ok_and(|invocation_id| invocation_id.to_string() == state.invocation_id);
+    if !valid_invocation_id {
+        return Err(invalid_stack_state(
+            "stack state contains an invalid invocation id",
+        ));
+    }
     let binding_names = state
         .status
         .bindings
@@ -3398,6 +3400,7 @@ pub async fn dispatch(
             let expected_processes = launches.len();
             let pending_state = PersistedStackState {
                 state_version: STACK_STATE_VERSION,
+                invocation_id: Uuid::new_v4().to_string(),
                 launch_complete: false,
                 status: sanitize_status(stack_status_from_table(&table, &BTreeMap::new())),
                 processes: launches
@@ -4106,6 +4109,7 @@ mod tests {
         ));
         let state = super::PersistedStackState {
             state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-000000000001".to_owned(),
             launch_complete: true,
             status,
             processes: vec![super::PersistedProcessState {
@@ -4135,6 +4139,7 @@ mod tests {
                 "state_version",
                 "status",
                 "launch_complete",
+                "invocation_id",
             ])
         );
         let serialized = value.to_string();
@@ -4159,6 +4164,7 @@ mod tests {
         ));
         let old = super::PersistedStackState {
             state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-000000000001".to_owned(),
             launch_complete: false,
             status: status.clone(),
             processes: vec![super::PersistedProcessState {
@@ -4176,6 +4182,7 @@ mod tests {
         };
         let replacement = super::PersistedStackState {
             state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-000000000002".to_owned(),
             launch_complete: false,
             status,
             processes: vec![super::PersistedProcessState {
@@ -4207,6 +4214,12 @@ mod tests {
             old_identity,
             progressed_old.invocation_identity(),
             "lifecycle transitions changed the invocation identity"
+        );
+        progressed_old.processes.clear();
+        assert_eq!(
+            old_identity,
+            progressed_old.invocation_identity(),
+            "supervisor unregister changed the invocation identity"
         );
 
         super::with_stack_lock(&state_path, || super::write_stack_state(&state_path, &old))
@@ -4253,6 +4266,30 @@ mod tests {
     #[test]
     fn natural_exit_cleanup_does_not_delete_replacement_journal() {
         assert_old_cleanup_preserves_replacement_journal();
+    }
+
+    #[test]
+    fn empty_invocations_in_the_same_millisecond_have_distinct_identities() {
+        let status = super::sanitize_status(stack_status_from_table(
+            &status_table_with_private_metadata(),
+            &BTreeMap::new(),
+        ));
+        let first = super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+            launch_complete: false,
+            status: status.clone(),
+            processes: Vec::new(),
+            recorded_at_unix_ms: 1,
+        };
+        let second = super::PersistedStackState {
+            invocation_id: "00000000-0000-4000-8000-000000000002".to_owned(),
+            ..first.clone()
+        };
+
+        assert_ne!(first.invocation_identity(), second.invocation_identity());
+        super::validate_persisted_state(&first).expect("first empty invocation is valid");
+        super::validate_persisted_state(&second).expect("second empty invocation is valid");
     }
 
     #[test]
