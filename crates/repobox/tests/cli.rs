@@ -1198,13 +1198,28 @@ fn stack_state_is_atomic_private_and_secret_free() {
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
     );
+    for lock in ["state.lock", "state.launch.lock"] {
+        assert_eq!(
+            fs::metadata(path.parent().unwrap().join(lock))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "{lock} was not private"
+        );
+    }
     let artifacts = fs::read_dir(path.parent().unwrap())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(
         artifacts,
-        std::collections::BTreeSet::from(["state.json".into(), "state.lock".into()]),
+        std::collections::BTreeSet::from([
+            "state.json".into(),
+            "state.launch.lock".into(),
+            "state.lock".into(),
+        ]),
         "atomic write left an unexpected state artifact"
     );
     let contents = fs::read_to_string(&path).unwrap();
