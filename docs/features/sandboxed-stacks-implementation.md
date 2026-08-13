@@ -70,7 +70,7 @@ The reviewers' biggest structural finding: three tracks drafted independently ha
 | `agent-contract.md` error-code table | Append-only; **AX-4** owns format + drift test |
 | `Cargo.toml` members + `release.yml` crate arrays | Serialized **P2-2 → P3-3 → P3-5 → P4-2**; P3-3 adds `repobox-process`, P3-5 adds `repobox-runtime-native` |
 | `crates/repobox/src/app.rs` process/runtime extraction + `docs/architecture.md` crate/runtime sections | Serialized **P3-3 → P3-4 → P3-5**; P3-3 extracts only reusable process primitives, P3-4 consumes the process-owned log seam for Compose, P3-5 delegates the native arm |
-| Managed-provider role provisioning in `scripts/branch_smoke.sh`, `scripts/repobox-stack.sh`, shared helper, and focused governance test | **P0-7F** — post-P0-7 corrective owner; P0-8 consumes the live result and does not edit this surface |
+| Managed-provider role provisioning and backend Infisical bundle composition in `scripts/branch_smoke.sh`, `scripts/repobox-stack.sh`, shared helper, and focused governance test | **P0-7F** — post-P0-7 corrective owner; compose one `/shared`-then-`/api` invocation, validate shared application keys before child creation, and scrub Xata tooling plus Infisical auth before app/test exec; P0-8 consumes the live result and does not edit this surface |
 
 Mode provenance follows the same ownership boundary: P1A-6 loads `WorkspaceContext` and validates
 only explicit CLI mode flags; P1B-1 separately reads `REPOBOX_LOCAL`/`REPOBOX_BRANCH` and is the
