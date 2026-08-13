@@ -4762,8 +4762,12 @@
      "why": "The resolver (P1) and hosted mode (P4-4). The image mode must be a value on the same axis with the same precedence chain and the same mode_source reporting, not a parallel path."
     },
     {
-     "path": "crates/repobox-core/src/config.rs",
+     "path": "crates/repobox-core/src/workspace.rs",
      "why": "Where the workspace manifest types live; every struct uses #[serde(deny_unknown_fields)], derives JsonSchema, and validation returns a stable RepoboxError code."
+    },
+    {
+     "path": "crates/repobox-core/src/stack.rs",
+     "why": "AX-3's canonical stack wire types. P4-8 extends the shared BindingMode and binding/status payloads additively for image mode; the resolver imports these types instead of declaring a second enum."
     },
     {
      "path": "crates/repobox-runtime-compose/src/driver.rs",
@@ -4780,14 +4784,19 @@
    ],
    "changes": [
     {
-     "file": "crates/repobox-core/src/config.rs",
+     "file": "crates/repobox-core/src/workspace.rs",
      "action": "edit",
      "detail": "Add `ImageBindingConfig { registry: String, repository: String, tag: Option<String>, digest: Option<String> }` to the workspace-manifest binding type, `#[serde(deny_unknown_fields)]`, deriving the same trait set as its neighbours. validate() rejects a config where both tag and digest are None with code `image_reference_incomplete` (ErrorKind::Usage). Do not touch the `.repobox.yml` v1 types."
     },
     {
+     "file": "crates/repobox-core/src/stack.rs",
+     "action": "edit",
+     "detail": "Extend AX-3's canonical wire contract by adding `Image` to `BindingMode` and an additive optional `image_digest` field to each stack wire payload that reports a resolved binding (including stack status). Keep `schema_version: 1`, preserve explicit-null serialization conventions, and regenerate the committed schemas; do not declare a second binding-mode enum in the CLI crate."
+    },
+    {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Add `Image` to the binding-mode enum, legal for code-role bindings only (stateful bindings fail with `image_mode_illegal_for_state`, ErrorKind::Usage). Resolution: an explicit `digest:` wins; otherwise resolve `tag` to a digest exactly once per `stack up` by shelling `docker buildx imagetools inspect <registry>/<repository>:<tag> --format '{{.Manifest.Digest}}'`, failing with `image_digest_unresolved` (ErrorKind::NotFound) when the reference cannot be resolved and with `image_registry_unauthenticated` (ErrorKind::Authentication, exit 4) when the registry rejects the credential. Record the resolved digest in the binding table so `stack status --json` reports `image_digest`. Apply L1/L2/L3 env exactly as for `local` mode. Add the mismatch guard: for any env entry the manifest marks `build_arg: true`, compare the resolved value against the value baked into the image (read from the image config labels/env via `docker buildx imagetools inspect --raw`, or from an explicit manifest-declared expectation if the label is absent) and refuse with `image_build_arg_mismatch` (ErrorKind::Usage, exit 2) naming the offending variable and both values redacted through SecretRedactor. This is the \u00a73.4 requirement and must not be downgraded to a warning."
+     "detail": "Extend the existing resolver and runtime-planning logic to consume `repobox_core::stack::BindingMode::Image`, legal for code-role bindings only (stateful bindings fail with `image_mode_illegal_for_state`, ErrorKind::Usage). Resolution: an explicit `digest:` wins; otherwise resolve `tag` to a digest exactly once per `stack up` by shelling `docker buildx imagetools inspect <registry>/<repository>:<tag> --format '{{.Manifest.Digest}}'`, failing with `image_digest_unresolved` (ErrorKind::NotFound) when the reference cannot be resolved and with `image_registry_unauthenticated` (ErrorKind::Authentication, exit 4) when the registry rejects the credential. Record the resolved digest in the binding table so `stack status --json` reports `image_digest`. Apply L1/L2/L3 env exactly as for `local` mode. Add the mismatch guard: for any env entry the manifest marks `build_arg: true`, compare the resolved value against the value baked into the image (read from the image config labels/env via `docker buildx imagetools inspect --raw`, or from an explicit manifest-declared expectation if the label is absent) and refuse with `image_build_arg_mismatch` (ErrorKind::Usage, exit 2) naming the offending variable and both values redacted through SecretRedactor. This is the \u00a73.4 requirement and must not be downgraded to a warning."
     },
     {
      "file": "crates/repobox-runtime-compose/src/driver.rs",
@@ -4797,12 +4806,12 @@
     {
      "file": "crates/repobox/src/cli.rs",
      "action": "edit",
-     "detail": "Add `--image <SERVICE>` as a repeatable value flag on `stack up` with `env = \"REPOBOX_IMAGE\"`, comma-separated, mirroring --local/--hosted. Add an EXAMPLES block including `repobox stack up --image api --branch postgres --dry-run --json --no-input`."
+     "detail": "Consume and wire the repeatable `--image <SERVICE>` flag already declared by P1A-5; do not redeclare it or add a duplicate clap environment binding. Edit its help text/examples only as needed, including `repobox stack up --image api --branch postgres --dry-run --json --no-input`. `REPOBOX_IMAGE` remains a separately read resolver environment input so mode_source provenance stays accurate."
     },
     {
      "file": "crates/repobox/src/app.rs",
      "action": "edit",
-     "detail": "Emit the resolved digest in the DryRunPlan provider_calls (one PlannedCall with provider \"registry\", action \"pull\", resource \"<registry>/<repository>@sha256:...\"), include `image_digest` in `stack status --json`, and add `image` to the legal-modes list plus REPOBOX_IMAGE to the environment_variables array in agent_context() (line 2113)."
+     "detail": "Emit the resolved digest in the DryRunPlan provider_calls (one PlannedCall with provider \"registry\", action \"pull\", resource \"<registry>/<repository>@sha256:...\"), include `image_digest` in `stack status --json`, and append `image` to the legal-modes list plus REPOBOX_IMAGE to the environment_variables array through the agent_context() extension seam established by AX-5; preserve all existing workspace fields and schema_version 1."
     },
     {
      "file": "docs/configuration.md",
@@ -4813,6 +4822,31 @@
      "file": "docs/agent-contract.md",
      "action": "edit",
      "detail": "Add `image_reference_incomplete`, `image_mode_illegal_for_state`, `image_digest_unresolved`, `image_registry_unauthenticated`, and `image_build_arg_mismatch` to the stable error-code table with agent actions."
+    },
+    {
+     "file": "docs/schemas/workspace-config-v1.json",
+     "action": "edit",
+     "detail": "Generated artifact reflecting ImageBindingConfig; regenerate with scripts/generate-schemas.sh and commit the output unmodified."
+    },
+    {
+     "file": "docs/schemas/stack-plan-v1.json",
+     "action": "edit",
+     "detail": "Generated additive schema update for image mode and image_digest; regenerate with scripts/generate-schemas.sh and commit the output unmodified."
+    },
+    {
+     "file": "docs/schemas/stack-status-v1.json",
+     "action": "edit",
+     "detail": "Generated additive schema update for image mode and image_digest; regenerate with scripts/generate-schemas.sh and commit the output unmodified."
+    },
+    {
+     "file": "docs/cli-audit.json",
+     "action": "edit",
+     "detail": "Regenerate the machine-readable CLI audit after wiring the existing image surface; never hand-edit generated evidence."
+    },
+    {
+     "file": "docs/cli-audit.md",
+     "action": "edit",
+     "detail": "Regenerate the human-readable CLI audit after wiring the existing image surface; never hand-edit generated evidence."
     },
     {
      "file": "crates/repobox/tests/image_binding.rs",
@@ -4843,7 +4877,7 @@
     },
     {
      "check": "Help examples and committed schemas stay in sync.",
-     "command": "scripts/audit-help.sh && scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas"
+     "command": "scripts/audit-help.sh && scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas docs/cli-audit.json docs/cli-audit.md"
     },
     {
      "check": "agent-context advertises the image mode and REPOBOX_IMAGE.",
@@ -4862,7 +4896,7 @@
     "Xata/PlanetScale provider selection and the Phase 3 stop/restart/logs/status transform-parity work."
    ],
    "size": "M",
-   "agent_brief": "Working in /home/abhirup/.t3/worktrees/repobox/t3code-bb7e8fba, add the `image` value to the binding-mode axis: a service that would otherwise be `shared` (preprod's live deployment) instead runs as a local container from preprod's exact published image, pinned by digest. Read docs/features/sandboxed-stacks.md \u00a75 Phase 4 bullet 2 and \u00a77's 'shared means preprod's live deployment, not a pinned artifact' risk to understand what this buys \u2014 reproducibility, offline work, and the combination of pinned code with branched data, none of which are possible in Phase 1-3. This package depends on P4-6/P4-7 having actually published images; without a real digest to resolve there is nothing to test against.\n\nThe single most important behaviour is the build_arg mismatch refusal. Per \u00a73.4, vars marked `build_arg: true` (NEXT_PUBLIC_*, NEXT_SERVER_ACTIONS_ENCRYPTION_KEY, HARNESS_REPO_TOKEN) are compiled into the artifact at build time, so restarting a container with a new value silently has no effect. When the resolver computes a build_arg value that differs from the one baked into the pinned image, repobox must refuse with `image_build_arg_mismatch` (ErrorKind::Usage, exit 2) naming the variable \u2014 not warn. A warning here recreates exactly the class of 'configured but not really' bugs the design says repobox exists to prevent, and users will blame repobox for them. Redact both values through SecretRedactor before they appear in the message.\n\nSecond in importance: never run a floating tag. An explicit `digest:` in the manifest wins; otherwise resolve `tag` to a digest exactly once per `stack up` via `docker buildx imagetools inspect <ref> --format '{{.Manifest.Digest}}'`, surface it in the dry-run plan's PlannedCall resource and in `stack status --json` as `image_digest`, and give registry auth failures ErrorKind::Authentication so they exit 4 and an agent knows to re-authenticate rather than retry blindly. Add `image` to the resolver's existing mode enum with the same precedence chain and mode_source reporting as `local`/`hosted` \u2014 do not build a parallel path. On the compose side, an image binding emits a service with `image: <repo>@<digest>` and no `build:` key; add it alongside transform_project rather than reworking that function's remote_services/global_environment contract. Finally, honour the full agent contract: EXAMPLES blocks on every --help page you touch (scripts/audit-help.sh enforces it), regenerated and committed docs/schemas, every new error code in docs/agent-contract.md's table with a suggestion, and `image` plus REPOBOX_IMAGE surfaced in `agent-context --json`.",
+   "agent_brief": "Working in /home/abhirup/.t3/worktrees/repobox/t3code-bb7e8fba, add the `image` value to the binding-mode axis: a service that would otherwise be `shared` (preprod's live deployment) instead runs as a local container from preprod's exact published image, pinned by digest. Read docs/features/sandboxed-stacks.md \u00a75 Phase 4 bullet 2 and \u00a77's 'shared means preprod's live deployment, not a pinned artifact' risk to understand what this buys \u2014 reproducibility, offline work, and the combination of pinned code with branched data, none of which are possible in Phase 1-3. This package depends on P4-6/P4-7 having actually published images; without a real digest to resolve there is nothing to test against.\n\nThe single most important behaviour is the build_arg mismatch refusal. Per \u00a73.4, vars marked `build_arg: true` (NEXT_PUBLIC_*, NEXT_SERVER_ACTIONS_ENCRYPTION_KEY, HARNESS_REPO_TOKEN) are compiled into the artifact at build time, so restarting a container with a new value silently has no effect. When the resolver computes a build_arg value that differs from the one baked into the pinned image, repobox must refuse with `image_build_arg_mismatch` (ErrorKind::Usage, exit 2) naming the variable \u2014 not warn. A warning here recreates exactly the class of 'configured but not really' bugs the design says repobox exists to prevent, and users will blame repobox for them. Redact both values through SecretRedactor before they appear in the message.\n\nSecond in importance: never run a floating tag. An explicit `digest:` in the manifest wins; otherwise resolve `tag` to a digest exactly once per `stack up` via `docker buildx imagetools inspect <ref> --format '{{.Manifest.Digest}}'`, surface it in the dry-run plan's PlannedCall resource and in `stack status --json` as `image_digest`, and give registry auth failures ErrorKind::Authentication so they exit 4 and an agent knows to re-authenticate rather than retry blindly. Extend AX-3's canonical `BindingMode` in `crates/repobox-core/src/stack.rs`, then consume it in the resolver with the same precedence chain and mode_source reporting as `local`/`hosted` \u2014 do not build a parallel path. On the compose side, an image binding emits a service with `image: <repo>@<digest>` and no `build:` key; add it alongside transform_project rather than reworking that function's remote_services/global_environment contract. The repeatable `--image` flag is already declared by P1A-5; wire and document it without redeclaring it. Finally, honour the full agent contract: EXAMPLES blocks on every --help page you touch (scripts/audit-help.sh enforces it), regenerated and committed docs/schemas and docs/cli-audit.{json,md}, every new error code in docs/agent-contract.md's table with a suggestion, and `image` plus REPOBOX_IMAGE surfaced in `agent-context --json`.",
    "corrections": [
     "ImageBindingConfig lives in workspace.rs; cli.rs --image flag from P1A-5. Acceptance in fixture workspace. Regenerate docs/cli-audit.{json,md}.",
     "AX-6 FOLLOW-ON OWNERSHIP (2026-08-13): AX-6 proves current workspace shared/remote bindings never enter legacy `.repobox.yml` `config.services`; P4-8 additionally owns the image-specific executable regression because image mode does not exist before P4-8. Add a hermetic test named `image_bindings_never_enter_legacy_config_services` and run it in P4-8 acceptance."
