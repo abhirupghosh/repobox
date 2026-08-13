@@ -260,6 +260,7 @@ Repobox preserves these stable error codes:
 | `environment_provision_incomplete` / `environment_pull_incomplete` | All attempted calls returned, but durable steps or configured bindings are still incomplete. | Inspect the exact job and state; resume the lineage rather than treating the environment as ready. |
 | `compose_pinned_service_reference_unsupported` | A surviving Compose service reaches a removed service through `links`, `network_mode`, or `volumes_from`. | Edit the Compose file to remove the reference or stop pinning the target service; do not retry unchanged. |
 | `mixed_database_providers_unsupported` | One project config selects more than one database provider. | Configure every database service to use PlanetScale or every service to use Xata, then retry. |
+| `xata_provider_defaults_mismatch` | Xata services in one project select different sizing or region defaults, which one shared provider client cannot safely apply. | Configure every Xata service with the same region, instance type, PostgreSQL version, and replica count. |
 | `xata_replica_count_invalid` | The configured Xata replica count cannot be represented by the provider client. | Set each Xata service replica count between 0 and 255, then retry. |
 
 Process stderr is drained concurrently, limited to the last 64 KiB, and
