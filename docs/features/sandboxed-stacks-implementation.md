@@ -68,7 +68,8 @@ The reviewers' biggest structural finding: three tracks drafted independently ha
 | Committed workspace-manifest fixture | **P1A-3** (one copy; consumers reference it) |
 | `repobox help stack` | **AX-4** creates the topic and not-found wiring; **P1A-7** only appends workspace/configuration guidance after AX-4 |
 | `agent-contract.md` error-code table | Append-only; **AX-4** owns format + drift test |
-| `Cargo.toml` members + `release.yml` crate arrays | Serialized P2-2 → P3-5 → P4-2 |
+| `Cargo.toml` members + `release.yml` crate arrays | Serialized **P2-2 → P3-3 → P3-5 → P4-2**; P3-3 adds `repobox-process`, P3-5 adds `repobox-runtime-native` |
+| `crates/repobox/src/app.rs` process/runtime extraction + `docs/architecture.md` crate/runtime sections | Serialized **P3-3 → P3-4 → P3-5**; P3-3 extracts only reusable process primitives, P3-4 consumes the process-owned log seam for Compose, P3-5 delegates the native arm |
 | Managed-provider role provisioning in `scripts/branch_smoke.sh`, `scripts/repobox-stack.sh`, shared helper, and focused governance test | **P0-7F** — post-P0-7 corrective owner; P0-8 consumes the live result and does not edit this surface |
 
 Mode provenance follows the same ownership boundary: P1A-6 loads `WorkspaceContext` and validates
@@ -102,7 +103,7 @@ before signalling; persisted HTTP(S) URLs contain no userinfo, query, or fragmen
 | D4 | Master-key distribution (design requires cross-machine-identical derived secrets) | P1B-5, P1B-7 | Master key in Infisical (machine identity); OS keyring as cache |
 | D5 | Home for ops runbooks | — | **Applied**: `platform/docs/runbooks/` with `.html` pairs |
 | D6 | SemVer/CHANGELOG for the `DatabaseProvider` trait break (published crate) | P2-1 | Pre-1.0 minor with documented break + CHANGELOG entry |
-| D7 | tokio + unix-only nix into published `repobox-core` | P3-3 | Feature-flag it, or keep supervision in the bin crate |
+| D7 | Reusable process supervision without coupling published `repobox-core` to tokio/nix process APIs | P3-3, P3-4, P3-5 | **Resolved 2026-08-13 (user): new published `repobox-process` crate, no feature flag.** Dependency direction is `repobox-core ← repobox-process ← runtime adapters`; core keeps only runtime identity/status contracts, while live-child/log-stream APIs stay in `repobox-process`. |
 | D8 | `stack_status` schema: separate file vs `stack_plan` variant | AX-3 | Separate `stack-status-v1.json` |
 | D9 | Hosted runtime `stop()` semantics | P4-2 | **Applied**: no-op success; deletion is explicit |
 | D10 | Registry for image publishing | P4-6, P4-7 | GHCR, org-scoped |
