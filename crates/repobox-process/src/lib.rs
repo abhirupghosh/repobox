@@ -669,7 +669,7 @@ mod tests {
     use std::path::Path;
     #[cfg(target_os = "linux")]
     use std::process::Stdio;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     #[cfg(target_os = "linux")]
     use std::time::Duration;
@@ -857,8 +857,8 @@ mod tests {
 
     #[tokio::test]
     async fn reaped_log_stream_releases_reservation_while_retained() {
-        let released = Arc::new(AtomicBool::new(false));
-        let release_flag = Arc::clone(&released);
+        let releases = Arc::new(AtomicUsize::new(0));
+        let release_count = Arc::clone(&releases);
         let child = tokio::process::Command::new("rustc")
             .arg("--version")
             .stdout(std::process::Stdio::piped())
@@ -875,11 +875,15 @@ mod tests {
         )
         .await
         .unwrap()
-        .with_release_on_drop(move || release_flag.store(true, Ordering::SeqCst));
+        .with_release_on_drop(move || {
+            release_count.fetch_add(1, Ordering::SeqCst);
+        });
 
         stream.wait().await.unwrap();
-        assert!(released.load(Ordering::SeqCst));
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
         assert_eq!(stream.diagnostic_service, "test");
+        drop(stream);
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
     }
 
     #[test]
