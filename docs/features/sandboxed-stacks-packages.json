@@ -4762,8 +4762,12 @@
      "why": "The resolver (P1) and hosted mode (P4-4). The image mode must be a value on the same axis with the same precedence chain and the same mode_source reporting, not a parallel path."
     },
     {
-     "path": "crates/repobox-core/src/config.rs",
+     "path": "crates/repobox-core/src/workspace.rs",
      "why": "Where the workspace manifest types live; every struct uses #[serde(deny_unknown_fields)], derives JsonSchema, and validation returns a stable RepoboxError code."
+    },
+    {
+     "path": "crates/repobox-core/src/stack.rs",
+     "why": "AX-3's canonical stack wire types. P4-8 extends the shared BindingMode and binding/status payloads additively for image mode; the resolver imports these types instead of declaring a second enum."
     },
     {
      "path": "crates/repobox-runtime-compose/src/driver.rs",
@@ -4780,14 +4784,19 @@
    ],
    "changes": [
     {
-     "file": "crates/repobox-core/src/config.rs",
+     "file": "crates/repobox-core/src/workspace.rs",
      "action": "edit",
      "detail": "Add `ImageBindingConfig { registry: String, repository: String, tag: Option<String>, digest: Option<String> }` to the workspace-manifest binding type, `#[serde(deny_unknown_fields)]`, deriving the same trait set as its neighbours. validate() rejects a config where both tag and digest are None with code `image_reference_incomplete` (ErrorKind::Usage). Do not touch the `.repobox.yml` v1 types."
     },
     {
+     "file": "crates/repobox-core/src/stack.rs",
+     "action": "edit",
+     "detail": "Extend AX-3's canonical wire contract by adding `Image` to `BindingMode` and an additive optional `image_digest` field to each stack wire payload that reports a resolved binding (including stack status). Keep `schema_version: 1`, preserve explicit-null serialization conventions, and regenerate the committed schemas; do not declare a second binding-mode enum in the CLI crate."
+    },
+    {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Add `Image` to the binding-mode enum, legal for code-role bindings only (stateful bindings fail with `image_mode_illegal_for_state`, ErrorKind::Usage). Resolution: an explicit `digest:` wins; otherwise resolve `tag` to a digest exactly once per `stack up` by shelling `docker buildx imagetools inspect <registry>/<repository>:<tag> --format '{{.Manifest.Digest}}'`, failing with `image_digest_unresolved` (ErrorKind::NotFound) when the reference cannot be resolved and with `image_registry_unauthenticated` (ErrorKind::Authentication, exit 4) when the registry rejects the credential. Record the resolved digest in the binding table so `stack status --json` reports `image_digest`. Apply L1/L2/L3 env exactly as for `local` mode. Add the mismatch guard: for any env entry the manifest marks `build_arg: true`, compare the resolved value against the value baked into the image (read from the image config labels/env via `docker buildx imagetools inspect --raw`, or from an explicit manifest-declared expectation if the label is absent) and refuse with `image_build_arg_mismatch` (ErrorKind::Usage, exit 2) naming the offending variable and both values redacted through SecretRedactor. This is the \u00a73.4 requirement and must not be downgraded to a warning."
+     "detail": "Extend the existing resolver and runtime-planning logic to consume `repobox_core::stack::BindingMode::Image`, legal for code-role bindings only (stateful bindings fail with `image_mode_illegal_for_state`, ErrorKind::Usage). Resolution: an explicit `digest:` wins; otherwise resolve `tag` to a digest exactly once per `stack up` by shelling `docker buildx imagetools inspect <registry>/<repository>:<tag> --format '{{.Manifest.Digest}}'`, failing with `image_digest_unresolved` (ErrorKind::NotFound) when the reference cannot be resolved and with `image_registry_unauthenticated` (ErrorKind::Authentication, exit 4) when the registry rejects the credential. Record the resolved digest in the binding table so `stack status --json` reports `image_digest`. Apply L1/L2/L3 env exactly as for `local` mode. Add the mismatch guard: for any env entry the manifest marks `build_arg: true`, compare the resolved value against the value baked into the image (read from the image config labels/env via `docker buildx imagetools inspect --raw`, or from an explicit manifest-declared expectation if the label is absent) and refuse with `image_build_arg_mismatch` (ErrorKind::Usage, exit 2) naming the offending variable and both values redacted through SecretRedactor. This is the \u00a73.4 requirement and must not be downgraded to a warning."
     },
     {
      "file": "crates/repobox-runtime-compose/src/driver.rs",
@@ -4797,12 +4806,12 @@
     {
      "file": "crates/repobox/src/cli.rs",
      "action": "edit",
-     "detail": "Add `--image <SERVICE>` as a repeatable value flag on `stack up` with `env = \"REPOBOX_IMAGE\"`, comma-separated, mirroring --local/--hosted. Add an EXAMPLES block including `repobox stack up --image api --branch postgres --dry-run --json --no-input`."
+     "detail": "Consume and wire the repeatable `--image <SERVICE>` flag already declared by P1A-5; do not redeclare it or add a duplicate clap environment binding. Edit its help text/examples only as needed, including `repobox stack up --image api --branch postgres --dry-run --json --no-input`. `REPOBOX_IMAGE` remains a separately read resolver environment input so mode_source provenance stays accurate."
     },
     {
      "file": "crates/repobox/src/app.rs",
      "action": "edit",
-     "detail": "Emit the resolved digest in the DryRunPlan provider_calls (one PlannedCall with provider \"registry\", action \"pull\", resource \"<registry>/<repository>@sha256:...\"), include `image_digest` in `stack status --json`, and add `image` to the legal-modes list plus REPOBOX_IMAGE to the environment_variables array in agent_context() (line 2113)."
+     "detail": "Emit the resolved digest in the DryRunPlan provider_calls (one PlannedCall with provider \"registry\", action \"pull\", resource \"<registry>/<repository>@sha256:...\"), include `image_digest` in `stack status --json`, and append `image` to the legal-modes list plus REPOBOX_IMAGE to the environment_variables array through the agent_context() extension seam established by AX-5; preserve all existing workspace fields and schema_version 1."
     },
     {
      "file": "docs/configuration.md",
@@ -4813,6 +4822,36 @@
      "file": "docs/agent-contract.md",
      "action": "edit",
      "detail": "Add `image_reference_incomplete`, `image_mode_illegal_for_state`, `image_digest_unresolved`, `image_registry_unauthenticated`, and `image_build_arg_mismatch` to the stable error-code table with agent actions."
+    },
+    {
+     "file": "docs/schemas/workspace-config-v1.json",
+     "action": "edit",
+     "detail": "Generated artifact reflecting ImageBindingConfig; regenerate with scripts/generate-schemas.sh and commit the output unmodified."
+    },
+    {
+     "file": "docs/schemas/stack-plan-v1.json",
+     "action": "edit",
+     "detail": "Generated additive schema update for image mode and image_digest; regenerate with scripts/generate-schemas.sh and commit the output unmodified."
+    },
+    {
+     "file": "docs/schemas/stack-status-v1.json",
+     "action": "edit",
+     "detail": "Generated additive schema update for image mode and image_digest; regenerate with scripts/generate-schemas.sh and commit the output unmodified."
+    },
+    {
+     "file": "docs/cli-audit.json",
+     "action": "edit",
+     "detail": "Refresh the machine-readable evidence by rerunning the documented `cli-design` tier-3 rubric against the current binary and source. Record explicit evidence for image mode and `REPOBOX_IMAGE`; this file is reviewed audit evidence, not output of scripts/generate-schemas.sh."
+    },
+    {
+     "file": "docs/cli-audit.md",
+     "action": "edit",
+     "detail": "Refresh the human-readable executed evidence and tier-3 rubric outcome from current commands, including image mode and `REPOBOX_IMAGE`. Preserve the documented rubric format; this file is reviewed audit evidence, not generated output."
+    },
+    {
+     "file": "crates/repobox/tests/image_binding.rs",
+     "action": "create",
+     "detail": "Add the hermetic regression `image_bindings_never_enter_legacy_config_services`. Load an image binding through the workspace-manifest surface and prove it remains absent from legacy `.repobox.yml` `RepoboxConfig.services`; do not satisfy this with a source-text grep. This executable design invariant is owned here because P4-8 introduces image mode, while AX-6 is test-only and lands before the deferred mode exists."
     }
    ],
    "acceptance": [
@@ -4833,8 +4872,16 @@
      "command": "cargo test -p repobox-runtime-compose --locked image_binding_emits_digest_pinned_service"
     },
     {
+     "check": "Image bindings remain on the workspace resolver surface and never enter legacy config.services.",
+     "command": "cargo test -p repobox --test image_binding --locked image_bindings_never_enter_legacy_config_services -- --exact"
+    },
+    {
      "check": "Help examples and committed schemas stay in sync.",
      "command": "scripts/audit-help.sh && scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas"
+    },
+    {
+     "check": "The refreshed tier-3 audit records executable image-mode and REPOBOX_IMAGE evidence in both representations.",
+     "command": "jq -e '(.tier == \"T3\") and (([.answers[] | (.evidence? // .reason? // \"\")] | join(\" \")) as $evidence | ($evidence | test(\"image\"; \"i\")) and ($evidence | test(\"REPOBOX_IMAGE\")))' docs/cli-audit.json && rg -qi 'image' docs/cli-audit.md && rg -q 'REPOBOX_IMAGE' docs/cli-audit.md"
     },
     {
      "check": "agent-context advertises the image mode and REPOBOX_IMAGE.",
@@ -4853,9 +4900,10 @@
     "Xata/PlanetScale provider selection and the Phase 3 stop/restart/logs/status transform-parity work."
    ],
    "size": "M",
-   "agent_brief": "Working in /home/abhirup/.t3/worktrees/repobox/t3code-bb7e8fba, add the `image` value to the binding-mode axis: a service that would otherwise be `shared` (preprod's live deployment) instead runs as a local container from preprod's exact published image, pinned by digest. Read docs/features/sandboxed-stacks.md \u00a75 Phase 4 bullet 2 and \u00a77's 'shared means preprod's live deployment, not a pinned artifact' risk to understand what this buys \u2014 reproducibility, offline work, and the combination of pinned code with branched data, none of which are possible in Phase 1-3. This package depends on P4-6/P4-7 having actually published images; without a real digest to resolve there is nothing to test against.\n\nThe single most important behaviour is the build_arg mismatch refusal. Per \u00a73.4, vars marked `build_arg: true` (NEXT_PUBLIC_*, NEXT_SERVER_ACTIONS_ENCRYPTION_KEY, HARNESS_REPO_TOKEN) are compiled into the artifact at build time, so restarting a container with a new value silently has no effect. When the resolver computes a build_arg value that differs from the one baked into the pinned image, repobox must refuse with `image_build_arg_mismatch` (ErrorKind::Usage, exit 2) naming the variable \u2014 not warn. A warning here recreates exactly the class of 'configured but not really' bugs the design says repobox exists to prevent, and users will blame repobox for them. Redact both values through SecretRedactor before they appear in the message.\n\nSecond in importance: never run a floating tag. An explicit `digest:` in the manifest wins; otherwise resolve `tag` to a digest exactly once per `stack up` via `docker buildx imagetools inspect <ref> --format '{{.Manifest.Digest}}'`, surface it in the dry-run plan's PlannedCall resource and in `stack status --json` as `image_digest`, and give registry auth failures ErrorKind::Authentication so they exit 4 and an agent knows to re-authenticate rather than retry blindly. Add `image` to the resolver's existing mode enum with the same precedence chain and mode_source reporting as `local`/`hosted` \u2014 do not build a parallel path. On the compose side, an image binding emits a service with `image: <repo>@<digest>` and no `build:` key; add it alongside transform_project rather than reworking that function's remote_services/global_environment contract. Finally, honour the full agent contract: EXAMPLES blocks on every --help page you touch (scripts/audit-help.sh enforces it), regenerated and committed docs/schemas, every new error code in docs/agent-contract.md's table with a suggestion, and `image` plus REPOBOX_IMAGE surfaced in `agent-context --json`.",
+   "agent_brief": "Working in /home/abhirup/.t3/worktrees/repobox/t3code-bb7e8fba, add the `image` value to the binding-mode axis: a service that would otherwise be `shared` (preprod's live deployment) instead runs as a local container from preprod's exact published image, pinned by digest. Read docs/features/sandboxed-stacks.md \u00a75 Phase 4 bullet 2 and \u00a77's 'shared means preprod's live deployment, not a pinned artifact' risk to understand what this buys \u2014 reproducibility, offline work, and the combination of pinned code with branched data, none of which are possible in Phase 1-3. This package depends on P4-6/P4-7 having actually published images; without a real digest to resolve there is nothing to test against.\n\nThe single most important behaviour is the build_arg mismatch refusal. Per \u00a73.4, vars marked `build_arg: true` (NEXT_PUBLIC_*, NEXT_SERVER_ACTIONS_ENCRYPTION_KEY, HARNESS_REPO_TOKEN) are compiled into the artifact at build time, so restarting a container with a new value silently has no effect. When the resolver computes a build_arg value that differs from the one baked into the pinned image, repobox must refuse with `image_build_arg_mismatch` (ErrorKind::Usage, exit 2) naming the variable \u2014 not warn. A warning here recreates exactly the class of 'configured but not really' bugs the design says repobox exists to prevent, and users will blame repobox for them. Redact both values through SecretRedactor before they appear in the message.\n\nSecond in importance: never run a floating tag. An explicit `digest:` in the manifest wins; otherwise resolve `tag` to a digest exactly once per `stack up` via `docker buildx imagetools inspect <ref> --format '{{.Manifest.Digest}}'`, surface it in the dry-run plan's PlannedCall resource and in `stack status --json` as `image_digest`, and give registry auth failures ErrorKind::Authentication so they exit 4 and an agent knows to re-authenticate rather than retry blindly. Extend AX-3's canonical `BindingMode` in `crates/repobox-core/src/stack.rs`, then consume it in the resolver with the same precedence chain and mode_source reporting as `local`/`hosted` \u2014 do not build a parallel path. On the compose side, an image binding emits a service with `image: <repo>@<digest>` and no `build:` key; add it alongside transform_project rather than reworking that function's remote_services/global_environment contract. The repeatable `--image` flag is already declared by P1A-5; wire and document it without redeclaring it. Finally, honour the full agent contract: EXAMPLES blocks on every --help page you touch (scripts/audit-help.sh enforces it), regenerated and committed docs/schemas, refreshed tier-3 evidence in docs/cli-audit.{json,md}, every new error code in docs/agent-contract.md's table with a suggestion, and `image` plus REPOBOX_IMAGE surfaced in `agent-context --json`.",
    "corrections": [
-    "ImageBindingConfig lives in workspace.rs; cli.rs --image flag from P1A-5. Acceptance in fixture workspace. Regenerate docs/cli-audit.{json,md}."
+    "ImageBindingConfig lives in workspace.rs; cli.rs --image flag from P1A-5. Acceptance in fixture workspace. Refresh docs/cli-audit.{json,md} by rerunning the documented cli-design tier-3 rubric and current evidence commands; these audit files are not generated by generate-schemas.sh.",
+    "AX-6 FOLLOW-ON OWNERSHIP (2026-08-13): AX-6 proves current workspace shared/remote bindings never enter legacy `.repobox.yml` `config.services`; P4-8 additionally owns the image-specific executable regression because image mode does not exist before P4-8. Add a hermetic test named `image_bindings_never_enter_legacy_config_services` and run it in P4-8 acceptance."
    ]
   },
   {
@@ -5427,7 +5475,7 @@
     {
      "file": "crates/repobox/tests/golden.rs",
      "action": "create",
-     "detail": "New integration test file, `#![cfg(unix)]`, with locally-defined `command`/`isolated_command` helpers copied from tests/cli.rs. Contains a `normalize(serde_json::Value) -> serde_json::Value` that recursively replaces the value of any key named `timestamp` with `\"<timestamp>\"`, any `version` / `manifest_path` / `config_path` / `repository` value with a placeholder, any absolute path under the test tempdir with `<repo>`, and any uuid-shaped string with `<uuid>`; and an `assert_golden(name, value)` helper comparing normalized, key-sorted JSON against `crates/repobox/tests/golden/<name>.json`, rewriting the file instead of asserting when `REPOBOX_UPDATE_GOLDEN=1` (documented in a file-level comment). Tests, each running the binary with `--dry-run --json --no-input` (or `--json --no-input` for reads) against P1A-3's committed fixture workspace so no network, keyring, or provider call occurs: `golden_stack_plan_frontend_only` (--local web); `golden_stack_plan_branched_backend` (--local api --local worker --branch postgres; must show temporal forced local with `mode_source: \"guard\"` and `guard.code: \"shared_temporal_refused\"`); `golden_stack_plan_full_stack` (--local web --local api; must show the shared-frontend warning); `golden_stack_status_not_running`; `golden_stack_url`; `golden_agent_context_workspace` (the `.data.workspace` sub-object only); `golden_error_migration_refused` (stderr envelope, exit code 5); `golden_error_illegal_mode` (stderr envelope, exit code 2). Plus `goldens_are_deterministic`, which runs one plan command twice and asserts the normalized outputs are byte-identical."
+     "detail": "New integration test file, `#![cfg(unix)]`, with locally-defined `command`/`isolated_command` helpers copied from tests/cli.rs. Contains a `normalize(serde_json::Value) -> serde_json::Value` that recursively replaces the value of any key named `timestamp` with `\"<timestamp>\"`, any `version` / `manifest_path` / `config_path` / `repository` value with a placeholder, any absolute path under the test tempdir with `<repo>`, and any uuid-shaped string with `<uuid>`; and an `assert_golden(name, value)` helper comparing normalized, key-sorted JSON against `crates/repobox/tests/golden/<name>.json`, rewriting instead of asserting when `REPOBOX_UPDATE_GOLDEN=1` (documented in a file-level comment). The three stack-plan goldens capture and normalize the FIRST JSONL object from `stack up --dry-run --json`: the real `StreamEvent` with `event: \"plan\"`, `sequence`, `timestamp`, and `data`; they must never fabricate a top-level `command` field. Tests run against a temporary copy of P1A-3's committed fixture workspace with pinned HOME/XDG directories so no network, keyring, or provider call occurs: `golden_stack_plan_frontend_only` (--local web); `golden_stack_plan_branched_backend` (--local api --local worker --branch postgres; must show temporal forced local with `mode_source: \"guard\"` and `guard.code: \"shared_temporal_refused\"`); `golden_stack_plan_full_stack` (--local web --local api; must show the shared-frontend warning); `golden_stack_status_not_running` invokes the read-only status command without durable state, captures stderr, asserts exit 3 and `stack_not_running`, and normalizes its state path; `golden_stack_url` first writes a secret-free, schema-valid current-version durable-state fixture with no process records and one sanitized public `web` URL into the isolated XDG state directory, then invokes the read-only URL command and captures its successful `SuccessEnvelope`; `golden_agent_context_workspace` captures the `.data.workspace` sub-object only; `golden_error_migration_refused` captures stderr and exit code 5; `golden_error_illegal_mode` captures stderr and exit code 2. Plus `goldens_are_deterministic`, which runs one plan command twice and asserts the normalized outputs are byte-identical; `stack_up_dry_run_makes_zero_provider_calls`, which installs fail-fast shims for every provider/network executable available to the production path, asserts no shim is invoked, asserts every plan has `provider_calls: []`, and proves no durable state artifact was created; and `workspace_bindings_never_enter_legacy_config_services`, which seeds a valid empty-services `.repobox.yml`, runs a current shared/local workspace dry-run, then proves the legacy file is byte-identical and `RepoboxConfig.services` contains none of the workspace binding names (`api`, `web`, `worker`). Local test-fixture file writes are permitted only under the isolated temporary repository and HOME/XDG directories; no CLI invocation may perform a non-dry-run mutation."
     },
     {
      "file": "crates/repobox/tests/golden/",
@@ -5449,12 +5497,16 @@
      "command": "for f in crates/repobox/tests/golden/error_*.json; do jq -e '.schema_version == 1 and (.error.kind|type==\"string\") and (.error.code|type==\"string\") and (.error.suggestion|type==\"string\" and length>0)' \"$f\" >/dev/null || { echo \"BAD: $f\"; exit 1; }; done; echo OK"
     },
     {
-     "check": "The plan goldens use the versioned success envelope.",
-     "command": "for f in crates/repobox/tests/golden/stack_plan_*.json; do jq -e '.schema_version == 1 and (.command|type==\"string\") and (.data.bindings|type==\"array\")' \"$f\" >/dev/null || { echo \"BAD: $f\"; exit 1; }; done; echo OK"
+     "check": "The plan goldens use the actual versioned JSONL plan-event envelope.",
+     "command": "for f in crates/repobox/tests/golden/stack_plan_*.json; do jq -e '.schema_version == 1 and .event == \"plan\" and (.sequence|type==\"number\") and (.timestamp == \"<timestamp>\") and (.data.bindings|type==\"array\")' \"$f\" >/dev/null || { echo \"BAD: $f\"; exit 1; }; done; echo OK"
     },
     {
      "check": "The guard golden proves machine-readable guard attribution.",
      "command": "jq -e '[.data.bindings[] | select(.name==\"temporal\")] | .[0] | .mode==\"local\" and .mode_source==\"guard\" and .guard.code==\"shared_temporal_refused\" and (.guard.reason|length>0)' crates/repobox/tests/golden/stack_plan_branched_backend.json"
+    },
+    {
+     "check": "The not-running status golden is the stable exit-3 error envelope, while the URL golden is a successful read envelope.",
+     "command": "jq -e '.schema_version == 1 and .error.kind == \"not_found\" and .error.code == \"stack_not_running\" and (.error.suggestion|type==\"string\" and length>0)' crates/repobox/tests/golden/stack_status_not_running.json && jq -e '.schema_version == 1 and .command == \"stack url\" and (.data.environment|type==\"string\") and (.data.urls.web|type==\"string\")' crates/repobox/tests/golden/stack_url.json"
     },
     {
      "check": "No golden contains a credential-shaped string.",
@@ -5463,6 +5515,14 @@
     {
      "check": "Output is deterministic across runs.",
      "command": "cargo test -p repobox --test golden goldens_are_deterministic"
+    },
+    {
+     "check": "Stack dry-run remains hermetic and performs zero provider or network calls.",
+     "command": "cargo test -p repobox --test golden stack_up_dry_run_makes_zero_provider_calls -- --exact"
+    },
+    {
+     "check": "Current workspace shared/remote bindings never enter legacy config.services.",
+     "command": "cargo test -p repobox --test golden workspace_bindings_never_enter_legacy_config_services -- --exact"
     },
     {
      "check": "Full gate suite green.",
@@ -5479,7 +5539,10 @@
    "size": "M",
    "agent_brief": "You are freezing the exact JSON bytes of every `repobox stack` surface with golden-file tests. Read crates/repobox/tests/cli.rs first for the hermetic-test pattern \u2014 `fake_repository()` and `isolated_command()` pin HOME, all three XDG dirs, REPOBOX_NO_UPDATE_CHECK=1, and strip the PlanetScale token variables; copy those helpers into your new file, because integration tests are separate crates and tests/cli.rs is fenced off. Then read crates/repobox/src/output.rs (pretty-printed SuccessEnvelope on stdout, compact JSONL StreamEvents carrying a `timestamp`) so your normalizer handles both, and docs/features/sandboxed-stacks.md \u00a72(a)-(c) for the three canonical compositions.\n\nCreate crates/repobox/tests/golden.rs with a recursive `normalize` that blanks `timestamp`, tool version, absolute paths under the test tempdir, and uuid-shaped strings; an `assert_golden(name, value)` helper comparing key-sorted normalized JSON against crates/repobox/tests/golden/<name>.json, rewriting instead of asserting when `REPOBOX_UPDATE_GOLDEN=1` (document that env var in a file-level comment); and the eight goldens listed in this package's changes plus `goldens_are_deterministic`. Every command runs with `--dry-run --json --no-input` (or `--json --no-input` for reads) against the committed fixture at crates/repobox/tests/fixtures/neura-workspace, so no test touches the network, a provider, or the keyring.\n\nThree goldens carry contract weight and must be exact: stack_plan_branched_backend must show temporal with `mode:\"local\"`, `mode_source:\"guard\"`, `guard.code:\"shared_temporal_refused\"` and a non-empty reason; the two error goldens must show `{schema_version, error:{kind, code, message, suggestion}}` with a non-empty suggestion and the right exit code (5 for the migration refusal, 2 for the illegal mode). Generate the golden files by running the suite once with REPOBOX_UPDATE_GOLDEN=1, commit them verbatim, and prove `git status --porcelain crates/repobox/tests/golden` is empty after a normal run. If a golden reveals a genuine shape defect \u2014 a missing optional key that should be explicit null, a leaked credential \u2014 do not fix the source here; record it as a finding against the owning package. Verify with all eight acceptance commands.",
    "corrections": [
-    "Single golden-file owner (P1B-3's fixtures deleted). Depends on P1B-7+P1B-8+P1B-9 (goldens need real stack up --dry-run --json plus live lifecycle/status/url output). Add two cross-cutting tests: (a) stack up --dry-run makes zero provider/network calls end-to-end; (b) pinned services never enter config.services (design \u00a75 invariant)."
+    "Single golden-file owner (P1B-3's fixtures deleted). Depends on P1B-7+P1B-8+P1B-9 (goldens need real stack up --dry-run --json plus live lifecycle/status/url output). Add cross-cutting hermetic tests proving stack up --dry-run makes zero provider/network calls end-to-end and writes no durable state, and proving current workspace shared/remote bindings never enter legacy `.repobox.yml` `config.services`.",
+    "CONTRACT REPAIR (2026-08-13): stack up --dry-run --json is a JSONL streaming mutation. Plan goldens freeze its first `StreamEvent` (`event: plan`, sequence, normalized timestamp, and data), not a fabricated SuccessEnvelope `command` field. `golden_stack_status_not_running` freezes the real exit-3 `stack_not_running` stderr envelope; `golden_stack_url` seeds only a secret-free current-version durable-state test fixture under isolated XDG state and freezes the successful read-only URL SuccessEnvelope.",
+    "P1B-9 BASE REQUIREMENT: the status and URL goldens describe the P1B-9 lifecycle implementation, not pre-P1B-9 main. Dispatch AX-6 only from a base containing P1B-9; on that base, missing durable state returns exit 3 with `stack_not_running`, while a valid secret-free state fixture is read successfully by `stack url`. If either behavior is absent, STOP instead of changing the golden or widening AX-6's test-only fence.",
+    "AX-6 owns the executable invariant for current shared/remote workspace bindings. The image-specific extension is assigned to P4-8, the package that introduces image mode; AX-6 must not invent deferred Phase-4 behavior or edit source to express it."
    ]
   },
   {
