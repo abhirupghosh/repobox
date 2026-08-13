@@ -2797,6 +2797,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "repobox-provider-xata"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "repobox-core",
+ "reqwest",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+ "wiremock",
+]
+
+[[package]]
 name = "repobox-runtime-compose"
 version = "0.1.0"
 dependencies = [
