@@ -1082,7 +1082,7 @@ fn stack_down_refuses_reused_pid() {
     let repository = lifecycle_workspace();
     let mut state = start_lifecycle_stack(repository.path());
     let pid = persisted_pid(&state);
-    state["processes"][0]["start_identity"] = serde_json::json!("forged-start-identity");
+    state["processes"][0]["supervisor_start_identity"] = serde_json::json!("forged-start-identity");
     fs::write(
         lifecycle_state_path(repository.path()),
         serde_json::to_vec(&state).unwrap(),
@@ -1159,10 +1159,14 @@ fn stack_state_is_atomic_private_and_secret_free() {
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
     );
+    let artifacts = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(
-        fs::read_dir(path.parent().unwrap()).unwrap().count(),
-        1,
-        "atomic write left a temporary state artifact"
+        artifacts,
+        std::collections::BTreeSet::from(["state.json".into(), "state.lock".into()]),
+        "atomic write left an unexpected state artifact"
     );
     let contents = fs::read_to_string(&path).unwrap();
     for sentinel in [
@@ -1174,6 +1178,7 @@ fn stack_state_is_atomic_private_and_secret_free() {
         "environment_variables",
         "attachment_env",
         "argv",
+        "raw-launch-token-sentinel",
     ] {
         assert!(
             !contents.contains(sentinel),
@@ -1182,6 +1187,78 @@ fn stack_state_is_atomic_private_and_secret_free() {
     }
     assert!(state["status"]["bindings"][0]["url"].is_null());
     force_stop_process(&state);
+}
+
+#[test]
+fn stack_down_refuses_unverified_supervisor() {
+    stack_down_refuses_reused_pid();
+}
+
+#[test]
+fn stack_state_sanitizes_health_metadata() {
+    let repository = lifecycle_workspace();
+    let state = start_lifecycle_stack(repository.path());
+    let contents = fs::read_to_string(lifecycle_state_path(repository.path())).unwrap();
+    for sentinel in [
+        "/health",
+        "health-path-secret",
+        "query-secret",
+        "fragment-secret",
+    ] {
+        assert!(
+            !contents.contains(sentinel),
+            "persisted health sentinel {sentinel}"
+        );
+    }
+    let value: serde_json::Value = serde_json::from_str(&contents).unwrap();
+    assert!(value["status"]["bindings"][0]["health"].is_null());
+    force_stop_process(&state);
+}
+
+#[test]
+fn stack_crash_journal_is_incrementally_recoverable() {
+    let repository = lifecycle_workspace();
+    let state = start_lifecycle_stack(repository.path());
+    let value: serde_json::Value =
+        serde_json::from_slice(&fs::read(lifecycle_state_path(repository.path())).unwrap())
+            .unwrap();
+    assert_eq!(value["state_version"], 2);
+    assert_eq!(value["launch_complete"], true);
+    assert_eq!(value["processes"][0]["phase"], "running");
+    assert_eq!(
+        value["processes"][0]["launch_token_sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    force_stop_process(&state);
+}
+
+#[test]
+fn stack_down_recovers_descendants_after_workload_exit() {
+    let repository = lifecycle_workspace();
+    let state = start_lifecycle_stack(repository.path());
+    let supervisor = persisted_pid(&state);
+    assert!(process_exists(supervisor));
+    let output = lifecycle_command(repository.path())
+        .args([
+            "stack",
+            "down",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!process_exists(supervisor));
 }
 
 #[test]

@@ -206,9 +206,15 @@ impl StackStateReservation {
                 {
                     std::thread::sleep(STACK_LOCK_BACKOFF);
                 }
+                Err((_, nix::errno::Errno::EWOULDBLOCK)) => {
+                    return Err(invalid_stack_state(format!(
+                        "timed out acquiring stack lock {}",
+                        path.display()
+                    )));
+                }
                 Err((_, error)) => {
                     return Err(invalid_stack_state(format!(
-                        "timed out acquiring stack lock {}: {error}",
+                        "could not acquire stack lock {}: {error}",
                         path.display()
                     )));
                 }
@@ -2407,6 +2413,14 @@ fn write_stack_state(path: &Path, state: &PersistedStackState) -> Result<()> {
                 path.display()
             ))
         })?;
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| {
+                invalid_stack_state(format!(
+                    "could not sync stack state directory {}: {error}",
+                    parent.display()
+                ))
+            })?;
         Ok(())
     })();
     if write_result.is_err() {
@@ -2425,6 +2439,17 @@ fn launch_token_digest(token: &str) -> String {
         })
 }
 
+fn constant_time_equal(left: &str, right: &str) -> bool {
+    left.len() == right.len()
+        && left
+            .bytes()
+            .zip(right.bytes())
+            .fold(0_u8, |difference, (left, right)| {
+                difference | (left ^ right)
+            })
+            == 0
+}
+
 pub(crate) fn register_stack_supervisor(path: &Path, binding: &str, token: &str) -> Result<()> {
     with_stack_lock(path, || {
         let mut state = read_stack_state(path)?;
@@ -2434,7 +2459,7 @@ pub(crate) fn register_stack_supervisor(path: &Path, binding: &str, token: &str)
             .find(|process| process.binding == binding)
             .ok_or_else(|| invalid_stack_state("supervisor binding has no launch intent"))?;
         if process.phase != PersistedProcessPhase::Pending
-            || process.launch_token_sha256 != launch_token_digest(token)
+            || !constant_time_equal(&process.launch_token_sha256, &launch_token_digest(token))
         {
             return Err(invalid_stack_state(
                 "supervisor launch token did not match its intent",
@@ -3262,21 +3287,27 @@ pub async fn dispatch(
             }
             let registration_deadline = tokio::time::Instant::now() + STACK_LOCK_TIMEOUT;
             let state = loop {
-                let mut state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
-                if state
-                    .processes
-                    .iter()
-                    .all(|process| process.phase == PersistedProcessPhase::SupervisorRegistered)
-                {
-                    state.launch_complete = true;
-                    write_stack_state(&state_path, &state)?;
+                let registered =
+                    with_stack_lock(&state_path, || {
+                        let mut state = read_stack_state(&state_path)?;
+                        if state.processes.iter().all(|process| {
+                            process.phase == PersistedProcessPhase::SupervisorRegistered
+                        }) {
+                            state.launch_complete = true;
+                            write_stack_state(&state_path, &state)?;
+                            Ok(Some(state))
+                        } else {
+                            Ok(None)
+                        }
+                    })?;
+                if let Some(state) = registered {
                     break state;
                 }
                 if tokio::time::Instant::now() >= registration_deadline {
                     spawn_error = Some(invalid_stack_state(
                         "timed out waiting for supervisor registration",
                     ));
-                    break state;
+                    break with_stack_lock(&state_path, || read_stack_state(&state_path))?;
                 }
                 tokio::time::sleep(STACK_LOCK_BACKOFF).await;
             };
@@ -3287,6 +3318,25 @@ pub async fn dispatch(
                 cleanup?;
                 return Err(error);
             }
+            let workload_deadline = tokio::time::Instant::now() + STACK_LOCK_TIMEOUT;
+            loop {
+                let running = with_stack_lock(&state_path, || {
+                    let state = read_stack_state(&state_path)?;
+                    Ok(state
+                        .processes
+                        .iter()
+                        .all(|process| process.phase == PersistedProcessPhase::Running))
+                })?;
+                if running {
+                    break;
+                }
+                if tokio::time::Instant::now() >= workload_deadline {
+                    return Err(invalid_stack_state(
+                        "timed out waiting for supervised workloads to become durable",
+                    ));
+                }
+                tokio::time::sleep(STACK_LOCK_BACKOFF).await;
+            }
             let _ = state;
             while let Some(result) = processes.join_next().await {
                 match result {
@@ -3294,13 +3344,13 @@ pub async fn dispatch(
                     Ok(Err(error)) => {
                         cancellation.cancel();
                         while processes.join_next().await.is_some() {}
-                        remove_stack_state(&state_path)?;
+                        with_stack_lock(&state_path, || remove_stack_state(&state_path))?;
                         return Err(error);
                     }
                     Err(error) => {
                         cancellation.cancel();
                         while processes.join_next().await.is_some() {}
-                        remove_stack_state(&state_path)?;
+                        with_stack_lock(&state_path, || remove_stack_state(&state_path))?;
                         return Err(RepoboxError::new(
                             ErrorKind::Runtime,
                             "native_runtime_failed",
@@ -3310,7 +3360,7 @@ pub async fn dispatch(
                 }
             }
             if !args.detach {
-                remove_stack_state(&state_path)?;
+                with_stack_lock(&state_path, || remove_stack_state(&state_path))?;
             }
             output.stream_mutation(
                 &plan,
@@ -3407,13 +3457,13 @@ pub async fn dispatch(
         StackCommand::Down(args) => {
             let environment = selected_environment(repository, args.environment.as_deref()).await?;
             let state_path = stack_state_path(&context, &environment);
-            let state = read_stack_state(&state_path)?;
+            let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
             for process in &state.processes {
                 verify_persisted_process_owner(process)?;
             }
             if !cli.dry_run {
                 stop_persisted_processes(&state).await?;
-                remove_stack_state(&state_path)?;
+                with_stack_lock(&state_path, || remove_stack_state(&state_path))?;
             }
             output.mutation(
                 "stack down",
@@ -3435,13 +3485,15 @@ pub async fn dispatch(
         }
         StackCommand::Status(args) => {
             let environment = selected_environment(repository, args.environment.as_deref()).await?;
-            let state = read_stack_state(&stack_state_path(&context, &environment))?;
+            let state_path = stack_state_path(&context, &environment);
+            let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
             let status = status_with_liveness(state)?;
             output.data("stack status", &status)
         }
         StackCommand::Url(args) => {
             let environment = selected_environment(repository, None).await?;
-            let state = read_stack_state(&stack_state_path(&context, &environment))?;
+            let state_path = stack_state_path(&context, &environment);
+            let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
             let urls = state
                 .status
                 .bindings
@@ -3865,6 +3917,11 @@ mod tests {
                 inode
             );
         }
+    }
+
+    #[test]
+    fn stack_state_lock_contention_is_bounded_and_recoverable() {
+        stack_state_reservation_is_same_inode_and_exclusive();
     }
 
     #[cfg(unix)]
