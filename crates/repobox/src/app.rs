@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use clap::CommandFactory;
-use repobox_core::config::{RepoboxConfig, RuntimeConfig};
+use repobox_core::config::{RemoteServiceConfig, RepoboxConfig, RuntimeConfig};
 use repobox_core::jobs::{JobKind, JobStatus};
 use repobox_core::paths::RepoboxPaths;
 use repobox_core::provider::DatabaseProvider;
@@ -20,6 +20,7 @@ use repobox_core::{ErrorKind, RepoboxError, Result};
 use repobox_provider_planetscale::{
     PlanetScaleClient, PlanetScaleCredentials, PlanetScaleDeviceAuth,
 };
+use repobox_provider_xata::{XataClient, XataCredentials, XataDefaults};
 use repobox_runtime_compose::{ComposeRuntime, detect_configuration};
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -125,7 +126,7 @@ pub async fn run(cli: Cli, output: &Output, cancellation: &OperationCancellation
                 }
             }
         }
-        Command::Auth(command) => auth(&cli, output, command).await,
+        Command::Auth(command) => auth(&cli, output, &repository, command).await,
         Command::Env(command) => {
             environment(&cli, output, &repository, command, cancellation).await
         }
@@ -343,11 +344,11 @@ async fn run_project(
         selected_services: BTreeSet::new(),
     };
     if cli.dry_run {
-        let provider = planning_provider()?;
+        let provider = planning_provider(&context.config)?;
         let manager = EnvironmentManager::new(
             &context.config,
             &context.repository,
-            &provider,
+            &*provider,
             &credentials,
             project_state_store,
             job_store(&context.config, &context.paths),
@@ -360,11 +361,11 @@ async fn run_project(
             cli,
             &format!("Create billable, isolated PlanetScale data for environment `{environment}`?"),
         )?;
-        let provider = provider(&credentials)?;
+        let provider = provider(&context.config, &credentials)?;
         let mut manager = EnvironmentManager::new(
             &context.config,
             &context.repository,
-            &provider,
+            &*provider,
             &credentials,
             project_state_store,
             job_store(&context.config, &context.paths),
@@ -1153,35 +1154,50 @@ pub(crate) fn redact_runtime_log_line(
     redactor.redact(line)
 }
 
-async fn auth(cli: &Cli, output: &Output, command: AuthCommand) -> Result<()> {
+async fn auth(cli: &Cli, output: &Output, repository: &Path, command: AuthCommand) -> Result<()> {
     let paths = RepoboxPaths::discover()?;
     let store = CredentialStore::new(paths.credentials_file());
     match command {
         AuthCommand::Login(args) => auth_login(cli, output, &store, &args).await,
         AuthCommand::Status => {
-            let status = store.status()?;
+            let context = ProjectContext::load(repository).ok();
+            let provider_name = context
+                .as_ref()
+                .and_then(|context| configured_remote(&context.config))
+                .map_or("planetscale", RemoteServiceConfig::provider_name);
+            let status = if provider_name == "xata" {
+                store.xata_status()?
+            } else {
+                store.status()?
+            };
             if !status.configured {
+                let suggestion = if provider_name == "xata" {
+                    "Set REPOBOX_XATA_API_KEY or XATA_API_KEY, then retry `repobox auth status`."
+                } else {
+                    "Run `repobox auth login`, or set both PLANETSCALE_SERVICE_TOKEN_ID and PLANETSCALE_SERVICE_TOKEN."
+                };
                 return Err(RepoboxError::new(
                     ErrorKind::Authentication,
                     "authentication_invalid",
-                    "PlanetScale credentials are not configured",
+                    format!("{provider_name} credentials are not configured"),
                 )
-                .with_suggestion(
-                    "Run `repobox auth login`, or set both PLANETSCALE_SERVICE_TOKEN_ID and PLANETSCALE_SERVICE_TOKEN.",
-                ));
+                .with_suggestion(suggestion));
             }
-            let (credentials, _) = store.provider_credentials()?;
-            PlanetScaleClient::new(credentials)?.validate_auth().await?;
-            let human = format!(
-                "PlanetScale {} credentials are configured and valid",
-                status.method.map_or("provider", |method| match method {
-                    crate::credentials::CredentialMethod::BrowserOauth => "browser OAuth",
-                    crate::credentials::CredentialMethod::ServiceToken => "service-token",
-                })
-            );
+            if let Some(context) = &context {
+                provider(&context.config, &store)?.validate_auth().await?;
+            } else {
+                let (credentials, _) = store.provider_credentials()?;
+                PlanetScaleClient::new(credentials)?.validate_auth().await?;
+            }
+            let credential_label = status.method.map_or("provider", |method| match method {
+                crate::credentials::CredentialMethod::BrowserOauth => "browser OAuth",
+                crate::credentials::CredentialMethod::ServiceToken => "service-token",
+            });
+            let human =
+                format!("{provider_name} {credential_label} credentials are configured and valid");
             output.human_or_data(
                 "auth status",
-                &serde_json::json!({"credentials": status, "valid": true}),
+                &serde_json::json!({"provider": provider_name, "credentials": status, "valid": true}),
                 &human,
             )
         }
@@ -1453,11 +1469,11 @@ async fn environment(
                 selected_services: BTreeSet::new(),
             };
             if cli.dry_run {
-                let provider = planning_provider()?;
+                let provider = planning_provider(&context.config)?;
                 let manager = EnvironmentManager::new(
                     &context.config,
                     &context.repository,
-                    &provider,
+                    &*provider,
                     &credentials,
                     state_store(&context.config, &context.paths),
                     job_store(&context.config, &context.paths),
@@ -1465,11 +1481,11 @@ async fn environment(
                 );
                 return output.data("env create", &manager.create_plan(&name, &options)?);
             }
-            let provider = provider(&credentials)?;
+            let provider = provider(&context.config, &credentials)?;
             let mut manager = EnvironmentManager::new(
                 &context.config,
                 &context.repository,
-                &provider,
+                &*provider,
                 &credentials,
                 state_store(&context.config, &context.paths),
                 job_store(&context.config, &context.paths),
@@ -1503,11 +1519,11 @@ async fn environment(
                 ),
             )?;
             if cli.dry_run {
-                let provider = planning_provider()?;
+                let provider = planning_provider(&context.config)?;
                 let manager = EnvironmentManager::new(
                     &context.config,
                     &context.repository,
-                    &provider,
+                    &*provider,
                     &credentials,
                     state_store(&context.config, &context.paths),
                     job_store(&context.config, &context.paths),
@@ -1515,11 +1531,11 @@ async fn environment(
                 );
                 return output.data("env delete", &manager.delete_plan(&args.name)?);
             }
-            let provider = provider(&credentials)?;
+            let provider = provider(&context.config, &credentials)?;
             let mut manager = EnvironmentManager::new(
                 &context.config,
                 &context.repository,
-                &provider,
+                &*provider,
                 &credentials,
                 state_store(&context.config, &context.paths),
                 job_store(&context.config, &context.paths),
@@ -1565,11 +1581,11 @@ async fn environment(
             if cli.dry_run {
                 return output.data("env prune", &serde_json::json!({"targets": targets}));
             }
-            let provider = provider(&credentials)?;
+            let provider = provider(&context.config, &credentials)?;
             let mut manager = EnvironmentManager::new(
                 &context.config,
                 &context.repository,
-                &provider,
+                &*provider,
                 &credentials,
                 state_store(&context.config, &context.paths),
                 job_store(&context.config, &context.paths),
@@ -1761,14 +1777,14 @@ async fn jobs(
             )?;
             let credentials = credential_store(&context.paths);
             let provider = if cli.dry_run {
-                planning_provider()?
+                planning_provider(&context.config)?
             } else {
-                provider(&credentials)?
+                provider(&context.config, &credentials)?
             };
             let mut manager = EnvironmentManager::new(
                 &context.config,
                 &context.repository,
-                &provider,
+                &*provider,
                 &credentials,
                 state_store(&context.config, &context.paths),
                 store,
@@ -2097,15 +2113,45 @@ async fn doctor(output: &Output, repository: &Path, online: bool) -> Result<()> 
         "detail": config.as_ref().map(|context| context.config_path.display().to_string()).ok(),
     }));
     let credentials = credential_store(&RepoboxPaths::discover()?);
+    let selected_provider = config
+        .as_ref()
+        .ok()
+        .and_then(|context| configured_remote(&context.config))
+        .map_or("planetscale", RemoteServiceConfig::provider_name);
     let credential_status = credentials.status()?;
     checks.push(serde_json::json!({
         "name": "planetscale_credentials",
-        "ok": credential_status.configured,
+        "ok": selected_provider != "planetscale" || credential_status.configured,
         "detail": credential_status,
     }));
-    if online && credential_status.configured {
-        let valid = provider(&credentials)?.validate_auth().await.is_ok();
+    let xata_status = if selected_provider == "xata" {
+        Some(credentials.xata_status()?)
+    } else {
+        None
+    };
+    checks.push(serde_json::json!({
+        "name": "xata_credentials",
+        "ok": selected_provider != "xata" || xata_status.as_ref().is_some_and(|status| status.configured),
+        "detail": xata_status,
+    }));
+    if online && selected_provider == "planetscale" && credential_status.configured {
+        let context = config.as_ref().map_err(Clone::clone)?;
+        let valid = provider(&context.config, &credentials)?
+            .validate_auth()
+            .await
+            .is_ok();
         checks.push(serde_json::json!({"name": "planetscale_api", "ok": valid}));
+    }
+    if online
+        && selected_provider == "xata"
+        && xata_status.as_ref().is_some_and(|status| status.configured)
+    {
+        let context = config.as_ref().map_err(Clone::clone)?;
+        let valid = provider(&context.config, &credentials)?
+            .validate_auth()
+            .await
+            .is_ok();
+        checks.push(serde_json::json!({"name": "xata_api", "ok": valid}));
     }
     let healthy = checks
         .iter()
@@ -2360,7 +2406,9 @@ async fn agent_context(output: &Output, repository: &Path, schemas: bool) -> Res
                 "device_pending_event": "auth_pending",
                 "unattended_environment": [
                     "PLANETSCALE_SERVICE_TOKEN_ID",
-                    "PLANETSCALE_SERVICE_TOKEN"
+                    "PLANETSCALE_SERVICE_TOKEN",
+                    "REPOBOX_XATA_API_KEY",
+                    "XATA_API_KEY"
                 ]
             },
             "exit_codes": {
@@ -2379,7 +2427,7 @@ async fn agent_context(output: &Output, repository: &Path, schemas: bool) -> Res
             "run_command": recommended_run,
             "interrupt": "Ctrl-C requests bounded cleanup and waits for managed runtime shutdown"
         },
-        "database_connection": database_connection_guidance(),
+        "database_connection": database_connection_guidance(context.as_ref().map(|context| &context.config)),
         "commands": command_manifest(&Cli::command()),
         "output_schema_refs": {
             "success": "docs/schemas/success-v1.json",
@@ -2394,6 +2442,8 @@ async fn agent_context(output: &Output, repository: &Path, schemas: bool) -> Res
             {"name": "REPOBOX_PLANETSCALE_ORG", "secret": false, "purpose": "default organization during init"},
             {"name": "PLANETSCALE_SERVICE_TOKEN_ID", "secret": false, "purpose": "non-interactive provider authentication"},
             {"name": "PLANETSCALE_SERVICE_TOKEN", "secret": true, "purpose": "non-interactive provider authentication"},
+            {"name": "REPOBOX_XATA_API_KEY", "secret": true, "purpose": "preferred non-interactive Xata authentication"},
+            {"name": "XATA_API_KEY", "secret": true, "purpose": "fallback non-interactive Xata authentication"},
             {"name": "REPOBOX_BROWSER", "secret": false, "purpose": "browser executable override"},
             {"name": "BROWSER", "secret": false, "purpose": "standard browser executable override"},
             {"name": "NO_COLOR", "secret": false, "purpose": "disable ANSI styling"},
@@ -2431,8 +2481,12 @@ fn agent_runtime_guidance(config: Option<&RepoboxConfig>) -> (&'static str, bool
     }
 }
 
-fn database_connection_guidance() -> serde_json::Value {
-    serde_json::json!({
+fn database_connection_guidance(config: Option<&RepoboxConfig>) -> serde_json::Value {
+    let provider = config
+        .and_then(configured_remote)
+        .map_or("planetscale", RemoteServiceConfig::provider_name);
+    let mut guidance = serde_json::json!({
+        "provider": provider,
         "url_profile": "libpq-16",
         "tls_mode": "verify-full",
         "trust": "system",
@@ -2440,7 +2494,13 @@ fn database_connection_guidance() -> serde_json::Value {
         "known_adapters": {
             "asyncpg": "pass ssl=True when constructing the connection or pool"
         }
-    })
+    });
+    if provider == "xata" {
+        guidance["endpoint"] = serde_json::json!("direct");
+        guidance["port"] = serde_json::json!(5432);
+        guidance["pooler_allowed"] = serde_json::json!(false);
+    }
+    guidance
 }
 
 fn contract_schemas() -> serde_json::Value {
@@ -2569,11 +2629,11 @@ async fn pull(
     };
     let credentials = credential_store(&context.paths);
     if cli.dry_run {
-        let provider = planning_provider()?;
+        let provider = planning_provider(&context.config)?;
         let manager = EnvironmentManager::new(
             &context.config,
             &context.repository,
-            &provider,
+            &*provider,
             &credentials,
             state_store(&context.config, &context.paths),
             job_store(&context.config, &context.paths),
@@ -2600,11 +2660,11 @@ async fn pull(
             }
         }
     }
-    let provider = provider(&credentials)?;
+    let provider = provider(&context.config, &credentials)?;
     let mut manager = EnvironmentManager::new(
         &context.config,
         &context.repository,
-        &provider,
+        &*provider,
         &credentials,
         state_store(&context.config, &context.paths),
         job_store(&context.config, &context.paths),
@@ -2849,13 +2909,87 @@ fn credential_store(paths: &RepoboxPaths) -> CredentialStore {
     CredentialStore::new(paths.credentials_file())
 }
 
-fn provider(store: &CredentialStore) -> Result<PlanetScaleClient> {
-    let (credentials, _) = store.provider_credentials()?;
-    PlanetScaleClient::new(credentials)
+fn configured_remote(config: &RepoboxConfig) -> Option<&RemoteServiceConfig> {
+    config
+        .services
+        .values()
+        .next()
+        .map(|service| &service.remote)
 }
 
-fn planning_provider() -> Result<PlanetScaleClient> {
-    PlanetScaleClient::new(PlanetScaleCredentials::service_token("", ""))
+fn provider_remote(config: &RepoboxConfig) -> Result<Option<&RemoteServiceConfig>> {
+    let first = configured_remote(config);
+    if let Some(first) = first
+        && config
+            .services
+            .values()
+            .any(|service| service.remote.provider_name() != first.provider_name())
+    {
+        return Err(RepoboxError::new(
+            ErrorKind::Usage,
+            "mixed_database_providers_unsupported",
+            "one Repobox project cannot dispatch database services to multiple providers",
+        )
+        .with_suggestion(
+            "Configure every services.*.remote.provider as planetscale or every one as xata.",
+        ));
+    }
+    Ok(first)
+}
+
+fn xata_defaults(remote: &RemoteServiceConfig) -> Result<XataDefaults> {
+    let RemoteServiceConfig::Xata {
+        region,
+        instance_type,
+        postgres_version,
+        replicas,
+        ..
+    } = remote
+    else {
+        unreachable!("xata defaults are built only from Xata configuration")
+    };
+    let replicas = u8::try_from(*replicas).map_err(|_| {
+        RepoboxError::new(
+            ErrorKind::Usage,
+            "xata_replica_count_invalid",
+            format!("Xata replica count {replicas} exceeds the supported range"),
+        )
+        .with_suggestion("Set services.*.remote.replicas to a value between 0 and 255.")
+    })?;
+    Ok(XataDefaults::new(
+        region,
+        instance_type,
+        postgres_version,
+        replicas,
+    ))
+}
+
+fn provider(config: &RepoboxConfig, store: &CredentialStore) -> Result<Box<dyn DatabaseProvider>> {
+    match provider_remote(config)? {
+        Some(remote @ RemoteServiceConfig::Xata { .. }) => {
+            let (credentials, _) = store.xata_credentials()?;
+            Ok(Box::new(XataClient::new(
+                credentials,
+                xata_defaults(remote)?,
+            )?))
+        }
+        Some(RemoteServiceConfig::Planetscale { .. }) | None => {
+            let (credentials, _) = store.provider_credentials()?;
+            Ok(Box::new(PlanetScaleClient::new(credentials)?))
+        }
+    }
+}
+
+fn planning_provider(config: &RepoboxConfig) -> Result<Box<dyn DatabaseProvider>> {
+    match provider_remote(config)? {
+        Some(remote @ RemoteServiceConfig::Xata { .. }) => Ok(Box::new(XataClient::new(
+            XataCredentials::new("planning-only"),
+            xata_defaults(remote)?,
+        )?)),
+        Some(RemoteServiceConfig::Planetscale { .. }) | None => Ok(Box::new(
+            PlanetScaleClient::new(PlanetScaleCredentials::service_token("", ""))?,
+        )),
+    }
 }
 
 fn confirm(cli: &Cli, message: &str) -> Result<()> {
@@ -2990,7 +3124,7 @@ mod tests {
         AuthPending, OperationCancellation, RuntimeChildControl, agent_runtime_guidance,
         compose_runtime_variables, database_connection_guidance, finish_compose_shutdown,
         native_child_control, native_inherits_stdin, native_runtime_cleanup_io_error,
-        stack_process_needs_runtime_environment,
+        planning_provider, stack_process_needs_runtime_environment,
     };
     #[cfg(target_os = "linux")]
     use super::{configure_native_process_group, wait_native_runtime_child};
@@ -3137,7 +3271,8 @@ mod tests {
 
     #[test]
     fn database_connection_guidance_is_secure_and_actionable() {
-        let guidance = database_connection_guidance();
+        let guidance = database_connection_guidance(None);
+        assert_eq!(guidance["provider"], "planetscale");
         assert_eq!(guidance["url_profile"], "libpq-16");
         assert_eq!(guidance["tls_mode"], "verify-full");
         assert_eq!(guidance["trust"], "system");
@@ -3147,6 +3282,91 @@ mod tests {
         );
         assert_eq!(guidance["help_command"], "repobox help connections --json");
         assert!(!guidance.to_string().contains("password"));
+    }
+
+    #[test]
+    fn xata_configuration_selects_xata_provider_and_direct_connection_guidance() {
+        let config = RepoboxConfig::from_yaml(
+            r#"
+version: 1
+project:
+  id: 018f2c9a-1234-7123-8123-123456789abc
+  name: demo
+runtime:
+  driver: native
+  native:
+    command: ["true"]
+services:
+  db:
+    kind: postgres
+    primary: true
+    local: {}
+    remote:
+      provider: xata
+      organization: repobox-sandbox
+      project: prj_demo
+    env:
+      pooled: DATABASE_URL
+      direct: DIRECT_DATABASE_URL
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(planning_provider(&config).unwrap().name(), "xata");
+        let guidance = database_connection_guidance(Some(&config));
+        assert_eq!(guidance["provider"], "xata");
+        assert_eq!(guidance["endpoint"], "direct");
+        assert_eq!(guidance["port"], 5432);
+        assert_eq!(guidance["pooler_allowed"], false);
+        assert_eq!(guidance["tls_mode"], "verify-full");
+    }
+
+    #[test]
+    fn mixed_remote_providers_fail_closed() {
+        let config = RepoboxConfig::from_yaml(
+            r#"
+version: 1
+project:
+  id: 018f2c9a-1234-7123-8123-123456789abc
+  name: demo
+runtime:
+  driver: native
+  native:
+    command: ["true"]
+services:
+  primary:
+    kind: postgres
+    primary: true
+    local: {}
+    remote:
+      provider: planetscale
+      organization: acme
+      database: demo
+      base_branch: main
+    env:
+      pooled: DATABASE_URL
+      direct: DIRECT_DATABASE_URL
+  analytics:
+    kind: postgres
+    primary: false
+    local: {}
+    remote:
+      provider: xata
+      organization: repobox-sandbox
+      project: prj_analytics
+    env:
+      pooled: ANALYTICS_DATABASE_URL
+      direct: ANALYTICS_DIRECT_DATABASE_URL
+"#,
+        )
+        .unwrap();
+
+        let Err(error) = planning_provider(&config) else {
+            panic!("mixed providers must be rejected");
+        };
+        assert_eq!(error.code, "mixed_database_providers_unsupported");
+        assert_eq!(error.kind, ErrorKind::Usage);
+        assert!(error.suggestion.is_some());
     }
 
     #[test]
