@@ -5622,6 +5622,14 @@
     {
      "path": "docs/agent-contract.md",
      "why": "envelope, exit codes, undo-field conventions"
+    },
+    {
+     "path": "crates/repobox/Cargo.toml",
+     "why": "macOS-only safe libproc dependency for process identity"
+    },
+    {
+     "path": "Cargo.lock",
+     "why": "generated dependency lock for the macOS-only safe libproc wrapper"
     }
    ],
    "changes": [
@@ -5638,7 +5646,7 @@
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Add a cfg-gated process_start_identity(pid) using only existing dependencies: on Linux parse field 22 (starttime ticks) from /proc/<pid>/stat after the final ')' delimiter; on macOS call nix::libc::proc_pidinfo with PROC_PIDTBSDINFO and encode pbi_start_tvsec/pbi_start_tvusec. Other targets and read/parse failures return StackStateInvalid and never permit signalling. Down verifies the freshly derived identity byte-for-byte before SIGTERM/process-group wait/SIGKILL; mismatch degrades status and refuses to signal. Before persistence, sanitize every StackStatus URL with the existing url crate: allow only http/https, reject/set null when username/password exists, and strip query plus fragment. URL lookup reads only this sanitized snapshot."
+     "detail": "Add a cfg-gated process_start_identity(pid): on Linux parse field 22 (starttime ticks) from /proc/<pid>/stat after the final ')' delimiter; on macOS call the safe libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid, 0) wrapper and encode pbi_start_tvsec/pbi_start_tvusec. Other targets and read/parse failures return StackStateInvalid and never permit signalling. Down verifies the freshly derived identity byte-for-byte before SIGTERM/process-group wait/SIGKILL; mismatch degrades status and refuses to signal. Before persistence, sanitize every StackStatus URL with the existing url crate: allow only http/https, reject/set null when username/password exists, and strip query plus fragment. URL lookup reads only this sanitized snapshot."
     },
     {
      "file": "crates/repobox/src/app.rs",
@@ -5649,6 +5657,16 @@
      "file": "crates/repobox/tests/cli.rs",
      "action": "edit",
      "detail": "Integration tests: up --detach then down; status --json uses AX-3 shape; url --json; stale pid and reused-pid/start-identity mismatch on Linux/macOS helpers; atomic 0600 state; corrupt and unsupported-version StackStateInvalid errors; and absence of environment, secret, credential-userinfo, query-token, and fragment sentinels from persisted JSON."
+    },
+    {
+     "file": "crates/repobox/Cargo.toml",
+     "action": "edit",
+     "detail": "Add exactly libproc = \"0.14.11\" under [target.'cfg(target_os = \"macos\")'.dependencies]. Do not add it to another target, alter workspace dependencies, or weaken unsafe_code = \"forbid\"."
+    },
+    {
+     "file": "Cargo.lock",
+     "action": "edit",
+     "detail": "Commit only Cargo's generated lockfile changes required by the macOS-only libproc 0.14.11 dependency; unrelated package or version churn is out of scope."
     }
    ],
    "acceptance": [
@@ -5694,12 +5712,13 @@
     "new public schemas or edits to AX-3 stack-status-v1.json"
    ],
    "size": "M",
-   "agent_brief": "Implement Phase-1 stack down/status/url using only PersistedStackState: state_version, an AX-3 StackStatus snapshot, and pid/process-group/start identity/timestamps. Use AX-4 StackStateInvalid for corrupt JSON, unsupported versions, or unavailable identities, and StackNotRunning only for missing state. Derive identity portably within existing dependencies: Linux /proc/<pid>/stat field 22 after the final ')'; macOS nix::libc::proc_pidinfo(PROC_PIDTBSDINFO) start timeval. Verify it byte-for-byte before signalling. Sanitize persisted URLs through the url crate: http/https only, no userinfo, query, or fragment; otherwise null. Never persist internal resolver/attachment/env/secret/argv data. Test non-mutating invalid-state behavior, Linux/macOS identity seams, URL sentinels, atomic 0600 writes, stale/reused PIDs, and full gates.",
+   "agent_brief": "Implement Phase-1 stack down/status/url using only PersistedStackState: state_version, an AX-3 StackStatus snapshot, and pid/process-group/start identity/timestamps. Use AX-4 StackStateInvalid for corrupt JSON, unsupported versions, or unavailable identities, and StackNotRunning only for missing state. Derive identity portably: Linux /proc/<pid>/stat field 22 after the final ')'; macOS the safe libproc 0.14.11 pidinfo::<BSDInfo> wrapper over PROC_PIDTBSDINFO, preserving the start timeval. Verify it byte-for-byte before signalling. Do not use raw FFI or weaken the workspace unsafe-code prohibition. Sanitize persisted URLs through the url crate: http/https only, no userinfo, query, or fragment; otherwise null. Never persist internal resolver/attachment/env/secret/argv data. Test non-mutating invalid-state behavior, Linux/macOS identity seams, URL sentinels, atomic 0600 writes, stale/reused PIDs, and full gates.",
    "corrections": [
     "Added by synthesis: reviewers found the Phase-1 exit criterion (\"all three developer flows work\") unreachable \u2014 no P1 package implemented down/status/url.",
     "PersistedStackState is the only durable lifecycle model: AX-3 StackStatus snapshot plus process identity metadata, never internal resolver state or environment/secret values.",
     "Depends directly on AX-4: corrupt/unsupported/unverifiable durable state is StackErrorCode::StackStateInvalid (Conflict); missing state alone is StackNotRunning. AX-4 PR #85 must carry the catalog amendment before dispatch.",
-    "Portable identity and URL contract is binding: Linux proc stat field 22; macOS proc_pidinfo PROC_PIDTBSDINFO start timeval; no signal on unavailable/mismatch. Persist only sanitized http/https URLs without userinfo/query/fragment."
+    "Portable identity and URL contract is binding: Linux proc stat field 22; macOS PROC_PIDTBSDINFO start timeval via the safe libproc 0.14.11 pidinfo::<BSDInfo> wrapper; no signal on unavailable/mismatch. Persist only sanitized http/https URLs without userinfo/query/fragment.",
+    "MACOS SAFETY CORRECTION: the original raw nix::libc::proc_pidinfo instruction is impossible under the workspace-wide unsafe_code = \"forbid\" lint. It is superseded by the safe libproc 0.14.11 wrapper. P1B-9 may edit crates/repobox/Cargo.toml only to add libproc under target cfg(target_os = \"macos\") dependencies and Cargo.lock only for Cargo-generated libproc dependency entries. Raw FFI, any allow/expect lint, root workspace dependency edits, and unrelated lockfile churn remain out of scope."
    ]
   },
   {
