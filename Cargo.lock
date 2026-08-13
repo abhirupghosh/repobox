@@ -2819,6 +2819,7 @@ dependencies = [
  "ratatui",
  "repobox-core",
  "repobox-provider-planetscale",
+ "repobox-provider-xata",
  "repobox-runtime-compose",
  "reqwest",
  "rpassword",

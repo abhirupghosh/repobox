@@ -172,8 +172,10 @@ No ANSI reaches a non-TTY stream. JSON mode never emits ANSI.
 ## Database connection profile
 
 `agent-context --json` reports a non-secret `database_connection` object. The
-PlanetScale profile is libpq 16 with `verify-full` TLS and system trust. Agents
-must preserve those guarantees when adapting the URL to an application driver.
+selected provider and a libpq 16 profile with `verify-full` TLS and system trust.
+PlanetScale uses its returned PostgreSQL endpoint. Xata uses only the direct
+`:5432` endpoint: never substitute a Xata pooler endpoint. Agents must preserve
+those guarantees when adapting the URL to an application driver.
 For `asyncpg`, pass `ssl=True` when constructing the connection or pool; do not
 treat `sslrootcert=system` as a literal path and do not downgrade verification.
 Run `repobox help connections --json` for the same guidance without loading a
@@ -198,6 +200,15 @@ Never pass the service-token secret in argv. For CI or an agent process:
 ```sh
 export PLANETSCALE_SERVICE_TOKEN_ID='...'
 export PLANETSCALE_SERVICE_TOKEN='...'
+repobox auth status --json --no-input
+```
+
+For a project configured with `provider: xata`, supply the control-plane API
+key through `REPOBOX_XATA_API_KEY`, falling back to `XATA_API_KEY`. Both are
+secret environment variables and must never appear in argv:
+
+```sh
+export REPOBOX_XATA_API_KEY='...'
 repobox auth status --json --no-input
 ```
 
@@ -248,6 +259,9 @@ Repobox preserves these stable error codes:
 | `environment_delete_identity_missing` | Local state has no stored binding or create/pull checkpoint proving an exact delete target. | Inspect durable jobs and provider branches manually. Repobox will not delete a branch inferred only from current configuration. |
 | `environment_provision_incomplete` / `environment_pull_incomplete` | All attempted calls returned, but durable steps or configured bindings are still incomplete. | Inspect the exact job and state; resume the lineage rather than treating the environment as ready. |
 | `compose_pinned_service_reference_unsupported` | A surviving Compose service reaches a removed service through `links`, `network_mode`, or `volumes_from`. | Edit the Compose file to remove the reference or stop pinning the target service; do not retry unchanged. |
+| `mixed_database_providers_unsupported` | One project config selects more than one database provider. | Configure every database service to use PlanetScale or every service to use Xata, then retry. |
+| `xata_provider_defaults_mismatch` | Xata services in one project select different sizing or region defaults, which one shared provider client cannot safely apply. | Configure every Xata service with the same region, instance type, PostgreSQL version, and replica count. |
+| `xata_replica_count_invalid` | The configured Xata replica count cannot be represented by the provider client. | Set each Xata service replica count between 0 and 255, then retry. |
 
 Process stderr is drained concurrently, limited to the last 64 KiB, and
 credential-redacted. A `BrokenPipe` caused by a failed `psql` process does not
