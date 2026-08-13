@@ -1,10 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use repobox_core::{ErrorKind, RepoboxError, Result};
-use serde_json::{Map, Value};
-
-use crate::model::{ComposeEnvironment, ComposeProject, ComposeService};
+use serde::Serialize;
 
 const INVALID_ENVIRONMENT_KEY_SUGGESTION: &str =
     "Pass bare environment variable names such as DATABASE_URL; never KEY=value.";
@@ -37,6 +35,37 @@ pub struct GeneratedBuild {
     pub args: Vec<String>,
 }
 
+#[derive(Serialize)]
+struct SerializableProject {
+    name: String,
+    services: BTreeMap<String, SerializableService>,
+}
+
+#[derive(Serialize)]
+struct SerializableService {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build: Option<SerializableBuild>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ports: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    environment: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    depends_on: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct SerializableBuild {
+    context: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dockerfile: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    args: Vec<String>,
+}
+
 /// Generate deterministic Compose YAML without persisting environment values.
 pub fn generate_project(spec: &GeneratedComposeSpec) -> Result<String> {
     if spec.services.is_empty() {
@@ -48,11 +77,75 @@ pub fn generate_project(spec: &GeneratedComposeSpec) -> Result<String> {
         .with_suggestion("Select at least one container-backed local binding."));
     }
 
+    if !valid_project_name(&spec.project_name) {
+        return Err(RepoboxError::new(
+            ErrorKind::Usage,
+            "compose_generate_invalid_project_name",
+            "generated Compose project name is invalid",
+        )
+        .with_suggestion(
+            "Use lowercase letters, digits, hyphens, or underscores, starting with a letter or digit.",
+        ));
+    }
+
     let mut services = BTreeMap::new();
     let mut sorted_services = spec.services.iter().collect::<Vec<_>>();
     sorted_services.sort_by(|left, right| left.name.cmp(&right.name));
+    let service_names = sorted_services
+        .iter()
+        .map(|service| service.name.as_str())
+        .collect::<BTreeSet<_>>();
+    if service_names.len() != sorted_services.len() {
+        return Err(topology_error(
+            "compose_generate_duplicate_service",
+            "generated Compose project contains duplicate service names",
+            "Use a unique Compose service name for every generated workspace service.",
+        ));
+    }
 
     for generated in sorted_services {
+        if !valid_service_name(&generated.name) {
+            return Err(RepoboxError::new(
+                ErrorKind::Usage,
+                "compose_generate_invalid_service_name",
+                "generated Compose project contains an invalid service name",
+            )
+            .with_suggestion(
+                "Use a non-empty service name containing only letters, digits, dots, underscores, or hyphens.",
+            ));
+        }
+        if generated.image.is_none() && generated.build.is_none() {
+            return Err(topology_error(
+                "compose_generate_missing_service_source",
+                format!(
+                    "generated Compose service `{}` has neither an image nor a build",
+                    generated.name
+                ),
+                "Provide either an image or an absolute build context for every generated service.",
+            ));
+        }
+        for dependency in &generated.depends_on {
+            if dependency == &generated.name {
+                return Err(topology_error(
+                    "compose_generate_dependency_cycle",
+                    format!(
+                        "generated Compose service `{}` depends on itself",
+                        generated.name
+                    ),
+                    "Remove cyclic service dependencies from the generated topology.",
+                ));
+            }
+            if !service_names.contains(dependency.as_str()) {
+                return Err(topology_error(
+                    "compose_generate_unknown_dependency",
+                    format!(
+                        "generated Compose service `{}` depends on unknown service `{dependency}`",
+                        generated.name
+                    ),
+                    "Retain depends_on entries only for services present in the generated project.",
+                ));
+            }
+        }
         validate_keys(generated, "environment", &generated.environment_keys)?;
         if let Some(build) = &generated.build {
             if !build.context.is_absolute() {
@@ -71,44 +164,25 @@ pub fn generate_project(spec: &GeneratedComposeSpec) -> Result<String> {
 
         let environment = sorted_values(&generated.environment_keys);
         let depends_on = sorted_values(&generated.depends_on);
-        let mut extra = BTreeMap::new();
-        if let Some(build) = &generated.build {
-            extra.insert("build".to_owned(), build_value(build));
-        }
-        if let Some(command) = &generated.command {
-            // Command is argv, not a set. Its caller-provided order is semantic.
-            extra.insert("command".to_owned(), string_array(command));
-        }
-        if !generated.ports.is_empty() {
-            extra.insert(
-                "ports".to_owned(),
-                string_array(&sorted_values(&generated.ports)),
-            );
-        }
-
         services.insert(
             generated.name.clone(),
-            ComposeService {
+            SerializableService {
                 image: generated.image.clone(),
-                environment: if environment.is_empty() {
-                    ComposeEnvironment::Empty
-                } else {
-                    ComposeEnvironment::List(environment)
-                },
-                depends_on: if depends_on.is_empty() {
-                    Value::Null
-                } else {
-                    string_array(&depends_on)
-                },
-                extra,
+                build: generated.build.as_ref().map(serializable_build),
+                // Command is argv, not a set. Its caller-provided order is semantic.
+                command: generated.command.clone(),
+                ports: sorted_values(&generated.ports),
+                environment,
+                depends_on,
             },
         );
     }
 
-    serde_yaml_ng::to_string(&ComposeProject {
-        name: Some(spec.project_name.clone()),
+    reject_dependency_cycles(spec)?;
+
+    serde_yaml_ng::to_string(&SerializableProject {
+        name: spec.project_name.clone(),
         services,
-        extra: BTreeMap::new(),
     })
     .map_err(|error| {
         RepoboxError::new(
@@ -118,6 +192,70 @@ pub fn generate_project(spec: &GeneratedComposeSpec) -> Result<String> {
         )
         .with_suggestion("Verify the generated Compose specification and retry.")
     })
+}
+
+fn topology_error(
+    code: &'static str,
+    message: impl Into<String>,
+    suggestion: &'static str,
+) -> RepoboxError {
+    RepoboxError::new(ErrorKind::Usage, code, message).with_suggestion(suggestion)
+}
+
+fn valid_project_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    matches!(bytes.next(), Some(b'a'..=b'z' | b'0'..=b'9'))
+        && bytes
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte))
+}
+
+fn valid_service_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn reject_dependency_cycles(spec: &GeneratedComposeSpec) -> Result<()> {
+    fn visit<'a>(
+        name: &'a str,
+        services: &BTreeMap<&'a str, &'a GeneratedService>,
+        visiting: &mut BTreeSet<&'a str>,
+        visited: &mut BTreeSet<&'a str>,
+    ) -> bool {
+        if visited.contains(name) {
+            return false;
+        }
+        if !visiting.insert(name) {
+            return true;
+        }
+        let cyclic = services[name]
+            .depends_on
+            .iter()
+            .any(|dependency| visit(dependency, services, visiting, visited));
+        visiting.remove(name);
+        visited.insert(name);
+        cyclic
+    }
+
+    let services = spec
+        .services
+        .iter()
+        .map(|service| (service.name.as_str(), service))
+        .collect::<BTreeMap<_, _>>();
+    let mut visiting = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    if services
+        .keys()
+        .any(|name| visit(name, &services, &mut visiting, &mut visited))
+    {
+        return Err(topology_error(
+            "compose_generate_dependency_cycle",
+            "generated Compose project contains a dependency cycle",
+            "Remove cyclic service dependencies from the generated topology.",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_keys(service: &GeneratedService, list: &str, keys: &[String]) -> Result<()> {
@@ -147,31 +285,22 @@ fn sorted_values(values: &[String]) -> Vec<String> {
     values
 }
 
-fn string_array(values: &[String]) -> Value {
-    Value::Array(values.iter().cloned().map(Value::String).collect())
-}
-
-fn build_value(build: &GeneratedBuild) -> Value {
-    let mut value = Map::new();
-    value.insert(
-        "context".to_owned(),
-        Value::String(build.context.display().to_string()),
-    );
-    if let Some(dockerfile) = &build.dockerfile {
-        value.insert(
-            "dockerfile".to_owned(),
-            Value::String(dockerfile.display().to_string()),
-        );
+fn serializable_build(build: &GeneratedBuild) -> SerializableBuild {
+    SerializableBuild {
+        context: build.context.display().to_string(),
+        dockerfile: build
+            .dockerfile
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        args: sorted_values(&build.args),
     }
-    if !build.args.is_empty() {
-        value.insert("args".to_owned(), string_array(&sorted_values(&build.args)));
-    }
-    Value::Object(value)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use std::path::PathBuf;
+    use std::process::{Command, Stdio};
 
     use repobox_core::ErrorKind;
 
@@ -193,7 +322,7 @@ mod tests {
                     command: Some(vec!["bun".to_owned(), "run".to_owned(), "serve".to_owned()]),
                     ports: vec!["3517:3517".to_owned(), "3000:3000".to_owned()],
                     environment_keys: vec!["NODE_ENV".to_owned(), "API_URL".to_owned()],
-                    depends_on: vec!["redis".to_owned(), "api".to_owned()],
+                    depends_on: vec!["api".to_owned()],
                 },
                 GeneratedService {
                     name: "api".to_owned(),
@@ -215,8 +344,93 @@ mod tests {
 
         assert_eq!(
             yaml,
-            "name: rbx-workspace\nservices:\n  api:\n    image: example/api@sha256:deadbeef\n    environment:\n    - DATABASE_URL\n    depends_on: null\n  web:\n    image: null\n    environment:\n    - API_URL\n    - NODE_ENV\n    depends_on:\n    - api\n    - redis\n    build:\n      args:\n      - API_TOKEN\n      - NEXT_PUBLIC_URL\n      context: /workspace/frontend\n      dockerfile: Dockerfile\n    command:\n    - bun\n    - run\n    - serve\n    ports:\n    - 3000:3000\n    - 3517:3517\n"
+            "name: rbx-workspace\nservices:\n  api:\n    image: example/api@sha256:deadbeef\n    environment:\n    - DATABASE_URL\n  web:\n    build:\n      context: /workspace/frontend\n      dockerfile: Dockerfile\n      args:\n      - API_TOKEN\n      - NEXT_PUBLIC_URL\n    command:\n    - bun\n    - run\n    - serve\n    ports:\n    - 3000:3000\n    - 3517:3517\n    environment:\n    - API_URL\n    - NODE_ENV\n    depends_on:\n    - api\n"
         );
+        assert!(!yaml.contains(": null"));
+        let document: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(&yaml).expect("generated YAML must be structurally valid");
+        assert!(document["services"]["api"].get("build").is_none());
+        assert!(document["services"]["api"].get("depends_on").is_none());
+        assert!(document["services"]["web"].get("image").is_none());
+    }
+
+    #[test]
+    fn docker_compose_accepts_generated_yaml_when_available() {
+        let available = Command::new("docker")
+            .args(["compose", "version"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !available {
+            return;
+        }
+
+        let yaml = generate_project(&fixture()).expect("generate Compose project");
+        let mut child = Command::new("docker")
+            .args(["compose", "-f", "-", "config", "--quiet"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start docker compose validation");
+        child
+            .stdin
+            .take()
+            .expect("docker compose stdin")
+            .write_all(yaml.as_bytes())
+            .expect("write generated YAML");
+        let output = child.wait_with_output().expect("wait for docker compose");
+        assert!(
+            output.status.success(),
+            "docker compose rejected generated YAML: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn invalid_topology_is_rejected_before_serialization() {
+        let mut dangling = fixture();
+        dangling.services[0].depends_on.push("redis".to_owned());
+        let error = generate_project(&dangling).expect_err("dangling dependency must fail");
+        assert_eq!(error.kind, ErrorKind::Usage);
+        assert_eq!(error.code, "compose_generate_unknown_dependency");
+
+        let mut duplicate = fixture();
+        duplicate.services.push(duplicate.services[0].clone());
+        let error = generate_project(&duplicate).expect_err("duplicate service must fail");
+        assert_eq!(error.kind, ErrorKind::Usage);
+        assert_eq!(error.code, "compose_generate_duplicate_service");
+
+        let mut self_dependent = fixture();
+        self_dependent.services[0].depends_on = vec!["web".to_owned()];
+        let error = generate_project(&self_dependent).expect_err("self dependency must fail");
+        assert_eq!(error.kind, ErrorKind::Usage);
+        assert_eq!(error.code, "compose_generate_dependency_cycle");
+
+        let mut cycle = fixture();
+        cycle.services[1].depends_on = vec!["web".to_owned()];
+        let error = generate_project(&cycle).expect_err("dependency cycle must fail");
+        assert_eq!(error.kind, ErrorKind::Usage);
+        assert_eq!(error.code, "compose_generate_dependency_cycle");
+    }
+
+    #[test]
+    fn compose_names_and_service_sources_are_validated() {
+        let mut invalid_project = fixture();
+        invalid_project.project_name = "Invalid Project".to_owned();
+        let error = generate_project(&invalid_project).expect_err("invalid project must fail");
+        assert_eq!(error.code, "compose_generate_invalid_project_name");
+
+        let mut invalid_service = fixture();
+        invalid_service.services[0].name = "web/service".to_owned();
+        let error = generate_project(&invalid_service).expect_err("invalid service must fail");
+        assert_eq!(error.code, "compose_generate_invalid_service_name");
+
+        let mut missing_source = fixture();
+        missing_source.services[1].image = None;
+        let error = generate_project(&missing_source).expect_err("missing source must fail");
+        assert_eq!(error.code, "compose_generate_missing_service_source");
     }
 
     #[test]
