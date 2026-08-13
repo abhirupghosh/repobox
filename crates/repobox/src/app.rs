@@ -723,7 +723,7 @@ async fn stream_log_child(
     child: tokio::process::Child,
     options: LogStreamOptions,
 ) -> Result<()> {
-    let mut child = ManagedRuntimeChild::new(child, options.child_control);
+    let mut child = ManagedRuntimeChild::new(child, options.child_control).await?;
     let stdout = child.take_stdout().expect("logs stdout is piped");
     let stderr = child.take_stderr().expect("logs stderr is piped");
     let (sender, mut receiver) = mpsc::unbounded_channel::<(bool, String)>();
@@ -796,7 +796,7 @@ async fn stream_log_child(
     }
 
     let (status, forced) = if interrupted {
-        stop_interrupted_runtime(&mut child, InterruptDelivery::Forward).await?
+        stop_interrupted_runtime(&mut child, InterruptDelivery::FORWARD).await?
     } else {
         (child.wait().await?, false)
     };
