@@ -344,7 +344,7 @@ pub struct StackUpArgs {
     #[arg(long, value_name = "BINDING", action = ArgAction::Append)]
     pub image: Vec<String>,
 
-    /// Persist the resolved bindings to the workspace manifest.
+    /// Grant shared Postgres app-role access for this invocation; requires confirmation.
     #[arg(long)]
     pub write: bool,
 

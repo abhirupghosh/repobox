@@ -30,6 +30,7 @@ pub enum StackErrorCode {
     SecretBundleFailed,
     SecretSourceUnauthorized,
     SharedDatabaseCredentialUnproven,
+    WriteEscalationInvalidMode,
 }
 
 impl StackErrorCode {
@@ -60,6 +61,7 @@ impl StackErrorCode {
         Self::SecretBundleFailed,
         Self::SecretSourceUnauthorized,
         Self::SharedDatabaseCredentialUnproven,
+        Self::WriteEscalationInvalidMode,
     ];
 
     /// The stable `snake_case` value carried in a JSON error envelope.
@@ -90,6 +92,7 @@ impl StackErrorCode {
             Self::SecretBundleFailed => "secret_bundle_failed",
             Self::SecretSourceUnauthorized => "secret_source_unauthorized",
             Self::SharedDatabaseCredentialUnproven => "shared_database_credential_unproven",
+            Self::WriteEscalationInvalidMode => "write_escalation_invalid_mode",
         }
     }
 
@@ -107,7 +110,8 @@ impl StackErrorCode {
             | Self::WriteEscalationRequiresApproval
             | Self::UnknownTemplateReference
             | Self::BindingCycleDetected
-            | Self::ProviderOperationUnsupported => ErrorKind::Usage,
+            | Self::ProviderOperationUnsupported
+            | Self::WriteEscalationInvalidMode => ErrorKind::Usage,
             Self::SharedTemporalRefused
             | Self::MigrationAgainstSharedDataRefused
             | Self::RedisNeverShared
@@ -199,6 +203,9 @@ impl StackErrorCode {
             }
             Self::SharedDatabaseCredentialUnproven => {
                 "Run `infisical secrets get XATA_PREPROD_RO_URL --env=preprod --path=/repobox --plain >/dev/null`, then retry `repobox stack up --shared postgres`."
+            }
+            Self::WriteEscalationInvalidMode => {
+                "Remove --write, or select shared postgres before requesting one-invocation app-role access."
             }
         }
     }
