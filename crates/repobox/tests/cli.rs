@@ -1251,6 +1251,8 @@ fn stack_crash_journal_is_incrementally_recoverable() {
         "launch_complete_before_gate",
         "supervisor_registered",
         "supervisor_gate_released",
+        "workload_spawn_failure",
+        "workload_spawn_before_record",
     ] {
         let repository = lifecycle_workspace();
         let manifest_path = repository.path().join("repobox.workspace.yml");
@@ -1267,18 +1269,27 @@ fn stack_crash_journal_is_incrementally_recoverable() {
             "crash stage {stage} started an unauthorized workload"
         );
         let path = lifecycle_state_path(repository.path());
-        let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(value["state_version"], 2);
-        assert!(
-            value["processes"].as_array().is_some(),
-            "crash stage {stage} left unreadable state"
-        );
-
-        if stage == "pending_journal" {
-            assert_eq!(value["processes"][0]["phase"], "pending");
-            let recovered = start_lifecycle_stack(repository.path());
-            force_stop_process(&recovered);
+        let value = fs::read(&path)
+            .ok()
+            .map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).unwrap());
+        if let Some(value) = value.as_ref() {
+            assert_eq!(value["state_version"], 2);
+            assert!(
+                value["processes"].as_array().is_some(),
+                "crash stage {stage} left unreadable state"
+            );
+            for process in value["processes"].as_array().unwrap() {
+                if let Some(pid) = process["supervisor_pid"].as_u64() {
+                    wait_for_process_exit(u32::try_from(pid).unwrap());
+                }
+            }
         }
+        if stage == "pending_journal" {
+            assert_eq!(value.unwrap()["processes"][0]["phase"], "pending");
+        }
+        let recovered = start_lifecycle_stack(repository.path());
+        assert!(repository.path().join("workload.started").exists());
+        force_stop_process(&recovered);
     }
 }
 
@@ -1316,6 +1327,20 @@ fn stack_down_recovers_descendants_after_workload_exit() {
         process_exists(descendant),
         "descendant did not outlive its workload leader"
     );
+    let status = lifecycle_command(repository.path())
+        .args([
+            "stack",
+            "status",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["data"]["bindings"][0]["health_state"], "unhealthy");
     let output = lifecycle_command(repository.path())
         .args([
             "stack",

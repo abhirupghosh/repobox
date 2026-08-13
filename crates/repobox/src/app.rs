@@ -3120,23 +3120,49 @@ pub(crate) async fn run_private_stack_supervisor(state_path: &Path, binding: &st
         return Ok(());
     }
     crash_stack_lifecycle_at("supervisor_gate_released", payload.crash_stage.as_deref());
-    crate::stack::await_stack_launch_authorization(state_path, binding).await?;
+    if let Err(error) = crate::stack::await_stack_launch_authorization(state_path, binding).await {
+        let _ = crate::stack::unregister_stack_supervisor(state_path, binding);
+        return Err(error);
+    }
+    #[cfg(unix)]
+    let mut terminate =
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(signal) => signal,
+            Err(error) => {
+                crate::stack::unregister_stack_supervisor(state_path, binding)?;
+                return Err(RepoboxError::new(
+                    ErrorKind::Runtime,
+                    "native_runtime_failed",
+                    format!("supervisor signal handler failed: {error}"),
+                ));
+            }
+        };
     #[cfg(target_os = "linux")]
-    nix::sys::prctl::set_child_subreaper(true).map_err(|error| {
-        RepoboxError::new(
+    if let Err(error) = nix::sys::prctl::set_child_subreaper(true) {
+        crate::stack::unregister_stack_supervisor(state_path, binding)?;
+        return Err(RepoboxError::new(
             ErrorKind::Runtime,
             "native_runtime_failed",
             format!("private supervisor could not become a child reaper: {error}"),
-        )
-    })?;
-    let (program, arguments) = payload.argv.split_first().ok_or_else(|| {
-        RepoboxError::new(
+        ));
+    }
+    if cfg!(debug_assertions) && payload.crash_stage.as_deref() == Some("workload_spawn_failure") {
+        crate::stack::unregister_stack_supervisor(state_path, binding)?;
+        return Err(RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "injected private supervisor workload spawn failure",
+        ));
+    }
+    let Some((program, arguments)) = payload.argv.split_first() else {
+        crate::stack::unregister_stack_supervisor(state_path, binding)?;
+        return Err(RepoboxError::new(
             ErrorKind::Usage,
             "native_command_required",
             "stack supervisor received an empty command",
-        )
-    })?;
-    let mut child = TokioCommand::new(program)
+        ));
+    };
+    let Ok(mut child) = TokioCommand::new(program)
         .args(arguments)
         .current_dir(payload.working_directory)
         .env_clear()
@@ -3146,33 +3172,40 @@ pub(crate) async fn run_private_stack_supervisor(state_path: &Path, binding: &st
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| {
-            RepoboxError::new(
-                ErrorKind::Runtime,
-                "native_runtime_failed",
-                "private supervisor could not start workload",
-            )
-        })?;
-    let workload_pid = child.id().ok_or_else(|| {
-        RepoboxError::new(
+    else {
+        crate::stack::unregister_stack_supervisor(state_path, binding)?;
+        return Err(RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "private supervisor could not start workload",
+        ));
+    };
+    let Some(workload_pid) = child.id() else {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        crate::stack::unregister_stack_supervisor(state_path, binding)?;
+        return Err(RepoboxError::new(
             ErrorKind::Runtime,
             "native_runtime_failed",
             "workload pid unavailable",
-        )
-    })?;
-    crate::stack::record_stack_workload(state_path, binding, workload_pid)?;
+        ));
+    };
+    if cfg!(debug_assertions)
+        && payload.crash_stage.as_deref() == Some("workload_spawn_before_record")
+    {
+        #[cfg(unix)]
+        let _ = nix::sys::signal::killpg(nix::unistd::getpgrp(), nix::sys::signal::Signal::SIGKILL);
+        unreachable!("SIGKILL must terminate the injected supervisor process group");
+    }
+    if let Err(error) = crate::stack::record_stack_workload(state_path, binding, workload_pid) {
+        #[cfg(unix)]
+        let _ = nix::sys::signal::killpg(nix::unistd::getpgrp(), nix::sys::signal::Signal::SIGKILL);
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Err(error);
+    }
     #[cfg(unix)]
     {
-        let mut terminate = tokio::signal::unix::signal(
-            tokio::signal::unix::SignalKind::terminate(),
-        )
-        .map_err(|error| {
-            RepoboxError::new(
-                ErrorKind::Runtime,
-                "native_runtime_failed",
-                format!("supervisor signal handler failed: {error}"),
-            )
-        })?;
         tokio::select! {
             _ = child.wait() => {},
             _ = terminate.recv() => {
