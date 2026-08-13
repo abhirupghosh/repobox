@@ -988,6 +988,16 @@ fn wait_for_process_exit(pid: u32) {
     panic!("process {pid} remained alive");
 }
 
+fn wait_for_path(path: &Path) {
+    for _ in 0..100 {
+        if path.exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("timed out waiting for {}", path.display());
+}
+
 fn force_stop_process(state: &serde_json::Value) {
     let process_group =
         i32::try_from(state["processes"][0]["process_group_id"].as_i64().unwrap()).unwrap();
@@ -1290,7 +1300,7 @@ fn stack_crash_journal_is_incrementally_recoverable() {
             assert_eq!(value.unwrap()["processes"][0]["phase"], "pending");
         }
         let recovered = start_lifecycle_stack(repository.path());
-        assert!(repository.path().join("workload.started").exists());
+        wait_for_path(&repository.path().join("workload.started"));
         let recovered_supervisor = persisted_pid(&recovered);
         lifecycle_command(repository.path())
             .args([
