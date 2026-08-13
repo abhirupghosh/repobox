@@ -42,12 +42,12 @@ Product-side agent-friendliness is enforced per package: `--json/--dry-run/--yes
 **Phase gates:**
 
 - **Gate 0 → 1:** P0-1 (credentials exist), P0-3 (ADR merged, D2 settled), P0-8 (spike validated the manifest; Phase-1 input contract written).
-- **Gate 1 → done-for-daily-use:** all three design flows work via exec recipes against shared preprod — `up`, `exec`, **`down`/`status`/`url`** (P1B-9, added in review: the drafts could start a stack but not stop one). P1-EXIT deletes the spike.
-- **Gate 2:** `--branch postgres` forks preprod on Xata with stamp + preflight; nightly reaper live.
+- **Gate 1 → certified-for-daily-use:** all three design flows work via exec recipes against shared preprod — `up`, `exec`, **`down`/`status`/`url`** (P1B-9, added in review: the drafts could start a stack but not stop one) — and E2E-CERT passes its real-preprod branch flow through the P2-5 → P2-6 stamp/preflight chain plus P2-7's stamped prune. P1-EXIT deletes the spike only after that certification.
+- **Gate 2:** the branch implementation remains the P2 chain: `--branch postgres` forks preprod on Xata, P2-5 stamps it, P2-6 runs preflight, and P2-7 lists/prunes only verified expired sandboxes; P2-8's nightly reaper is the subsequent operational gate. E2E-CERT deliberately pulls P2-6 and P2-7 into the Phase-1 exit dependency set because its binding acceptance already exercises those behaviors.
 - **Gates 3/4:** containerized local bindings; hosted/pinned-image modes (explicitly deferrable).
 
 **Critical path to the end of Phase 1:**
-`AX-1 → AX-3`, then the `AX-4` catalog plus `P1A-3` and `P1A-5` converge at `P1A-6 → P1B-1 → P1B-2 → P1B-3 → P1B-7 → P1B-8 → P1B-9 → AX-6`. From there, `AX-6 → AX-7`, while `P0-1`, `P1B-9`, and `AX-6` converge at `E2E-CERT`; `AX-7`, `E2E-CERT`, and `P1B-9` then converge at `P1-EXIT`. P0 (credentials, manifest, spike), P1A-1/2/4, P1B-4/5/6, and AX-2/5 run in parallel alongside it. Everything on the critical path is size S/M; the only L-sized packages (P2-2, P2-4, P3-3, P3-5, P3-6) sit in later phases and carry split instructions in their `corrections[]`.
+`AX-1 → AX-3`, then the `AX-4` catalog plus `P1A-3` and `P1A-5` converge at `P1A-6 → P1B-1 → P1B-2 → P1B-3 → P1B-7 → P1B-8 → P1B-9 → AX-6`. From there, `AX-6 → AX-7`. In parallel, the Xata provider path converges at `P2-4`; `P0-7F`, `P1B-9`, and `P2-4` then converge at `P2-5 → P2-6`, while `P2-7` also waits for `P2-4`, `P2-5`, and `P1B-9`. Finally `P0-1`, `P1B-9`, `AX-6`, `P2-6`, and `P2-7` converge at `E2E-CERT`; `AX-7`, `E2E-CERT`, and `P1B-9` converge at `P1-EXIT`. P0 (credentials, manifest, spike), P1A-1/2/4, P1B-4/5/6, and AX-2/5 still run in parallel as their fences allow. The certification path now includes L-sized P2-2/P2-4 as transitive provider prerequisites; every L package carries split instructions in its `corrections[]`.
 
 ## 3. Single-owner rules for hot files
 
