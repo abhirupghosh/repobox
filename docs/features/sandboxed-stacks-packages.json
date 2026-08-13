@@ -43,9 +43,9 @@
   },
   {
    "id": "D7",
-   "decision": "Add tokio + unix-only nix to repobox-core (published) for process supervision",
+   "decision": "Reusable process supervision without adding tokio/nix process APIs to repobox-core",
    "blocks": [],
-   "recommendation": "RESOLVED 2026-08-10 (user): new small repobox-process workspace crate; repobox-core stays dependency-light; add crate to release.yml arrays + architecture.md."
+   "recommendation": "RESOLVED 2026-08-13 (user): new published repobox-process workspace crate, no feature flag; dependency direction repobox-core <- repobox-process <- runtime adapters; add it to both release arrays and docs/architecture.md."
   },
   {
    "id": "D8",
@@ -94,7 +94,8 @@
   "docs/agent-contract.md error-code table": "Append-only; AX-4 owns format + drift test; each package appends its own codes in its own PR.",
   "docs/schemas/": "Regenerated per-PR via scripts/generate-schemas.sh; never hand-edited; rebase before regenerate.",
   "docs/cli-audit.json|md": "Protocol rule: any PR changing CLI surface regenerates both in the same PR.",
-  "Cargo.toml [workspace] members + .github/workflows/release.yml crate arrays": "Serialized: P2-2 -> P3-5 -> P4-2 (rebase-and-append).",
+  "Cargo.toml [workspace] members + .github/workflows/release.yml crate arrays": "Serialized: P2-2 -> P3-3 -> P3-5 -> P4-2 (rebase-and-append). P3-3 adds repobox-process; P3-5 adds repobox-runtime-native.",
+  "crates/repobox/src/app.rs process/runtime seams + docs/architecture.md runtime sections": "Serialized: P3-3 -> P3-4 -> P3-5. P3-3 extracts only reusable process primitives and preserves P1B-9 private supervision; P3-4 consumes process-owned log streaming for Compose; P3-5 delegates the native arm.",
   "crates/repobox/tests/cli.rs": "Append-only test modules; concurrent packages use separate #[test] fns; rebase conflicts are trivial.",
   "crates/repobox/tests/fixtures/neura-workspace/": "P1A-3 sole owner; consumers reference, never copy."
  },
@@ -350,7 +351,7 @@
     },
     {
      "check": "the active Phase-1 work items use the safe order and qualified cleanup rather than retaining stale executable instructions",
-     "command": "python3 -c \"from pathlib import Path; t=Path('.brainstorm/04-phase-plan.md').read_text(); flat=' '.join(t.split()); required=['Active `up` order: create the provider branch, write and verify `_repobox_identity`, hand off the runtime credential, synthesize environment/config, run migrations, then start processes.','The PR-close hook and `down` MUST apply the explicit-cleanup proof rule above; the reaper MUST apply the automatic-cleanup identity-and-expiry rule before deleting a provider branch.']; stale=['→ stamp branch identity','PR-close hook deletes `ci-pr-{n}` eagerly','`down`: stop processes, delete branch, deregister','{sandbox_id, owner, source, created_at}','register {owner, host, branch, TTL}']; ok=all(s in t for s in required) and all(s not in flat for s in stale); raise SystemExit(0 if ok else 'unsafe active instruction or stale tuple remains')\""
+     "command": "python3 -c \"from pathlib import Path; t=Path('.brainstorm/04-phase-plan.md').read_text(); flat=' '.join(t.split()); required=['Active `up` order: create the provider branch, write and verify `_repobox_identity`, hand off the runtime credential, synthesize environment/config, run migrations, then start processes.','The PR-close hook and `down` MUST apply the explicit-cleanup proof rule above; the reaper MUST apply the automatic-cleanup identity-and-expiry rule before deleting a provider branch.']; stale=['\u2192 stamp branch identity','PR-close hook deletes `ci-pr-{n}` eagerly','`down`: stop processes, delete branch, deregister','{sandbox_id, owner, source, created_at}','register {owner, host, branch, TTL}']; ok=all(s in t for s in required) and all(s not in flat for s in stale); raise SystemExit(0 if ok else 'unsafe active instruction or stale tuple remains')\""
     },
     {
      "check": "the reconciliation from P0-2 is cited as evidence",
@@ -2266,7 +2267,7 @@
    "size": "M",
    "agent_brief": "Join every piece of P1B into the runnable environment. Merge in strict order: L1 the preprod bundle, L2 namespace vars unconditionally, then L3 from P1B-3's exact AttachmentPlan: merge `values` and expanded `templates`, carry `build_arg_names`, and resolve only the unresolved `generated` descriptors through P1B-5. Apply forced overrides last and record winning layers. Never serialize AttachmentPlan or expose its values in dry-run/status. Run each local exec recipe through the existing native spawn shape with the final StackEnvironment and a redactor seeded from every secret value. Respect --dry-run, --json, --yes and --no-input; dry-run contains names/layers only.",
    "corrections": [
-    "Consume repobox_core::process primitives if P3-3 has landed; otherwise reuse app.rs:402-470 spawn shape \u2014 P3-3 now depends on this package, so land this first and let P3-3 move the code under it.",
+    "Reuse the app.rs native spawn shape in this package; P3-3 depends on P1B-7 and later extracts the reusable pieces into repobox-process. Never introduce repobox_core::process.",
     "Depends on P0-1. P1B-7 is the single enforcement owner for the read-only shared-mode credential because it sees both mode and environment layers: accept only XATA_PREPROD_RO_URL from the preprod:/repobox tooling bundle whose role was proven by P0-1; never infer read-only status by parsing a URL. Missing/empty provenance or any competing shared DATABASE_URL fails closed as shared_database_credential_unproven.",
     "D4 RESOLVED: derive from the Infisical-stored master key (see P1B-5).",
     "Consume P1B-3 AttachmentPlan exactly as {values, templates, build_arg_names, generated}; do not introduce a second attachment shape or serialize it."
@@ -3487,117 +3488,148 @@
   },
   {
    "id": "P3-3",
-   "title": "Lift child-process supervision primitives from app.rs into repobox-core",
-   "goal": "The process-group, graceful-interrupt, and cleanup-error machinery becomes a reusable `repobox_core::process` module so a second runtime driver (and the supervisor) can use it without depending on the `repobox` binary crate.",
+   "title": "New crate repobox-process: extract reusable child-process supervision",
+   "goal": "Behavior-preserving extraction of process-group control, cooperative cancellation, graceful interruption, reaping, and cleanup diagnostics from the repobox binary into a reusable repobox-process crate that depends inward on repobox-core.",
    "repo": "repobox",
    "depends_on": [
-    "P1B-7"
+    "P1B-7",
+    "P1B-9",
+    "P2-2"
    ],
    "context": [
     {
      "path": "crates/repobox/src/app.rs",
-     "why": "Everything being moved lives here: `RuntimeChildControl` (around line 48 with `isolates_process_group`/`supports_graceful_interrupt`), `native_child_control` (70), `native_inherits_stdin` (78), `configure_native_process_group` (83), `ManagedRuntimeChild` (738-848 including its Drop impl), `stop_interrupted_runtime` (850), `foreground_ctrl_c` (887), `wait_native_runtime_child` (895), `native_foreground_status_was_interrupted` (954), `native_runtime_cleanup_io_error` (971), `native_runtime_forced_cleanup_incomplete` (987), `native_runtime_cleanup_incomplete` (1002), and the `InterruptDelivery` type used at line 852. The `#[cfg(test)] mod tests` starting near 2648 holds the tests that must move with them."
+     "why": "Source of the reusable RuntimeChildControl, ManagedRuntimeChild, signal/reap helpers, cancellation-aware waiting, cleanup errors, and their focused tests. P1B-9's stack supervisor is private and must not move."
     },
     {
      "path": "crates/repobox/src/environment.rs",
-     "why": "`OperationCancellation` is defined at line 68 (a `tokio::sync::watch` wrapper with `cancel`, `is_cancelled`, `cancelled`) and is a parameter of the interrupt machinery, so it must move to core and be re-exported from here."
+     "why": "Source of OperationCancellation; retain environment::OperationCancellation as a public re-export after extraction."
     },
     {
-     "path": "crates/repobox-core/src/lib.rs",
-     "why": "Module list to extend with `pub mod process;`."
-    },
-    {
-     "path": "crates/repobox-core/Cargo.toml",
-     "why": "Core has no tokio and no nix dependency today; both must be added (nix only under `[target.'cfg(unix)'.dependencies]`, matching crates/repobox/Cargo.toml)."
+     "path": "crates/repobox/Cargo.toml",
+     "why": "The binary must depend on the new process crate instead of gaining process machinery through repobox-core."
     },
     {
      "path": "Cargo.toml",
-     "why": "Workspace dependency table already pins `tokio` (with fs/io-util/macros/process/rt-multi-thread/signal/sync/time) and `nix` (process, signal) \u2014 reuse `.workspace = true`, do not add new versions."
+     "why": "Add repobox-process to workspace members and reuse workspace tokio/nix pins; update Cargo.lock through Cargo."
+    },
+    {
+     "path": ".github/workflows/release.yml",
+     "why": "Both hardcoded artifact and publish-order arrays must include every published workspace crate."
+    },
+    {
+     "path": "docs/architecture.md",
+     "why": "Add the process crate and keep the inward dependency direction explicit."
     },
     {
      "path": "docs/configuration.md",
-     "why": "The 'Native runtimes receive a graceful interrupt and ten seconds\u2026' paragraph (around line 194) documents exactly the behavior being moved; it must remain true word for word."
+     "why": "The documented native graceful-interrupt and cleanup behavior must remain unchanged."
     }
    ],
    "changes": [
     {
-     "file": "crates/repobox-core/src/process.rs",
+     "file": "crates/repobox-process/Cargo.toml",
      "action": "create",
-     "detail": "New module holding, moved verbatim (same names, same semantics, same error codes): `RuntimeChildControl` (+ its inherent methods), `InterruptDelivery`, `native_child_control`, `native_inherits_stdin`, `configure_native_process_group`, `ManagedRuntimeChild` (+ Drop), `stop_interrupted_runtime`, `foreground_ctrl_c`, `wait_native_runtime_child`, `native_foreground_status_was_interrupted`, `native_runtime_cleanup_io_error`, `native_runtime_forced_cleanup_incomplete`, `native_runtime_cleanup_incomplete`, `cancellation_requested`, and `OperationCancellation`. Make the items that other crates need `pub`; keep the rest crate-private where possible. Unix-only code stays behind `#[cfg(unix)]` exactly as today."
+     "detail": "Published workspace crate with inherited metadata; dependencies on repobox-core and tokio, unix-only nix, and workspace lints. No feature flag and no dependency from repobox-core back to this crate."
     },
     {
-     "file": "crates/repobox-core/src/lib.rs",
-     "action": "edit",
-     "detail": "Add `pub mod process;` in alphabetical position."
+     "file": "crates/repobox-process/src/lib.rs",
+     "action": "create",
+     "detail": "Public, documented behavior-preserving process API needed across crate boundaries: OperationCancellation with public cancel/is_cancelled/cancelled/check and the operation_interrupted constructor it calls; RuntimeChildControl; ManagedRuntimeChild with its tokio child kept private plus public take_stdout()/take_stderr() accessors and lifecycle methods needed by consumers; InterruptDelivery; native child-control/stdin/process-group helpers; cancellation_requested; cancellation-aware wait/stop helpers; and cleanup diagnostic helpers. Move operation_interrupted here as the single owner because check and generic waits need it; environment.rs imports it for its remaining operation-level cancellation sites rather than defining a duplicate. Preserve cfg(unix), timeouts, signals, error kinds/codes/messages/suggestions, Drop behavior, and test names."
     },
     {
-     "file": "crates/repobox-core/Cargo.toml",
+     "file": "Cargo.toml",
      "action": "edit",
-     "detail": "Add `tokio.workspace = true` to `[dependencies]` and a `[target.'cfg(unix)'.dependencies]` section with `nix.workspace = true`."
+     "detail": "Add crates/repobox-process to workspace members after repobox-core and before adapters."
+    },
+    {
+     "file": "Cargo.lock",
+     "action": "edit",
+     "detail": "Regenerate with Cargo for the new workspace crate; do not hand-edit."
+    },
+    {
+     "file": "crates/repobox/Cargo.toml",
+     "action": "edit",
+     "detail": "Add the path+version dependency on repobox-process."
     },
     {
      "file": "crates/repobox/src/app.rs",
      "action": "edit",
-     "detail": "Delete the moved items and import them from `repobox_core::process`. No behavioral change anywhere: `stream_log_child`, `LogStreamOptions`, the native `run_project` arm, and the compose log paths keep using the same types."
+     "detail": "Remove only the extracted generic process primitives and their focused tests; import the required public API from repobox_process. Preserve every caller and behavior. Do not move or alter P1B-9 private stack supervision/state logic, stream_log_child, or LogStreamOptions."
     },
     {
      "file": "crates/repobox/src/environment.rs",
      "action": "edit",
-     "detail": "Remove the local `OperationCancellation` definition and replace it with `pub use repobox_core::process::OperationCancellation;` so the existing `environment::OperationCancellation` references in crates/repobox/src/main.rs (lines 116, 153, 251, 279, 303, 324) and throughout app.rs keep compiling unchanged."
+     "detail": "Remove the OperationCancellation definition and leave pub use repobox_process::OperationCancellation so existing environment::OperationCancellation consumers remain source-compatible."
     },
     {
-     "file": "crates/repobox/src/app.rs",
+     "file": ".github/workflows/release.yml",
      "action": "edit",
-     "detail": "Move the corresponding unit tests into `crates/repobox-core/src/process.rs`: `interactive_native_human_output_stays_in_foreground_process_group`, the `supports_graceful_interrupt` assertions, `native_interruption_io_failure_preserves_cleanup_diagnostic`, `interactive_native_child_inherits_callers_process_group`, and `foreground_native_sigint_exit_is_a_clean_interruption`. Keep test names identical so the change is auditable."
+     "detail": "Add repobox-process to both the packaged-artifact array and publish-order array after repobox-core and before dependent adapters."
     },
     {
      "file": "docs/architecture.md",
      "action": "edit",
-     "detail": "In the workspace crate table, extend the `repobox-core` row to mention managed child-process supervision and cooperative cancellation."
+     "detail": "Add a repobox-process crate-table row for process supervision/cancellation and state that it depends inward on repobox-core."
     }
    ],
    "acceptance": [
     {
-     "check": "The moved tests now live in and pass from repobox-core",
-     "command": "cargo test -p repobox-core process:: -- --nocapture"
+     "check": "Focused process-crate tests preserve the moved behavior",
+     "command": "cargo test -p repobox-process --all-targets --locked -- --nocapture"
     },
     {
-     "check": "The primitives no longer exist in the binary crate",
-     "command": "! grep -q 'struct ManagedRuntimeChild' crates/repobox/src/app.rs && ! grep -q 'enum RuntimeChildControl' crates/repobox/src/app.rs"
+     "check": "Generic process definitions are absent from app.rs",
+     "command": "! grep -qE '^(pub\\(crate\\) )?(struct ManagedRuntimeChild|enum RuntimeChildControl|enum InterruptDelivery)|^(pub\\(crate\\) )?async fn (stop_interrupted_runtime|wait_native_runtime_child|foreground_ctrl_c|cancellation_requested)|^(pub\\(crate\\) )?fn (native_child_control|native_inherits_stdin|configure_native_process_group|native_runtime_cleanup_io_error|native_runtime_forced_cleanup_incomplete|native_runtime_cleanup_incomplete|operation_interrupted)|^struct OperationCancellation|^impl OperationCancellation' crates/repobox/src/app.rs crates/repobox/src/environment.rs"
     },
     {
-     "check": "OperationCancellation is re-exported, not redefined",
-     "command": "grep -q 'pub use repobox_core::process::OperationCancellation' crates/repobox/src/environment.rs"
+     "check": "Cross-crate API is sufficient without exposing the raw child",
+     "command": "cargo test -p repobox-process --all-targets --locked -- public_api_supports_binary_consumers && grep -qF 'pub fn check(&self) -> Result<()>' crates/repobox-process/src/lib.rs && grep -qF 'pub fn take_stdout(&mut self)' crates/repobox-process/src/lib.rs && grep -qF 'pub fn take_stderr(&mut self)' crates/repobox-process/src/lib.rs && ! grep -qE 'pub[[:space:]]+child:[[:space:]]*tokio::process::Child' crates/repobox-process/src/lib.rs"
     },
     {
-     "check": "Full workspace still builds, lints, and tests clean (no behavior change)",
-     "command": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && cargo test --workspace --all-targets --locked"
+     "check": "Environment retains its compatibility re-export",
+     "command": "grep -qF 'pub use repobox_process::OperationCancellation;' crates/repobox/src/environment.rs && ! grep -q 'struct OperationCancellation' crates/repobox/src/environment.rs"
     },
     {
-     "check": "All crates still package (core's new dependencies do not break publication)",
-     "command": "cargo package --workspace --locked --no-verify"
+     "check": "Core remains process-runtime agnostic",
+     "command": "! test -e crates/repobox-core/src/process.rs && ! grep -qE '^(tokio|nix)[.]workspace' crates/repobox-core/Cargo.toml && ! grep -q 'repobox-process' crates/repobox-core/Cargo.toml"
     },
     {
-     "check": "Committed schema snapshots unchanged",
-     "command": "scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas"
+     "check": "P1B-9 private supervisor remains in the binary",
+     "command": "grep -qF 'pub(crate) async fn run_stack_process' crates/repobox/src/app.rs && grep -qF 'async fn spawn_stack_supervisor' crates/repobox/src/app.rs && grep -qF 'pub(crate) async fn run_private_stack_supervisor' crates/repobox/src/app.rs && grep -qF '__repobox-stack-supervisor' crates/repobox/src/main.rs"
+    },
+    {
+     "check": "Workspace and both release arrays enumerate the new crate",
+     "command": "cargo metadata --locked --no-deps --format-version 1 | jq -e '[.packages[].name] | index(\"repobox-process\") != null' && test \"$(grep -c 'repobox-process' .github/workflows/release.yml)\" -eq 2 && awk '/artifacts=\\(/,/^          \\)/' .github/workflows/release.yml | grep -A1 'repobox-core' | grep -q 'repobox-process' && awk '/packages=\\(/,/^          \\)/' .github/workflows/release.yml | grep -A1 'repobox-core' | grep -q 'repobox-process'"
+    },
+    {
+     "check": "Full quality and packaging gates are green",
+     "command": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && cargo test --workspace --all-targets --locked && cargo package --workspace --locked --no-verify"
+    },
+    {
+     "check": "Schemas remain unchanged and the bundled package gate passes",
+     "command": "scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas && scripts/verify-package.sh"
     }
    ],
    "out_of_scope": [
-    "Any change to interrupt semantics, timeouts, signals, or the `native_runtime_cleanup_incomplete` / `operation_interrupted*` error codes \u2014 this is a pure move.",
-    "Creating the native runtime driver (P3-5).",
-    "Touching `stream_log_child` or `LogStreamOptions` shape (P3-4 owns those)."
+    "Any process semantic, timeout, signal, cleanup, error-code, or user-visible diagnostic change.",
+    "Creating crates/repobox-core/src/process.rs or adding tokio/nix/process dependencies to repobox-core.",
+    "Moving or modifying P1B-9's private stack supervisor, persisted stack state, PID ownership, or lifecycle behavior.",
+    "Changing stream_log_child or LogStreamOptions; P3-4 owns the log seam.",
+    "Implementing the native runtime adapter or multi-instance supervisor (P3-5/P3-6)."
    ],
-   "agent_brief": "The child-process supervision machinery repobox needs for a second runtime driver is currently trapped inside the binary crate. `crates/repobox/src/app.rs` holds `RuntimeChildControl` (~line 48), `native_child_control`/`native_inherits_stdin`/`configure_native_process_group` (70-88), `ManagedRuntimeChild` with its signal/kill/Drop logic (738-848), `stop_interrupted_runtime` (850), `foreground_ctrl_c` (887), `wait_native_runtime_child` (895), and the `native_runtime_cleanup_*` error constructors (971-1017). Both the compose log path (`RuntimeChildControl::Immediate`) and the native run path already share them. Move them verbatim into a new `crates/repobox-core/src/process.rs` and import them back into app.rs. This is a pure refactor: no timeout, signal, or error-code semantics may change, because docs/configuration.md (the 'Native runtimes receive a graceful interrupt and ten seconds\u2026' paragraph) and docs/agent-contract.md (`native_runtime_cleanup_incomplete`) both document the current behavior exactly.\n\nTwo dependency consequences you must handle. First, `OperationCancellation` (crates/repobox/src/environment.rs:68) is a parameter of `wait_native_runtime_child` and `stop_interrupted_runtime`, so it moves to `repobox_core::process` too; leave `pub use repobox_core::process::OperationCancellation;` behind in environment.rs so the ~six `environment::OperationCancellation` references in crates/repobox/src/main.rs and the many in app.rs keep compiling untouched. Second, `repobox-core` has neither `tokio` nor `nix` today \u2014 add `tokio.workspace = true` to its `[dependencies]` and a `[target.'cfg(unix)'.dependencies]` block with `nix.workspace = true`, reusing the workspace pins in the root Cargo.toml. Keep every `#[cfg(unix)]` boundary exactly where it is; the workspace forbids `unsafe_code`, so do not introduce any.\n\nMove the covering unit tests with the code, keeping their names identical (`interactive_native_human_output_stays_in_foreground_process_group`, `native_interruption_io_failure_preserves_cleanup_diagnostic`, `interactive_native_child_inherits_callers_process_group`, `foreground_native_sigint_exit_is_a_clean_interruption`, and the `supports_graceful_interrupt` assertions) so a reviewer can diff them one-to-one. Update the `repobox-core` row of the crate table in docs/architecture.md. Verify with `cargo test -p repobox-core process::`, then `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo test --workspace --all-targets --locked`, `cargo package --workspace --locked --no-verify`, and `scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas`.",
+   "agent_brief": "D7 is resolved: create a new published repobox-process crate, not repobox_core::process. Move the reusable process-group, cancellation, graceful-interrupt, reaping, Drop cleanup, and stable cleanup-error machinery from app.rs/environment.rs without behavior changes; expose only the public API needed by the binary and later runtime adapters. Keep P1B-9's private stack supervisor in app.rs. The new crate depends inward on repobox-core plus tokio and unix-only nix; core must not depend on process and must not acquire tokio/nix. Re-export OperationCancellation from environment.rs for compatibility. Add the workspace member, Cargo lock entry, binary dependency, both release arrays, and architecture row. This package owns the root-manifest/release serialization after P2-2 and before P3-5. Run every acceptance command and the bundled gate with real exit codes.",
    "size": "L",
    "corrections": [
-    "Size L. BLOCKED ON DECISION D7: moving supervision into repobox-core adds tokio + unix-only nix to a published crate that has neither. Depends on P1B-7 (which reuses the app.rs region this package relocates).",
-    "D7 RESOLVED: extract into a NEW repobox-process crate (not repobox-core, no feature flag); add to release.yml arrays + docs/architecture.md crate table."
+    "D7 RESOLVED: extract into NEW repobox-process, not repobox-core and not a feature flag; repobox-process depends inward on repobox-core.",
+    "Do not touch P1B-9's private stack supervisor. Extract only reusable process primitives required by the binary and later runtime adapters.",
+    "Root workspace/release ownership is serialized P2-2 -> P3-3 -> P3-5 -> P4-2; app/architecture ownership is serialized P3-3 -> P3-4 -> P3-5."
    ]
   },
   {
    "id": "P3-4",
-   "title": "Extend RuntimeDriver with instance identity and a log-stream seam",
-   "goal": "`RuntimeDriver` becomes usable polymorphically behind `Box<dyn RuntimeDriver>` for N instances: each driver reports a stable instance label and can hand back a log stream, so the supervisor never needs to know which concrete driver it holds.",
+   "title": "Runtime instance identity in core plus repobox-process log-stream extension",
+   "goal": "Add minimal additive instance identity to core RuntimeDriver/status while placing live-child log-stream types and the object-safe log extension trait in repobox-process, avoiding a core/process dependency cycle.",
    "repo": "repobox",
    "depends_on": [
     "P3-1",
@@ -3606,87 +3638,127 @@
    "context": [
     {
      "path": "crates/repobox-core/src/runtime.rs",
-     "why": "The whole trait (lines 47-55: name/detect/status/start/stop/restart) and the `RuntimeStatus`/`RuntimeServiceStatus` types (34-45) being extended. Note every type here derives Serialize/Deserialize/JsonSchema, so additions must be additive."
+     "why": "Owns RuntimeDriver and serializable status types. Core receives only instance identity and an optional status instance field."
+    },
+    {
+     "path": "crates/repobox-process/src/lib.rs",
+     "why": "P3-3 process API; live tokio child/log descriptors and the object-safe RuntimeLogDriver extension belong here."
+    },
+    {
+     "path": "crates/repobox-process/Cargo.toml",
+     "why": "Add async-trait.workspace for the object-safe async RuntimeLogDriver extension; Cargo.lock changes through Cargo, never by hand."
     },
     {
      "path": "crates/repobox-runtime-compose/src/driver.rs",
-     "why": "`ComposeRuntime`'s `RuntimeDriver` impl (line 276) and the inherent `project_name` (84) and (after P3-1, async) `spawn_logs` (88) that the new trait method delegates to."
+     "why": "Compose implements RuntimeDriver plus RuntimeLogDriver and supplies current hardcoded log metadata."
+    },
+    {
+     "path": "crates/repobox-runtime-compose/Cargo.toml",
+     "why": "Add the one-way adapter dependency on repobox-process."
     },
     {
      "path": "crates/repobox/src/app.rs",
-     "why": "`LogStreamOptions` (line 727) enumerates exactly the knobs a log stream needs (stderr_service, compose_format, failure_code, process_label, child_control); `stream_log_child` (1026) consumes them; the compose callers at 494, 570, 604, 709 construct them by hand today."
-    },
-    {
-     "path": "crates/repobox-core/src/process.rs",
-     "why": "After P3-3 this holds `RuntimeChildControl`, which the log-stream descriptor carries."
+     "why": "Consume RuntimeLogDriver descriptors at existing Compose log call sites without changing stream_log_child."
     },
     {
      "path": "docs/agent-contract.md",
-     "why": "The 'Compatibility' section: schema_version 1 is the boundary, additive fields are allowed, removal requires a major version. Any field added to RuntimeStatus must be additive and optional."
+     "why": "The optional instance field is an additive schema_version 1 change."
+    },
+    {
+     "path": "docs/architecture.md",
+     "why": "Document the split between core runtime identity and process-owned live log streaming."
     }
    ],
    "changes": [
     {
      "file": "crates/repobox-core/src/runtime.rs",
      "action": "edit",
-     "detail": "Add `pub struct RuntimeLogOptions { pub service: Option<String>, pub follow: bool, pub tail: usize }` and `pub struct RuntimeLogStream { pub child: tokio::process::Child, pub control: crate::process::RuntimeChildControl, pub compose_format: bool, pub diagnostic_service: String, pub failure_code: &'static str, pub process_label: &'static str }` (RuntimeLogStream is not serializable; do not derive serde on it). Add two methods to `RuntimeDriver`: `fn instance(&self) -> &str;` (a stable, human- and machine-readable label for this runtime instance) and `async fn spawn_logs(&self, options: &RuntimeLogOptions) -> Result<RuntimeLogStream>;`. Add `#[serde(default, skip_serializing_if = \"Option::is_none\")] pub instance: Option<String>` to `RuntimeServiceStatus`."
+     "detail": "Add fn instance(&self) -> &str { self.name() } to RuntimeDriver as a source-compatible default for external implementers; Compose/native adapters override it with stable instance labels. Add #[serde(default, skip_serializing_if = \"Option::is_none\")] instance: Option<String> to RuntimeServiceStatus. Add object-safety/default-compatibility tests plus serde tests proving None is omitted and Some is emitted. Do not add tokio child types, process imports, spawn_logs, or a dependency on repobox-process."
+    },
+    {
+     "file": "crates/repobox-process/src/lib.rs",
+     "action": "edit",
+     "detail": "Add RuntimeLogOptions, RuntimeLogStream (owning a ManagedRuntimeChild plus diagnostic/format metadata), and an async-trait object-safe RuntimeLogDriver extension trait over RuntimeDriver with async take_log_stream. Driver lifecycle is explicit: Native start creates one workload child and take_log_stream transfers that same child exactly once; duplicate take fails. Compose start owns the Compose workload command, while each allowed log-follow request may spawn exactly one distinct `docker compose logs` child; concurrent/duplicate policy must be explicit and tested. Include Box<dyn RuntimeLogDriver> and driver-specific lifecycle tests."
+    },
+    {
+     "file": "crates/repobox-process/Cargo.toml",
+     "action": "edit",
+     "detail": "Add async-trait.workspace = true for RuntimeLogDriver."
+    },
+    {
+     "file": "Cargo.lock",
+     "action": "edit",
+     "detail": "Regenerate through Cargo for the repobox-process dependency change; never hand-edit."
+    },
+    {
+     "file": "crates/repobox-runtime-compose/Cargo.toml",
+     "action": "edit",
+     "detail": "Add repobox-process path+version dependency."
     },
     {
      "file": "crates/repobox-runtime-compose/src/driver.rs",
      "action": "edit",
-     "detail": "Implement the two new trait methods for `ComposeRuntime`: `instance()` returns the existing `project_name`, and `spawn_logs` delegates to the inherent async `spawn_logs` and fills the descriptor with `compose_format: true`, `diagnostic_service: \"docker\"`, `failure_code: \"compose_logs_failed\"`, `process_label: \"Docker Compose logs\"`, `control: RuntimeChildControl::Immediate` \u2014 the exact values app.rs uses today. Populate `RuntimeServiceStatus.instance` with the project name in the `status` impl."
+     "detail": "Override core RuntimeDriver::instance with project_name and implement process RuntimeLogDriver for ComposeRuntime. Preserve Compose's existing workload start. Each take_log_stream request spawns exactly one separate `docker compose logs` child and returns it wrapped in RuntimeLogStream; reject concurrent duplicate requests for the same stream according to a documented, tested policy, but do not pretend it is the workload child. Populate optional status instance with project_name."
     },
     {
      "file": "crates/repobox/src/app.rs",
      "action": "edit",
-     "detail": "Replace the hand-built `LogStreamOptions` literals on the three compose paths (`dashboard`, `run_compose_json`, `run_compose_plain`) and in `logs` with values taken from the `RuntimeLogStream` descriptor, so the knobs come from the driver rather than the call site. Keep `LogStreamOptions`, `stream_log_child`, and the redactor wiring otherwise unchanged."
-    },
-    {
-     "file": "crates/repobox-core/src/runtime.rs",
-     "action": "edit",
-     "detail": "Add a `#[cfg(test)] mod tests` with a minimal `FakeDriver` implementing the full trait and an assertion that `let _: Box<dyn RuntimeDriver> = Box::new(FakeDriver::default());` compiles \u2014 a compile-time proof of object safety. Add `async-trait` to repobox-core dev-dependencies only if it is not already a normal dependency (it is: `async-trait.workspace = true`)."
+     "detail": "Consume RuntimeLogDriver/RuntimeLogStream at existing dashboard, JSON, plain, and logs paths. Narrowly adapt stream_log_child to accept/own RuntimeLogStream (and therefore ManagedRuntimeChild) instead of constructing a second wrapper. Preserve its wait/kill/reap semantics, stderr cap, redaction, diagnostic labels, and output bytes."
     },
     {
      "file": "docs/architecture.md",
      "action": "edit",
-     "detail": "Update the 'Hosted compute seam' section to state that `RuntimeDriver` now carries instance identity and a log-stream seam, and that repobox addresses runtimes as `Box<dyn RuntimeDriver>`."
+     "detail": "Document core instance identity, process-owned object-safe log extension, and Box<dyn RuntimeDriver>/Box<dyn RuntimeLogDriver> boundaries."
     }
    ],
    "acceptance": [
     {
-     "check": "Object safety and the fake-driver test pass",
-     "command": "cargo test -p repobox-core runtime:: -- --nocapture"
+     "check": "Core trait is object-safe and exposes identity without process coupling",
+     "command": "cargo test -p repobox-core runtime:: -- --nocapture && grep -qF 'fn instance(&self) -> &str {' crates/repobox-core/src/runtime.rs && grep -A1 -F 'fn instance(&self) -> &str {' crates/repobox-core/src/runtime.rs | grep -qF 'self.name()' && ! grep -qE 'spawn_logs|take_log_stream|RuntimeLogStream|repobox_process' crates/repobox-core/src/runtime.rs"
     },
     {
-     "check": "The trait exposes both new methods",
-     "command": "grep -q 'fn instance(&self)' crates/repobox-core/src/runtime.rs && grep -q 'async fn spawn_logs' crates/repobox-core/src/runtime.rs"
+     "check": "Status instance is additive and optional",
+     "command": "grep -A1 'skip_serializing_if' crates/repobox-core/src/runtime.rs | grep -q 'pub instance: Option<String>' && cargo test -p repobox-core runtime::tests::runtime_service_instance_serialization_is_additive -- --exact && scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas"
     },
     {
-     "check": "The added status field is optional and skipped when absent (additive schema_version 1 change)",
-     "command": "grep -A1 'skip_serializing_if' crates/repobox-core/src/runtime.rs | grep -q 'pub instance: Option<String>'"
+     "check": "Process log extension is object-safe and owns live-child types",
+     "command": "cargo test -p repobox-process --all-targets --locked -- log && grep -q 'trait RuntimeLogDriver' crates/repobox-process/src/lib.rs && grep -q 'take_log_stream' crates/repobox-process/src/lib.rs && grep -q 'ManagedRuntimeChild' crates/repobox-process/src/lib.rs"
     },
     {
-     "check": "Workspace lint and test gates are green",
+     "check": "Compose implements both separated traits",
+     "command": "grep -q 'impl RuntimeDriver for ComposeRuntime' crates/repobox-runtime-compose/src/driver.rs && grep -q 'impl RuntimeLogDriver for ComposeRuntime' crates/repobox-runtime-compose/src/driver.rs"
+    },
+    {
+     "check": "Full workspace quality is green",
      "command": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && cargo test --workspace --all-targets --locked"
     },
     {
-     "check": "Schemas regenerate with no unexpected drift; if the additive field surfaces in a committed snapshot, the regenerated file is committed in this change and the command then exits 0",
-     "command": "scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas"
+     "check": "Generated schemas and bundled package gate are green",
+     "command": "scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas && scripts/verify-package.sh"
     }
    ],
    "out_of_scope": [
-    "Implementing the native driver (P3-5) \u2014 only the compose implementation lands here.",
-    "The supervisor and any multi-instance orchestration (P3-6).",
-    "Changing `stream_log_child`'s algorithm, the 64 KiB stderr cap, or redaction behavior.",
-    "Removing or renaming any existing field on RuntimeStatus/RuntimeServiceStatus (forbidden without a major version)."
+    "Putting tokio::process::Child, RuntimeChildControl, RuntimeLogStream, spawn_logs, tokio, nix, or repobox-process dependencies in repobox-core.",
+    "Implementing the native driver (P3-5) or multi-instance supervisor (P3-6).",
+    "Changing stream_log_child, its 64 KiB cap, redaction, signals, timeouts, or error behavior.",
+    "Removing or renaming existing schema_version 1 status fields."
    ],
-   "agent_brief": "`RuntimeDriver` (crates/repobox-core/src/runtime.rs:47) currently declares name/detect/status/start/stop/restart, and it is never used polymorphically: crates/repobox/src/app.rs builds a concrete `ComposeRuntime` via `compose_runtime` (app.rs:2422) and calls inherent methods on it (`start_quiet`, `stop_quiet`, `restart_quiet`, `spawn_logs`, `project_name`). Two gaps block N-instance supervision: the trait has no notion of *which* instance a driver is, and it has no log seam at all \u2014 log streaming is a `ComposeRuntime`-only inherent method. Close both, additively.\n\nAdd `fn instance(&self) -> &str` and `async fn spawn_logs(&self, options: &RuntimeLogOptions) -> Result<RuntimeLogStream>` to the trait. Model `RuntimeLogStream` on the knobs `LogStreamOptions` (app.rs:727) already needs: the `tokio::process::Child`, a `RuntimeChildControl` (from `repobox_core::process`, moved there by P3-3), `compose_format: bool`, `diagnostic_service: String`, `failure_code: &'static str`, and `process_label: &'static str`. Do not derive serde on `RuntimeLogStream` \u2014 it owns a live child. Also add `#[serde(default, skip_serializing_if = \"Option::is_none\")] pub instance: Option<String>` to `RuntimeServiceStatus`; per docs/agent-contract.md 'Compatibility', additive optional fields are legal under schema_version 1, removals are not.\n\nImplement both methods for `ComposeRuntime` only: `instance()` returns the existing project name, and `spawn_logs` delegates to the inherent async `spawn_logs` (made async by P3-1) filling in exactly the values app.rs hardcodes today \u2014 compose_format true, diagnostic service `docker`, failure code `compose_logs_failed`, process label `Docker Compose logs`, control `RuntimeChildControl::Immediate`. Then rewrite the three compose log call sites in app.rs (`dashboard`, `run_compose_json`, `run_compose_plain`) plus `logs` to take those values from the descriptor instead of literals. Prove object safety with a `#[cfg(test)] mod tests` in runtime.rs containing a `FakeDriver` and a `Box<dyn RuntimeDriver>` binding (`async-trait` is already a normal dependency of repobox-core, and there is precedent for a fake in the provider tests). Update the 'Hosted compute seam' section of docs/architecture.md. Gate: `cargo test -p repobox-core runtime::`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo test --workspace --all-targets --locked`, and `scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas` (commit any regenerated snapshot in the same change).",
-   "size": "M"
+   "agent_brief": "Extend core RuntimeDriver only with source-compatible instance identity defaulting to self.name(); adapters override it. Add optional RuntimeServiceStatus.instance and prove serde/schema zero drift. Put RuntimeLogOptions, ManagedRuntimeChild-owning RuntimeLogStream, and object-safe RuntimeLogDriver in repobox-process. Native transfers its one workload child to the stream once; Compose workload start remains distinct and each allowed log-follow request spawns exactly one logs child under an explicit concurrency policy. Narrowly adapt stream_log_child to consume RuntimeLogStream while preserving wait/kill/reap, caps, redaction, labels, and output. Prove object safety and both driver lifecycles.",
+   "size": "M",
+   "corrections": [
+    "Cycle repair: core RuntimeDriver receives only instance(); optional RuntimeServiceStatus.instance remains additive. All live-child log types and async take_log_stream live in repobox-process behind object-safe RuntimeLogDriver.",
+    "Dependency direction is repobox-core <- repobox-process <- repobox-runtime-compose; never add repobox-process, tokio child types, or process APIs to core.",
+    "P3-4 follows P3-3 on app.rs/architecture and precedes P3-5.",
+    "RuntimeDriver::instance must default to self.name() for external implementer compatibility; adapters override it.",
+    "RuntimeServiceStatus is not generator-registered. Test optional serialization and require generate-schemas.sh zero drift; STOP and amend the binding before touching an unexpected schema file.",
+    "RuntimeLogStream owns ManagedRuntimeChild plus metadata. stream_log_child may change only its input signature/wrapper plumbing to consume that object; wait/kill/reap/redaction/caps/output semantics remain frozen.",
+    "Driver-specific lifecycle: Native transfers its sole workload child once; Compose may spawn one distinct log-follow child per allowed request, with concurrent/duplicate policy documented and tested."
+   ]
   },
   {
    "id": "P3-5",
-   "title": "New crate repobox-runtime-native: route the native path through RuntimeDriver",
-   "goal": "The native execution path stops bypassing the runtime trait: an argv recipe becomes a `RuntimeDriver` implementation in its own crate, with `repobox run`'s native behavior and error codes preserved byte for byte.",
+   "title": "New crate repobox-runtime-native using core and repobox-process traits",
+   "goal": "Route the existing native argv execution path through a new runtime adapter implementing core RuntimeDriver and process RuntimeLogDriver while preserving behavior and error codes byte for byte.",
    "repo": "repobox",
    "depends_on": [
     "P3-3",
@@ -3695,106 +3767,122 @@
    "context": [
     {
      "path": "crates/repobox/src/app.rs",
-     "why": "The native arm of `run_project` (lines 402-482) is the code being moved: argv split with `native_command_required`, `--detach` refusal with `native_detach_unsupported`, working directory join, `.envs(&variables)`, `kill_on_drop`, child-control selection, the JSON path via `stream_log_child`, the human path via `wait_native_runtime_child`, and `native_runtime_failed` on non-zero exit. Also `stop_project` (190-204) which returns `native_runtime_stop_unsupported`, and `status` (670-677) which returns `null` runtime for native."
+     "why": "Existing native run arm and user-visible events/errors to delegate without changing stop/status cross-invocation behavior."
     },
     {
      "path": "crates/repobox-core/src/config.rs",
-     "why": "`NativeConfig` (line 69: `command: Vec<String>`, `interactive: bool`, `working_directory: PathBuf`) and `RuntimeConfig::Native` (line 57) are the inputs the driver is constructed from."
-    },
-    {
-     "path": "crates/repobox-core/src/process.rs",
-     "why": "After P3-3 this supplies `RuntimeChildControl`, `native_child_control`, `native_inherits_stdin`, `configure_native_process_group`, `ManagedRuntimeChild`, `wait_native_runtime_child`, and `OperationCancellation` \u2014 the driver must reuse them, not reimplement."
+     "why": "NativeConfig input; no schema changes allowed."
     },
     {
      "path": "crates/repobox-core/src/runtime.rs",
-     "why": "The trait to implement, including the `instance()` and `spawn_logs()` methods added by P3-4."
+     "why": "Core RuntimeDriver with instance identity from P3-4."
+    },
+    {
+     "path": "crates/repobox-process/src/lib.rs",
+     "why": "Reusable process supervision plus RuntimeLogDriver/RuntimeLogStream from P3-3/P3-4."
     },
     {
      "path": "crates/repobox-runtime-compose/Cargo.toml",
-     "why": "Exact manifest shape to copy for a new runtime crate (workspace inheritance for version/edition/license/authors/repository/homepage, `[lints] workspace = true`)."
+     "why": "Manifest style for a published runtime adapter."
+    },
+    {
+     "path": "Cargo.toml",
+     "why": "Add the native adapter after the already-serialized process crate."
     },
     {
      "path": ".github/workflows/release.yml",
-     "why": "Two hardcoded crate lists must grow: the `artifacts` array around line 578 and the `packages` publish-order array around line 772. Missing either breaks the release job."
+     "why": "Add native adapter to both arrays after its core/process dependencies."
     },
     {
-     "path": "docs/configuration.md",
-     "why": "The native-runtime interrupt contract (around line 194) that must remain literally true after the move."
+     "path": "docs/architecture.md",
+     "why": "Add the native adapter row without assigning process ownership to core."
     }
    ],
    "changes": [
     {
      "file": "crates/repobox-runtime-native/Cargo.toml",
      "action": "create",
-     "detail": "New workspace member `repobox-runtime-native`, description 'Native process runtime adapter for Repobox', all metadata inherited from the workspace, dependencies: async-trait, repobox-core (path + version 0.1.0), tokio; `[target.'cfg(unix)'.dependencies] nix.workspace = true` if needed; dev-dependencies tempfile; `[lints] workspace = true`."
+     "detail": "Published workspace adapter depending on async-trait, repobox-core, repobox-process, and tokio as needed; do not duplicate nix/process primitives owned by repobox-process."
     },
     {
      "file": "crates/repobox-runtime-native/src/lib.rs",
      "action": "create",
-     "detail": "Crate root exposing `pub use driver::NativeRuntime;` with a `//!` doc comment mirroring the compose crate's style."
+     "detail": "Document and export NativeRuntime."
     },
     {
      "file": "crates/repobox-runtime-native/src/driver.rs",
      "action": "create",
-     "detail": "`pub struct NativeRuntime` holding: instance label, program + args, absolute working directory, `interactive: bool`, resolved `RuntimeChildControl`, and a `tokio::sync::Mutex<Option<ManagedRuntimeChild>>` for the live child. `NativeRuntime::new(instance, native: &NativeConfig, repository: &Path, structured_output: bool) -> Result<Self>` performs the argv split and returns `native_command_required` (Usage) on an empty command. `RuntimeDriver` impl: `name()` -> \"native\"; `instance()` -> the label; `detect()` -> a `RuntimeDetection { driver: \"native\", .. }` with no services; `start(env, detach)` -> returns `native_detach_unsupported` (Usage, with the existing suggestion text) when `detach` is true, otherwise spawns with `.envs(env)`, `kill_on_drop(true)`, `configure_native_process_group`, and the stdio policy chosen by `native_inherits_stdin`, storing the child; `status()` -> one `RuntimeServiceStatus` for the instance with state running/exited and `instance` populated; `stop()` -> signals and reaps the stored child through the core primitives, returning `native_runtime_cleanup_incomplete` on a forced path; `restart(service)` -> stop then start; `spawn_logs(options)` -> spawns (or returns) the child with piped stdout/stderr and a descriptor carrying `compose_format: false`, `diagnostic_service` = instance label, `failure_code: \"native_runtime_failed\"`, `process_label: \"native runtime\"`. Add an inherent `pub async fn wait_for_exit(&self, cancellation: &OperationCancellation) -> Result<()>` wrapping `wait_native_runtime_child` and mapping non-zero exit to `native_runtime_failed` (Runtime)."
+     "detail": "Implement core RuntimeDriver and process RuntimeLogDriver over NativeConfig using repobox_process public APIs. RuntimeDriver::start creates and stores exactly one workload ManagedRuntimeChild. RuntimeLogDriver::take_log_stream transfers that same child into RuntimeLogStream exactly once and never spawns; duplicate start/take fail deterministically. wait_for_exit, stop, and take_log_stream have mutually exclusive tested ownership and cannot double-wait/reap. Preserve command validation, detach refusal, stdio/process-group selection, environment, wait/cleanup behavior, nonzero mapping, instance identity, and log metadata."
     },
     {
      "file": "crates/repobox/src/app.rs",
      "action": "edit",
-     "detail": "Replace the inline native arm of `run_project` with construction of a `NativeRuntime` plus `start` / (`spawn_logs` + `stream_log_child` in JSON mode, else `wait_for_exit`). Keep the emitted JSONL events `runtime_started` / `runtime_stopped` with `{\"environment\":..,\"runtime\":\"native\"}` identical. Leave `stop_project`'s `native_runtime_stop_unsupported` and `status`'s `None` runtime for native exactly as they are."
+     "detail": "Replace only the inline native run arm with NativeRuntime delegation. Preserve runtime_started/runtime_stopped JSONL payloads, human/JSON behavior, native_runtime_stop_unsupported for separate stop invocations, and null native status."
     },
     {
      "file": "Cargo.toml",
      "action": "edit",
-     "detail": "Add `crates/repobox-runtime-native` to `[workspace] members` before `crates/repobox`."
+     "detail": "Add crates/repobox-runtime-native after repobox-runtime-compose and before repobox."
+    },
+    {
+     "file": "Cargo.lock",
+     "action": "edit",
+     "detail": "Regenerate with Cargo for the new adapter; do not hand-edit."
     },
     {
      "file": "crates/repobox/Cargo.toml",
      "action": "edit",
-     "detail": "Add `repobox-runtime-native = { path = \"../repobox-runtime-native\", version = \"0.1.0\" }`."
+     "detail": "Add repobox-runtime-native path+version dependency."
     },
     {
      "file": ".github/workflows/release.yml",
      "action": "edit",
-     "detail": "Add `target/package/repobox-runtime-native-$version.crate` to the `artifacts` array (near line 578) and `repobox-runtime-native` to the `packages` publish-order array (near line 772), positioned after `repobox-runtime-compose` and before `repobox`."
+     "detail": "Add native crate to artifact and publish arrays after runtime-compose/process prerequisites and before repobox."
     },
     {
      "file": "docs/architecture.md",
      "action": "edit",
-     "detail": "Add a `repobox-runtime-native` row to the workspace crate table describing argv process supervision, process-group control, graceful interrupt, and log streaming."
+     "detail": "Add native runtime adapter row and show it depends on core contracts plus repobox-process supervision/logging."
     }
    ],
    "acceptance": [
     {
-     "check": "The new crate's unit tests pass (empty command -> native_command_required; detach -> native_detach_unsupported; non-zero exit -> native_runtime_failed)",
-     "command": "cargo test -p repobox-runtime-native -- --nocapture"
+     "check": "Native adapter tests preserve command, detach, exit, lifecycle, and log behavior",
+     "command": "cargo test -p repobox-runtime-native --all-targets --locked -- --nocapture"
     },
     {
-     "check": "The pre-existing native CLI behavior is unchanged (whole suite, including the native runtime tests that moved in P3-3)",
-     "command": "cargo test --workspace --all-targets --locked"
+     "check": "Native adapter implements both separated traits and reuses process APIs",
+     "command": "grep -q 'impl RuntimeDriver for NativeRuntime' crates/repobox-runtime-native/src/driver.rs && grep -q 'impl RuntimeLogDriver for NativeRuntime' crates/repobox-runtime-native/src/driver.rs && grep -q 'repobox_process' crates/repobox-runtime-native/src/driver.rs && cargo test -p repobox-runtime-native --all-targets --locked -- native_single_spawn_duplicate_start_and_log_take_are_refused && cargo test -p repobox-runtime-native --all-targets --locked -- native_stop_and_wait_have_exclusive_child_ownership"
     },
     {
-     "check": "The new crate is publishable and enumerated in the release workflow in both places",
-     "command": "cargo package --workspace --locked --no-verify && [ \"$(grep -c 'repobox-runtime-native' .github/workflows/release.yml)\" -ge 2 ]"
+     "check": "All four stable native error codes remain",
+     "command": "cargo test -p repobox-runtime-native --all-targets --locked -- empty_command_returns_native_command_required && cargo test -p repobox-runtime-native --all-targets --locked -- detach_returns_native_detach_unsupported && cargo test -p repobox-runtime-native --all-targets --locked -- nonzero_exit_returns_native_runtime_failed && grep -qF '\"native_runtime_stop_unsupported\"' crates/repobox/src/app.rs"
     },
     {
-     "check": "Every native error code the agent contract depends on still exists in the codebase",
-     "command": "grep -rq 'native_command_required' crates/ && grep -rq 'native_detach_unsupported' crates/ && grep -rq 'native_runtime_failed' crates/ && grep -rq 'native_runtime_stop_unsupported' crates/"
+     "check": "Workspace/release enumerate the native crate in both arrays",
+     "command": "cargo metadata --locked --no-deps --format-version 1 | jq -e '[.packages[].name] | index(\"repobox-runtime-native\") != null' && test \"$(grep -c 'repobox-runtime-native' .github/workflows/release.yml)\" -eq 2 && awk '/artifacts=\\(/,/^          \\)/' .github/workflows/release.yml | grep -A1 'repobox-runtime-compose' | grep -q 'repobox-runtime-native' && awk '/packages=\\(/,/^          \\)/' .github/workflows/release.yml | grep -A1 'repobox-runtime-compose' | grep -q 'repobox-runtime-native'"
     },
     {
-     "check": "Format, lint, help surface, and schema gates are green",
-     "command": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && scripts/audit-help.sh && scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas"
+     "check": "Full workspace quality and packaging are green",
+     "command": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && cargo test --workspace --all-targets --locked && cargo package --workspace --locked --no-verify"
+    },
+    {
+     "check": "Help, schemas, and bundled package gate are green",
+     "command": "scripts/audit-help.sh && scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas && scripts/verify-package.sh"
     }
    ],
    "out_of_scope": [
-    "Making `--detach` work for native runtimes, or making `repobox stop` able to stop a native process started by a previous invocation (both stay refused with their current error codes).",
-    "The supervisor / N-instance orchestration (P3-6).",
-    "Any change to `RuntimeConfig::Native` or `NativeConfig` in crates/repobox-core/src/config.rs (that would be a config schema change owned by P1)."
+    "Reimplementing process groups, signals, cancellation, waiting, or cleanup instead of using repobox-process.",
+    "Adding process/log APIs or dependencies to repobox-core.",
+    "Making native detach or cross-invocation stop/status work; preserve existing refusals/null status.",
+    "Changing NativeConfig/RuntimeConfig schemas or implementing P3-6 supervision."
    ],
-   "agent_brief": "`RuntimeConfig::Native` bypasses the runtime trait entirely: the whole native lifecycle is inlined in the second arm of `run_project` (crates/repobox/src/app.rs:402-482), it supports exactly one argv, and `ComposeRuntime` is the only `RuntimeDriver` that exists. Create `crates/repobox-runtime-native` implementing `RuntimeDriver` (as extended by P3-4) over `NativeConfig` (crates/repobox-core/src/config.rs:69), and make app.rs delegate to it. Reuse the primitives P3-3 moved into `repobox_core::process` (`native_child_control`, `native_inherits_stdin`, `configure_native_process_group`, `ManagedRuntimeChild`, `wait_native_runtime_child`, `OperationCancellation`) \u2014 do not reimplement signal handling, and do not change any timeout: docs/configuration.md documents the ten-second graceful-interrupt window and docs/agent-contract.md documents `native_runtime_cleanup_incomplete`.\n\nThe driver splits start from wait: `start()` spawns and returns (storing the child in a `tokio::sync::Mutex<Option<ManagedRuntimeChild>>`), an inherent `wait_for_exit(cancellation)` blocks and maps a non-zero exit to `native_runtime_failed`, `spawn_logs()` returns the piped child in a `RuntimeLogStream` with `compose_format: false` and `failure_code: \"native_runtime_failed\"`, and `stop()` signals and reaps. Preserve every user-visible string and code exactly: `native_command_required` (empty argv), `native_detach_unsupported` (with its existing suggestion about configuring Docker Compose), `native_runtime_failed`, and the JSONL `runtime_started`/`runtime_stopped` events carrying `{\"environment\":..,\"runtime\":\"native\"}`. Deliberately do NOT extend scope: `repobox stop` on a native project must still return `native_runtime_stop_unsupported` (app.rs:198) and `repobox status` must still report a null runtime for native (app.rs:676), because repobox still does not manage a native process across invocations.\n\nWiring: add the crate to `[workspace] members` in the root Cargo.toml (before `crates/repobox`), add the path dependency to crates/repobox/Cargo.toml, copy the manifest shape from crates/repobox-runtime-compose/Cargo.toml (workspace inheritance plus `[lints] workspace = true`), add a row to the crate table in docs/architecture.md, and \u2014 critically \u2014 add the crate to BOTH hardcoded lists in .github/workflows/release.yml: the `artifacts` array around line 578 and the `packages` publish-order array around line 772 (after repobox-runtime-compose, before repobox). Missing either silently breaks the release job. Gate with `cargo test -p repobox-runtime-native`, `cargo test --workspace --all-targets --locked`, `cargo package --workspace --locked --no-verify`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `scripts/audit-help.sh`, and `scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas`.",
+   "agent_brief": "Create repobox-runtime-native after P3-3/P3-4. Start creates one workload ManagedRuntimeChild; take_log_stream transfers that same child into RuntimeLogStream once and never spawns; duplicate start/take fail; stop/wait/take have exclusive ownership and never double-reap. Delegate the app.rs native arm without changing commands, messages, four codes, events, detach refusal, separate stop refusal, or null status. Add member, lock, dependency, ordered release arrays, architecture row, and all ownership/gate tests.",
    "size": "L",
    "corrections": [
-    "Size L \u2014 split crate creation from the app.rs native-arm delegation. Preserve the four user-visible error codes byte-for-byte; release.yml + architecture.md rows included (already in changes)."
+    "Split L package: create/test the native adapter first, then delegate the app.rs native arm; preserve four stable native error codes and JSONL events byte-for-byte.",
+    "Implement both core RuntimeDriver and repobox_process::RuntimeLogDriver; reuse repobox-process supervision and never add process code to repobox-core. For Native, RuntimeDriver::start creates the sole workload child and RuntimeLogDriver transfers it exactly once without spawning.",
+    "Root manifests/release arrays serialize P2-2 -> P3-3 -> P3-5 -> P4-2; app/architecture serialize P3-3 -> P3-4 -> P3-5."
    ]
   },
   {
@@ -3837,15 +3925,15 @@
      "why": "Exit-code table, the stable error-code table (new supervisor codes must be added), and the rule that every mutation returns an undo command or an explicit reason none exists."
     },
     {
-     "path": "crates/repobox-core/src/process.rs",
-     "why": "`OperationCancellation` for cooperative interrupt across all instances."
+     "path": "crates/repobox-process/src/lib.rs",
+     "why": "`OperationCancellation`, `RuntimeLogDriver`, and `RuntimeLogOptions` for cooperative interrupt and merged logs across all instances. Core deliberately has no process module."
     }
    ],
    "changes": [
     {
      "file": "crates/repobox/src/supervisor.rs",
      "action": "create",
-     "detail": "New module. `pub struct SupervisedInstance { pub name: String, pub member: String, pub driver: Box<dyn RuntimeDriver>, pub environment: BTreeMap<String, String> }` and `pub struct RuntimeSupervisor { instances: Vec<SupervisedInstance> }`. Methods: `start_all(&self, detach: bool) -> Result<()>` starting in declared order and, on any failure, stopping the already-started instances in reverse order before returning the first error (annotated with the instance name); if rollback itself fails, return `runtime_supervisor_cleanup_incomplete` (ErrorKind::Runtime) naming every instance that may still be running. `stop_all(&self) -> Result<()>` stopping in reverse order, best-effort, aggregating failures into one `runtime_supervisor_stop_failed` (Runtime) that names each failed instance. `restart(&self, instance: &str, service: Option<&str>) -> Result<()>` returning `runtime_instance_not_found` (ErrorKind::NotFound, exit 3) for an unknown instance. `status_all(&self) -> Result<Vec<(String, RuntimeStatus)>>`. `merged_logs(&self, options: &RuntimeLogOptions) -> Result<mpsc::Receiver<SupervisedLogLine>>` spawning one reader task per instance over each driver's `RuntimeLogStream` and tagging every line with `{instance, member, service}`."
+     "detail": "New module with ordered Box<dyn RuntimeLogDriver> instances. start_all starts each workload exactly once. merged_logs never starts a workload: for Native it transfers the already-started workload child once; for Compose it requests exactly one separate log-follow child per allowed stream under P3-4's duplicate/concurrency policy. Preserve order, reverse stop, rollback diagnostics, status, and tagged logs. Named tests: supervisor_starts_each_workload_once, supervisor_native_logs_transfer_started_child, supervisor_compose_logs_spawn_one_follower, supervisor_duplicate_log_request_is_refused, plus the existing ordering/rollback/not-found cases."
     },
     {
      "file": "crates/repobox/src/supervisor.rs",
@@ -3876,6 +3964,16 @@
      "file": "docs/agent-contract.md",
      "action": "edit",
      "detail": "Add `runtime_supervisor_cleanup_incomplete`, `runtime_supervisor_stop_failed`, and `runtime_instance_not_found` to the stable error-code table with agent actions, and add the `stack` subtree verbs used here to the command grammar tree."
+    },
+    {
+     "file": "docs/cli-audit.json",
+     "action": "edit",
+     "detail": "Regenerate after the app/agent-context runtime surface changes; never hand-edit."
+    },
+    {
+     "file": "docs/cli-audit.md",
+     "action": "edit",
+     "detail": "Regenerate with docs/cli-audit.json in the same PR; never hand-edit."
     }
    ],
    "acceptance": [
@@ -3910,12 +4008,14 @@
     "The TUI (P3-8) \u2014 in this package the human path may reuse the existing single-pane dashboard fed by merged logs.",
     "Changing `repobox run`'s single-runtime behavior or its JSON events."
    ],
-   "agent_brief": "This is the package that makes N simultaneous runtimes real. Today `run_project` (crates/repobox/src/app.rs:280) resolves exactly one runtime, and `RuntimeDriver` is never used behind a trait object. Build `crates/repobox/src/supervisor.rs` holding an ordered `Vec<SupervisedInstance>` where each instance pairs a binding name and member with a `Box<dyn RuntimeDriver>` and its own resolved environment map, and give it `start_all`, `stop_all`, `restart`, `status_all`, and `merged_logs`. Ordering and failure semantics are the substance: start in declared order; on a mid-start failure stop the already-started instances in reverse and return the original error annotated with the failing instance; if that rollback itself fails, return `runtime_supervisor_cleanup_incomplete` naming every instance that may still be running \u2014 this mirrors the existing `finish_compose_shutdown` contract (app.rs:624), which turns an interrupted stop into `operation_interrupted_cleanup_incomplete`. Stop is reverse order and best-effort, aggregating into one `runtime_supervisor_stop_failed`. An unknown instance name in `restart` is `runtime_instance_not_found` with `ErrorKind::NotFound` (exit 3).\n\nBefore writing the wiring, read `crates/repobox/src/stack.rs` and `crates/repobox/src/cli.rs` as landed by track P1 and use the actual binding-table type names there \u2014 do not invent them. For each `local` binding, construct a `ComposeRuntime` (container recipe) or a `NativeRuntime` (exec recipe, from the crate added in P3-5) and hand it that binding's resolved env map. Then wire `stack up|down|status|logs|restart` to the supervisor, emitting a per-instance envelope under `data.instances` with `{name, member, driver, services}`. Honor the full global contract from docs/agent-contract.md: `--dry-run` lists the instances that would start with zero processes spawned and zero provider calls; `--json` is a versioned envelope with `schema_version: 1`; `--yes`/`--no-input` gate any confirmation; `stack down` returns `repobox stack up ...` as its undo command and `stack up --detach` returns `repobox stack down`; every error carries a code and a suggestion. Register the three new error codes in the docs/agent-contract.md table and extend `agent_context`'s `runtime_guidance` (app.rs:2166) with `multi_instance: true` and an `instances` array of `{name, member, driver}` \u2014 additive only, keep every existing key.\n\nTest with a `FakeDriver` inside `#[cfg(test)] mod tests` in supervisor.rs (`async-trait` is already a dev-dependency of the repobox crate); assert start order, exactly-reversed stop order, rollback on mid-start failure, the aggregate cleanup-incomplete code, and the not-found code. Then run `cargo test -p repobox supervisor::`, `cargo run -q -p repobox -- agent-context --json --no-input | jq -e '.data.runtime_guidance.multi_instance == true'`, `scripts/audit-help.sh` (every new subcommand needs an EXAMPLES block or this fails), `scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, and `cargo test --workspace --all-targets --locked`.",
+   "agent_brief": "This is the package that makes N simultaneous runtimes real. Today `run_project` (crates/repobox/src/app.rs:280) resolves exactly one runtime, and `RuntimeDriver` is never used behind a trait object. Build `crates/repobox/src/supervisor.rs` holding an ordered `Vec<SupervisedInstance>` where each instance pairs a binding name and member with a `Box<dyn repobox_process::RuntimeLogDriver>` and its own resolved environment map, and give it `start_all`, `stop_all`, `restart`, `status_all`, and `merged_logs`. Ordering and failure semantics are the substance: start in declared order; on a mid-start failure stop the already-started instances in reverse and return the original error annotated with the failing instance; if that rollback itself fails, return `runtime_supervisor_cleanup_incomplete` naming every instance that may still be running \u2014 this mirrors the existing `finish_compose_shutdown` contract (app.rs:624), which turns an interrupted stop into `operation_interrupted_cleanup_incomplete`. Stop is reverse order and best-effort, aggregating into one `runtime_supervisor_stop_failed`. An unknown instance name in `restart` is `runtime_instance_not_found` with `ErrorKind::NotFound` (exit 3).\n\nBefore writing the wiring, read `crates/repobox/src/stack.rs` and `crates/repobox/src/cli.rs` as landed by track P1 and use the actual binding-table type names there \u2014 do not invent them. For each `local` binding, construct a `ComposeRuntime` (container recipe) or a `NativeRuntime` (exec recipe, from the crate added in P3-5) and hand it that binding's resolved env map. Then wire `stack up|down|status|logs|restart` to the supervisor, emitting a per-instance envelope under `data.instances` with `{name, member, driver, services}`. Honor the full global contract from docs/agent-contract.md: `--dry-run` lists the instances that would start with zero processes spawned and zero provider calls; `--json` is a versioned envelope with `schema_version: 1`; `--yes`/`--no-input` gate any confirmation; `stack down` returns `repobox stack up ...` as its undo command and `stack up --detach` returns `repobox stack down`; every error carries a code and a suggestion. Register the three new error codes in the docs/agent-contract.md table and extend `agent_context`'s `runtime_guidance` (app.rs:2166) with `multi_instance: true` and an `instances` array of `{name, member, driver}` \u2014 additive only, keep every existing key.\n\nTest with a `FakeDriver` inside `#[cfg(test)] mod tests` in supervisor.rs (`async-trait` is already a dev-dependency of the repobox crate); assert start order, exactly-reversed stop order, rollback on mid-start failure, the aggregate cleanup-incomplete code, and the not-found code. Then run `cargo test -p repobox supervisor::`, `cargo run -q -p repobox -- agent-context --json --no-input | jq -e '.data.runtime_guidance.multi_instance == true'`, `scripts/audit-help.sh` (every new subcommand needs an EXAMPLES block or this fails), `scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, and `cargo test --workspace --all-targets --locked`.",
    "size": "L",
    "corrections": [
     "Size L. stack logs/restart verbs now exist in P1A-5's grammar. Hosted bindings: skip drivers reporting stop-unsupported (see P4-2 correction). Regenerate docs/cli-audit.{json,md} in the same PR.",
     "Resolver boundary: select runtime identity and mode only from ResolvedBinding.wire; obtain final environment values only from P1B-7 StackEnvironment. Never serialize or persist BindingTable/ResolvedBinding or treat manifest descriptors as resolved env values.",
-    "CONTRACT AMENDMENT (2026-08-13): P3-6 depends on both P2-7 and P3-7, preserving the declared P1B-9 -> P2-7 -> P3-6 stack.rs edit chain, and is the serialized stack.rs integration owner for generated Compose. Consume P3-7's public GeneratedComposeSpec/generate_project API only after the supervisor has selected the actual container RuntimeDriver; keep secret values exclusively in StackEnvironment and never in the generated file."
+    "CONTRACT AMENDMENT (2026-08-13): P3-6 depends on both P2-7 and P3-7, preserving the declared P1B-9 -> P2-7 -> P3-6 stack.rs edit chain, and is the serialized stack.rs integration owner for generated Compose. Consume P3-7's public GeneratedComposeSpec/generate_project API only after the supervisor has selected the actual container RuntimeDriver; keep secret values exclusively in StackEnvironment and never in the generated file.",
+    "PROCESS LIFECYCLE AMENDMENT: start_all invokes RuntimeDriver::start exactly once per workload. merged_logs never starts workloads: Native transfers its started child; Compose may spawn one distinct log follower per allowed request. Require exact named lifecycle tests from changes[] and deterministic duplicate/concurrent refusal.",
+    "Regenerate and commit both docs/cli-audit.json and docs/cli-audit.md in this package as already required by the size correction."
    ]
   },
   {
@@ -4170,7 +4270,9 @@
    "title": "repobox: new crate repobox-runtime-railway wrapping the railway CLI behind RuntimeDriver",
    "goal": "Land a self-contained, fully unit-tested crate that builds the exact railway argv sequences pr-preview.yml uses and implements repobox_core::runtime::RuntimeDriver, with zero wiring into the repobox binary so it can merge independently of the rest of the track.",
    "repo": "repobox",
-   "depends_on": [],
+   "depends_on": [
+    "P3-5"
+   ],
    "context": [
     {
      "path": "crates/repobox-core/src/runtime.rs",
@@ -4199,6 +4301,18 @@
     {
      "path": "CONTRIBUTING.md",
      "why": "The exact pre-PR gate commands and the 'Keep secrets out of argv' rule you must consciously document a deviation from."
+    },
+    {
+     "path": "Cargo.toml",
+     "why": "P3-5 has added repobox-runtime-native; add Railway after native and before repobox."
+    },
+    {
+     "path": ".github/workflows/release.yml",
+     "why": "Add Railway to both arrays after repobox-runtime-native and before repobox."
+    },
+    {
+     "path": "docs/architecture.md",
+     "why": "Add the Railway adapter row after the native adapter row."
     }
    ],
    "changes": [
@@ -4210,7 +4324,22 @@
     {
      "file": "Cargo.toml",
      "action": "edit",
-     "detail": "Add exactly one line, `\"crates/repobox-runtime-railway\",`, to the `[workspace] members` list, placed after `\"crates/repobox-runtime-compose\",` so the list stays alphabetical-by-prefix. Change nothing else in this file \u2014 do not touch [workspace.dependencies], [workspace.lints], or [profile.release]."
+     "detail": "Add crates/repobox-runtime-railway after crates/repobox-runtime-native and before crates/repobox. Do not touch workspace dependency pins, lints, or profiles."
+    },
+    {
+     "file": "Cargo.lock",
+     "action": "edit",
+     "detail": "Regenerate through Cargo; never hand-edit."
+    },
+    {
+     "file": ".github/workflows/release.yml",
+     "action": "edit",
+     "detail": "Add repobox-runtime-railway to both arrays after repobox-runtime-native and before repobox."
+    },
+    {
+     "file": "docs/architecture.md",
+     "action": "edit",
+     "detail": "Add the Railway hosted-runtime adapter row after repobox-runtime-native."
     },
     {
      "file": "crates/repobox-runtime-railway/src/lib.rs",
@@ -4225,7 +4354,7 @@
     {
      "file": "crates/repobox-runtime-railway/src/driver.rs",
      "action": "create",
-     "detail": "`pub struct RailwayRuntime` holding a RailwayCli, the target service names, a repository PathBuf, and a SecretRedactor. `impl RuntimeDriver for RailwayRuntime`: `name()` returns \"railway\"; `detect(&self, repository)` returns RuntimeDetection { driver: \"railway\", files: every `railway.toml` found under the repository root and one level of subdirectories, services: one DetectedService per railway.toml directory name with kind DetectedServiceKind::Other, warnings: empty } and a warning when none is found; `status()` shells `railway environment --json`, returns RuntimeStatus { running: the configured environment name is present, services: one RuntimeServiceStatus per configured service with state \"deployed\"/\"unknown\" }; `start(env, _detach)` runs ensure-environment (list, then duplicate only when absent \u2014 never blindly duplicate), link, set_variables, deploy, then resolve the domain; `restart(service)` re-runs `railway up --service <s> --ci` for that service (or every configured service when None); `stop()` deliberately returns Err(RepoboxError::new(ErrorKind::Usage, \"hosted_stop_unsupported\", ...)).with_suggestion(\"Run `repobox stack down --hosted` to delete the Railway preview environment.\") \u2014 deletion must never be implicit in stop(). Expose destruction as an inherent method `pub async fn delete_environment(&self, environment_id: &str, name: &str) -> Result<()>` that refuses when `name` is one of \"preprod\", \"production\", \"prod\" (ErrorKind::Conflict, code `hosted_delete_protected_environment`). Every failure path returns a stable code: `railway_cli_missing` (ErrorKind::NotFound, when spawning the binary fails with io::ErrorKind::NotFound), `railway_environment_list_failed`, `railway_environment_duplicate_failed`, `railway_variable_write_failed`, `railway_deploy_failed`, `railway_domain_unresolved`, each with a non-empty suggestion."
+     "detail": "Implement RailwayRuntime over RuntimeDriver. name is railway; instance is the environment name; detect/status/start/restart preserve the drafted Railway CLI contract. Generic stop is a no-op success so P3-6 can stop drivers polymorphically without deleting hosted state. Destruction remains only the explicit inherent delete_environment method, which refuses preprod/production/prod and uses hosted_delete_protected_environment. Preserve stable Railway failure codes and actionable suggestions."
     },
     {
      "file": "crates/repobox-runtime-railway/tests/fake_railway.rs",
@@ -4252,25 +4381,26 @@
     },
     {
      "check": "The new crate is a workspace member and packages cleanly.",
-     "command": "grep -q 'crates/repobox-runtime-railway' Cargo.toml && cargo package --workspace --locked --no-verify"
+     "command": "grep -A1 'crates/repobox-runtime-native' Cargo.toml | grep -q 'crates/repobox-runtime-railway' && cargo package --workspace --locked --no-verify && test \"$(grep -c 'repobox-runtime-railway' .github/workflows/release.yml)\" -eq 2 && awk '/artifacts=\\(/,/^          \\)/' .github/workflows/release.yml | grep -A1 'repobox-runtime-native' | grep -q 'repobox-runtime-railway' && awk '/packages=\\(/,/^          \\)/' .github/workflows/release.yml | grep -A1 'repobox-runtime-native' | grep -q 'repobox-runtime-railway'"
     },
     {
-     "check": "Nothing outside the new crate and the one Cargo.toml members line was modified.",
-     "command": "git diff --name-only origin/main...HEAD | grep -vE '^(crates/repobox-runtime-railway/|Cargo.toml$|Cargo.lock$)' | grep -qv . "
+     "check": "The implementation stays inside the corrected package fence.",
+     "command": "! git diff --name-only origin/main...HEAD | grep -vE '^(crates/repobox-runtime-railway/|Cargo.toml$|Cargo.lock$|[.]github/workflows/release[.]yml$|docs/architecture[.]md$)' | grep -q ."
     }
    ],
    "out_of_scope": [
     "crates/repobox/src/cli.rs, app.rs, and every other file in the repobox binary crate \u2014 this package adds no CLI surface.",
     "crates/repobox-core/src/jobs.rs (job ledger integration is P4-3).",
-    "docs/schemas/, docs/agent-contract.md, docs/configuration.md, docs/architecture.md.",
+    "docs/schemas/, docs/agent-contract.md, and docs/configuration.md.",
     "Any [workspace.dependencies] or [workspace.lints] edit in the root Cargo.toml.",
     "crates/repobox-runtime-compose/ \u2014 do not refactor the compose driver to share code; duplicate the tolerant-parser pattern instead."
    ],
    "size": "M",
-   "agent_brief": "Add a fourth runtime crate, `crates/repobox-runtime-railway`, to the repobox Cargo workspace at /home/abhirup/.t3/worktrees/repobox/t3code-bb7e8fba. Its job is to wrap the Railway CLI sequence that /tmp/repobox-research/neura-frontend/.github/workflows/pr-preview.yml already runs in production, behind the existing `repobox_core::runtime::RuntimeDriver` trait (crates/repobox-core/src/runtime.rs). Read that trait, then read crates/repobox-runtime-compose/src/driver.rs end-to-end as your structural template \u2014 same tokio::process::Command style, same `RepoboxError::new(ErrorKind::..., \"<stable_code>\", msg).with_suggestion(...)` error discipline, and copy the tolerance of its `parse_status_values` (line 342) which accepts a JSON array, a single object, or JSON-lines, because `railway environment --json` and `railway domain --json` output shapes are not guaranteed. Copy crates/repobox-runtime-compose/Cargo.toml verbatim for manifest shape (workspace inheritance everywhere, `[lints] workspace = true`) and add exactly one line to the root Cargo.toml members list.\n\nThe argv builders must be pure functions returning Vec<String> and must match pr-preview.yml verbatim so a reviewer can diff them line-for-line: `environment new <name> --duplicate preprod` (line 251), `variables --service <s> --skip-deploys --set K=V` (line 323), `up --service <s> --ci` (line 340), `domain --service <s> --json` (line 288), `environment --json` (lines 249, 265), and from pr-preview-cleanup.yml line 227, `environment delete <name> --yes`. Two safety rules are non-negotiable: `stop()` must NOT delete the environment (return a Usage error with code `hosted_stop_unsupported` pointing at `repobox stack down --hosted`), and deletion is an inherent method that hard-refuses the names preprod/production/prod with ErrorKind::Conflict. Ensure-environment must list first and duplicate only when absent, exactly like the workflow's `jq -e ... any(.[]; .name == $n)` guard.\n\nOne deviation from CONTRIBUTING.md's 'Keep secrets out of argv' rule is unavoidable and must be handled explicitly, not silently: `railway variables --set NAME=VALUE` has no stdin form, so secret values land in the child process argv. Mitigate by routing every rendered command string through `repobox_core::redaction::SecretRedactor::redact` before it appears in any error, log, or event, add a test named `rendered_command_is_redacted` proving it, and write a short module-level comment in cli.rs stating the tradeoff and pointing at the open decision about switching to Railway's GraphQL API. Test the whole driver with a fake `railway` shell script written into a tempdir and selected via the `REPOBOX_RAILWAY_BIN` environment variable, modelled on the fake `docker` shim in crates/repobox/tests/cli.rs lines 18-41. Wire nothing into the repobox binary; this package must merge on its own.",
+   "agent_brief": "Add repobox-runtime-railway after P3-5. Implement the existing Railway CLI sequence behind RuntimeDriver with tolerant parsers, protected deletion, no-op generic stop, stable errors, and redacted commands. Add the crate after repobox-runtime-native and before repobox in Cargo order, regenerate Cargo.lock, add it after native in both release arrays, and add the architecture row. Wire nothing into the binary. Test argv, parsers, safety, redaction, exact fence, release membership, packaging, fmt, and clippy.",
    "corrections": [
     "stop() is a no-op success for hosted runtimes (deletion stays a separate inherent method) \u2014 P3-6's stop_all() calls stop() generically and must not fail every stack down.",
-    "Fix inverted acceptance: use ! ... | grep -q . (grep -qv . fails on empty input). Add the crate to release.yml artifacts+packages lists and docs/architecture.md."
+    "Fix inverted acceptance: use ! ... | grep -q . (grep -qv . fails on empty input). Add the crate to release.yml artifacts+packages lists and docs/architecture.md.",
+    "Root manifest/release serialization: depends on P3-5, place repobox-runtime-railway after repobox-runtime-native and before repobox in workspace/artifact/publish arrays, and include Cargo.lock, release.yml, and docs/architecture.md in the implementation fence despite stale drafted exclusions."
    ]
   },
   {

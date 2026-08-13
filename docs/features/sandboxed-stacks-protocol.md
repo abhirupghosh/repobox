@@ -182,6 +182,7 @@ is binding, and `depends_on` serializes edits to a shared file so they never rac
 | `crates/repobox/src/app.rs` | stack error → exit-code mapping | AX-4 |
 | `crates/repobox/src/app.rs` | `agent_context()` workspace block | AX-5 |
 | `crates/repobox/src/app.rs` | generated `neura.config.yaml` + `NEURA_CONFIG_PATH` | P1A-6 |
+| `crates/repobox/src/app.rs` | reusable process extraction, Compose log-seam consumption, native-arm delegation | serialized P3-3 → P3-4 → P3-5; P3-3 must not move P1B-9's private stack supervisor |
 | `crates/repobox/src/cli.rs` | `stack` grammar (verbs + `--remote/--older-than/--hosted/--image`, `logs`, `restart`) | P1A-5 — later packages edit help text only |
 | `crates/repobox-core/src/config.rs` | detection fix: optional `compose_service` under `Native` | P1A-1 (`WorkspaceConfig` lives in `workspace.rs`, **not** here) |
 | `crates/repobox-core/src/stack.rs` | wire types (`BindingMode`, `ModeSource`, `GuardCode`, `StackPlan`, `StackStatus`) | AX-3 — everyone else imports |
@@ -190,7 +191,8 @@ is binding, and `depends_on` serializes edits to a shared file so they never rac
 | `scripts/generate-schemas.sh` loop + `contract_schemas()` | extend once; additions append behind it | AX-3 |
 | Golden files (`crates/repobox/tests/golden/`) | single system | AX-6 |
 | Committed workspace-manifest fixture | one copy; consumers reference it | P1A-3 |
-| `Cargo.toml` members + `release.yml` crate arrays | serialized | P2-2 → P3-5 → P4-2 |
+| `Cargo.toml` members + `release.yml` crate arrays | serialized | P2-2 → P3-3 → P3-5 → P4-2 |
+| `docs/architecture.md` process/runtime crate rows and seams | serialized | P3-3 → P3-4 → P3-5 |
 
 ## Acceptance verification
 
