@@ -1,0 +1,256 @@
+{
+  "data": {
+    "bindings": [
+      {
+        "guard": null,
+        "health": "/health",
+        "kind": "code",
+        "member": "backend",
+        "mode": "local",
+        "mode_source": "flag",
+        "name": "api",
+        "namespace": null,
+        "publishes": {},
+        "url": "http://127.0.0.1:8000"
+      },
+      {
+        "guard": null,
+        "health": null,
+        "kind": "state",
+        "member": null,
+        "mode": "off",
+        "mode_source": "manifest",
+        "name": "blob",
+        "namespace": "rbx-0a6d2cb9-golden-test-4105d69a",
+        "publishes": {},
+        "url": null
+      },
+      {
+        "guard": null,
+        "health": null,
+        "kind": "state",
+        "member": null,
+        "mode": "off",
+        "mode_source": "manifest",
+        "name": "nats",
+        "namespace": null,
+        "publishes": {},
+        "url": null
+      },
+      {
+        "guard": null,
+        "health": null,
+        "kind": "state",
+        "member": null,
+        "mode": "shared",
+        "mode_source": "manifest",
+        "name": "postgres",
+        "namespace": null,
+        "publishes": {},
+        "url": null
+      },
+      {
+        "guard": null,
+        "health": null,
+        "kind": "state",
+        "member": null,
+        "mode": "local",
+        "mode_source": "manifest",
+        "name": "redis",
+        "namespace": "rbx-0a6d2cb9-golden-test-4105d69a",
+        "publishes": {},
+        "url": null
+      },
+      {
+        "guard": null,
+        "health": null,
+        "kind": "state",
+        "member": null,
+        "mode": "shared",
+        "mode_source": "manifest",
+        "name": "temporal",
+        "namespace": "rbx-0a6d2cb9-golden-test-4105d69a",
+        "publishes": {},
+        "url": null
+      },
+      {
+        "guard": null,
+        "health": "/api/health",
+        "kind": "code",
+        "member": "frontend",
+        "mode": "local",
+        "mode_source": "flag",
+        "name": "web",
+        "namespace": null,
+        "publishes": {},
+        "url": "http://127.0.0.1:3517"
+      },
+      {
+        "guard": null,
+        "health": null,
+        "kind": "code",
+        "member": "backend",
+        "mode": "shared",
+        "mode_source": "manifest",
+        "name": "worker",
+        "namespace": null,
+        "publishes": {},
+        "url": null
+      }
+    ],
+    "environment": "golden-test",
+    "environment_variables": [
+      {
+        "build_arg": false,
+        "layer": "attachment",
+        "name": "BILLING_DEK_MASTER_KEY",
+        "secret": true,
+        "source": "generated_stable"
+      },
+      {
+        "build_arg": false,
+        "layer": "attachment",
+        "name": "BILLING_PROVIDER",
+        "secret": true,
+        "source": "manifest_override"
+      },
+      {
+        "build_arg": false,
+        "layer": "base",
+        "name": "DATABASE_URL",
+        "secret": true,
+        "source": "preprod:/repobox:XATA_PREPROD_RO_URL"
+      },
+      {
+        "build_arg": false,
+        "layer": "attachment",
+        "name": "DEV_LOGIN_SECRET",
+        "secret": true,
+        "source": "generated_stable"
+      },
+      {
+        "build_arg": false,
+        "layer": "attachment",
+        "name": "LANGFUSE_TRACING_ENVIRONMENT",
+        "secret": true,
+        "source": "manifest_override"
+      },
+      {
+        "build_arg": true,
+        "layer": "attachment",
+        "name": "NEXT_PUBLIC_WORKOS_REDIRECT_URI",
+        "secret": false,
+        "source": "attachment"
+      },
+      {
+        "build_arg": true,
+        "layer": "attachment",
+        "name": "NEXT_SERVER_ACTIONS_ENCRYPTION_KEY",
+        "secret": true,
+        "source": "generated_stable"
+      },
+      {
+        "build_arg": false,
+        "layer": "attachment",
+        "name": "NODE_ENV",
+        "secret": false,
+        "source": "attachment"
+      },
+      {
+        "build_arg": false,
+        "layer": "attachment",
+        "name": "NOTIFICATIONS_PROVIDER",
+        "secret": true,
+        "source": "manifest_override"
+      },
+      {
+        "build_arg": false,
+        "layer": "attachment",
+        "name": "PEPPER_API_URL",
+        "secret": false,
+        "source": "attachment"
+      },
+      {
+        "build_arg": false,
+        "layer": "isolation",
+        "name": "REDIS_KEY_PREFIX",
+        "secret": false,
+        "source": "namespace_env"
+      },
+      {
+        "build_arg": false,
+        "layer": "attachment",
+        "name": "REDIS_URL",
+        "secret": false,
+        "source": "state:redis"
+      },
+      {
+        "build_arg": false,
+        "layer": "isolation",
+        "name": "S3_KEY_PREFIX",
+        "secret": false,
+        "source": "namespace_env"
+      },
+      {
+        "build_arg": false,
+        "layer": "attachment",
+        "name": "NEURA_API_BASE_URL",
+        "secret": false,
+        "source": "attachment"
+      },
+      {
+        "build_arg": false,
+        "layer": "attachment",
+        "name": "NEURA_APP_BASE_URL",
+        "secret": false,
+        "source": "attachment"
+      },
+      {
+        "build_arg": false,
+        "layer": "attachment",
+        "name": "NEURA_TEMPORAL_API_KEY",
+        "secret": true,
+        "source": "state:temporal"
+      },
+      {
+        "build_arg": false,
+        "layer": "attachment",
+        "name": "NEURA_TEMPORAL_HOST",
+        "secret": true,
+        "source": "state:temporal"
+      },
+      {
+        "build_arg": false,
+        "layer": "isolation",
+        "name": "NEURA_TEMPORAL_NAMESPACE",
+        "secret": false,
+        "source": "namespace_env"
+      },
+      {
+        "build_arg": false,
+        "layer": "attachment",
+        "name": "SESSION_COOKIE_PASSWORD",
+        "secret": true,
+        "source": "generated_stable"
+      }
+    ],
+    "generated_artifacts": [],
+    "isolation": {
+      "namespace": "rbx-0a6d2cb9-golden-test-4105d69a",
+      "namespace_env": {
+        "REDIS_KEY_PREFIX": "<namespace>",
+        "S3_KEY_PREFIX": "<namespace>",
+        "NEURA_TEMPORAL_NAMESPACE": "rbx-0a6d2cb9-golden-test-4105d69a"
+      }
+    },
+    "operation": "up",
+    "provider_calls": [],
+    "warnings": [],
+    "workspace": "platform",
+    "workspace_id": "<uuid>"
+  },
+  "event": "plan",
+  "schema_version": 1,
+  "sequence": 1,
+  "timestamp": "<timestamp>"
+}
