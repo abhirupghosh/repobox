@@ -130,7 +130,19 @@ The presenter allows at most one frame in flight and caps repaint frequency at r
 
 ## Hosted compute seam
 
-`RuntimeDriver` is the extension point for later E2B, Modal, or similar execution. A hosted adapter will need code synchronization, process lifecycle, logs, status, secret injection, and terminal passthrough, but should not change environment identity, provider jobs, configuration discovery, or JSON contracts.
+Core's object-safe `RuntimeDriver` is the extension point for later E2B, Modal, or similar
+execution. Every driver exposes a stable instance identity, and orchestration may address runtime
+adapters as `Box<dyn RuntimeDriver>` without importing their concrete types. The core boundary stays
+process-agnostic: its status wire type carries instance identity only as an additive optional field.
+
+Live log processes belong to `repobox-process`. Its object-safe `RuntimeLogDriver` extension returns
+a `RuntimeLogStream` that owns the supervised child plus rendering and diagnostic metadata, so log
+consumers may use `Box<dyn RuntimeLogDriver>` without knowing whether an adapter is Compose, native,
+or hosted. Compose keeps its workload lifecycle separate and spawns at most one active follower for
+an identical `(service, follow, tail)` request; the reservation is released when that stream is
+reaped or dropped. A hosted adapter will still need code synchronization, process lifecycle, logs,
+status, secret injection, and terminal passthrough, but should not change environment identity,
+provider jobs, configuration discovery, or JSON contracts.
 
 ## Durable files
 
