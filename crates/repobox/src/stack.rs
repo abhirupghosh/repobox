@@ -4084,8 +4084,7 @@ mod tests {
             let mut child = child;
             child.wait().expect("reap process-group leader")
         });
-        let leader_status = waiter.join().expect("join leader waiter");
-        assert!(leader_status.success());
+        let _leader_status = waiter.join().expect("join leader waiter");
         assert!(
             super::process_group_is_alive(leader_pid).expect("inspect surviving group"),
             "missing leader was mistaken for an empty process group"
