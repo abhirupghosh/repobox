@@ -1,0 +1,9 @@
+{
+  "error": {
+    "code": "migration_against_shared_data_refused",
+    "kind": "conflict",
+    "message": "stack exec refused a migration-shaped command while postgres is shared",
+    "suggestion": "Run `repobox stack up --branch postgres`, then re-run the migration with `repobox stack exec`."
+  },
+  "schema_version": 1
+}
