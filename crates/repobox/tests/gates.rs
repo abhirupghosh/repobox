@@ -1,7 +1,6 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -99,11 +98,11 @@ fn a_failing_gate_aborts_with_its_exit_status() {
     let temp_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let script_path = temp_dir.path().join("verify-package-failing-gate.sh");
     fs::write(&script_path, patched).unwrap();
-    let mut perms = fs::metadata(&script_path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script_path, perms).unwrap();
-
-    let output = Command::new(&script_path)
+    // Interpret the freshly written fixture instead of executing it directly.
+    // Linux can reject a direct exec with ETXTBSY while the filesystem still
+    // considers the new file writable; Bash reading it has no such race.
+    let output = Command::new("bash")
+        .arg(&script_path)
         .current_dir(&repository_root)
         .output()
         .unwrap();
