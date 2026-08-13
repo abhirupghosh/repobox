@@ -51,9 +51,9 @@ code PR targets (see **Branch and PR rules** for the cross-repo closing rule).
 
 | Track | Epic | Package issues |
 |---|---|---|
-| P0 — spike + prerequisites | [#11](https://github.com/abhirupghosh/repobox/issues/11) | P0-1 … P0-8 |
+| P0 — spike + prerequisites | [#11](https://github.com/abhirupghosh/repobox/issues/11) | P0-1 … P0-8, incl. P0-7F |
 | P1A — config + CLI | [#12](https://github.com/abhirupghosh/repobox/issues/12) | P1A-1 … P1A-7 |
-| P1B — resolver + secrets | [#13](https://github.com/abhirupghosh/repobox/issues/13) | P1B-1 … P1B-9 |
+| P1B — resolver + secrets | [#13](https://github.com/abhirupghosh/repobox/issues/13) | P1B-1 … P1B-10 |
 | P2 — branchable data | [#14](https://github.com/abhirupghosh/repobox/issues/14) | P2-1 … P2-8 |
 | P3 — containers | [#15](https://github.com/abhirupghosh/repobox/issues/15) | P3-1 … P3-8 |
 | P4 — hosted + images | [#16](https://github.com/abhirupghosh/repobox/issues/16) | P4-1 … P4-8 |
