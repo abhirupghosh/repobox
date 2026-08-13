@@ -6,6 +6,7 @@
 //! the normalized output. Lifecycle-specific fixtures and committed goldens
 //! are generated from the current P1B-9 lifecycle contract.
 
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,13 @@ const NETWORK_EXECUTABLES: &[&str] = &[
 ];
 const GOLDEN_ENVIRONMENT: &str = "golden-test";
 const WORKSPACE_ID: &str = "0a6d2cb9-23ea-4b7f-a74f-70855a32e680";
+
+#[derive(Debug, Eq, PartialEq)]
+enum SnapshotEntry {
+    Directory(PathBuf),
+    File(PathBuf, Vec<u8>),
+    Symlink(PathBuf, OsString),
+}
 
 fn command(repository: &Path) -> Command {
     let mut command = Command::cargo_bin("repobox").expect("repobox test binary");
@@ -210,6 +218,45 @@ fn install_fail_fast_network_shims(repository: &Path) -> PathBuf {
             .expect("make fail-fast shim executable");
     }
     marker
+}
+
+fn repository_snapshot(repository: &Path) -> Vec<SnapshotEntry> {
+    fn visit(root: &Path, directory: &Path, entries: &mut Vec<SnapshotEntry>) {
+        let mut children = fs::read_dir(directory)
+            .expect("read snapshot directory")
+            .map(|entry| entry.expect("read snapshot entry").path())
+            .collect::<Vec<_>>();
+        children.sort();
+        for path in children {
+            let relative = path
+                .strip_prefix(root)
+                .expect("snapshot path remains under repository")
+                .to_path_buf();
+            let metadata = fs::symlink_metadata(&path).expect("read snapshot metadata");
+            if metadata.file_type().is_symlink() {
+                entries.push(SnapshotEntry::Symlink(
+                    relative,
+                    fs::read_link(&path)
+                        .expect("read snapshot symlink")
+                        .into_os_string(),
+                ));
+            } else if metadata.is_dir() {
+                entries.push(SnapshotEntry::Directory(relative));
+                visit(root, &path, entries);
+            } else if metadata.is_file() {
+                entries.push(SnapshotEntry::File(
+                    relative,
+                    fs::read(&path).expect("read snapshot file"),
+                ));
+            } else {
+                panic!("unsupported snapshot entry type at {}", path.display());
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    visit(repository, repository, &mut entries);
+    entries
 }
 
 fn seed_empty_legacy_config(repository: &Path) -> Vec<u8> {
@@ -403,6 +450,19 @@ fn harness_network_shims_fail_fast_and_record_invocation() {
         .unwrap();
     assert_eq!(status.code(), Some(97));
     assert!(marker.exists());
+}
+
+#[test]
+fn harness_repository_snapshot_tracks_directories_files_and_symlinks() {
+    let repository = tempfile::tempdir().unwrap();
+    fs::create_dir(repository.path().join("empty")).unwrap();
+    fs::write(repository.path().join("file"), b"before").unwrap();
+    std::os::unix::fs::symlink("file", repository.path().join("link")).unwrap();
+    let before = repository_snapshot(repository.path());
+    fs::write(repository.path().join("file"), b"after").unwrap();
+    assert_ne!(repository_snapshot(repository.path()), before);
+    fs::write(repository.path().join("file"), b"before").unwrap();
+    assert_eq!(repository_snapshot(repository.path()), before);
 }
 
 #[test]
@@ -628,6 +688,7 @@ fn goldens_are_deterministic() {
 fn stack_up_dry_run_makes_zero_provider_calls() {
     let repository = golden_repository();
     let marker = install_fail_fast_network_shims(repository.path());
+    let before = repository_snapshot(repository.path());
     let output = isolated_command(repository.path())
         .env("REPOBOX_TEST_NETWORK_MARKER", &marker)
         .args([
@@ -653,11 +714,11 @@ fn stack_up_dry_run_makes_zero_provider_calls() {
     assert!(!marker.exists(), "provider or network shim was invoked");
     let plan = first_jsonl_object(&output.stdout);
     assert_eq!(plan["data"]["provider_calls"], serde_json::json!([]));
-    let workspace_id = Uuid::parse_str(WORKSPACE_ID).expect("workspace UUID");
-    let state_root = isolated_paths(repository.path())
-        .workspace_state(workspace_id, GOLDEN_ENVIRONMENT)
-        .join("stack");
-    assert!(!state_root.exists(), "dry-run wrote durable stack state");
+    assert_eq!(
+        repository_snapshot(repository.path()),
+        before,
+        "dry-run changed the repository or an isolated HOME/XDG root"
+    );
 }
 
 #[test]
