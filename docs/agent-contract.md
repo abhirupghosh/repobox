@@ -316,6 +316,7 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 | `secret_bundle_failed` | 1 | The configured secret source could not return or parse the required bundle. | Verify the configured Infisical or Railway bundle path, then retry `repobox stack up --json --no-input`. |
 | `secret_source_unauthorized` | 4 | The configured secret source rejected its credential. | Run `infisical login` or refresh the configured Railway token, then retry `repobox stack up`. |
 | `shared_database_credential_unproven` | 5 | Shared Postgres did not resolve exclusively from the provisioned read-only tooling secret. | Run `infisical secrets get XATA_PREPROD_RO_URL --env=preprod --path=/repobox --plain >/dev/null`, then retry `repobox stack up --shared postgres`. |
+| `write_escalation_invalid_mode` | 2 | Write escalation was requested while Postgres was not shared. | Remove --write, or select shared postgres before requesting one-invocation app-role access. |
 
 ## Compatibility
 
