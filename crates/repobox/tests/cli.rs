@@ -948,7 +948,7 @@ fn start_lifecycle_stack(repository: &Path) -> serde_json::Value {
 }
 
 fn persisted_pid(state: &serde_json::Value) -> u32 {
-    u32::try_from(state["processes"][0]["pid"].as_u64().unwrap()).unwrap()
+    u32::try_from(state["processes"][0]["supervisor_pid"].as_u64().unwrap()).unwrap()
 }
 
 fn process_exists(pid: u32) -> bool {

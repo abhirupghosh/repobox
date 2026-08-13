@@ -56,6 +56,21 @@ impl InterruptRecovery {
 #[tokio::main]
 async fn main() -> ExitCode {
     let raw = std::env::args_os().collect::<Vec<_>>();
+    if raw
+        .get(1)
+        .is_some_and(|value| value == "__repobox-stack-supervisor")
+    {
+        let Some(state_path) = raw.get(2).map(std::path::PathBuf::from) else {
+            return ExitCode::from(5);
+        };
+        let Some(binding) = raw.get(3).and_then(|value| value.to_str()) else {
+            return ExitCode::from(5);
+        };
+        return match app::run_private_stack_supervisor(&state_path, binding).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::from(5),
+        };
+    }
     let json_requested = raw.iter().any(|value| value == "--json");
     let version_requested = raw
         .iter()
