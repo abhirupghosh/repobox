@@ -30,9 +30,9 @@ Product-side agent-friendliness is enforced per package: `--json/--dry-run/--yes
 
 | Track | Packages | Repo(s) | Delivers |
 |---|---|---|---|
-| **P0** — spike + prerequisites | P0-1…P0-8, incl. P0-7F | platform, frontend | Xata org key + read-only role, ADR, 263-commit-branch reconciliation, stale-doc fixes, verified manifest, provider-portable smoke/spike role provisioning, Phase-1 input contract |
+| **P0** — spike + prerequisites | P0-1…P0-9, incl. P0-7F | platform, frontend | Xata org key + read-only role, ADR, 263-commit-branch reconciliation, stale-doc fixes, verified manifest, provider-portable smoke/spike role provisioning, app-role provenance proof, Phase-1 input contract |
 | **P1A** — config + CLI | P1A-1…P1A-7 | repobox | `WorkspaceConfig` (`workspace.rs`), `repobox stack` grammar (incl. `logs`/`restart` and all later flags), `namespace_prefix`, detection fixes |
-| **P1B** — resolver + secrets | P1B-1…P1B-9 | repobox | Binding resolver + guards, preprod bundle via `SecretRedactor`, HKDF stable secrets, tier rewrites, env merge into exec path, **down/status/url** |
+| **P1B** — resolver + secrets | P1B-1…P1B-10 | repobox | Binding resolver + guards, preprod bundle via `SecretRedactor`, HKDF stable secrets, tier rewrites, env merge into exec path, **down/status/url**, provenance-safe shared-write escalation |
 | **P2** — branchable data | P2-1…P2-8 | repobox, platform | `DatabaseProvider` widening, `repobox-provider-xata`, provider factory, `_repobox_identity` stamp, preflight hook, prune + nightly reaper |
 | **P3** — containers | P3-1…P3-8 | repobox | Transform parity on stop/restart/logs/status, supervision extraction, `repobox-runtime-native`, N-instance supervisor, multi-member compose, TUI panes |
 | **P4** — hosted + images | P4-1…P4-8 | all three | `repobox-runtime-railway` (`--hosted`), WorkOS wildcard, GHCR publishing, `image:` binding mode. **Deferrable**; D10/D11 gated |
@@ -47,7 +47,8 @@ Product-side agent-friendliness is enforced per package: `--json/--dry-run/--yes
 - **Gates 3/4:** containerized local bindings; hosted/pinned-image modes (explicitly deferrable).
 
 **Critical path to the end of Phase 1:**
-`AX-1 → AX-3`, then the `AX-4` catalog plus `P1A-3` and `P1A-5` converge at `P1A-6 → P1B-1 → P1B-2 → P1B-3 → P1B-7 → P1B-8 → P1B-9 → AX-6`. From there, `AX-6 → AX-7`. In parallel, the Xata provider path converges at `P2-4`; `P0-7F`, `P1B-9`, and `P2-4` then converge at `P2-5 → P2-6`, while `P2-7` also waits for `P2-4`, `P2-5`, and `P1B-9`. Finally `P0-1`, `P1B-9`, `AX-6`, `P2-6`, and `P2-7` converge at `E2E-CERT`; `AX-7`, `E2E-CERT`, and `P1B-9` converge at `P1-EXIT`. P0 (credentials, manifest, spike), P1A-1/2/4, P1B-4/5/6, and AX-2/5 still run in parallel as their fences allow. The certification path now includes L-sized P2-2/P2-4 as transitive provider prerequisites; every L package carries split instructions in its `corrections[]`.
+P0-9 is an explicit external prerequisite of P1B-10: P0-9 and P1B-9 must both complete before P1B-10 can dispatch.
+`AX-1 → AX-3`, then the `AX-4` catalog plus `P1A-3` and `P1A-5` converge at `P1A-6 → P1B-1 → P1B-2 → P1B-3 → P1B-7 → P1B-8 → P1B-9 → AX-6`. P1B-9 also unblocks `P1B-10`, and AX-6 plus P1B-10 converge at `AX-7`. In parallel, the Xata provider path converges at `P2-4`; `P0-7F`, `P1B-9`, and `P2-4` then converge at `P2-5 → P2-6`, while `P2-7` also waits for `P2-4`, `P2-5`, `P1B-9`, and the serialized P1B-10 stack.rs edit. Finally `P0-1`, `P1B-9`, `AX-6`, `P2-6`, and `P2-7` converge at `E2E-CERT`; `AX-7`, `E2E-CERT`, and `P1B-9` converge at `P1-EXIT`. P0 (credentials, manifest, spike), P1A-1/2/4, P1B-4/5/6, and AX-2/5 still run in parallel as their fences allow. The certification path now includes L-sized P2-2/P2-4 as transitive provider prerequisites; every L package carries split instructions in its `corrections[]`.
 
 ## 3. Single-owner rules for hot files
 
@@ -55,8 +56,8 @@ The reviewers' biggest structural finding: three tracks drafted independently ha
 
 | Surface | Owner |
 |---|---|
-| `crates/repobox/src/cli.rs` stack grammar (incl. `--remote/--older-than/--hosted/--image`, `logs`, `restart`) | **P1A-5** — later packages edit help text only; mode flags are explicit-only Clap inputs, never environment defaults |
-| `crates/repobox/src/stack.rs` | Created by **P1A-5**; serialized edit chain includes **P1A-6 → P1B-1 → P1B-2 → P1B-3 → P1B-7 → P1B-8 → P1B-9** and is enforced by `depends_on` |
+| `crates/repobox/src/cli.rs` stack grammar (incl. `--remote/--older-than/--hosted/--image`, `logs`, `restart`) | **P1A-5** — P1B-10 and later packages edit help text only; mode flags are explicit-only Clap inputs, never environment defaults |
+| `crates/repobox/src/stack.rs` | Created by **P1A-5**; serialized edit chain includes **P1A-6 → P1B-1 → P1B-2 → P1B-3 → P1B-7 → P1B-8 → P1B-9 → P1B-10 → P2-7** and is enforced by `depends_on` |
 | `crates/repobox/src/main.rs` module declarations + private pre-Clap entrypoint | Serialized chain **P1A-5 → P1B-4 → P1B-9 → P2-5 → P2-6 → P3-6 → P4-3**. P1A-5 and P1B-4 already landed `mod stack;` and `mod secrets;`; P1B-9 owns the private supervisor route; P2-5, P2-6, P3-6, and deferred P4-3 append only `mod stamp;`, `mod preflight;`, `mod supervisor;`, and `mod hosted;`. The future tail is enforced by `depends_on`, and no package overwrites the private route. |
 | Wire types (`BindingMode`, `ModeSource`, `GuardCode`, `StackPlan`, `StackStatus`) in `crates/repobox-core/src/stack.rs` | **AX-3** — everyone else imports |
 | `namespace_prefix` in `identity.rs` | **P1A-2** |
