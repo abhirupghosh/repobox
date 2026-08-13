@@ -20,7 +20,7 @@ use repobox_process::configure_native_process_group;
 use repobox_process::{
     InterruptDelivery, RuntimeChildControl, RuntimeLogDriver, RuntimeLogOptions, RuntimeLogStream,
     cancellation_requested, native_child_control, native_inherits_stdin,
-    native_runtime_forced_cleanup_incomplete, stop_interrupted_runtime, wait_native_runtime_child,
+    native_runtime_forced_cleanup_incomplete, wait_native_runtime_child,
 };
 use repobox_provider_planetscale::{
     PlanetScaleClient, PlanetScaleCredentials, PlanetScaleDeviceAuth,
@@ -481,8 +481,8 @@ async fn dashboard(
             tail: 200,
         })
         .await?;
-    let stdout = stream.child.take_stdout().expect("logs stdout is piped");
-    let stderr = stream.child.take_stderr().expect("logs stderr is piped");
+    let stdout = stream.take_stdout().expect("logs stdout is piped");
+    let stderr = stream.take_stderr().expect("logs stderr is piped");
     let (sender, receiver) = mpsc::channel(2_000);
     let stdout_sender = sender.clone();
     let stdout_redactor = redactor.clone();
@@ -518,12 +518,7 @@ async fn dashboard(
     });
     let exit_sender = sender;
     tokio::spawn(async move {
-        let code = stream
-            .child
-            .wait()
-            .await
-            .ok()
-            .and_then(|status| status.code());
+        let code = stream.wait().await.ok().and_then(|status| status.code());
         let _ = exit_sender
             .send(DashboardEvent::ProcessExited { code })
             .await;
@@ -737,8 +732,8 @@ async fn stream_log_child(
     mut stream: RuntimeLogStream,
     options: LogStreamOptions,
 ) -> Result<()> {
-    let stdout = stream.child.take_stdout().expect("logs stdout is piped");
-    let stderr = stream.child.take_stderr().expect("logs stderr is piped");
+    let stdout = stream.take_stdout().expect("logs stdout is piped");
+    let stderr = stream.take_stderr().expect("logs stderr is piped");
     let (sender, mut receiver) = mpsc::unbounded_channel::<(bool, String)>();
     let stdout_sender = sender.clone();
     tokio::spawn(async move {
@@ -809,14 +804,12 @@ async fn stream_log_child(
     }
 
     let (status, forced) = if interrupted {
-        stop_interrupted_runtime(&mut stream.child, InterruptDelivery::FORWARD).await?
+        stream.stop_interrupted(InterruptDelivery::FORWARD).await?
     } else {
-        (stream.child.wait().await?, false)
+        (stream.wait().await?, false)
     };
     if forced {
-        return Err(native_runtime_forced_cleanup_incomplete(
-            stream.child.control(),
-        ));
+        return Err(native_runtime_forced_cleanup_incomplete(stream.control()));
     }
     if interrupted || status.success() {
         Ok(())
