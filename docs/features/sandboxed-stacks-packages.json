@@ -835,15 +835,15 @@
     },
     {
      "check": "the canonical shared plus API bundle supplies every required application secret without duplication into /api",
-     "command": "env -u SESSION_COOKIE_PASSWORD -u WORKOS_API_KEY -u WORKOS_CLIENT_ID infisical run --silent --env=preprod --path=/shared --path=/api --secret-overriding=false -- sh -c 'test -n \"${SESSION_COOKIE_PASSWORD:-}\" && test -n \"${WORKOS_API_KEY:-}\" && test -n \"${WORKOS_CLIENT_ID:-}\"' && env -u SESSION_COOKIE_PASSWORD -u WORKOS_API_KEY -u WORKOS_CLIENT_ID infisical run --silent --env=preprod --path=/api --secret-overriding=false -- sh -c 'test -z \"${SESSION_COOKIE_PASSWORD:-}\" && test -z \"${WORKOS_API_KEY:-}\" && test -z \"${WORKOS_CLIENT_ID:-}\"'"
+     "command": "env -u SESSION_COOKIE_PASSWORD -u WORKOS_API_KEY -u WORKOS_CLIENT_ID timeout 60s infisical run --silent --env=preprod --path=/shared --path=/api --secret-overriding=false -- sh -c 'test -n \"${SESSION_COOKIE_PASSWORD:-}\" && test -n \"${WORKOS_API_KEY:-}\" && test -n \"${WORKOS_CLIENT_ID:-}\"' && env -u SESSION_COOKIE_PASSWORD -u WORKOS_API_KEY -u WORKOS_CLIENT_ID timeout 60s infisical run --silent --env=preprod --path=/api --secret-overriding=false -- sh -c 'test -z \"${SESSION_COOKIE_PASSWORD:-}\" && test -z \"${WORKOS_API_KEY:-}\" && test -z \"${WORKOS_CLIENT_ID:-}\"'"
     },
     {
      "check": "the real Xata smoke passes without writing the P0-8 baseline",
-     "command": "bash -c 'set -euo pipefail; before=$(sha256sum .brainstorm/baselines.md); infisical run --env=preprod --path=/repobox -- sh -c '\"'\"'export XATA_API_KEY=\"$XATA_ORG_API_KEY\"; exec scripts/branch_smoke.sh --parent preprod --secrets infisical --no-baseline'\"'\"'; after=$(sha256sum .brainstorm/baselines.md); test \"$before\" = \"$after\"'"
+     "command": "bash -c 'set -euo pipefail; before=$(sha256sum .brainstorm/baselines.md); timeout 900s infisical run --env=preprod --path=/repobox --secret-overriding=false -- sh -c '\"'\"'export XATA_API_KEY=\"$XATA_ORG_API_KEY\"; exec scripts/branch_smoke.sh --parent preprod --secrets infisical --no-baseline'\"'\"'; after=$(sha256sum .brainstorm/baselines.md); test \"$before\" = \"$after\"'"
     },
     {
      "check": "the authenticated orphan proof is clean after the smoke",
-     "command": "infisical run --env=preprod --path=/repobox -- sh -c 'export XATA_API_KEY=\"$XATA_ORG_API_KEY\"; exec scripts/branch_smoke.sh --parent preprod --list-orphans'"
+     "command": "timeout 90s infisical run --env=preprod --path=/repobox --secret-overriding=false -- sh -c 'export XATA_API_KEY=\"$XATA_ORG_API_KEY\"; exec scripts/branch_smoke.sh --parent preprod --list-orphans'"
     },
     {
      "check": "the live spike reaches bounded API health, always runs down, and proves no process remains",
