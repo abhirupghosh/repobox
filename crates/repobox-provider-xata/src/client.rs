@@ -486,6 +486,24 @@ impl XataClient {
                 ),
             ));
         }
+        if configuration.instance_type != self.defaults.instance_type {
+            return Err(branch_configuration_mismatch(
+                &response.name,
+                &format!(
+                    "expected instance type `{}`, got `{}`",
+                    self.defaults.instance_type, configuration.instance_type
+                ),
+            ));
+        }
+        if configuration.replicas != self.defaults.replicas {
+            return Err(branch_configuration_mismatch(
+                &response.name,
+                &format!(
+                    "expected {} replica(s), got {}",
+                    self.defaults.replicas, configuration.replicas
+                ),
+            ));
+        }
         Ok(())
     }
 }
@@ -559,6 +577,10 @@ impl DatabaseProvider for XataClient {
             )
             .with_suggestion("Create the Xata branch from its parent branch instead."));
         }
+        // Xata's child-branch endpoint accepts only an inherited parent/name
+        // request. Sizing is inherited rather than accepted in this POST, so
+        // verify every configured default against the describe response before
+        // returning credentials or treating the branch as usable.
         let body = CreateBranchBody {
             name: &request.name,
             mode: "inherit",
@@ -801,7 +823,7 @@ mod tests {
             "configuration": {
                 "image": "postgres:18.4",
                 "instanceType": "xata.small",
-                "replicas": 0
+                "replicas": 1
             },
             "connectionString": "postgresql://xata:[REDACTED]@rw.example.xata.tech:5432/xata"
         })
@@ -1015,6 +1037,38 @@ mod tests {
             .unwrap();
         assert!(branch.ready);
         assert_eq!(branch.state, HEALTHY_STATUS);
+    }
+
+    #[test]
+    fn created_branch_rejects_mismatched_instance_type() {
+        let mut detail = branch_detail(HEALTHY_STATUS);
+        detail["configuration"]["instanceType"] = serde_json::json!("xata.medium");
+        let response: BranchResponse = serde_json::from_value(detail).unwrap();
+        let client =
+            XataClient::with_base_url(credentials(), defaults(), "https://api.example.test")
+                .unwrap();
+
+        let error = client.verify_created_configuration(&response).unwrap_err();
+        assert_eq!(error.code, "xata_branch_configuration_mismatch");
+        assert!(
+            error
+                .message
+                .contains("expected instance type `xata.small`")
+        );
+    }
+
+    #[test]
+    fn created_branch_rejects_mismatched_replica_count() {
+        let mut detail = branch_detail(HEALTHY_STATUS);
+        detail["configuration"]["replicas"] = serde_json::json!(2);
+        let response: BranchResponse = serde_json::from_value(detail).unwrap();
+        let client =
+            XataClient::with_base_url(credentials(), defaults(), "https://api.example.test")
+                .unwrap();
+
+        let error = client.verify_created_configuration(&response).unwrap_err();
+        assert_eq!(error.code, "xata_branch_configuration_mismatch");
+        assert!(error.message.contains("expected 1 replica(s), got 2"));
     }
 
     #[tokio::test]
