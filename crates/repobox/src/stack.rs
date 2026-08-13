@@ -193,6 +193,15 @@ struct StackStateReservation {
 
 impl StackStateReservation {
     fn acquire(state_path: &Path) -> Result<Self> {
+        Self::acquire_named(state_path, "state.lock", "stack lock", STACK_LOCK_TIMEOUT)
+    }
+
+    fn acquire_named(
+        state_path: &Path,
+        file_name: &str,
+        description: &str,
+        timeout: Duration,
+    ) -> Result<Self> {
         let parent = state_path.parent().ok_or_else(|| {
             invalid_stack_state(format!(
                 "stack state path {} has no parent",
@@ -205,7 +214,7 @@ impl StackStateReservation {
                 parent.display()
             ))
         })?;
-        let path = parent.join("state.lock");
+        let path = parent.join(file_name);
         let mut options = fs::OpenOptions::new();
         options.read(true).write(true).create(true);
         #[cfg(unix)]
@@ -215,11 +224,11 @@ impl StackStateReservation {
         }
         let file = options.open(&path).map_err(|error| {
             invalid_stack_state(format!(
-                "could not open stack lock {}: {error}",
+                "could not open {description} {}: {error}",
                 path.display()
             ))
         })?;
-        let deadline = std::time::Instant::now() + STACK_LOCK_TIMEOUT;
+        let deadline = std::time::Instant::now() + timeout;
         let lock = loop {
             match nix::fcntl::Flock::lock(
                 file.try_clone()
@@ -234,13 +243,13 @@ impl StackStateReservation {
                 }
                 Err((_, nix::errno::Errno::EWOULDBLOCK)) => {
                     return Err(invalid_stack_state(format!(
-                        "timed out acquiring stack lock {}",
+                        "timed out acquiring {description} {}",
                         path.display()
                     )));
                 }
                 Err((_, error)) => {
                     return Err(invalid_stack_state(format!(
-                        "could not acquire stack lock {}: {error}",
+                        "could not acquire {description} {}: {error}",
                         path.display()
                     )));
                 }
@@ -254,6 +263,48 @@ impl StackStateReservation {
 
     fn release(&mut self) {
         self.lock.take();
+    }
+
+    #[cfg(test)]
+    fn acquire_without_waiting(state_path: &Path) -> Result<Self> {
+        Self::acquire_named(state_path, "state.lock", "stack lock", Duration::ZERO)
+    }
+}
+
+/// Coordinator-only ownership lock for the intent-only launch window.
+///
+/// Supervisors never acquire or inherit ownership of this lock. A competing
+/// `stack up` therefore cannot reclaim a pending journal while its coordinator
+/// is alive, while process exit or a host crash releases the advisory lock and
+/// keeps intent-only recovery possible without persisting another PID.
+struct StackLaunchReservation {
+    _reservation: StackStateReservation,
+}
+
+impl StackLaunchReservation {
+    fn acquire(state_path: &Path) -> Result<Self> {
+        StackStateReservation::acquire_named(
+            state_path,
+            "state.launch.lock",
+            "stack launch lock",
+            STACK_LOCK_TIMEOUT,
+        )
+        .map(|reservation| Self {
+            _reservation: reservation,
+        })
+    }
+
+    #[cfg(test)]
+    fn acquire_without_waiting(state_path: &Path) -> Result<Self> {
+        StackStateReservation::acquire_named(
+            state_path,
+            "state.launch.lock",
+            "stack launch lock",
+            Duration::ZERO,
+        )
+        .map(|reservation| Self {
+            _reservation: reservation,
+        })
     }
 }
 
@@ -3309,6 +3360,7 @@ pub async fn dispatch(
             }
             let state_path = stack_state_path(&context, &table.environment);
             ensure_process_lifecycle_supported()?;
+            let _launch_reservation = StackLaunchReservation::acquire(&state_path)?;
             let mut state_reservation = StackStateReservation::acquire(&state_path)?;
             ensure_stack_state_absent(&state_path)?;
             let (base_bundle, tooling_bundle) = materialize_stack_bundles(&context.config).await?;
@@ -4216,7 +4268,7 @@ mod tests {
             use std::os::unix::fs::MetadataExt;
             fs::metadata(&lock_path).expect("lock metadata").ino()
         };
-        let error = super::StackStateReservation::acquire(&state_path)
+        let error = super::StackStateReservation::acquire_without_waiting(&state_path)
             .err()
             .expect("concurrent up must be rejected");
         assert_eq!(error.code, "stack_state_invalid");
@@ -4231,6 +4283,43 @@ mod tests {
             use std::os::unix::fs::MetadataExt;
             assert_eq!(
                 fs::metadata(&lock_path).expect("lock metadata").ino(),
+                inode
+            );
+        }
+    }
+
+    #[test]
+    fn live_launch_coordinator_blocks_pending_journal_reclaim() {
+        let directory = tempdir().expect("create temporary state directory");
+        let state_path = directory.path().join("stack/state.json");
+
+        let first = super::StackLaunchReservation::acquire(&state_path)
+            .expect("first coordinator reserves the launch window");
+        let lock_path = directory.path().join("stack/state.launch.lock");
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let metadata = fs::metadata(&lock_path).expect("launch lock metadata");
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+            metadata.ino()
+        };
+        let error = super::StackLaunchReservation::acquire_without_waiting(&state_path)
+            .err()
+            .expect("a live coordinator must block pending-journal reclaim");
+        assert_eq!(error.code, "stack_state_invalid");
+
+        drop(first);
+        let second = super::StackLaunchReservation::acquire(&state_path)
+            .expect("coordinator exit releases the launch window");
+        drop(second);
+        assert!(lock_path.exists(), "persistent launch lock was removed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                fs::metadata(&lock_path)
+                    .expect("launch lock metadata")
+                    .ino(),
                 inode
             );
         }
