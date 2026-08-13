@@ -3580,7 +3580,7 @@
     },
     {
      "check": "Generic process definitions are absent from app.rs",
-     "command": "! grep -qE '^(pub\\(crate\\) )?(struct ManagedRuntimeChild|enum RuntimeChildControl|enum InterruptDelivery)|^(pub\\(crate\\) )?async fn (stop_interrupted_runtime|wait_native_runtime_child|foreground_ctrl_c|cancellation_requested)|^(pub\\(crate\\) )?fn (native_child_control|native_inherits_stdin|configure_native_process_group|native_runtime_cleanup_io_error|native_runtime_forced_cleanup_incomplete|native_runtime_cleanup_incomplete|operation_interrupted)|^struct OperationCancellation|^impl OperationCancellation' crates/repobox/src/app.rs crates/repobox/src/environment.rs"
+     "command": "! grep -qE '^(pub(\\([^)]*\\))? )?(struct ManagedRuntimeChild|struct OperationCancellation|enum RuntimeChildControl|enum InterruptDelivery|async fn (stop_interrupted_runtime|wait_native_runtime_child|foreground_ctrl_c|cancellation_requested)|fn (native_child_control|native_inherits_stdin|configure_native_process_group|native_runtime_cleanup_io_error|native_runtime_forced_cleanup_incomplete|native_runtime_cleanup_incomplete|operation_interrupted))|^impl OperationCancellation' crates/repobox/src/app.rs crates/repobox/src/environment.rs"
     },
     {
      "check": "Cross-crate API is sufficient without exposing the raw child",
