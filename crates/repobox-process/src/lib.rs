@@ -58,14 +58,31 @@ impl RuntimeLogStream {
         failure_code: &'static str,
         process_label: &'static str,
     ) -> Result<Self> {
-        Ok(Self {
-            child: ManagedRuntimeChild::new(child, control).await?,
+        Ok(Self::from_managed(
+            ManagedRuntimeChild::new(child, control).await?,
+            compose_format,
+            diagnostic_service,
+            failure_code,
+            process_label,
+        ))
+    }
+
+    /// Transfers an existing validated child into a log stream without re-wrapping it.
+    pub fn from_managed(
+        child: ManagedRuntimeChild,
+        compose_format: bool,
+        diagnostic_service: &'static str,
+        failure_code: &'static str,
+        process_label: &'static str,
+    ) -> Self {
+        Self {
+            child,
             compose_format,
             diagnostic_service,
             failure_code,
             process_label,
             release_on_drop: RuntimeLogRelease::default(),
-        })
+        }
     }
 
     /// Runs a driver-owned release callback when the stream is reaped or dropped.
@@ -528,7 +545,20 @@ pub async fn wait_native_runtime_child(
     cancellation: &OperationCancellation,
     control: RuntimeChildControl,
 ) -> Result<(std::process::ExitStatus, bool)> {
-    let mut child = ManagedRuntimeChild::new(child, control).await?;
+    wait_native_managed_runtime_child(
+        ManagedRuntimeChild::new(child, control).await?,
+        cancellation,
+    )
+    .await
+}
+
+/// Waits for an existing validated native child while handling terminal and cooperative
+/// cancellation.
+pub async fn wait_native_managed_runtime_child(
+    mut child: ManagedRuntimeChild,
+    cancellation: &OperationCancellation,
+) -> Result<(std::process::ExitStatus, bool)> {
+    let control = child.control();
     let foreground_signal = foreground_ctrl_c(control);
     tokio::pin!(foreground_signal);
     tokio::select! {
@@ -694,7 +724,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeNativeLogDriver {
-        workload: Mutex<Option<tokio::process::Child>>,
+        workload: Mutex<Option<ManagedRuntimeChild>>,
     }
 
     #[async_trait::async_trait]
@@ -770,6 +800,7 @@ mod tests {
                 .stderr(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
+            let child = ManagedRuntimeChild::new(child, RuntimeChildControl::Immediate).await?;
             *self.workload.lock().unwrap() = Some(child);
             Ok(())
         }
@@ -794,15 +825,13 @@ mod tests {
                 )
                 .with_suggestion("Start a new native workload before requesting another stream.")
             })?;
-            RuntimeLogStream::new(
+            Ok(RuntimeLogStream::from_managed(
                 child,
-                RuntimeChildControl::Immediate,
                 false,
                 "native",
                 "native_runtime_failed",
                 "native runtime",
-            )
-            .await
+            ))
         }
     }
 
@@ -865,19 +894,14 @@ mod tests {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let mut stream = RuntimeLogStream::new(
-            child,
-            RuntimeChildControl::Immediate,
-            false,
-            "test",
-            "test_logs_failed",
-            "test logs",
-        )
-        .await
-        .unwrap()
-        .with_release_on_drop(move || {
-            release_count.fetch_add(1, Ordering::SeqCst);
-        });
+        let child = ManagedRuntimeChild::new(child, RuntimeChildControl::Immediate)
+            .await
+            .unwrap();
+        let mut stream =
+            RuntimeLogStream::from_managed(child, false, "test", "test_logs_failed", "test logs")
+                .with_release_on_drop(move || {
+                    release_count.fetch_add(1, Ordering::SeqCst);
+                });
 
         stream.wait().await.unwrap();
         assert_eq!(releases.load(Ordering::SeqCst), 1);
@@ -945,7 +969,90 @@ mod tests {
             ManagedRuntimeChild::take_stdout;
         let _: fn(&mut ManagedRuntimeChild) -> Option<tokio::process::ChildStderr> =
             ManagedRuntimeChild::take_stderr;
+        let _: fn(
+            ManagedRuntimeChild,
+            bool,
+            &'static str,
+            &'static str,
+            &'static str,
+        ) -> RuntimeLogStream = RuntimeLogStream::from_managed;
+        let _ = super::wait_native_managed_runtime_child;
         let _ = InterruptDelivery::FORWARD;
+    }
+
+    #[tokio::test]
+    async fn managed_native_wait_consumes_and_reaps_existing_owner() {
+        let child = tokio::process::Command::new("rustc")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ManagedRuntimeChild::new(child, RuntimeChildControl::Immediate)
+            .await
+            .unwrap();
+        let cancellation = OperationCancellation::default();
+
+        let (status, interrupted) = super::wait_native_managed_runtime_child(child, &cancellation)
+            .await
+            .unwrap();
+
+        assert!(status.success());
+        assert!(!interrupted);
+    }
+
+    #[tokio::test]
+    async fn raw_and_managed_native_waits_preserve_exit_semantics() {
+        let raw_child = tokio::process::Command::new("rustc")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let managed_child = tokio::process::Command::new("rustc")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let managed_child = ManagedRuntimeChild::new(managed_child, RuntimeChildControl::Immediate)
+            .await
+            .unwrap();
+        let cancellation = OperationCancellation::default();
+
+        let raw = super::wait_native_runtime_child(
+            raw_child,
+            &cancellation,
+            RuntimeChildControl::Immediate,
+        )
+        .await
+        .unwrap();
+        let managed = super::wait_native_managed_runtime_child(managed_child, &cancellation)
+            .await
+            .unwrap();
+
+        assert_eq!(raw.0.success(), managed.0.success());
+        assert_eq!(raw.1, managed.1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_native_wait_preserves_cancellation_cleanup() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30"]).kill_on_drop(true);
+        let child = command.spawn().unwrap();
+        let child = ManagedRuntimeChild::new(child, RuntimeChildControl::Immediate)
+            .await
+            .unwrap();
+        let cancellation = OperationCancellation::default();
+        cancellation.cancel();
+
+        let (status, interrupted) = super::wait_native_managed_runtime_child(child, &cancellation)
+            .await
+            .unwrap();
+
+        assert!(!status.success());
+        assert!(interrupted);
     }
 
     #[cfg(target_os = "linux")]
