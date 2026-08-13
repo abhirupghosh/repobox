@@ -6,13 +6,15 @@ use std::path::{Path, PathBuf};
 
 use repobox_core::{ErrorKind, RepoboxError, Result};
 use repobox_provider_planetscale::PlanetScaleCredentials;
+use repobox_provider_xata::XataCredentials;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 const KEYRING_SERVICE: &str = "repobox";
-const PROVIDER_KEY: &str = "provider.planetscale";
+const PLANETSCALE_PROVIDER_KEY: &str = "provider.planetscale";
+const XATA_PROVIDER_KEY: &str = "provider.xata";
 const WORKSPACE_MASTER_KEY_ENV: &str = "REPOBOX_WORKSPACE_MASTER_KEY";
 
 trait KeyringBackend {
@@ -161,11 +163,54 @@ impl CredentialStore {
 
     pub fn store_provider(&self, credentials: &PlanetScaleCredentials) -> Result<CredentialSource> {
         let value = encode_provider_secret(credentials)?;
-        self.store_value_with(PROVIDER_KEY, value, &SystemKeyring)
+        self.store_value_with(PLANETSCALE_PROVIDER_KEY, value, &SystemKeyring)
     }
 
     pub fn remove_provider(&self) -> Result<()> {
-        self.remove_stored_value(PROVIDER_KEY)
+        self.remove_stored_value(PLANETSCALE_PROVIDER_KEY)
+    }
+
+    pub fn xata_credentials(&self) -> Result<(XataCredentials, CredentialSource)> {
+        let primary = env::var("REPOBOX_XATA_API_KEY")
+            .ok()
+            .filter(|value| !value.is_empty());
+        let fallback = env::var("XATA_API_KEY")
+            .ok()
+            .filter(|value| !value.is_empty());
+        self.xata_credentials_with(primary.as_deref(), fallback.as_deref(), &SystemKeyring)
+    }
+
+    // P2-4 deliberately has no interactive Xata login flow, so this secure-store
+    // seam is exercised by provider-specific callers and tests rather than the CLI.
+    #[allow(dead_code)]
+    pub fn store_xata_api_key(&self, api_key: &str) -> Result<CredentialSource> {
+        if api_key.is_empty() {
+            return Err(xata_authentication_required());
+        }
+        self.store_value_with(XATA_PROVIDER_KEY, api_key.to_owned(), &SystemKeyring)
+    }
+
+    pub fn xata_status(&self) -> Result<CredentialStatus> {
+        match self.xata_credentials() {
+            Ok((_, source)) => Ok(CredentialStatus {
+                configured: true,
+                method: None,
+                source: Some(source),
+                fallback_path: self.fallback_path.clone(),
+                warning: matches!(source, CredentialSource::PermissionLockedFile).then(|| {
+                    "provider tokens are stored in a local 0600 file because the OS keyring was unavailable"
+                        .to_owned()
+                }),
+            }),
+            Err(error) if error.kind == ErrorKind::Authentication => Ok(CredentialStatus {
+                configured: false,
+                method: None,
+                source: None,
+                fallback_path: self.fallback_path.clone(),
+                warning: None,
+            }),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn status(&self) -> Result<CredentialStatus> {
@@ -349,10 +394,25 @@ impl CredentialStore {
         &self,
         keyring: &B,
     ) -> Result<Option<(PlanetScaleCredentials, CredentialSource)>> {
-        let Some((value, source)) = self.stored_value_with(PROVIDER_KEY, keyring)? else {
+        let Some((value, source)) = self.stored_value_with(PLANETSCALE_PROVIDER_KEY, keyring)?
+        else {
             return Ok(None);
         };
         Ok(Some((decode_provider_secret(&value)?, source)))
+    }
+
+    fn xata_credentials_with<B: KeyringBackend>(
+        &self,
+        primary: Option<&str>,
+        fallback: Option<&str>,
+        keyring: &B,
+    ) -> Result<(XataCredentials, CredentialSource)> {
+        if let Some(api_key) = primary.or(fallback) {
+            return Ok((XataCredentials::new(api_key), CredentialSource::Environment));
+        }
+        self.stored_value_with(XATA_PROVIDER_KEY, keyring)?
+            .map(|(api_key, source)| (XataCredentials::new(api_key), source))
+            .ok_or_else(xata_authentication_required)
     }
 
     fn stored_value_with<B: KeyringBackend>(
@@ -792,6 +852,15 @@ fn invalid_database_credential() -> RepoboxError {
     )
 }
 
+fn xata_authentication_required() -> RepoboxError {
+    RepoboxError::new(
+        ErrorKind::Authentication,
+        "xata_api_key_missing",
+        "Xata credentials are not configured",
+    )
+    .with_suggestion("Set REPOBOX_XATA_API_KEY or XATA_API_KEY, then retry the command.")
+}
+
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = OpenOptions::new();
     options.create(true).truncate(true).write(true);
@@ -1089,6 +1158,56 @@ mod tests {
             panic!("expected browser OAuth credentials");
         };
         assert_eq!(token.expose_secret(), "oauth-token");
+    }
+
+    #[test]
+    fn xata_credentials_prefer_repobox_environment_then_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(temp.path().join("credentials.json"));
+        let keyring = FakeKeyring::with_value("stored-key");
+
+        let (_, source) = store
+            .xata_credentials_with(Some("repobox-key"), Some("xata-key"), &keyring)
+            .unwrap();
+        assert!(matches!(source, CredentialSource::Environment));
+        assert_eq!(keyring.get_calls.get(), 0);
+
+        let (_, source) = store
+            .xata_credentials_with(None, Some("xata-key"), &keyring)
+            .unwrap();
+        assert!(matches!(source, CredentialSource::Environment));
+        assert_eq!(keyring.get_calls.get(), 0);
+    }
+
+    #[test]
+    fn xata_credentials_use_provider_specific_storage_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(temp.path().join("credentials.json"));
+        seed_secret_file(&store, XATA_PROVIDER_KEY, Some("stored-key"), false);
+
+        let (_, source) = store
+            .xata_credentials_with(None, None, &FakeKeyring::default())
+            .unwrap();
+
+        assert!(matches!(source, CredentialSource::PermissionLockedFile));
+        assert_eq!(PLANETSCALE_PROVIDER_KEY, "provider.planetscale");
+        assert_eq!(XATA_PROVIDER_KEY, "provider.xata");
+    }
+
+    #[test]
+    fn missing_xata_credentials_are_authentication_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(temp.path().join("credentials.json"));
+
+        let error = store
+            .xata_credentials_with(None, None, &FakeKeyring::default())
+            .unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::Authentication);
+        assert_eq!(error.code, "xata_api_key_missing");
+        let suggestion = error.suggestion.unwrap();
+        assert!(suggestion.contains("REPOBOX_XATA_API_KEY"));
+        assert!(suggestion.contains("XATA_API_KEY"));
     }
 
     #[test]
