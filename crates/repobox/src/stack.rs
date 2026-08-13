@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,7 +26,9 @@ use crate::cli::{Cli, StackCommand, StackUpArgs};
 use crate::credentials::{CredentialStore, derive_stable_secret};
 use crate::environment::OperationCancellation;
 use crate::output::Output;
-use crate::secrets::{InfisicalSource, RailwaySource, materialize_bundle};
+use crate::secrets::{
+    InfisicalSource, RailwaySource, SharedAppRoleInfisicalSource, materialize_bundle,
+};
 
 pub(crate) const SERVICE_CONFIG_SOURCE_FILE: &str = "neura.config.deploy.yaml";
 pub(crate) const SERVICE_CONFIG_OUTPUT_FILE: &str = "neura.config.yaml";
@@ -353,6 +355,8 @@ const LAYER_BASE: &str = "base";
 const LAYER_ISOLATION: &str = "isolation";
 const LAYER_ATTACHMENT: &str = "attachment";
 const TOOLING_READ_ONLY_DATABASE_URL: &str = "XATA_PREPROD_RO_URL";
+const TOOLING_APP_ROLE_DATABASE_URL: &str = "XATA_PREPROD_APP_URL";
+const TOOLING_APP_ROLE_DESCRIPTOR: &str = "preprod:/repobox:XATA_PREPROD_APP_URL";
 const WORKSPACE_MASTER_KEY: &str = "REPOBOX_WORKSPACE_MASTER_KEY";
 
 /// Secret-free description of the generated service configuration.
@@ -1038,6 +1042,7 @@ fn resolve_stack_environment(
     attachments: &AttachmentPlan,
     base_bundle: &BTreeMap<String, String>,
     tooling_bundle: &BTreeMap<String, String>,
+    app_role_bundle: Option<&BTreeMap<String, String>>,
     cached_master_key: Option<&str>,
 ) -> Result<StackEnvironment> {
     let shared_postgres = table
@@ -1073,6 +1078,11 @@ fn resolve_stack_environment(
             "shared postgres received a competing DATABASE_URL outside the provisioned tooling credential",
         ));
     }
+    if shared_postgres && app_role_bundle.is_some_and(|bundle| bundle.contains_key("DATABASE_URL"))
+    {
+        return Err(StackErrorCode::SharedDatabaseCredentialUnproven
+            .error("shared postgres app-role bundle contained a competing DATABASE_URL source"));
+    }
 
     let mut variables = BTreeMap::new();
     let mut layers = BTreeMap::new();
@@ -1086,22 +1096,34 @@ fn resolve_stack_environment(
     }
 
     if shared_postgres {
-        let read_only_url = tooling_bundle
-            .get(TOOLING_READ_ONLY_DATABASE_URL)
+        let (credential, required_key, source) = if let Some(app_role_bundle) = app_role_bundle {
+            (
+                app_role_bundle.get(TOOLING_APP_ROLE_DATABASE_URL),
+                TOOLING_APP_ROLE_DATABASE_URL,
+                TOOLING_APP_ROLE_DESCRIPTOR,
+            )
+        } else {
+            (
+                tooling_bundle.get(TOOLING_READ_ONLY_DATABASE_URL),
+                TOOLING_READ_ONLY_DATABASE_URL,
+                "preprod:/repobox:XATA_PREPROD_RO_URL",
+            )
+        };
+        let database_url = credential
             .filter(|value| !value.is_empty())
             .ok_or_else(|| {
                 StackErrorCode::SharedDatabaseCredentialUnproven.error(format!(
-                    "shared postgres requires non-empty {TOOLING_READ_ONLY_DATABASE_URL} from preprod:/repobox"
+                    "shared postgres requires non-empty {required_key} from {source}"
                 ))
             })?;
         insert_environment_value(
             &mut variables,
             &mut layers,
             "DATABASE_URL",
-            read_only_url,
+            database_url,
             LAYER_BASE,
         );
-        redactor.add(read_only_url);
+        redactor.add(database_url);
     }
 
     for (name, value) in &table.isolation.namespace_env {
@@ -1237,6 +1259,7 @@ fn planned_stack_environment(
     manifest: &WorkspaceConfig,
     table: &BindingTable,
     attachments: &AttachmentPlan,
+    write_escalation: bool,
 ) -> Result<Vec<EnvAssignment>> {
     let shared_postgres = table
         .bindings
@@ -1260,7 +1283,11 @@ fn planned_stack_environment(
             EnvAssignment {
                 name: "DATABASE_URL".to_owned(),
                 layer: EnvLayer::Base,
-                source: format!("preprod:/repobox:{TOOLING_READ_ONLY_DATABASE_URL}"),
+                source: if write_escalation {
+                    TOOLING_APP_ROLE_DESCRIPTOR.to_owned()
+                } else {
+                    format!("preprod:/repobox:{TOOLING_READ_ONLY_DATABASE_URL}")
+                },
                 build_arg: false,
                 secret: true,
             },
@@ -3034,6 +3061,7 @@ fn resolved_environment_assignments(
     manifest: &WorkspaceConfig,
     attachments: &AttachmentPlan,
     environment: &StackEnvironment,
+    write_escalation: bool,
 ) -> Vec<EnvAssignment> {
     environment
         .layers
@@ -3054,7 +3082,11 @@ fn resolved_environment_assignments(
                     _ => EnvLayer::Attachment,
                 },
                 source: if name == "DATABASE_URL" {
-                    format!("preprod:/repobox:{TOOLING_READ_ONLY_DATABASE_URL}")
+                    if write_escalation {
+                        TOOLING_APP_ROLE_DESCRIPTOR.to_owned()
+                    } else {
+                        format!("preprod:/repobox:{TOOLING_READ_ONLY_DATABASE_URL}")
+                    }
                 } else if generated {
                     "generated_stable".to_owned()
                 } else if manifest_override {
@@ -3106,7 +3138,12 @@ fn prepare_stack_attachments(
 
 async fn materialize_stack_bundles(
     manifest: &WorkspaceConfig,
-) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>)> {
+    write_escalation: bool,
+) -> Result<(
+    BTreeMap<String, String>,
+    BTreeMap<String, String>,
+    Option<BTreeMap<String, String>>,
+)> {
     let base_environment = &manifest.data.base_environment;
     let (backend_bundle, frontend_bundle) = match manifest.secrets.source {
         SecretSource::Infisical => (
@@ -3154,7 +3191,20 @@ async fn materialize_stack_bundles(
     )
     .await?
     .0;
-    Ok((base_bundle, tooling_bundle))
+    let app_role_bundle = if write_escalation {
+        Some(
+            materialize_bundle(
+                &SharedAppRoleInfisicalSource,
+                "preprod",
+                crate::secrets::TOOLING_BUNDLE_PATH,
+            )
+            .await?
+            .0,
+        )
+    } else {
+        None
+    };
+    Ok((base_bundle, tooling_bundle, app_role_bundle))
 }
 
 fn cached_workspace_master_key(
@@ -3312,6 +3362,47 @@ async fn selected_environment(repository: &Path, explicit: Option<&str>) -> Resu
     }
 }
 
+fn postgres_is_shared(table: &BindingTable) -> bool {
+    table
+        .bindings
+        .iter()
+        .any(|binding| binding.wire.name == "postgres" && binding.wire.mode == BindingMode::Shared)
+}
+
+fn validate_write_escalation_mode(table: &BindingTable, requested: bool) -> Result<()> {
+    if requested && !postgres_is_shared(table) {
+        return Err(StackErrorCode::WriteEscalationInvalidMode
+            .error("--write is available only when postgres resolves to shared mode"));
+    }
+    Ok(())
+}
+
+fn affirmative_response(response: &str) -> bool {
+    matches!(response.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn require_write_escalation_approval(cli: &Cli, requested: bool) -> Result<()> {
+    if !requested || cli.dry_run || cli.yes {
+        return Ok(());
+    }
+    if cli.no_input || !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Err(StackErrorCode::WriteEscalationRequiresApproval.error(
+            "shared-data write escalation requires explicit approval before credentials are fetched",
+        ));
+    }
+
+    eprint!("Grant shared Postgres app-role access for this invocation? [y/N] ");
+    io::stderr().flush()?;
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    if affirmative_response(&response) {
+        Ok(())
+    } else {
+        Err(StackErrorCode::WriteEscalationRequiresApproval
+            .error("shared-data write escalation was declined before credentials were fetched"))
+    }
+}
+
 /// Dispatch a `repobox stack` subcommand.
 pub async fn dispatch(
     cli: &Cli,
@@ -3342,6 +3433,8 @@ pub async fn dispatch(
                 },
                 cli.yes,
             )?;
+            validate_write_escalation_mode(&table, args.write)?;
+            require_write_escalation_approval(cli, args.write)?;
             let (attachments, generated_config) =
                 prepare_stack_attachments(&context, &table, true)?;
 
@@ -3350,7 +3443,7 @@ pub async fn dispatch(
                     &context,
                     &table,
                     "up",
-                    planned_stack_environment(&context.config, &table, &attachments)?,
+                    planned_stack_environment(&context.config, &table, &attachments, args.write)?,
                     generated_config.as_ref(),
                 );
                 output.stream("plan", &plan)?;
@@ -3365,7 +3458,8 @@ pub async fn dispatch(
             let _launch_reservation = StackLaunchReservation::acquire(&state_path)?;
             let mut state_reservation = StackStateReservation::acquire(&state_path)?;
             ensure_stack_state_absent(&state_path)?;
-            let (base_bundle, tooling_bundle) = materialize_stack_bundles(&context.config).await?;
+            let (base_bundle, tooling_bundle, app_role_bundle) =
+                materialize_stack_bundles(&context.config, args.write).await?;
             let cached_master =
                 cached_workspace_master_key(&context, &tooling_bundle, cli.no_input)?;
             let environment = resolve_stack_environment(
@@ -3374,6 +3468,7 @@ pub async fn dispatch(
                 &attachments,
                 &base_bundle,
                 &tooling_bundle,
+                app_role_bundle.as_ref(),
                 cached_master.as_deref(),
             )?;
             cache_provisioned_workspace_master_key(&context, &tooling_bundle)?;
@@ -3383,7 +3478,12 @@ pub async fn dispatch(
                 &context,
                 &table,
                 "up",
-                resolved_environment_assignments(&context.config, &attachments, &environment),
+                resolved_environment_assignments(
+                    &context.config,
+                    &attachments,
+                    &environment,
+                    args.write,
+                ),
                 generated_config.as_ref(),
             );
             output.stream("plan", &plan)?;
@@ -3660,7 +3760,7 @@ pub async fn dispatch(
                     &context,
                     &table,
                     "exec",
-                    planned_stack_environment(&context.config, &table, &attachments)?,
+                    planned_stack_environment(&context.config, &table, &attachments, false)?,
                     generated_config.as_ref(),
                 );
                 output.stream("plan", &plan)?;
@@ -3670,7 +3770,8 @@ pub async fn dispatch(
                     Some("stop any processes started for this stack".to_owned()),
                 );
             }
-            let (base_bundle, tooling_bundle) = materialize_stack_bundles(&context.config).await?;
+            let (base_bundle, tooling_bundle, _) =
+                materialize_stack_bundles(&context.config, false).await?;
             let cached_master =
                 cached_workspace_master_key(&context, &tooling_bundle, cli.no_input)?;
             let environment = resolve_stack_environment(
@@ -3679,6 +3780,7 @@ pub async fn dispatch(
                 &attachments,
                 &base_bundle,
                 &tooling_bundle,
+                None,
                 cached_master.as_deref(),
             )?;
             cache_provisioned_workspace_master_key(&context, &tooling_bundle)?;
@@ -3688,7 +3790,12 @@ pub async fn dispatch(
                 &context,
                 &table,
                 "exec",
-                resolved_environment_assignments(&context.config, &attachments, &environment),
+                resolved_environment_assignments(
+                    &context.config,
+                    &attachments,
+                    &environment,
+                    false,
+                ),
                 generated_config.as_ref(),
             );
             output.stream("plan", &plan)?;
@@ -3838,11 +3945,12 @@ mod tests {
     use super::{
         AttachmentConfig, BindingObservation, BindingTable, GuardOutcome, GuardSeverity,
         ModeSelections, ResolvedBinding, SERVICE_CONFIG_ENV, SERVICE_CONFIG_OUTPUT_FILE,
-        SERVICE_CONFIG_SOURCE_FILE, WorkspaceContext, environment_mode_selections,
-        expand_templates, explicit_mode_selections, generate_service_config, plan_service_config,
-        planned_stack_environment, prepare_service_config, reject_shared_migration, resolve_modes,
-        resolve_stack_environment, resolved_environment_assignments, stack_plan,
-        stack_status_from_table, validate_explicit_mode_flags,
+        SERVICE_CONFIG_SOURCE_FILE, WorkspaceContext, affirmative_response,
+        environment_mode_selections, expand_templates, explicit_mode_selections,
+        generate_service_config, plan_service_config, planned_stack_environment,
+        prepare_service_config, reject_shared_migration, resolve_modes, resolve_stack_environment,
+        resolved_environment_assignments, stack_plan, stack_status_from_table,
+        validate_explicit_mode_flags, validate_write_escalation_mode,
     };
     use crate::cli::{EnvironmentSelector, StackUpArgs};
 
@@ -4489,6 +4597,7 @@ mod tests {
             &base,
             &tooling_bundle(),
             None,
+            None,
         )
         .expect("resolve stack environment");
 
@@ -4582,6 +4691,7 @@ mod tests {
                 &attachments,
                 &BTreeMap::new(),
                 &tooling,
+                None,
                 Some("cached-master"),
             )
             .unwrap_err();
@@ -4599,6 +4709,7 @@ mod tests {
             &competing,
             &tooling_bundle(),
             None,
+            None,
         )
         .unwrap_err();
         assert_eq!(error.code, "shared_database_credential_unproven");
@@ -4609,6 +4720,7 @@ mod tests {
             &attachments,
             &BTreeMap::new(),
             &tooling_bundle(),
+            None,
             None,
         )
         .expect("proven tooling credential is accepted");
@@ -4639,9 +4751,81 @@ mod tests {
             &BTreeMap::new(),
             &tooling_bundle(),
             None,
+            None,
         )
         .unwrap_err();
         assert_eq!(error.code, "shared_database_credential_unproven");
+    }
+
+    #[test]
+    fn shared_write_escalation_uses_only_proven_app_url() {
+        let config = workspace_config();
+        let table = resolved_default_table(&config);
+        let attachments = expand_templates(&table).expect("expand attachments");
+        let app_secret = "postgres://app-role:private-sentinel@xata.invalid/xata";
+        let app_bundle = BTreeMap::from([
+            ("XATA_PREPROD_APP_URL".to_owned(), app_secret.to_owned()),
+            (
+                "XATA_ORG_API_KEY".to_owned(),
+                "unrelated-tooling".to_owned(),
+            ),
+            (
+                "ALEMBIC_DATABASE_URL".to_owned(),
+                "must-never-be-injected".to_owned(),
+            ),
+        ]);
+        let resolved = resolve_stack_environment(
+            &config,
+            &table,
+            &attachments,
+            &BTreeMap::new(),
+            &tooling_bundle(),
+            Some(&app_bundle),
+            None,
+        )
+        .expect("proven app-role credential is accepted");
+        assert_eq!(resolved.variables["DATABASE_URL"], app_secret);
+        assert!(!resolved.variables.contains_key("XATA_PREPROD_APP_URL"));
+        assert!(!resolved.variables.contains_key("ALEMBIC_DATABASE_URL"));
+        assert_eq!(
+            resolved
+                .redactor
+                .redact(&format!("failed with {app_secret}")),
+            "failed with [REDACTED]"
+        );
+
+        for invalid_bundle in [
+            BTreeMap::new(),
+            BTreeMap::from([("XATA_PREPROD_APP_URL".to_owned(), String::new())]),
+            BTreeMap::from([
+                ("XATA_PREPROD_APP_URL".to_owned(), app_secret.to_owned()),
+                ("DATABASE_URL".to_owned(), "competing".to_owned()),
+            ]),
+        ] {
+            let error = resolve_stack_environment(
+                &config,
+                &table,
+                &attachments,
+                &BTreeMap::new(),
+                &tooling_bundle(),
+                Some(&invalid_bundle),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(error.code, "shared_database_credential_unproven");
+        }
+
+        let mut branch_selections = ModeSelections::default();
+        branch_selections
+            .flags
+            .insert("postgres".to_owned(), BindingMode::Branch);
+        let branch_table = resolve_modes(&config, "feature/write-mode", &branch_selections, false)
+            .expect("resolve branch postgres");
+        let error = validate_write_escalation_mode(&branch_table, true).unwrap_err();
+        assert_eq!(error.code, "write_escalation_invalid_mode");
+        assert_eq!(error.exit_code(), 2);
+        assert!(affirmative_response("yes\n"));
+        assert!(!affirmative_response("no\n"));
     }
 
     #[test]
@@ -4661,13 +4845,14 @@ mod tests {
             &base,
             &tooling_bundle(),
             None,
+            None,
         )
         .expect("resolve stack environment");
         let plan = stack_plan(
             &context,
             &table,
             "up",
-            resolved_environment_assignments(&config, &attachments, &resolved),
+            resolved_environment_assignments(&config, &attachments, &resolved, false),
             None,
         );
         let json = serde_json::to_string(&plan).expect("serialize dry-run plan");
@@ -4685,7 +4870,7 @@ mod tests {
         assert_eq!(override_assignment["secret"], true);
         assert!(override_assignment.get("value").is_none());
 
-        let planned = planned_stack_environment(&config, &table, &attachments)
+        let planned = planned_stack_environment(&config, &table, &attachments, false)
             .expect("plan stack environment");
         assert!(planned.iter().all(|assignment| !assignment.name.is_empty()));
         assert!(planned.iter().any(|assignment| {
