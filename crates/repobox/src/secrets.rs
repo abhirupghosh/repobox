@@ -45,6 +45,25 @@ impl SecretBundleSource for InfisicalSource {
     }
 }
 
+/// The shared-only source used for the one-invocation Postgres app-role
+/// escalation.  This is intentionally a distinct type so ordinary bundle
+/// materialization keeps its existing personal-override behavior.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SharedAppRoleInfisicalSource;
+
+impl SecretBundleSource for SharedAppRoleInfisicalSource {
+    async fn fetch(&self, environment: &str, path: &str) -> Result<BTreeMap<String, String>> {
+        let (command, passthrough_environment) =
+            infisical_command_with_shared_only(environment, path);
+        let output = capture_source_output(command, INFISICAL_SOURCE).await?;
+
+        ensure_source_succeeded(INFISICAL_SOURCE, output.status, &output.stderr)?;
+        let mut variables = parse_nul_environment(&output.stdout)?;
+        remove_inherited_environment(&mut variables, &passthrough_environment)?;
+        Ok(variables)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RailwaySource {
     service: String,
@@ -180,6 +199,21 @@ fn parse_railway_json(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
 }
 
 fn infisical_command(environment: &str, path: &str) -> (Command, BTreeMap<String, String>) {
+    infisical_command_with_policy(environment, path, false)
+}
+
+fn infisical_command_with_shared_only(
+    environment: &str,
+    path: &str,
+) -> (Command, BTreeMap<String, String>) {
+    infisical_command_with_policy(environment, path, true)
+}
+
+fn infisical_command_with_policy(
+    environment: &str,
+    path: &str,
+    shared_only: bool,
+) -> (Command, BTreeMap<String, String>) {
     let mut command = Command::new("infisical");
     command.env_clear();
     command.kill_on_drop(true);
@@ -187,8 +221,11 @@ fn infisical_command(environment: &str, path: &str) -> (Command, BTreeMap<String
         .arg("--silent")
         .arg("run")
         .arg(format!("--env={environment}"))
-        .arg(format!("--path={path}"))
-        .args(["--", "env", "-0"]);
+        .arg(format!("--path={path}"));
+    if shared_only {
+        command.arg("--secret-overriding=false");
+    }
+    command.args(["--", "env", "-0"]);
 
     let passthrough = std::env::vars_os()
         .filter(|(name, _)| infisical_needs_environment(name))
@@ -695,6 +732,48 @@ mod tests {
 
         let railway = railway_command("api", "preprod");
         assert!(railway.get_kill_on_drop());
+    }
+
+    #[test]
+    fn shared_app_role_source_disables_personal_overrides_only() {
+        let (ordinary, _) = infisical_command("preprod", TOOLING_BUNDLE_PATH);
+        let ordinary_args = ordinary
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            !ordinary_args
+                .iter()
+                .any(|arg| arg == "--secret-overriding=false")
+        );
+
+        let (shared, inherited) =
+            infisical_command_with_shared_only("preprod", TOOLING_BUNDLE_PATH);
+        let shared_args = shared
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shared_args,
+            [
+                "--silent",
+                "run",
+                "--env=preprod",
+                "--path=/repobox",
+                "--secret-overriding=false",
+                "--",
+                "env",
+                "-0",
+            ]
+        );
+        assert!(shared.get_kill_on_drop());
+        assert!(
+            inherited
+                .keys()
+                .all(|name| { infisical_needs_environment(std::ffi::OsStr::new(name)) })
+        );
     }
 
     #[test]
