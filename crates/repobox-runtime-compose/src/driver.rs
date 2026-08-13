@@ -705,6 +705,33 @@ mod tests {
     }
 
     #[test]
+    fn removed_service_reference_error_names_every_offender_deterministically() {
+        let mut project = project_with_reference("links", serde_json::json!(["db:database"]));
+        project
+            .services
+            .insert("cache".to_owned(), ComposeService::default());
+        let app = project.services.get_mut("app").unwrap();
+        app.extra.insert(
+            "network_mode".to_owned(),
+            serde_json::json!("service:cache"),
+        );
+        let mut worker = ComposeService::default();
+        worker
+            .extra
+            .insert("volumes_from".to_owned(), serde_json::json!(["db:ro"]));
+        project.services.insert("worker".to_owned(), worker);
+        let remote = ["cache".to_owned(), "db".to_owned()].into_iter().collect();
+
+        let error = transform_project(project, &remote, &BTreeMap::new(), &BTreeMap::new())
+            .expect_err("every reference to a removed service must be rejected");
+
+        assert_eq!(
+            error.message,
+            "Compose services reference removed services: app.links=\"db:database\", app.network_mode=\"service:cache\", worker.volumes_from=\"db:ro\""
+        );
+    }
+
+    #[test]
     fn status_parser_accepts_array_and_json_lines() {
         let array = r#"[{"Service":"web","State":"running"}]"#;
         let lines = "{\"Service\":\"web\",\"State\":\"running\"}\n{\"Service\":\"worker\",\"State\":\"exited\"}\n";
