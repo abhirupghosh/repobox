@@ -5653,17 +5653,17 @@
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Replace the v1 snapshot with a #[serde(deny_unknown_fields)] state_version=2 lifecycle journal. Each binding has a random launch_token, a pending/supervisor_registered/running phase, optional verified persistent supervisor pid/process-group/start identity, optional verified direct-workload pid/start identity, and optional started_at_unix_ms; validation permits only exact field combinations for each phase. Persist launch_complete plus sanitized StackStatus. This is the only durable lifecycle model. launch_token is a local coordination nonce, not a provider credential; never persist BindingTable/ResolvedBinding, role/attachment metadata, argv, environment values, provider secrets, or credential-bearing URLs."
+     "detail": "Replace the v1 snapshot with a #[serde(deny_unknown_fields)] state_version=2 lifecycle journal. Each binding has launch_token_sha256 (the lowercase SHA-256 digest of a random raw launch token), a pending/supervisor_registered/running phase, optional verified persistent supervisor pid/process-group/start identity, optional verified direct-workload pid/start identity, and optional started_at_unix_ms; validation permits only exact field combinations for each phase. Persist launch_complete plus sanitized StackStatus. The raw launch token is stdin-only and must never be persisted or logged. This is the only durable lifecycle model; never persist BindingTable/ResolvedBinding, role/attachment metadata, argv, environment values, provider secrets, or credential-bearing URLs."
     },
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Use a persistent adjacent mode-0600 state.lock acquired with the existing safe nix advisory exclusive nonblocking lock API; never unlink/replace its inode. While locked, atomically write a mode-0600 v2 journal with launch_complete=false and all launch intents, then release. Spawn the current repobox executable in private supervisor mode and deliver launch_token, argv, and environment only through a complete anonymous-stdin payload. Each supervisor independently locks, verifies/claims its intent, derives its identity, atomically self-registers, and reports registration before spawning workload. After every supervisor is registered, parent atomically sets launch_complete=true and releases each supervisor start gate. Only then may a supervisor spawn its workload; it atomically records direct-workload identity immediately afterward. A crash in that final spawn-to-record interval remains recoverable through the already verified supervisor/group identity. Parent crash before complete payload starts no workload; crash later leaves only intents or verified supervisors. Intent-only state is reclaimable; partial state with supervisors is readable by status/down. Corrupt, unsupported, or unverifiable state is StackStateInvalid before signalling/mutation; missing state alone is StackNotRunning."
+     "detail": "Use a persistent adjacent mode-0600 state.lock acquired with the existing safe nix advisory exclusive nonblocking lock API; never unlink/replace its inode. While locked, atomically write a mode-0600 v2 journal with launch_complete=false and every launch_token_sha256 intent, then release. Spawn the current repobox executable in private supervisor mode and deliver the raw token, argv, and environment only through a complete anonymous-stdin payload. Each supervisor independently locks, SHA-256 hashes the raw token, constant-time verifies the digest against its intent, derives its identity, atomically self-registers, and reports registration before spawning workload. After every supervisor registers, parent atomically sets launch_complete=true and releases each start gate. On a gate release, gate EOF, or parent disappearance, the supervisor must re-lock and start workload only when its own phase is supervisor_registered and launch_complete=true; otherwise it atomically unregisters/clears its intent and exits without workload. Only after that recheck may it spawn; it atomically records direct-workload identity immediately afterward. A crash in that final spawn-to-record interval remains recoverable through verified supervisor/group identity. Intent-only state is reclaimable; partial state with supervisors is readable by status/down. Corrupt, unsupported, or unverifiable state is StackStateInvalid before signalling/mutation; missing state alone is StackNotRunning."
     },
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "The private supervisor is long-lived process-group leader/reaper and never interpolates argv into shell source. Workload children inherit its group. On the first graceful TERM, the supervisor idempotently suppresses self-recursion, forwards TERM to the whole group so descendants receive it, and remains alive until every other group member is gone; repeated TERM cannot terminate or recursively loop the supervisor. Status checks supervisor and workload identities. Down byte-verifies supervisor identity immediately before signalling its PID for TERM and again before group SIGKILL escalation; mismatch/unavailable identity degrades status and never permits signalling. Retain portable identity: Linux /proc stat field 22; macOS safe libproc BSDInfo start timeval. Before every journal write sanitize StackStatus url, publishes, and health: absolute values allow only http/https, reject userinfo, strip query/fragment; health may retain an origin-relative path or repobox-generated allowlisted state, never arbitrary response/error text or opaque strings."
+     "detail": "The private supervisor is long-lived process-group leader/reaper and never interpolates argv into shell source. Workload children inherit its group. On graceful TERM, the supervisor idempotently suppresses self-recursion, forwards TERM to the group so descendants receive it, and remains alive unconditionally for the full grace interval; do not claim or depend on detecting every other group member with a killpg probe. Down byte-verifies supervisor identity before signalling its PID for TERM, waits the bounded grace interval, byte-verifies the same supervisor again, sends group SIGKILL, and confirms group absence through ESRCH before clearing state. Mismatch/unavailable identity degrades status and never permits signalling. Retain portable identity: Linux /proc stat field 22; macOS safe libproc BSDInfo start timeval. Before every journal write sanitize StackStatus url and publishes as already specified, but persist health only as the structured BindingHealth enum plus an optional repobox-authored static allowlisted detail. Never persist manifest health paths, URL-like health values, response/error text, path segments, or other opaque strings."
     },
     {
      "file": "crates/repobox/src/app.rs",
@@ -5717,7 +5717,7 @@
      "command": "cargo test -p repobox --test cli stack_state_invalid_is_non_mutating_conflict"
     },
     {
-     "check": "state write is atomic/private and strips environment, secret, credential-URL, query-token, and fragment sentinels",
+     "check": "state write is atomic/private and strips environment, raw launch-token, secret, credential-URL, query-token, and fragment sentinels",
      "command": "cargo test -p repobox --test cli stack_state_is_atomic_private_and_secret_free"
     },
     {
@@ -5725,11 +5725,11 @@
      "command": "cargo test -p repobox --all-targets -- stack::tests::stack_state_reservation_is_same_inode_and_exclusive"
     },
     {
-     "check": "crash injection at every launch transition starts no unregistered workload and leaves intent-only or safely recoverable partial state",
+     "check": "crash injection at every launch transition, including after journal flip before each gate release and gate EOF, starts no unauthorized workload and leaves recoverable state",
      "command": "cargo test -p repobox --test cli stack_crash_journal_is_incrementally_recoverable"
     },
     {
-     "check": "workload-leader exit with surviving descendants remains recoverable and graceful group TERM does not recursively terminate the supervisor",
+     "check": "workload-leader exit and a TERM-ignoring grandchild remain recoverable; supervisor survives the full grace period before reverified group SIGKILL",
      "command": "cargo test -p repobox --test cli stack_down_recovers_descendants_after_workload_exit"
     },
     {
@@ -5737,7 +5737,7 @@
      "command": "cargo test -p repobox --test cli stack_down_refuses_unverified_supervisor"
     },
     {
-     "check": "health metadata cannot persist response, error, credential, query, fragment, or opaque secret sentinels",
+     "check": "health persists only structured allowlisted values and cannot retain response, error, credential, query, fragment, path-segment, or opaque secret sentinels",
      "command": "cargo test -p repobox --test cli stack_state_sanitizes_health_metadata"
     },
     {
@@ -5754,7 +5754,7 @@
     "new public schemas or edits to AX-3 stack-status-v1.json"
    ],
    "size": "L",
-   "agent_brief": "Implement the v2 crash-recoverable lifecycle journal plus a private persistent supervisor per process group. Use a persistent same-inode advisory lock. Write pending launch intents first; pass token/argv/environment only through stdin; each supervisor self-registers verified identity before workload spawn, remains leader/reaper, and records direct workload identity. Finalize launch_complete only after registrations, then release gates. Partial journals support status/down. Verify supervisor before TERM and before group KILL; never signal unavailable/mismatched identity. Sanitize url, publishes, and health; never durably store resolver, attachment, argv, environment, response/error text, or secrets. Test every crash transition, lock races, missing/reused leaders, descendants, health sentinels, and full gates.",
+   "agent_brief": "Implement the v2 crash-recoverable lifecycle journal plus a private persistent supervisor per process group. Persist only SHA-256 launch-token digests under a persistent same-inode lock; raw token/argv/environment are stdin-only and never logged. Each supervisor verifies its digest and self-registers before workload spawn. After every registration, parent flips launch_complete and releases gates; on release or EOF each supervisor re-locks and starts only if registered plus launch_complete, else unregisters/exits. Partial journals support status/down. Supervisor survives the full TERM grace interval; down re-verifies before group KILL and confirms ESRCH. Never signal unavailable/mismatched identity. Persist health only as structured BindingHealth plus static allowlisted detail. Test every crash transition, lock races, missing/reused leaders, TERM-ignoring descendants, raw-token and health sentinels, and full gates.",
    "corrections": [
     "Added by synthesis: reviewers found the Phase-1 exit criterion (\"all three developer flows work\") unreachable \u2014 no P1 package implemented down/status/url.",
     "PersistedStackState is the only durable lifecycle model: AX-3 StackStatus snapshot plus process identity metadata, never internal resolver state or environment/secret values.",
@@ -5762,8 +5762,9 @@
     "Portable identity and URL contract is binding: Linux proc stat field 22; macOS PROC_PIDTBSDINFO start timeval via the safe libproc 0.14.11 pidinfo::<BSDInfo> wrapper; no signal on unavailable/mismatch. Persist only sanitized http/https URLs without userinfo/query/fragment.",
     "MACOS SAFETY CORRECTION: the original raw nix::libc::proc_pidinfo instruction is impossible under the workspace-wide unsafe_code = \"forbid\" lint. It is superseded by the safe libproc 0.14.11 wrapper. P1B-9 may edit crates/repobox/Cargo.toml only to add libproc under target cfg(target_os = \"macos\") dependencies and Cargo.lock only for Cargo-generated libproc dependency entries. Raw FFI, any allow/expect lint, root workspace dependency edits, and unrelated lockfile churn remain out of scope.",
     "LIFECYCLE SAFETY CORRECTION: workload leaders are not durable group ownership. Use a private persistent repobox supervisor as group leader/reaper, self-journal its verified identity before workload spawn, retain it through graceful termination, and verify it immediately before every signal. Blind killpg after unavailable/mismatched identity remains forbidden. main.rs is added only for this private pre-clap entrypoint; no public verb/help/schema change.",
-    "CRASH RECOVERY CORRECTION: use a persistent same-inode mode-0600 advisory lock, v2 pending launch intents, and supervisor self-registration before workload spawn. Transient launch_token/argv/environment travel only through anonymous stdin and must never be persisted or logged. Intent-only state is reclaimable; partial verified state supports status/down.",
-    "SECRET-FREE HEALTH CORRECTION: health is untrusted metadata. Persist only a repobox-generated allowlisted state or sanitized http/https/origin-relative path; strip query/fragment, reject userinfo, and never persist arbitrary response/error text or opaque health strings.",
+    "CRASH RECOVERY CORRECTION: use a persistent same-inode mode-0600 advisory lock, v2 pending launch intents containing only launch_token_sha256, and supervisor self-registration before workload spawn. Raw token/argv/environment travel only through anonymous stdin and must never be persisted or logged. On gate release/EOF/parent loss, re-lock and start only for supervisor_registered plus launch_complete=true; otherwise unregister and exit. Intent-only state is reclaimable; partial verified state supports status/down.",
+    "SECRET-FREE HEALTH CORRECTION: health is untrusted metadata. Persist only the structured BindingHealth enum plus an optional repobox-authored static allowlisted detail. Never persist manifest health paths, URLs, path segments, response/error text, or opaque health strings.",
+    "TERMINATION CORRECTION: do not infer complete group membership or shutdown from killpg probes. The supervisor remains alive for the full graceful interval; down re-verifies its identity before group SIGKILL and confirms ESRCH before removing state. Acceptance must include a TERM-ignoring grandchild.",
     "SIZE/SPLIT CORRECTION: P1B-9 is L after this safety repair. Implement in one PR but in reviewable commits: journal/lock protocol first, private supervisor protocol second, lifecycle integration third, then adversarial crash/concurrency/secret tests. Do not dispatch these commits as separate packages or PRs."
    ]
   },
