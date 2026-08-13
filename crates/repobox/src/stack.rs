@@ -316,7 +316,7 @@ impl StackStateReservation {
         write_result
     }
 
-    fn release(mut self) -> Result<()> {
+    fn release(&mut self) -> Result<()> {
         fs::remove_file(&self.path).map_err(|error| {
             invalid_stack_state(format!(
                 "could not release durable stack state reservation {}: {error}",
@@ -325,6 +325,10 @@ impl StackStateReservation {
         })?;
         self.active = false;
         Ok(())
+    }
+
+    fn retain_crash_evidence(&mut self) {
+        self.active = false;
     }
 }
 
@@ -2512,16 +2516,38 @@ fn ensure_process_lifecycle_supported() -> Result<()> {
     }
 }
 
-fn force_cleanup_spawned_processes(processes: &[(u32, i32)]) {
+async fn force_cleanup_spawned_processes(processes: &[(u32, i32)]) -> Result<()> {
     #[cfg(unix)]
-    for (_, process_group_id) in processes {
-        let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(*process_group_id),
-            nix::sys::signal::Signal::SIGKILL,
-        );
+    {
+        for (_, process_group_id) in processes {
+            signal_process_group(*process_group_id, nix::sys::signal::Signal::SIGKILL)?;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut remaining = Vec::new();
+            for (_, process_group_id) in processes {
+                if process_group_is_alive(*process_group_id)? {
+                    remaining.push(*process_group_id);
+                }
+            }
+            if remaining.is_empty() {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(invalid_stack_state(format!(
+                    "freshly spawned process groups {remaining:?} remained after cleanup; crash evidence was retained"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
     #[cfg(not(unix))]
-    let _ = processes;
+    {
+        let _ = processes;
+        Err(invalid_stack_state(
+            "freshly spawned process cleanup is unsupported on this platform",
+        ))
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -3172,8 +3198,12 @@ pub async fn dispatch(
             }
             if let Some(error) = spawn_error {
                 cancellation.cancel();
-                force_cleanup_spawned_processes(&spawned_processes);
+                let cleanup = force_cleanup_spawned_processes(&spawned_processes).await;
                 while processes.join_next().await.is_some() {}
+                if let Err(cleanup_error) = cleanup {
+                    state_reservation.retain_crash_evidence();
+                    return Err(cleanup_error);
+                }
                 return Err(error);
             }
             let state = PersistedStackState {
@@ -3184,14 +3214,22 @@ pub async fn dispatch(
             };
             if let Err(error) = write_stack_state(&state_path, &state) {
                 cancellation.cancel();
-                force_cleanup_spawned_processes(&spawned_processes);
+                let cleanup = force_cleanup_spawned_processes(&spawned_processes).await;
                 while processes.join_next().await.is_some() {}
+                if let Err(cleanup_error) = cleanup {
+                    state_reservation.retain_crash_evidence();
+                    return Err(cleanup_error);
+                }
                 return Err(error);
             }
             if let Err(error) = state_reservation.release() {
                 cancellation.cancel();
-                force_cleanup_spawned_processes(&spawned_processes);
+                let cleanup = force_cleanup_spawned_processes(&spawned_processes).await;
                 while processes.join_next().await.is_some() {}
+                if let Err(cleanup_error) = cleanup {
+                    state_reservation.retain_crash_evidence();
+                    return Err(cleanup_error);
+                }
                 remove_stack_state(&state_path)?;
                 return Err(error);
             }
@@ -3753,7 +3791,7 @@ mod tests {
         assert_eq!(error.code, "stack_state_invalid");
 
         drop(first);
-        let second = super::StackStateReservation::acquire(&state_path)
+        let mut second = super::StackStateReservation::acquire(&state_path)
             .expect("reservation is released when the first attempt exits");
         second.release().expect("release second reservation");
         assert!(!directory.path().join("stack/state.lock").exists());
@@ -3776,7 +3814,7 @@ mod tests {
         )
         .expect("write abandoned reservation");
 
-        let reservation = super::StackStateReservation::acquire(&state_path)
+        let mut reservation = super::StackStateReservation::acquire(&state_path)
             .expect("abandoned reservation is reclaimed");
         reservation.release().expect("release replacement owner");
         assert!(!lock_path.exists());
