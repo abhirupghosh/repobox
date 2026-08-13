@@ -127,6 +127,13 @@ const STACK_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const STACK_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const STACK_LOCK_BACKOFF: Duration = Duration::from_millis(25);
 
+fn crash_stack_coordinator_at(stage: &str) {
+    if cfg!(debug_assertions) && env::var("REPOBOX_TEST_STACK_CRASH_STAGE").as_deref() == Ok(stage)
+    {
+        std::process::exit(86);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum PersistedProcessPhase {
@@ -2343,6 +2350,21 @@ fn validate_persisted_state(state: &PersistedStackState) -> Result<()> {
             ));
         }
     }
+    if (state.launch_complete
+        && state
+            .processes
+            .iter()
+            .any(|process| process.phase == PersistedProcessPhase::Pending))
+        || (!state.launch_complete
+            && state
+                .processes
+                .iter()
+                .any(|process| process.phase == PersistedProcessPhase::Running))
+    {
+        return Err(invalid_stack_state(
+            "stack launch gate is inconsistent with its process phases",
+        ));
+    }
     Ok(())
 }
 
@@ -2477,6 +2499,20 @@ pub(crate) fn register_stack_supervisor(path: &Path, binding: &str, token: &str)
     })
 }
 
+pub(crate) fn unregister_stack_supervisor(path: &Path, binding: &str) -> Result<()> {
+    with_stack_lock(path, || {
+        let mut state = read_stack_state(path)?;
+        let original_len = state.processes.len();
+        state.processes.retain(|process| process.binding != binding);
+        if state.processes.len() == original_len {
+            return Err(invalid_stack_state(
+                "supervisor binding has no launch intent to clear",
+            ));
+        }
+        write_stack_state(path, &state)
+    })
+}
+
 pub(crate) async fn await_stack_launch_authorization(path: &Path, binding: &str) -> Result<()> {
     let deadline = tokio::time::Instant::now() + STACK_LOCK_TIMEOUT;
     loop {
@@ -2492,6 +2528,14 @@ pub(crate) async fn await_stack_launch_authorization(path: &Path, binding: &str)
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
+            with_stack_lock(path, || {
+                let mut state = read_stack_state(path)?;
+                if !state.launch_complete {
+                    state.processes.retain(|process| process.binding != binding);
+                    write_stack_state(path, &state)?;
+                }
+                Ok(())
+            })?;
             return Err(invalid_stack_state(
                 "supervisor launch gate was not authorized",
             ));
@@ -2533,10 +2577,22 @@ fn remove_stack_state(path: &Path) -> Result<()> {
 fn ensure_stack_state_absent(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Ok(_) => Err(invalid_stack_state(format!(
-            "durable stack state already exists at {}; refusing to orphan its processes",
-            path.display()
-        ))),
+        Ok(_) => {
+            let state = read_stack_state(path)?;
+            if !state.launch_complete
+                && state
+                    .processes
+                    .iter()
+                    .all(|process| process.phase == PersistedProcessPhase::Pending)
+            {
+                remove_stack_state(path)
+            } else {
+                Err(invalid_stack_state(format!(
+                    "durable stack state already exists at {}; refusing to orphan its processes",
+                    path.display()
+                )))
+            }
+        }
         Err(error) => Err(invalid_stack_state(format!(
             "could not inspect durable stack state {}: {error}",
             path.display()
@@ -2554,38 +2610,25 @@ fn ensure_process_lifecycle_supported() -> Result<()> {
     }
 }
 
-async fn force_cleanup_spawned_processes(processes: &[(u32, i32)]) -> Result<()> {
-    #[cfg(unix)]
-    {
-        for (_, process_group_id) in processes {
-            signal_process_group(*process_group_id, nix::sys::signal::Signal::SIGKILL)?;
-        }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let mut remaining = Vec::new();
-            for (_, process_group_id) in processes {
-                if process_group_is_alive(*process_group_id)? {
-                    remaining.push(*process_group_id);
-                }
-            }
-            if remaining.is_empty() {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(invalid_stack_state(format!(
-                    "freshly spawned process groups {remaining:?} remained after cleanup; crash evidence was retained"
-                )));
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+async fn cleanup_registered_supervisors(path: &Path) -> Result<()> {
+    let mut registered = with_stack_lock(path, || read_stack_state(path))?;
+    registered
+        .processes
+        .retain(|process| process.phase != PersistedProcessPhase::Pending);
+    if !registered.processes.is_empty() {
+        // Shutdown is permitted only after the durable PID/start-identity pair
+        // has been re-read and verified. Unregistered supervisors observe the
+        // missing journal and exit without ever starting their workload.
+        stop_persisted_processes(&registered).await?;
     }
-    #[cfg(not(unix))]
-    {
-        let _ = processes;
-        Err(invalid_stack_state(
-            "freshly spawned process cleanup is unsupported on this platform",
-        ))
-    }
+    with_stack_lock(path, || remove_stack_state(path))
+}
+
+fn registered_process_state(mut state: PersistedStackState) -> PersistedStackState {
+    state
+        .processes
+        .retain(|process| process.phase != PersistedProcessPhase::Pending);
+    state
 }
 
 #[cfg(target_os = "linux")]
@@ -3204,6 +3247,7 @@ pub async fn dispatch(
                 recorded_at_unix_ms,
             };
             write_stack_state(&state_path, &pending_state)?;
+            crash_stack_coordinator_at("pending_journal");
             state_reservation.release();
             let mut processes = tokio::task::JoinSet::new();
             let mut spawned_receivers = Vec::new();
@@ -3257,8 +3301,8 @@ pub async fn dispatch(
                     result
                 });
             }
-            let mut spawned_processes = Vec::new();
             let mut spawn_error = None;
+            let mut launch_authorizations = Vec::new();
             for (binding, receiver) in spawned_receivers {
                 let Ok(spawned) = receiver.await else {
                     spawn_error.get_or_insert_with(|| {
@@ -3275,12 +3319,19 @@ pub async fn dispatch(
                     });
                     continue;
                 };
-                spawned_processes.push((spawned.pid, spawned.process_group_id));
-                let _ = binding;
+                let Some(authorization) = spawned.authorization else {
+                    spawn_error.get_or_insert_with(|| {
+                        invalid_stack_state(format!(
+                            "stack supervisor `{binding}` did not provide a launch gate"
+                        ))
+                    });
+                    continue;
+                };
+                launch_authorizations.push((binding, authorization));
             }
             if let Some(error) = spawn_error {
+                let cleanup = cleanup_registered_supervisors(&state_path).await;
                 cancellation.cancel();
-                let cleanup = force_cleanup_spawned_processes(&spawned_processes).await;
                 while processes.join_next().await.is_some() {}
                 cleanup?;
                 return Err(error);
@@ -3295,6 +3346,7 @@ pub async fn dispatch(
                         }) {
                             state.launch_complete = true;
                             write_stack_state(&state_path, &state)?;
+                            crash_stack_coordinator_at("launch_complete_before_gate");
                             Ok(Some(state))
                         } else {
                             Ok(None)
@@ -3312,8 +3364,24 @@ pub async fn dispatch(
                 tokio::time::sleep(STACK_LOCK_BACKOFF).await;
             };
             if let Some(error) = spawn_error {
+                let cleanup = cleanup_registered_supervisors(&state_path).await;
                 cancellation.cancel();
-                let cleanup = force_cleanup_spawned_processes(&spawned_processes).await;
+                while processes.join_next().await.is_some() {}
+                cleanup?;
+                return Err(error);
+            }
+            for (binding, authorization) in launch_authorizations {
+                if authorization.send(()).is_err() {
+                    spawn_error.get_or_insert_with(|| {
+                        invalid_stack_state(format!(
+                            "stack supervisor `{binding}` exited before gate release"
+                        ))
+                    });
+                }
+            }
+            if let Some(error) = spawn_error {
+                let cleanup = cleanup_registered_supervisors(&state_path).await;
+                cancellation.cancel();
                 while processes.join_next().await.is_some() {}
                 cleanup?;
                 return Err(error);
@@ -3331,9 +3399,14 @@ pub async fn dispatch(
                     break;
                 }
                 if tokio::time::Instant::now() >= workload_deadline {
-                    return Err(invalid_stack_state(
+                    let error = invalid_stack_state(
                         "timed out waiting for supervised workloads to become durable",
-                    ));
+                    );
+                    let cleanup = cleanup_registered_supervisors(&state_path).await;
+                    cancellation.cancel();
+                    while processes.join_next().await.is_some() {}
+                    cleanup?;
+                    return Err(error);
                 }
                 tokio::time::sleep(STACK_LOCK_BACKOFF).await;
             }
@@ -3342,15 +3415,17 @@ pub async fn dispatch(
                 match result {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
+                        let cleanup = cleanup_registered_supervisors(&state_path).await;
                         cancellation.cancel();
                         while processes.join_next().await.is_some() {}
-                        with_stack_lock(&state_path, || remove_stack_state(&state_path))?;
+                        cleanup?;
                         return Err(error);
                     }
                     Err(error) => {
+                        let cleanup = cleanup_registered_supervisors(&state_path).await;
                         cancellation.cancel();
                         while processes.join_next().await.is_some() {}
-                        with_stack_lock(&state_path, || remove_stack_state(&state_path))?;
+                        cleanup?;
                         return Err(RepoboxError::new(
                             ErrorKind::Runtime,
                             "native_runtime_failed",
@@ -3458,11 +3533,14 @@ pub async fn dispatch(
             let environment = selected_environment(repository, args.environment.as_deref()).await?;
             let state_path = stack_state_path(&context, &environment);
             let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
-            for process in &state.processes {
+            let registered = registered_process_state(state.clone());
+            for process in &registered.processes {
                 verify_persisted_process_owner(process)?;
             }
             if !cli.dry_run {
-                stop_persisted_processes(&state).await?;
+                if !registered.processes.is_empty() {
+                    stop_persisted_processes(&registered).await?;
+                }
                 with_stack_lock(&state_path, || remove_stack_state(&state_path))?;
             }
             output.mutation(

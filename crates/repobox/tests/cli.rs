@@ -947,6 +947,25 @@ fn start_lifecycle_stack(repository: &Path) -> serde_json::Value {
     serde_json::from_slice(&fs::read(lifecycle_state_path(repository)).unwrap()).unwrap()
 }
 
+fn crash_lifecycle_stack(repository: &Path, stage: &str) -> std::process::Output {
+    lifecycle_command(repository)
+        .env("REPOBOX_TEST_STACK_CRASH_STAGE", stage)
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--local",
+            "api",
+            "--detach",
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap()
+}
+
 fn persisted_pid(state: &serde_json::Value) -> u32 {
     u32::try_from(state["processes"][0]["supervisor_pid"].as_u64().unwrap()).unwrap()
 }
@@ -957,6 +976,16 @@ fn process_exists(pid: u32) -> bool {
         None,
     )
     .is_ok()
+}
+
+fn wait_for_process_exit(pid: u32) {
+    for _ in 0..100 {
+        if !process_exists(pid) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("process {pid} remained alive");
 }
 
 fn force_stop_process(state: &serde_json::Value) {
@@ -1217,30 +1246,76 @@ fn stack_state_sanitizes_health_metadata() {
 
 #[test]
 fn stack_crash_journal_is_incrementally_recoverable() {
-    let repository = lifecycle_workspace();
-    let state = start_lifecycle_stack(repository.path());
-    let value: serde_json::Value =
-        serde_json::from_slice(&fs::read(lifecycle_state_path(repository.path())).unwrap())
-            .unwrap();
-    assert_eq!(value["state_version"], 2);
-    assert_eq!(value["launch_complete"], true);
-    assert_eq!(value["processes"][0]["phase"], "running");
-    assert_eq!(
-        value["processes"][0]["launch_token_sha256"]
-            .as_str()
-            .unwrap()
-            .len(),
-        64
-    );
-    force_stop_process(&state);
+    for stage in [
+        "pending_journal",
+        "launch_complete_before_gate",
+        "supervisor_registered",
+        "supervisor_gate_released",
+    ] {
+        let repository = lifecycle_workspace();
+        let manifest_path = repository.path().join("repobox.workspace.yml");
+        let manifest = fs::read_to_string(&manifest_path).unwrap().replace(
+            "trap 'exit 0' TERM INT; while :; do sleep 1; done",
+            "touch workload.started; trap 'exit 0' TERM INT; while :; do sleep 1; done",
+        );
+        fs::write(manifest_path, manifest).unwrap();
+        let output = crash_lifecycle_stack(repository.path(), stage);
+        assert!(!output.status.success(), "crash stage {stage} succeeded");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            !repository.path().join("workload.started").exists(),
+            "crash stage {stage} started an unauthorized workload"
+        );
+        let path = lifecycle_state_path(repository.path());
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(value["state_version"], 2);
+        assert!(
+            value["processes"].as_array().is_some(),
+            "crash stage {stage} left unreadable state"
+        );
+
+        if stage == "pending_journal" {
+            assert_eq!(value["processes"][0]["phase"], "pending");
+            let recovered = start_lifecycle_stack(repository.path());
+            force_stop_process(&recovered);
+        }
+    }
 }
 
 #[test]
 fn stack_down_recovers_descendants_after_workload_exit() {
     let repository = lifecycle_workspace();
+    let manifest_path = repository.path().join("repobox.workspace.yml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap().replace(
+        "trap 'exit 0' TERM INT; while :; do sleep 1; done",
+        "(trap '' TERM INT; while :; do sleep 1; done) & echo $! > descendant.pid; wait",
+    );
+    fs::write(manifest_path, manifest).unwrap();
     let state = start_lifecycle_stack(repository.path());
     let supervisor = persisted_pid(&state);
+    let workload = u32::try_from(state["processes"][0]["workload_pid"].as_u64().unwrap()).unwrap();
+    let descendant = fs::read_to_string(repository.path().join("descendant.pid"))
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
     assert!(process_exists(supervisor));
+    assert!(process_exists(workload));
+    assert!(process_exists(descendant));
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(i32::try_from(workload).unwrap()),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    wait_for_process_exit(workload);
+    assert!(
+        process_exists(supervisor),
+        "supervisor did not persist after workload exit"
+    );
+    assert!(
+        process_exists(descendant),
+        "descendant did not outlive its workload leader"
+    );
     let output = lifecycle_command(repository.path())
         .args([
             "stack",
@@ -1258,7 +1333,8 @@ fn stack_down_recovers_descendants_after_workload_exit() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(!process_exists(supervisor));
+    wait_for_process_exit(supervisor);
+    wait_for_process_exit(descendant);
 }
 
 #[test]
