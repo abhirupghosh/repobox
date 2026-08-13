@@ -1338,6 +1338,68 @@ fn stack_crash_journal_is_incrementally_recoverable() {
 }
 
 #[test]
+fn stack_partial_launch_failure_cleans_remaining_invocation_processes() {
+    let repository = lifecycle_workspace();
+    let manifest_path = repository.path().join("repobox.workspace.yml");
+    let manifest = fs::read_to_string(&manifest_path)
+        .unwrap()
+        .replace(
+            "trap 'exit 0' TERM INT; while :; do sleep 1; done",
+            "echo $$ > api.pid; trap 'exit 0' TERM INT; while :; do sleep 1; done",
+        )
+        .replace(
+            "state: {}",
+            r"  broken:
+    member: app
+    role: http
+    local:
+      exec: [/definitely/missing/repobox-workload]
+      url: http://127.0.0.1:18081
+state: {}",
+        );
+    fs::write(&manifest_path, manifest).unwrap();
+
+    let output = lifecycle_command(repository.path())
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--local",
+            "api",
+            "--local",
+            "broken",
+            "--detach",
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "partial launch unexpectedly succeeded"
+    );
+
+    let pid_path = repository.path().join("api.pid");
+    assert!(
+        pid_path.exists(),
+        "surviving workload never started: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let pid = fs::read_to_string(&pid_path)
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    wait_for_process_exit(pid);
+    assert!(
+        !lifecycle_state_path(repository.path()).exists(),
+        "partial launch cleanup retained the failed invocation journal"
+    );
+}
+
+#[test]
 fn stack_down_recovers_descendants_after_workload_exit() {
     let repository = lifecycle_workspace();
     let manifest_path = repository.path().join("repobox.workspace.yml");
