@@ -43,6 +43,22 @@ pub struct ComposeRuntime {
     active_log_streams: Arc<Mutex<BTreeSet<RuntimeLogOptions>>>,
 }
 
+struct LogStreamReservation {
+    active: Arc<Mutex<BTreeSet<RuntimeLogOptions>>>,
+    options: Option<RuntimeLogOptions>,
+}
+
+impl Drop for LogStreamReservation {
+    fn drop(&mut self) {
+        let Some(options) = self.options.take() else {
+            return;
+        };
+        if let Ok(mut active) = self.active.lock() {
+            active.remove(&options);
+        }
+    }
+}
+
 impl ComposeRuntime {
     pub fn new(
         repository: impl Into<PathBuf>,
@@ -157,10 +173,7 @@ impl ComposeRuntime {
         Ok(child)
     }
 
-    fn reserve_log_stream(
-        &self,
-        options: &RuntimeLogOptions,
-    ) -> Result<impl FnOnce() + Send + Sync + 'static> {
+    fn reserve_log_stream(&self, options: &RuntimeLogOptions) -> Result<LogStreamReservation> {
         let mut active = self.active_log_streams.lock().map_err(|_| {
             RepoboxError::new(
                 ErrorKind::Runtime,
@@ -179,12 +192,9 @@ impl ComposeRuntime {
                 "Wait for or cancel the active log stream before requesting the same service, follow, and tail options again.",
             ));
         }
-        let active_log_streams = Arc::clone(&self.active_log_streams);
-        let options = options.clone();
-        Ok(move || {
-            if let Ok(mut active) = active_log_streams.lock() {
-                active.remove(&options);
-            }
+        Ok(LogStreamReservation {
+            active: Arc::clone(&self.active_log_streams),
+            options: Some(options.clone()),
         })
     }
 
@@ -603,18 +613,11 @@ impl RuntimeDriver for ComposeRuntime {
 #[async_trait]
 impl RuntimeLogDriver for ComposeRuntime {
     async fn take_log_stream(&self, options: &RuntimeLogOptions) -> Result<RuntimeLogStream> {
-        let release = self.reserve_log_stream(options)?;
-        let child = match self
+        let reservation = self.reserve_log_stream(options)?;
+        let child = self
             .spawn_log_child(options.service.as_deref(), options.follow, options.tail)
-            .await
-        {
-            Ok(child) => child,
-            Err(error) => {
-                release();
-                return Err(error);
-            }
-        };
-        match RuntimeLogStream::new(
+            .await?;
+        let stream = RuntimeLogStream::new(
             child,
             RuntimeChildControl::Immediate,
             true,
@@ -622,14 +625,8 @@ impl RuntimeLogDriver for ComposeRuntime {
             "compose_logs_failed",
             "Docker Compose logs",
         )
-        .await
-        {
-            Ok(stream) => Ok(stream.with_release_on_drop(release)),
-            Err(error) => {
-                release();
-                Err(error)
-            }
-        }
+        .await?;
+        Ok(stream.with_release_on_drop(move || drop(reservation)))
     }
 }
 
@@ -692,8 +689,44 @@ mod tests {
             ..options.clone()
         };
         let release_distinct = runtime.reserve_log_stream(&distinct).unwrap();
-        release_distinct();
-        release();
+        drop(release_distinct);
+        drop(release);
+        assert!(runtime.reserve_log_stream(&options).is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancelled_log_spawn_releases_reservation_for_retry() {
+        let runtime = ComposeRuntime::new(
+            ".",
+            Vec::new(),
+            Vec::new(),
+            "rbx-test",
+            BTreeSet::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
+        let options = RuntimeLogOptions {
+            service: Some("api".to_owned()),
+            follow: true,
+            tail: 200,
+        };
+        let task_runtime = runtime.clone();
+        let task_options = options.clone();
+        let (reserved, reserved_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _reservation = task_runtime.reserve_log_stream(&task_options).unwrap();
+            reserved.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        reserved_rx.await.unwrap();
+        let Err(error) = runtime.reserve_log_stream(&options) else {
+            panic!("the pending request must hold its reservation");
+        };
+        assert_eq!(error.code, "compose_logs_already_active");
+
+        task.abort();
+        let error = task.await.unwrap_err();
+        assert!(error.is_cancelled());
         assert!(runtime.reserve_log_stream(&options).is_ok());
     }
 

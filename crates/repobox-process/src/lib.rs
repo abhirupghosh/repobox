@@ -23,7 +23,7 @@ pub struct RuntimeLogOptions {
 
 /// A live runtime log process plus the metadata required by Repobox's stream renderer.
 pub struct RuntimeLogStream {
-    pub child: ManagedRuntimeChild,
+    child: ManagedRuntimeChild,
     pub compose_format: bool,
     pub diagnostic_service: &'static str,
     pub failure_code: &'static str,
@@ -66,6 +66,34 @@ impl RuntimeLogStream {
     pub fn with_release_on_drop(mut self, release: impl FnOnce() + Send + Sync + 'static) -> Self {
         self.release_on_drop.0 = Some(Box::new(release));
         self
+    }
+
+    /// Takes the stream's piped standard output, if it has not already been taken.
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.take_stdout()
+    }
+
+    /// Takes the stream's piped standard error, if it has not already been taken.
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.take_stderr()
+    }
+
+    /// Waits for the stream child to exit without separating it from its release guard.
+    pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child.wait().await
+    }
+
+    /// Stops an interrupted stream under its validated child-control policy.
+    pub async fn stop_interrupted(
+        &mut self,
+        delivery: InterruptDelivery,
+    ) -> Result<(std::process::ExitStatus, bool)> {
+        stop_interrupted_runtime(&mut self.child, delivery).await
+    }
+
+    /// Returns the validated policy controlling interruption and cleanup.
+    pub fn control(&self) -> RuntimeChildControl {
+        self.child.control()
     }
 }
 
@@ -788,7 +816,7 @@ mod tests {
         let error = driver.take_log_stream(&options).await.err().unwrap();
         assert_eq!(error.code, "native_log_stream_already_taken");
         assert!(error.suggestion.is_some());
-        stream.child.wait().await.unwrap();
+        stream.wait().await.unwrap();
     }
 
     #[tokio::test]
