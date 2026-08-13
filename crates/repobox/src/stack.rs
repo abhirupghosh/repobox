@@ -2428,34 +2428,20 @@ fn observed_process_start_identity(pid: u32) -> Result<Option<String>> {
 fn observed_process_start_identity(pid: u32) -> Result<Option<String>> {
     let pid = i32::try_from(pid)
         .map_err(|_| invalid_stack_state("process identifier exceeds the macOS pid range"))?;
-    let mut info = std::mem::MaybeUninit::<nix::libc::proc_bsdinfo>::zeroed();
-    let size = std::mem::size_of::<nix::libc::proc_bsdinfo>();
-    // SAFETY: proc_pidinfo writes at most `size` bytes to the valid proc_bsdinfo allocation.
-    let written = unsafe {
-        nix::libc::proc_pidinfo(
-            pid,
-            nix::libc::PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            i32::try_from(size).expect("proc_bsdinfo size fits i32"),
-        )
-    };
-    if written == 0 {
-        let error = std::io::Error::last_os_error();
-        if matches!(error.raw_os_error(), Some(nix::libc::ESRCH)) {
-            return Ok(None);
+    let info = match libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid, 0) {
+        Ok(info) => info,
+        Err(error) => {
+            if matches!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+                Err(nix::errno::Errno::ESRCH)
+            ) {
+                return Ok(None);
+            }
+            return Err(invalid_stack_state(format!(
+                "could not read process identity for pid {pid}: {error}"
+            )));
         }
-        return Err(invalid_stack_state(format!(
-            "could not read process identity for pid {pid}: {error}"
-        )));
-    }
-    if usize::try_from(written).ok() != Some(size) {
-        return Err(invalid_stack_state(format!(
-            "process identity for pid {pid} returned {written} bytes; expected {size}"
-        )));
-    }
-    // SAFETY: a full proc_bsdinfo value was initialized above.
-    let info = unsafe { info.assume_init() };
+    };
     Ok(Some(format!(
         "macos-starttime:{}:{}",
         info.pbi_start_tvsec, info.pbi_start_tvusec
