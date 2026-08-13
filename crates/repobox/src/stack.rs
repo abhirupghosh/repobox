@@ -8,8 +8,9 @@ use repobox_core::identity::{namespace_prefix, validate_environment_name};
 use repobox_core::paths::RepoboxPaths;
 use repobox_core::redaction::SecretRedactor;
 use repobox_core::stack::{
-    BindingKind, BindingMode, EnvAssignment, EnvLayer, GuardApplication, GuardCode, IsolationPlan,
-    ModeSource, StackBinding, StackPlan, StackWarning,
+    BindingHealth, BindingKind, BindingMode, EnvAssignment, EnvLayer, GuardApplication, GuardCode,
+    IsolationPlan, ModeSource, StackBinding, StackPlan, StackStatus, StackStatusBinding,
+    StackWarning,
 };
 use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::workspace::{
@@ -95,6 +96,27 @@ pub(crate) struct BindingTable {
     isolation: IsolationPlan,
     guard_outcomes: Vec<GuardOutcome>,
     overridden_guards: Vec<GuardOutcome>,
+}
+
+/// Secret-free liveness data supplied by the stack supervisor.
+///
+/// P1B-9 will populate these observations from durable process state. Until
+/// then, status uses [`BindingObservation::default`] for every binding.
+#[derive(Clone, Debug)]
+pub(crate) struct BindingObservation {
+    pub(crate) health: BindingHealth,
+    pub(crate) pid: Option<u32>,
+    pub(crate) detail: Option<String>,
+}
+
+impl Default for BindingObservation {
+    fn default() -> Self {
+        Self {
+            health: BindingHealth::Unknown,
+            pid: None,
+            detail: None,
+        }
+    }
 }
 
 /// Secret-free values contributed by the resolved workspace bindings.
@@ -2040,6 +2062,40 @@ fn stack_plan(
     }
 }
 
+/// Map private resolver state into the AX-3-owned public status contract.
+///
+/// Only the already-sanitized wire row crosses the output boundary. Resolver
+/// metadata such as roles, attachment descriptors, build arguments, and
+/// resolved environment values is intentionally unreachable from this map.
+pub(crate) fn stack_status_from_table(
+    table: &BindingTable,
+    observations: &BTreeMap<String, BindingObservation>,
+) -> StackStatus {
+    let bindings = table
+        .bindings
+        .iter()
+        .map(|resolved| {
+            let observation = observations
+                .get(&resolved.wire.name)
+                .cloned()
+                .unwrap_or_default();
+            StackStatusBinding {
+                binding: resolved.wire.clone(),
+                health_state: observation.health,
+                pid: observation.pid,
+                detail: observation.detail,
+            }
+        })
+        .collect();
+
+    StackStatus {
+        workspace: table.workspace.clone(),
+        environment: table.environment.clone(),
+        bindings,
+        isolation: table.isolation.clone(),
+    }
+}
+
 fn resolved_environment_assignments(
     manifest: &WorkspaceConfig,
     attachments: &AttachmentPlan,
@@ -2552,16 +2608,35 @@ pub async fn dispatch(
                 Some("stop any processes started for this stack".to_owned()),
             )
         }
+        StackCommand::Status(args) => {
+            let environment = selected_environment(repository, args.environment.as_deref()).await?;
+            let local =
+                env::var_os("REPOBOX_LOCAL").map(|value| value.to_string_lossy().into_owned());
+            let branch =
+                env::var_os("REPOBOX_BRANCH").map(|value| value.to_string_lossy().into_owned());
+            let table = resolve_modes(
+                &context.config,
+                &environment,
+                &ModeSelections {
+                    flags: BTreeMap::new(),
+                    env: environment_mode_selections(local.as_deref(), branch.as_deref())?,
+                },
+                cli.yes,
+            )?;
+            let status = stack_status_from_table(&table, &BTreeMap::new());
+            output.data("stack status", &status)
+        }
         other => {
             let verb = match other {
                 StackCommand::Down(_) => "down",
-                StackCommand::Status(_) => "status",
                 StackCommand::Url(_) => "url",
                 StackCommand::List(_) => "list",
                 StackCommand::Prune(_) => "prune",
                 StackCommand::Logs(_) => "logs",
                 StackCommand::Restart(_) => "restart",
-                StackCommand::Up(_) | StackCommand::Exec(_) => unreachable!(),
+                StackCommand::Up(_) | StackCommand::Status(_) | StackCommand::Exec(_) => {
+                    unreachable!()
+                }
             };
             Err(RepoboxError::new(
                 ErrorKind::Runtime,
@@ -2579,22 +2654,26 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use repobox_core::stack::{BindingMode, EnvLayer, GuardCode, ModeSource};
+    use repobox_core::output::SuccessEnvelope;
+    use repobox_core::stack::{
+        BindingHealth, BindingKind, BindingMode, EnvLayer, GuardApplication, GuardCode,
+        IsolationPlan, ModeSource, StackBinding, StackStatus,
+    };
     use repobox_core::stack_errors::StackErrorCode;
     use repobox_core::workspace::{
-        BindingMode as WorkspaceBindingMode, EnvValueConfig, GeneratedSecretConfig,
+        BindingMode as WorkspaceBindingMode, BindingRole, EnvValueConfig, GeneratedSecretConfig,
         StateEnvBinding, WorkspaceConfig,
     };
     use tempfile::tempdir;
 
     use super::{
-        AttachmentConfig, BindingTable, GuardOutcome, GuardSeverity, ModeSelections,
-        ResolvedBinding, SERVICE_CONFIG_ENV, SERVICE_CONFIG_OUTPUT_FILE,
+        AttachmentConfig, BindingObservation, BindingTable, GuardOutcome, GuardSeverity,
+        ModeSelections, ResolvedBinding, SERVICE_CONFIG_ENV, SERVICE_CONFIG_OUTPUT_FILE,
         SERVICE_CONFIG_SOURCE_FILE, WorkspaceContext, environment_mode_selections,
         expand_templates, explicit_mode_selections, generate_service_config, plan_service_config,
         planned_stack_environment, prepare_service_config, reject_shared_migration, resolve_modes,
         resolve_stack_environment, resolved_environment_assignments, stack_plan,
-        validate_explicit_mode_flags,
+        stack_status_from_table, validate_explicit_mode_flags,
     };
     use crate::cli::{EnvironmentSelector, StackUpArgs};
 
@@ -2683,6 +2762,174 @@ mod tests {
                 "workspace-master-value".to_owned(),
             ),
         ])
+    }
+
+    const STATUS_PRIVATE_SENTINEL: &str = "private-status-sentinel-should-never-serialize";
+
+    fn status_table_with_private_metadata() -> BindingTable {
+        BindingTable {
+            workspace: "status-workspace".to_owned(),
+            environment: "feature/status".to_owned(),
+            bindings: vec![ResolvedBinding {
+                wire: StackBinding {
+                    name: "api".to_owned(),
+                    member: Some("backend".to_owned()),
+                    kind: BindingKind::Code,
+                    mode: BindingMode::Local,
+                    mode_source: ModeSource::Guard,
+                    url: None,
+                    health: None,
+                    namespace: None,
+                    guard: Some(GuardApplication {
+                        code: GuardCode::SharedTemporalRefused,
+                        forced_mode: BindingMode::Local,
+                        requested_mode: Some(BindingMode::Shared),
+                        reason: "shared temporal is unsafe for local workers".to_owned(),
+                        override_command: None,
+                    }),
+                    publishes: BTreeMap::new(),
+                },
+                role: Some(BindingRole::Http),
+                consumes: vec![STATUS_PRIVATE_SENTINEL.to_owned()],
+                has_local_recipe: true,
+                publish_templates: BTreeMap::from([(
+                    "PRIVATE_TEMPLATE".to_owned(),
+                    STATUS_PRIVATE_SENTINEL.to_owned(),
+                )]),
+                attachment_env: BTreeMap::from([(
+                    "PRIVATE_ENV".to_owned(),
+                    AttachmentConfig::Code(EnvValueConfig {
+                        value: Some(STATUS_PRIVATE_SENTINEL.to_owned()),
+                        generated: None,
+                        build_arg: true,
+                    }),
+                )]),
+                build_arg_names: BTreeSet::from([STATUS_PRIVATE_SENTINEL.to_owned()]),
+                off_tier_override: None,
+            }],
+            isolation: IsolationPlan {
+                namespace: "rbx-status".to_owned(),
+                namespace_env: BTreeMap::from([(
+                    "REDIS_KEY_PREFIX".to_owned(),
+                    "rbx-status".to_owned(),
+                )]),
+            },
+            guard_outcomes: Vec::new(),
+            overridden_guards: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn stack_status_from_table_preserves_wire_state_and_strips_private_metadata() {
+        let table = status_table_with_private_metadata();
+        let observations = BTreeMap::from([(
+            "api".to_owned(),
+            BindingObservation {
+                health: BindingHealth::Healthy,
+                pid: Some(4242),
+                detail: Some("ready".to_owned()),
+            },
+        )]);
+
+        let status = stack_status_from_table(&table, &observations);
+
+        assert_eq!(status.workspace, "status-workspace");
+        assert_eq!(status.environment, "feature/status");
+        assert_eq!(status.isolation.namespace, "rbx-status");
+        let binding = &status.bindings[0];
+        assert_eq!(binding.binding.mode, BindingMode::Local);
+        assert_eq!(binding.binding.mode_source, ModeSource::Guard);
+        assert_eq!(
+            binding.binding.guard.as_ref().map(|guard| guard.code),
+            Some(GuardCode::SharedTemporalRefused)
+        );
+        assert_eq!(binding.health_state, BindingHealth::Healthy);
+        assert_eq!(binding.pid, Some(4242));
+        assert_eq!(binding.detail.as_deref(), Some("ready"));
+
+        let json = serde_json::to_value(&status).expect("serialize stack status");
+        let row = json["bindings"][0]
+            .as_object()
+            .expect("status binding object");
+        for nullable in ["url", "health", "namespace"] {
+            assert!(
+                row.contains_key(nullable),
+                "missing explicit-null {nullable}"
+            );
+            assert!(row[nullable].is_null(), "{nullable} must serialize as null");
+        }
+        for internal in [
+            "role",
+            "consumes",
+            "has_local_recipe",
+            "publish_templates",
+            "attachment_env",
+            "build_arg_names",
+            "off_tier_override",
+        ] {
+            assert!(
+                !row.contains_key(internal),
+                "leaked internal field {internal}"
+            );
+        }
+        assert!(!json.to_string().contains(STATUS_PRIVATE_SENTINEL));
+    }
+
+    #[test]
+    fn stack_status_from_table_defaults_to_unknown_and_explicit_null_observations() {
+        let status =
+            stack_status_from_table(&status_table_with_private_metadata(), &BTreeMap::new());
+        let row = serde_json::to_value(&status.bindings[0]).expect("serialize status row");
+
+        assert_eq!(row["health_state"], "unknown");
+        for nullable in ["pid", "detail"] {
+            assert!(
+                row.get(nullable).is_some(),
+                "missing explicit-null {nullable}"
+            );
+            assert!(row[nullable].is_null(), "{nullable} must serialize as null");
+        }
+    }
+
+    #[test]
+    fn stack_status_json_uses_ax3_wire_shape() {
+        let status =
+            stack_status_from_table(&status_table_with_private_metadata(), &BTreeMap::new());
+        let envelope = SuccessEnvelope::new("stack status", status);
+        let json = serde_json::to_value(&envelope).expect("serialize status envelope");
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["command"], "stack status");
+
+        let committed: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/schemas/stack-status-v1.json"
+        )))
+        .expect("parse committed stack status schema");
+        let generated = serde_json::to_value(schemars::schema_for!(StackStatus))
+            .expect("serialize generated stack status schema");
+        assert_eq!(generated, committed, "AX-3 stack status schema drifted");
+
+        let data = json["data"].as_object().expect("status data object");
+        let schema_properties = committed["properties"]
+            .as_object()
+            .expect("schema root properties");
+        assert_eq!(
+            data.keys().collect::<BTreeSet<_>>(),
+            schema_properties.keys().collect::<BTreeSet<_>>()
+        );
+        let row = json["data"]["bindings"][0]
+            .as_object()
+            .expect("status binding object");
+        let row_properties = committed["$defs"]["StackStatusBinding"]["properties"]
+            .as_object()
+            .expect("status binding schema properties");
+        assert_eq!(
+            row.keys().collect::<BTreeSet<_>>(),
+            row_properties.keys().collect::<BTreeSet<_>>()
+        );
+        let _: StackStatus =
+            serde_json::from_value(json["data"].clone()).expect("deserialize AX-3 status data");
+        assert!(!json.to_string().contains(STATUS_PRIVATE_SENTINEL));
     }
 
     #[test]
