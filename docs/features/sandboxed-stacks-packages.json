@@ -114,7 +114,7 @@
     },
     {
      "path": "../platform/scripts/db_preflight.py",
-     "why": "the gate the new role must pass; flags are --mode/--check-role"
+     "why": "the application-runtime gate whose writable grant contract is deliberately inapplicable to the shared read-only role; P0-1 uses the bounded pure-SELECT role attestation below instead"
     },
     {
      "path": "../platform/scripts/branch_smoke.sh",
@@ -127,36 +127,36 @@
    ],
    "changes": [
     {
-     "file": "runbooks/xata-sandbox-credentials.md",
-     "action": "create",
-     "detail": "Runbook recording exactly how the org key and read-only role were minted, their names, rotation owner, and the Infisical paths holding them. No secret values in the file."
+     "file": "docs/runbooks/xata-sandbox-credentials.md",
+     "action": "edit",
+     "detail": "Record exactly how the org key and read-only role were minted, their names, authoritative rotation owner, and the Infisical paths holding them; include dated, redacted acceptance evidence with no stale all-pass claim or secret value. Default privileges must name the actual object-creator role with FOR ROLE, repeated for every authoritative creator."
     },
     {
-     "file": "runbooks/xata-sandbox-credentials.md",
+     "file": "docs.html/runbooks/xata-sandbox-credentials.html",
      "action": "edit",
-     "detail": "Append a verification section pasting the redacted output of each acceptance command below, dated."
+     "detail": "Publish the complete operational runbook body in parity with the Markdown source, including asyncpg-only safety, provisioning, verification, rotation, rollback, and troubleshooting; keep paired metadata and changelog in sync."
     }
    ],
    "acceptance": [
     {
      "check": "an org-level Xata API key named for the sandbox tooling exists",
-     "command": "xata keys organization list | grep -q repobox-sandbox"
+     "command": "timeout 45s infisical run --env=preprod --path=/repobox --secret-overriding=false -- sh -c 'export XATA_API_KEY=\"$XATA_ORG_API_KEY\"; timeout 30s xata keys organization list --json | jq -e \"any(.[]; .name == \\\"repobox-sandbox\\\")\" >/dev/null'"
     },
     {
      "check": "the key is stored in Infisical, not a laptop",
-     "command": "infisical secrets get XATA_ORG_API_KEY --env=preprod --path=/repobox --plain >/dev/null"
+     "command": "timeout 30s infisical run --env=preprod --path=/repobox --secret-overriding=false -- sh -c 'test -n \"${XATA_ORG_API_KEY:-}\"'"
     },
     {
      "check": "the read-only role can read preprod",
-     "command": "uv run --frozen --project . --package neura-api python -c 'import asyncio,os,asyncpg; exec(\"async def main():\\n c=await asyncpg.connect(os.environ[\\\"XATA_PREPROD_RO_URL\\\"],ssl=True)\\n try:\\n  assert await c.fetchval(\\\"select 1\\\") == 1\\n finally:\\n  await c.close()\\nasyncio.run(main())\")'"
+     "command": "timeout 90s infisical run --env=preprod --path=/repobox --secret-overriding=false -- uv run --frozen --project . --package neura-api python -c 'import asyncio,os,asyncpg; exec(\"async def main():\\n c=await asyncpg.connect(os.environ[\\\"XATA_PREPROD_RO_URL\\\"],ssl=True,timeout=10)\\n try:\\n  assert await c.fetchval(\\\"select 1\\\") == 1\\n finally:\\n  await c.close()\\nasyncio.run(asyncio.wait_for(main(),45))\")'"
     },
     {
      "check": "the read-only role cannot write",
-     "command": "uv run --frozen --project . --package neura-api python -c 'import asyncio,os,asyncpg; exec(\"async def main():\\n c=await asyncpg.connect(os.environ[\\\"XATA_PREPROD_RO_URL\\\"],ssl=True)\\n tr=c.transaction()\\n await tr.start()\\n try:\\n  await c.execute(\\\"create table repobox_probe(i int)\\\")\\n except asyncpg.InsufficientPrivilegeError:\\n  await tr.rollback()\\n else:\\n  await tr.rollback()\\n  raise SystemExit(\\\"write unexpectedly allowed\\\")\\n finally:\\n  await c.close()\\nasyncio.run(main())\")'"
+     "command": "timeout 90s infisical run --env=preprod --path=/repobox --secret-overriding=false -- uv run --frozen --project . --package neura-api python -c 'import asyncio,os,asyncpg; exec(\"async def main():\\n c=await asyncpg.connect(os.environ[\\\"XATA_PREPROD_RO_URL\\\"],ssl=True,timeout=10)\\n tr=c.transaction()\\n await tr.start()\\n try:\\n  await c.execute(\\\"create table repobox_probe(i int)\\\")\\n except asyncpg.InsufficientPrivilegeError:\\n  await tr.rollback()\\n else:\\n  await tr.rollback()\\n  raise SystemExit(\\\"write unexpectedly allowed\\\")\\n finally:\\n  await c.close()\\nasyncio.run(asyncio.wait_for(main(),45))\")'"
     },
     {
-     "check": "the read-only role passes the repo's own preflight including the BYPASSRLS guard",
-     "command": "DATABASE_URL=\"$XATA_PREPROD_RO_URL\" uv run --frozen --project . --package neura-api python scripts/db_preflight.py --mode quick --check-role --json"
+     "check": "the shared credential is exactly the non-login-escalating, non-admin, NOBYPASSRLS read-only role, including recursively reachable memberships",
+     "command": "timeout 90s infisical run --env=preprod --path=/repobox --secret-overriding=false -- uv run --frozen --project . --package neura-api python -c 'import asyncio,os,asyncpg; exec(\"async def main():\\n c=await asyncpg.connect(os.environ[\\\"XATA_PREPROD_RO_URL\\\"],ssl=True,timeout=10)\\n try:\\n  sql=\\\"WITH RECURSIVE reachable(role_oid) AS (SELECT oid FROM pg_roles WHERE rolname=current_user UNION SELECT m.roleid FROM reachable r JOIN pg_auth_members m ON m.member=r.role_oid), persistent_relations AS (SELECT c.oid,c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT LIKE $$pg_%$$ AND n.nspname <> $$information_schema$$ AND c.relpersistence <> $$t$$) SELECT current_user=$1 AND session_user=$1 AND own.rolcanlogin AND NOT own.rolsuper AND NOT own.rolcreatedb AND NOT own.rolcreaterole AND NOT own.rolreplication AND NOT own.rolbypassrls AND NOT EXISTS (SELECT 1 FROM reachable rr JOIN pg_roles r ON r.oid=rr.role_oid WHERE r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls) AND NOT EXISTS (SELECT 1 FROM persistent_relations p WHERE p.relkind IN ($$r$$,$$p$$,$$v$$,$$m$$,$$f$$) AND (has_table_privilege(p.oid,$$INSERT$$) OR has_table_privilege(p.oid,$$UPDATE$$) OR has_table_privilege(p.oid,$$DELETE$$) OR has_table_privilege(p.oid,$$TRUNCATE$$) OR has_table_privilege(p.oid,$$REFERENCES$$) OR has_table_privilege(p.oid,$$TRIGGER$$))) AND NOT EXISTS (SELECT 1 FROM persistent_relations p WHERE p.relkind=$$S$$ AND (has_sequence_privilege(p.oid,$$USAGE$$) OR has_sequence_privilege(p.oid,$$UPDATE$$))) AND NOT EXISTS (SELECT 1 FROM pg_namespace n WHERE n.nspname NOT LIKE $$pg_%$$ AND n.nspname <> $$information_schema$$ AND has_schema_privilege(n.oid,$$CREATE$$)) AND NOT EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname NOT LIKE $$pg_%$$ AND n.nspname <> $$information_schema$$ AND p.prosecdef AND p.prorettype NOT IN ($$trigger$$::regtype,$$event_trigger$$::regtype) AND has_function_privilege(p.oid,$$EXECUTE$$)) FROM pg_roles own WHERE own.rolname=current_user\\\"\\n  assert await c.fetchval(sql,\\\"repobox_preprod_ro\\\") is True\\n finally:\\n  await c.close()\\nasyncio.run(asyncio.wait_for(main(),45))\")'"
     }
    ],
    "out_of_scope": [
@@ -174,7 +174,9 @@
     "STOP CONDITIONS: if Xata org-owner rights are unavailable or the key cannot be minted, stop and report; do not improvise credentials.",
     "PATH CORRECTION (2026-08-10, verified against branch_smoke.sh/SETUP.md): the backend Infisical path is /api, NOT /backend. Store the three new secrets in a NEW dedicated folder /repobox (same project neura-k-evu, env preprod) \u2014 NOT /api \u2014 so the org-level key and master key are never injected into app processes by infisical run --path=/api.",
     "XATA CONNECTIVITY FINDING (verified 2026-08-10 on a dev laptop): psql/libpq HANGS on Xata pgwire's TLS handshake (TCP+SSLRequest succeed, handshake stalls; PGGSSENCMODE=disable does not help). asyncpg with ssl=True connects instantly. Every acceptance check and tooling path that shells to `psql` must instead use the app's asyncpg engine or a python asyncpg probe. Xata control plane over HTTPS 443 (`xata` CLI, org API key) works fine.",
-    "STATUS 2026-08-10: DONE & VERIFIED. Org key `repobox-sandbox` minted (id cttcjv8b6t3j7f8hsq88anhc6s); role `repobox_preprod_ro` created on the Xata preprod branch (read OK, write refused=InsufficientPrivilegeError); secrets XATA_ORG_API_KEY, XATA_PREPROD_RO_URL, REPOBOX_WORKSPACE_MASTER_KEY stored at Infisical preprod:/repobox (project neura-k-evu) and round-trip verified. Remaining: commit docs/runbooks/xata-sandbox-credentials.md (+.html) \u2014 an agent task, not human."
+    "STATUS 2026-08-10: CREDENTIALS PROVISIONED. Org key `repobox-sandbox` minted (id cttcjv8b6t3j7f8hsq88anhc6s); role `repobox_preprod_ro` created on the Xata preprod branch (read OK, write refused=InsufficientPrivilegeError); secrets XATA_ORG_API_KEY, XATA_PREPROD_RO_URL, REPOBOX_WORKSPACE_MASTER_KEY stored at Infisical preprod:/repobox (project neura-k-evu) and round-trip verified. Documentation remains incomplete until both fenced runbook files contain current dated acceptance evidence and full content parity.",
+    "ACCEPTANCE CONTRACT CORRECTION (2026-08-13): `scripts/db_preflight.py --check-role` is an accepted no-op alias for its default application-runtime gate, whose `role_grants` check deliberately requires SELECT/INSERT/UPDATE/DELETE and therefore cannot certify the shared SELECT-only credential. P0-1 instead uses the bounded asyncpg `ssl=True` pure-SELECT role attestation above, plus separate read-success and transaction-wrapped write-refusal probes. Every secret-backed command runs through `infisical run --secret-overriding=false` with a timeout and emits no secret, URL, host, or row data.",
+    "LANDED-DOC CORRECTION (2026-08-13): Neura PR #517 merged with an HTML page containing only title/changelog and Markdown using bare `ALTER DEFAULT PRIVILEGES`, which follows the executing admin rather than future object creators. The follow-up edits exactly docs/runbooks/xata-sandbox-credentials.md and docs.html/runbooks/xata-sandbox-credentials.html: publish full operational parity; name the actual object-creator role with `ALTER DEFAULT PRIVILEGES FOR ROLE`, repeating it for every authoritative creator; and replace stale all-pass prose with dated redacted evidence from the binding acceptance commands."
    ]
   },
   {
