@@ -2739,6 +2739,14 @@ fn runtime_redactor(
 pub(crate) struct StackProcessOptions {
     pub(crate) inherit_stdin: bool,
     pub(crate) output_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    pub(crate) detach: bool,
+    pub(crate) spawned: Option<tokio::sync::oneshot::Sender<SpawnedStackProcess>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpawnedStackProcess {
+    pub(crate) pid: u32,
+    pub(crate) process_group_id: i32,
 }
 
 pub(crate) async fn run_stack_process(
@@ -2770,13 +2778,21 @@ pub(crate) async fn run_stack_process(
         } else {
             Stdio::null()
         })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stdout(if options.detach {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .stderr(if options.detach {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .kill_on_drop(!options.detach);
     let child_control = RuntimeChildControl::NativeIsolated;
     #[cfg(unix)]
     configure_native_process_group(&mut command, child_control);
-    let child = command.spawn().map_err(|error| {
+    let mut child = command.spawn().map_err(|error| {
         RepoboxError::new(
             ErrorKind::Runtime,
             "native_runtime_failed",
@@ -2787,6 +2803,47 @@ pub(crate) async fn run_stack_process(
         )
         .with_suggestion("Verify the member path and executable, then retry the stack command.")
     })?;
+    let pid = child.id().ok_or_else(|| {
+        RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "spawned stack process did not expose a process identifier",
+        )
+        .with_suggestion("Retry `repobox stack up`; no durable stack state was written.")
+    })?;
+    let process_group_id = i32::try_from(pid).map_err(|_| {
+        RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "spawned stack process identifier does not fit the platform process-group type",
+        )
+        .with_suggestion("Retry `repobox stack up`; no durable stack state was written.")
+    })?;
+    if let Some(spawned) = options.spawned
+        && spawned
+            .send(SpawnedStackProcess {
+                pid,
+                process_group_id,
+            })
+            .is_err()
+    {
+        #[cfg(unix)]
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(process_group_id),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        let _ = child.start_kill();
+        return Err(RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "stack supervisor stopped before recording the spawned process",
+        )
+        .with_suggestion("Retry `repobox stack up`; no durable stack state was written."));
+    }
+    if options.detach {
+        drop(child);
+        return Ok(());
+    }
     stream_log_child(
         output,
         child,
