@@ -3,6 +3,7 @@ use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use repobox_core::identity::{namespace_prefix, validate_environment_name};
 use repobox_core::paths::RepoboxPaths;
@@ -17,6 +18,7 @@ use repobox_core::workspace::{
     self, BindingRole, EnvValueConfig, SecretSource, StateEnvBinding, TierOverride, WorkspaceConfig,
 };
 use repobox_core::{ErrorKind, RepoboxError, Result};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::cli::{Cli, StackCommand, StackUpArgs};
@@ -117,6 +119,28 @@ impl Default for BindingObservation {
             detail: None,
         }
     }
+}
+
+const STACK_STATE_VERSION: u32 = 1;
+const STACK_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedProcessState {
+    binding: String,
+    pid: u32,
+    process_group_id: i32,
+    start_identity: String,
+    started_at_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedStackState {
+    state_version: u32,
+    status: StackStatus,
+    processes: Vec<PersistedProcessState>,
+    recorded_at_unix_ms: u64,
 }
 
 /// Secret-free values contributed by the resolved workspace bindings.
@@ -2096,6 +2120,420 @@ pub(crate) fn stack_status_from_table(
     }
 }
 
+fn unix_time_ms() -> Result<u64> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| {
+            StackErrorCode::StackStateInvalid
+                .error(format!("system clock precedes Unix epoch: {error}"))
+        })?;
+    u64::try_from(elapsed.as_millis()).map_err(|_| {
+        StackErrorCode::StackStateInvalid
+            .error("current timestamp exceeds the durable stack-state range")
+    })
+}
+
+fn stack_state_path(context: &WorkspaceContext, environment: &str) -> PathBuf {
+    context
+        .paths
+        .workspace_state(context.config.workspace.id, environment)
+        .join("stack")
+        .join("state.json")
+}
+
+fn sanitize_public_url(value: &str) -> Option<String> {
+    let mut url = url::Url::parse(value).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.into())
+}
+
+fn sanitize_status(mut status: StackStatus) -> StackStatus {
+    for row in &mut status.bindings {
+        row.binding.url = row.binding.url.as_deref().and_then(sanitize_public_url);
+        row.binding.publishes.retain(|_, value| {
+            if !value.contains("://") {
+                return true;
+            }
+            if let Some(sanitized) = sanitize_public_url(value) {
+                *value = sanitized;
+                true
+            } else {
+                false
+            }
+        });
+    }
+    status
+}
+
+fn invalid_stack_state(message: impl Into<String>) -> RepoboxError {
+    StackErrorCode::StackStateInvalid.error(message)
+}
+
+fn validate_persisted_state(state: &PersistedStackState) -> Result<()> {
+    if state.state_version != STACK_STATE_VERSION {
+        return Err(invalid_stack_state(format!(
+            "unsupported stack state version {}; expected {STACK_STATE_VERSION}",
+            state.state_version
+        )));
+    }
+    let binding_names = state
+        .status
+        .bindings
+        .iter()
+        .map(|row| row.binding.name.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut process_bindings = BTreeSet::new();
+    let mut process_ids = BTreeSet::new();
+    for process in &state.processes {
+        if process.binding.is_empty()
+            || process.pid == 0
+            || process.process_group_id <= 0
+            || u32::try_from(process.process_group_id).ok() != Some(process.pid)
+            || process.start_identity.is_empty()
+            || !binding_names.contains(process.binding.as_str())
+            || !process_bindings.insert(process.binding.as_str())
+            || !process_ids.insert(process.pid)
+        {
+            return Err(invalid_stack_state(
+                "stack state contains invalid or ambiguous process identity metadata",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_stack_state(path: &Path) -> Result<PersistedStackState> {
+    let contents = match fs::read(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StackErrorCode::StackNotRunning.error(format!(
+                "no durable stack state exists at {}",
+                path.display()
+            )));
+        }
+        Err(error) => {
+            return Err(invalid_stack_state(format!(
+                "could not read durable stack state {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    let state: PersistedStackState = serde_json::from_slice(&contents).map_err(|error| {
+        invalid_stack_state(format!(
+            "durable stack state {} is corrupt: {error}",
+            path.display()
+        ))
+    })?;
+    validate_persisted_state(&state)?;
+    Ok(state)
+}
+
+fn write_stack_state(path: &Path, state: &PersistedStackState) -> Result<()> {
+    validate_persisted_state(state)?;
+    let parent = path.parent().ok_or_else(|| {
+        invalid_stack_state(format!("stack state path {} has no parent", path.display()))
+    })?;
+    fs::create_dir_all(parent).map_err(|error| {
+        invalid_stack_state(format!(
+            "could not create stack state directory {}: {error}",
+            parent.display()
+        ))
+    })?;
+    let temporary = parent.join(format!(".state-{}.tmp", Uuid::new_v4()));
+    let write_result = (|| -> Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary).map_err(|error| {
+            invalid_stack_state(format!(
+                "could not create private stack state {}: {error}",
+                temporary.display()
+            ))
+        })?;
+        serde_json::to_writer(&mut file, state).map_err(|error| {
+            invalid_stack_state(format!("could not encode durable stack state: {error}"))
+        })?;
+        file.write_all(b"\n").map_err(|error| {
+            invalid_stack_state(format!("could not finish durable stack state: {error}"))
+        })?;
+        file.sync_all().map_err(|error| {
+            invalid_stack_state(format!("could not sync durable stack state: {error}"))
+        })?;
+        fs::rename(&temporary, path).map_err(|error| {
+            invalid_stack_state(format!(
+                "could not atomically install stack state {}: {error}",
+                path.display()
+            ))
+        })?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    write_result
+}
+
+fn remove_stack_state(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(invalid_stack_state(format!(
+            "could not remove durable stack state {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn ensure_stack_state_absent(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(invalid_stack_state(format!(
+            "durable stack state already exists at {}; refusing to orphan its processes",
+            path.display()
+        ))),
+        Err(error) => Err(invalid_stack_state(format!(
+            "could not inspect durable stack state {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn ensure_process_lifecycle_supported() -> Result<()> {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        Ok(())
+    } else {
+        Err(invalid_stack_state(
+            "verified stack process identity is supported only on Linux and macOS",
+        ))
+    }
+}
+
+fn force_cleanup_spawned_processes(processes: &[(u32, i32)]) {
+    #[cfg(unix)]
+    for (_, process_group_id) in processes {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(*process_group_id),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = processes;
+}
+
+#[cfg(target_os = "linux")]
+fn observed_process_start_identity(pid: u32) -> Result<Option<String>> {
+    let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(invalid_stack_state(format!(
+                "could not read process identity for pid {pid}: {error}"
+            )));
+        }
+    };
+    let delimiter = stat.rfind(')').ok_or_else(|| {
+        invalid_stack_state(format!(
+            "process identity for pid {pid} has no command delimiter"
+        ))
+    })?;
+    let fields = stat[delimiter + 1..].split_whitespace().collect::<Vec<_>>();
+    if fields.first() == Some(&"Z") {
+        return Ok(None);
+    }
+    let start_ticks = fields.get(19).copied().ok_or_else(|| {
+        invalid_stack_state(format!("process identity for pid {pid} is truncated"))
+    })?;
+    start_ticks.parse::<u64>().map_err(|error| {
+        invalid_stack_state(format!(
+            "process identity for pid {pid} is invalid: {error}"
+        ))
+    })?;
+    Ok(Some(format!("linux-starttime:{start_ticks}")))
+}
+
+#[cfg(target_os = "macos")]
+fn observed_process_start_identity(pid: u32) -> Result<Option<String>> {
+    let pid = i32::try_from(pid)
+        .map_err(|_| invalid_stack_state("process identifier exceeds the macOS pid range"))?;
+    let mut info = std::mem::MaybeUninit::<nix::libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<nix::libc::proc_bsdinfo>();
+    // SAFETY: proc_pidinfo writes at most `size` bytes to the valid proc_bsdinfo allocation.
+    let written = unsafe {
+        nix::libc::proc_pidinfo(
+            pid,
+            nix::libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            i32::try_from(size).expect("proc_bsdinfo size fits i32"),
+        )
+    };
+    if written == 0 {
+        let error = std::io::Error::last_os_error();
+        if matches!(error.raw_os_error(), Some(nix::libc::ESRCH)) {
+            return Ok(None);
+        }
+        return Err(invalid_stack_state(format!(
+            "could not read process identity for pid {pid}: {error}"
+        )));
+    }
+    if usize::try_from(written).ok() != Some(size) {
+        return Err(invalid_stack_state(format!(
+            "process identity for pid {pid} returned {written} bytes; expected {size}"
+        )));
+    }
+    // SAFETY: a full proc_bsdinfo value was initialized above.
+    let info = unsafe { info.assume_init() };
+    Ok(Some(format!(
+        "macos-starttime:{}:{}",
+        info.pbi_start_tvsec, info.pbi_start_tvusec
+    )))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn observed_process_start_identity(pid: u32) -> Result<Option<String>> {
+    Err(invalid_stack_state(format!(
+        "verified process identity is unsupported on this platform for pid {pid}"
+    )))
+}
+
+fn process_start_identity(pid: u32) -> Result<String> {
+    observed_process_start_identity(pid)?.ok_or_else(|| {
+        invalid_stack_state(format!(
+            "process {pid} is unavailable for identity verification"
+        ))
+    })
+}
+
+fn status_with_liveness(mut state: PersistedStackState) -> Result<StackStatus> {
+    let processes = state
+        .processes
+        .iter()
+        .map(|process| (process.binding.as_str(), process))
+        .collect::<BTreeMap<_, _>>();
+    for row in &mut state.status.bindings {
+        let Some(process) = processes.get(row.binding.name.as_str()) else {
+            row.health_state = BindingHealth::NotApplicable;
+            row.pid = None;
+            row.detail = None;
+            continue;
+        };
+        row.pid = Some(process.pid);
+        match observed_process_start_identity(process.pid)? {
+            Some(identity) if identity == process.start_identity => {
+                row.health_state = BindingHealth::Healthy;
+                row.detail = None;
+            }
+            Some(_) => {
+                row.health_state = BindingHealth::Unhealthy;
+                row.detail =
+                    Some("process identity mismatch; refusing lifecycle signals".to_owned());
+            }
+            None => {
+                row.health_state = BindingHealth::Unhealthy;
+                row.detail = Some("recorded process is no longer running".to_owned());
+            }
+        }
+    }
+    Ok(state.status)
+}
+
+#[cfg(unix)]
+fn signal_process_group(process_group_id: i32, signal: nix::sys::signal::Signal) -> Result<()> {
+    match nix::sys::signal::killpg(nix::unistd::Pid::from_raw(process_group_id), signal) {
+        Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
+        Err(error) => Err(invalid_stack_state(format!(
+            "could not signal verified process group {process_group_id}: {error}"
+        ))),
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_process_group(process_group_id: i32, _signal: ()) -> Result<()> {
+    Err(invalid_stack_state(format!(
+        "process-group signalling is unsupported for {process_group_id} on this platform"
+    )))
+}
+
+async fn stop_persisted_processes(state: &PersistedStackState) -> Result<()> {
+    for process in &state.processes {
+        let identity = process_start_identity(process.pid)?;
+        if identity != process.start_identity {
+            return Err(invalid_stack_state(format!(
+                "process {} identity changed; refusing to signal process group {}",
+                process.pid, process.process_group_id
+            )));
+        }
+    }
+    #[cfg(unix)]
+    {
+        for process in &state.processes {
+            signal_process_group(process.process_group_id, nix::sys::signal::Signal::SIGTERM)?;
+        }
+        let deadline = tokio::time::Instant::now() + STACK_SHUTDOWN_GRACE;
+        loop {
+            let mut remaining = Vec::new();
+            for process in &state.processes {
+                if observed_process_start_identity(process.pid)?.as_deref()
+                    == Some(process.start_identity.as_str())
+                {
+                    remaining.push(process);
+                }
+            }
+            if remaining.is_empty() {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                for process in remaining {
+                    signal_process_group(
+                        process.process_group_id,
+                        nix::sys::signal::Signal::SIGKILL,
+                    )?;
+                }
+                let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    let mut still_running = false;
+                    for process in &state.processes {
+                        if observed_process_start_identity(process.pid)?.as_deref()
+                            == Some(process.start_identity.as_str())
+                        {
+                            still_running = true;
+                            break;
+                        }
+                    }
+                    if !still_running {
+                        return Ok(());
+                    }
+                    if tokio::time::Instant::now() >= kill_deadline {
+                        return Err(invalid_stack_state(
+                            "verified stack processes remained after SIGKILL; state was retained",
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = state;
+        Err(invalid_stack_state(
+            "verified stack shutdown is unsupported on this platform",
+        ))
+    }
+}
+
 fn resolved_environment_assignments(
     manifest: &WorkspaceConfig,
     attachments: &AttachmentPlan,
@@ -2426,17 +2864,9 @@ pub async fn dispatch(
                     Some("stop the planned stack processes".to_owned()),
                 );
             }
-            if args.detach {
-                return Err(RepoboxError::new(
-                    ErrorKind::Runtime,
-                    "stack_not_implemented",
-                    "detached stack supervision lands with P1B-9",
-                )
-                .with_suggestion(
-                    "Run without --detach until supervised stack state is available.",
-                ));
-            }
-
+            let state_path = stack_state_path(&context, &table.environment);
+            ensure_process_lifecycle_supported()?;
+            ensure_stack_state_absent(&state_path)?;
             let (base_bundle, tooling_bundle) = materialize_stack_bundles(&context.config).await?;
             let cached_master =
                 cached_workspace_master_key(&context, &tooling_bundle, cli.no_input)?;
@@ -2461,14 +2891,20 @@ pub async fn dispatch(
             output.stream("plan", &plan)?;
 
             let recipes = local_exec_recipes(&context, &table)?;
+            let recorded_at_unix_ms = unix_time_ms()?;
             let mut processes = tokio::task::JoinSet::new();
+            let mut spawned_receivers = Vec::new();
             let output_lock = std::sync::Arc::new(std::sync::Mutex::new(()));
             for (binding, working_directory, argv) in recipes {
+                let recorded_binding = binding.clone();
                 let process_output = output.clone();
                 let variables = environment.variables.clone();
                 let redactor = environment.redactor.clone();
                 let process_cancellation = cancellation.clone();
                 let process_output_lock = output_lock.clone();
+                let detach = args.detach;
+                let (spawned_sender, spawned_receiver) = tokio::sync::oneshot::channel();
+                spawned_receivers.push((recorded_binding, spawned_receiver));
                 processes.spawn(async move {
                     {
                         let _guard = process_output_lock
@@ -2487,10 +2923,12 @@ pub async fn dispatch(
                         crate::app::StackProcessOptions {
                             inherit_stdin: false,
                             output_lock: process_output_lock.clone(),
+                            detach,
+                            spawned: Some(spawned_sender),
                         },
                     )
                     .await;
-                    if result.is_ok() {
+                    if result.is_ok() && !detach {
                         let _guard = process_output_lock
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2500,17 +2938,81 @@ pub async fn dispatch(
                     result
                 });
             }
+            let mut persisted_processes = Vec::new();
+            let mut spawned_processes = Vec::new();
+            let mut observations = BTreeMap::new();
+            let mut spawn_error = None;
+            for (binding, receiver) in spawned_receivers {
+                let Ok(spawned) = receiver.await else {
+                    spawn_error.get_or_insert_with(|| {
+                        RepoboxError::new(
+                            ErrorKind::Runtime,
+                            "native_runtime_failed",
+                            format!(
+                                "stack process `{binding}` exited before identity was recorded"
+                            ),
+                        )
+                        .with_suggestion(
+                            "Inspect the binding's exec recipe, then retry `repobox stack up`.",
+                        )
+                    });
+                    continue;
+                };
+                spawned_processes.push((spawned.pid, spawned.process_group_id));
+                let start_identity = match process_start_identity(spawned.pid) {
+                    Ok(identity) => identity,
+                    Err(error) => {
+                        spawn_error.get_or_insert(error);
+                        continue;
+                    }
+                };
+                persisted_processes.push(PersistedProcessState {
+                    binding: binding.clone(),
+                    pid: spawned.pid,
+                    process_group_id: spawned.process_group_id,
+                    start_identity,
+                    started_at_unix_ms: recorded_at_unix_ms,
+                });
+                observations.insert(
+                    binding,
+                    BindingObservation {
+                        health: BindingHealth::Healthy,
+                        pid: Some(spawned.pid),
+                        detail: None,
+                    },
+                );
+            }
+            if let Some(error) = spawn_error {
+                cancellation.cancel();
+                force_cleanup_spawned_processes(&spawned_processes);
+                while processes.join_next().await.is_some() {}
+                return Err(error);
+            }
+            let state = PersistedStackState {
+                state_version: STACK_STATE_VERSION,
+                status: sanitize_status(stack_status_from_table(&table, &observations)),
+                processes: persisted_processes,
+                recorded_at_unix_ms,
+            };
+            if let Err(error) = write_stack_state(&state_path, &state) {
+                cancellation.cancel();
+                force_cleanup_spawned_processes(&spawned_processes);
+                while processes.join_next().await.is_some() {}
+                return Err(error);
+            }
             while let Some(result) = processes.join_next().await {
                 match result {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
                         cancellation.cancel();
                         while processes.join_next().await.is_some() {}
+                        remove_stack_state(&state_path)?;
                         return Err(error);
                     }
                     Err(error) => {
                         cancellation.cancel();
                         while processes.join_next().await.is_some() {}
+                        remove_stack_state(&state_path)?;
                         return Err(RepoboxError::new(
                             ErrorKind::Runtime,
                             "native_runtime_failed",
@@ -2518,6 +3020,9 @@ pub async fn dispatch(
                         ));
                     }
                 }
+            }
+            if !args.detach {
+                remove_stack_state(&state_path)?;
             }
             output.stream_mutation(
                 &plan,
@@ -2599,6 +3104,8 @@ pub async fn dispatch(
                 crate::app::StackProcessOptions {
                     inherit_stdin: !cli.no_input,
                     output_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+                    detach: false,
+                    spawned: None,
                 },
             )
             .await?;
@@ -2608,33 +3115,93 @@ pub async fn dispatch(
                 Some("stop any processes started for this stack".to_owned()),
             )
         }
+        StackCommand::Down(args) => {
+            let environment = selected_environment(repository, args.environment.as_deref()).await?;
+            let state_path = stack_state_path(&context, &environment);
+            let state = read_stack_state(&state_path)?;
+            for process in &state.processes {
+                let identity = process_start_identity(process.pid)?;
+                if identity != process.start_identity {
+                    return Err(invalid_stack_state(format!(
+                        "process {} identity changed; refusing to signal process group {}",
+                        process.pid, process.process_group_id
+                    )));
+                }
+            }
+            if !cli.dry_run {
+                stop_persisted_processes(&state).await?;
+                remove_stack_state(&state_path)?;
+            }
+            output.mutation(
+                "stack down",
+                &serde_json::json!({
+                    "workspace": state.status.workspace,
+                    "environment": state.status.environment,
+                    "stopped": !cli.dry_run,
+                }),
+                if cli.dry_run {
+                    "stack shutdown validated; no processes were signalled"
+                } else {
+                    "stack processes stopped"
+                },
+                Some(format!(
+                    "repobox stack up --environment {environment} --detach --yes"
+                )),
+                Some("restart the stopped stack processes".to_owned()),
+            )
+        }
         StackCommand::Status(args) => {
             let environment = selected_environment(repository, args.environment.as_deref()).await?;
-            let local =
-                env::var_os("REPOBOX_LOCAL").map(|value| value.to_string_lossy().into_owned());
-            let branch =
-                env::var_os("REPOBOX_BRANCH").map(|value| value.to_string_lossy().into_owned());
-            let table = resolve_modes(
-                &context.config,
-                &environment,
-                &ModeSelections {
-                    flags: BTreeMap::new(),
-                    env: environment_mode_selections(local.as_deref(), branch.as_deref())?,
-                },
-                cli.yes,
-            )?;
-            let status = stack_status_from_table(&table, &BTreeMap::new());
+            let state = read_stack_state(&stack_state_path(&context, &environment))?;
+            let status = status_with_liveness(state)?;
             output.data("stack status", &status)
+        }
+        StackCommand::Url(args) => {
+            let environment = selected_environment(repository, None).await?;
+            let state = read_stack_state(&stack_state_path(&context, &environment))?;
+            let urls = state
+                .status
+                .bindings
+                .iter()
+                .filter(|row| {
+                    args.binding
+                        .as_deref()
+                        .is_none_or(|binding| binding == row.binding.name)
+                })
+                .filter_map(|row| {
+                    row.binding
+                        .url
+                        .as_ref()
+                        .map(|url| (row.binding.name.clone(), url.clone()))
+                })
+                .collect::<BTreeMap<_, _>>();
+            if let Some(binding) = args.binding
+                && !state
+                    .status
+                    .bindings
+                    .iter()
+                    .any(|row| row.binding.name == binding)
+            {
+                return Err(StackErrorCode::UnknownBinding.error(format!(
+                    "binding `{binding}` is not present in the persisted stack status"
+                )));
+            }
+            output.data(
+                "stack url",
+                &serde_json::json!({"environment": environment, "urls": urls}),
+            )
         }
         other => {
             let verb = match other {
-                StackCommand::Down(_) => "down",
-                StackCommand::Url(_) => "url",
                 StackCommand::List(_) => "list",
                 StackCommand::Prune(_) => "prune",
                 StackCommand::Logs(_) => "logs",
                 StackCommand::Restart(_) => "restart",
-                StackCommand::Up(_) | StackCommand::Status(_) | StackCommand::Exec(_) => {
+                StackCommand::Up(_)
+                | StackCommand::Down(_)
+                | StackCommand::Status(_)
+                | StackCommand::Url(_)
+                | StackCommand::Exec(_) => {
                     unreachable!()
                 }
             };
@@ -2930,6 +3497,52 @@ mod tests {
         let _: StackStatus =
             serde_json::from_value(json["data"].clone()).expect("deserialize AX-3 status data");
         assert!(!json.to_string().contains(STATUS_PRIVATE_SENTINEL));
+    }
+
+    #[test]
+    fn persisted_stack_state_is_secret_free() {
+        let status = super::sanitize_status(stack_status_from_table(
+            &status_table_with_private_metadata(),
+            &BTreeMap::new(),
+        ));
+        let state = super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            status,
+            processes: vec![super::PersistedProcessState {
+                binding: "api".to_owned(),
+                pid: 4242,
+                process_group_id: 4242,
+                start_identity: "linux-starttime:123".to_owned(),
+                started_at_unix_ms: 1,
+            }],
+            recorded_at_unix_ms: 2,
+        };
+        let value = serde_json::to_value(&state).expect("serialize persisted state");
+        assert_eq!(
+            value
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "processes",
+                "recorded_at_unix_ms",
+                "state_version",
+                "status",
+            ])
+        );
+        let serialized = value.to_string();
+        for forbidden in [
+            STATUS_PRIVATE_SENTINEL,
+            "attachment_env",
+            "build_arg_names",
+            "environment_variables",
+            "argv",
+            "secret",
+        ] {
+            assert!(!serialized.contains(forbidden), "persisted {forbidden}");
+        }
     }
 
     #[test]
