@@ -90,7 +90,7 @@ impl ComposeRuntime {
             &self.remote_services,
             &self.environment_by_service,
             &interpolation_environment,
-        );
+        )?;
         let yaml = serde_yaml_ng::to_string(&project).map_err(|error| {
             RepoboxError::new(
                 ErrorKind::Runtime,
@@ -387,7 +387,7 @@ fn transform_project(
     remote_services: &BTreeSet<String>,
     environment_by_service: &BTreeMap<String, BTreeMap<String, String>>,
     global_environment: &BTreeMap<String, String>,
-) -> ComposeProject {
+) -> Result<ComposeProject> {
     for remote in remote_services {
         project.services.remove(remote);
     }
@@ -401,7 +401,84 @@ fn transform_project(
             }
         }
     }
-    project
+
+    let mut offenders = Vec::new();
+    for (service_name, service) in &project.services {
+        for field in ["links", "network_mode", "volumes_from"] {
+            let Some(value) = service.extra.get(field) else {
+                continue;
+            };
+            for (reference, target) in compose_service_references(field, value) {
+                if remote_services.contains(target) {
+                    offenders.push((service_name.as_str(), field, reference));
+                }
+            }
+        }
+    }
+    offenders.sort_unstable();
+    if !offenders.is_empty() {
+        let details = offenders
+            .iter()
+            .map(|(service, field, reference)| format!("{service}.{field}={reference:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(RepoboxError::new(
+            ErrorKind::Usage,
+            "compose_pinned_service_reference_unsupported",
+            format!("Compose services reference removed services: {details}"),
+        )
+        .with_suggestion(
+            "remove each links/network_mode/volumes_from reference or stop pinning its target service",
+        ));
+    }
+
+    Ok(project)
+}
+
+fn compose_service_references<'a>(
+    field: &str,
+    value: &'a serde_json::Value,
+) -> Vec<(&'a str, &'a str)> {
+    match field {
+        "links" => string_list(value)
+            .filter_map(|reference| {
+                let target = reference
+                    .split_once(':')
+                    .map_or(reference, |(name, _)| name);
+                (!target.is_empty()).then_some((reference, target))
+            })
+            .collect(),
+        "network_mode" => value
+            .as_str()
+            .and_then(|reference| {
+                reference
+                    .strip_prefix("service:")
+                    .filter(|target| !target.is_empty())
+                    .map(|target| (reference, target))
+            })
+            .into_iter()
+            .collect(),
+        "volumes_from" => string_list(value)
+            .filter_map(|reference| {
+                if reference.starts_with("container:") {
+                    return None;
+                }
+                let target = reference
+                    .split_once(':')
+                    .map_or(reference, |(name, _)| name);
+                (!target.is_empty()).then_some((reference, target))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn string_list(value: &serde_json::Value) -> impl Iterator<Item = &str> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
 }
 
 #[async_trait]
@@ -541,7 +618,7 @@ mod tests {
         )]
         .into_iter()
         .collect();
-        let transformed = transform_project(project, &remote, &mappings, &secrets);
+        let transformed = transform_project(project, &remote, &mappings, &secrets).unwrap();
         assert!(!transformed.services.contains_key("db"));
         let app = &transformed.services["app"];
         assert!(app.dependencies().is_empty());
@@ -550,6 +627,108 @@ mod tests {
             "postgresql://user:secret@example.test/app"
         );
         assert!(matches!(app.environment, ComposeEnvironment::Map(_)));
+    }
+
+    fn project_with_reference(field: &str, reference: serde_json::Value) -> ComposeProject {
+        let mut project = ComposeProject::default();
+        project
+            .services
+            .insert("db".to_owned(), ComposeService::default());
+        let mut app = ComposeService::default();
+        app.extra.insert(field.to_owned(), reference);
+        project.services.insert("app".to_owned(), app);
+        project
+    }
+
+    fn assert_removed_service_reference_error(error: RepoboxError) {
+        assert_eq!(error.kind, ErrorKind::Usage);
+        assert_eq!(error.code, "compose_pinned_service_reference_unsupported");
+        assert!(error.suggestion.is_some());
+    }
+
+    #[test]
+    fn links_to_a_removed_service_are_rejected() {
+        let project = project_with_reference("links", serde_json::json!(["db:database"]));
+        let remote = ["db".to_owned()].into_iter().collect();
+
+        let error = transform_project(project, &remote, &BTreeMap::new(), &BTreeMap::new())
+            .expect_err("links to a removed service must be rejected");
+
+        assert_removed_service_reference_error(error);
+    }
+
+    #[test]
+    fn network_mode_service_reference_to_a_removed_service_is_rejected() {
+        let project = project_with_reference("network_mode", serde_json::json!("service:db"));
+        let remote = ["db".to_owned()].into_iter().collect();
+
+        let error = transform_project(project, &remote, &BTreeMap::new(), &BTreeMap::new())
+            .expect_err("network_mode to a removed service must be rejected");
+
+        assert_removed_service_reference_error(error);
+    }
+
+    #[test]
+    fn volumes_from_a_removed_service_is_rejected() {
+        let project = project_with_reference("volumes_from", serde_json::json!(["db:ro"]));
+        let remote = ["db".to_owned()].into_iter().collect();
+
+        let error = transform_project(project, &remote, &BTreeMap::new(), &BTreeMap::new())
+            .expect_err("volumes_from a removed service must be rejected");
+
+        assert_removed_service_reference_error(error);
+    }
+
+    #[test]
+    fn references_to_surviving_services_are_preserved() {
+        let links = serde_json::json!(["worker:jobs"]);
+        let network_mode = serde_json::json!("service:worker");
+        let volumes_from = serde_json::json!(["worker:ro", "container:db"]);
+        let mut project = project_with_reference("links", links.clone());
+        let app = project.services.get_mut("app").unwrap();
+        app.extra
+            .insert("network_mode".to_owned(), network_mode.clone());
+        app.extra
+            .insert("volumes_from".to_owned(), volumes_from.clone());
+        project
+            .services
+            .insert("worker".to_owned(), ComposeService::default());
+        let remote = ["db".to_owned()].into_iter().collect();
+
+        let transformed =
+            transform_project(project, &remote, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        let extra = &transformed.services["app"].extra;
+
+        assert_eq!(extra["links"], links);
+        assert_eq!(extra["network_mode"], network_mode);
+        assert_eq!(extra["volumes_from"], volumes_from);
+    }
+
+    #[test]
+    fn removed_service_reference_error_names_every_offender_deterministically() {
+        let mut project = project_with_reference("links", serde_json::json!(["db:database"]));
+        project
+            .services
+            .insert("cache".to_owned(), ComposeService::default());
+        let app = project.services.get_mut("app").unwrap();
+        app.extra.insert(
+            "network_mode".to_owned(),
+            serde_json::json!("service:cache"),
+        );
+        let mut worker = ComposeService::default();
+        worker
+            .extra
+            .insert("volumes_from".to_owned(), serde_json::json!(["db:ro"]));
+        project.services.insert("worker".to_owned(), worker);
+        let remote = ["cache".to_owned(), "db".to_owned()].into_iter().collect();
+
+        let error = transform_project(project, &remote, &BTreeMap::new(), &BTreeMap::new())
+            .expect_err("every reference to a removed service must be rejected");
+
+        assert_eq!(
+            error.message,
+            "Compose services reference removed services: app.links=\"db:database\", app.network_mode=\"service:cache\", worker.volumes_from=\"db:ro\""
+        );
     }
 
     #[test]
