@@ -96,6 +96,8 @@ Repobox asks Docker Compose to resolve the repository's files, profiles, interpo
 
 The transient model is never written to disk. Source Compose and env files stay untouched.
 Credentials do not appear in a temporary file or command-line argument.
+Only `depends_on` references are rewritten. A surviving service that reaches a removed service
+through `links`, `network_mode: "service:x"`, or `volumes_from` is a hard error.
 
 ## Secret boundary
 
