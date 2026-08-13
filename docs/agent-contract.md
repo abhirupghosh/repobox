@@ -247,6 +247,7 @@ Repobox preserves these stable error codes:
 | `environment_binding_config_mismatch` | Stored local state points at a different provider database or branch than current configuration. | Repobox blocks runtime, create, and new pull before mutation. Restore the matching configuration or explicitly delete and recreate the environment. |
 | `environment_delete_identity_missing` | Local state has no stored binding or create/pull checkpoint proving an exact delete target. | Inspect durable jobs and provider branches manually. Repobox will not delete a branch inferred only from current configuration. |
 | `environment_provision_incomplete` / `environment_pull_incomplete` | All attempted calls returned, but durable steps or configured bindings are still incomplete. | Inspect the exact job and state; resume the lineage rather than treating the environment as ready. |
+| `compose_pinned_service_reference_unsupported` | A surviving Compose service reaches a removed service through `links`, `network_mode`, or `volumes_from`. | Edit the Compose file to remove the reference or stop pinning the target service; do not retry unchanged. |
 
 Process stderr is drained concurrently, limited to the last 64 KiB, and
 credential-redacted. A `BrokenPipe` caused by a failed `psql` process does not
