@@ -140,7 +140,11 @@ config/repobox/config.yml              user preferences
 config/repobox/credentials.json        explicit file fallback only
 state/repobox/projects/<uuid>/state.json
 state/repobox/projects/<uuid>/jobs.jsonl
+state/repobox/workspaces/<uuid>/<environment>/compose.generated.yml
 cache/repobox/update-check.json
 ```
 
 State writes use a same-directory temporary file, sync, and rename. Jobs are append-only snapshots; readers select the highest/latest snapshot for each UUID.
+The generated Compose file contains service topology and environment/build-argument names only,
+never their values. Its command arrays preserve argv order; only set-like service metadata is
+sorted for deterministic output.
