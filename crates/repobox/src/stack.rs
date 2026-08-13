@@ -143,6 +143,68 @@ struct PersistedStackState {
     recorded_at_unix_ms: u64,
 }
 
+/// An atomic, process-local reservation for installing durable stack state.
+///
+/// The state file itself cannot be used as the reservation because readers
+/// must never observe a placeholder as corrupt state. The adjacent lock is
+/// held from the final absence check through process spawn and state install,
+/// preventing concurrent `stack up` calls from orphaning one another.
+struct StackStateReservation {
+    path: PathBuf,
+    active: bool,
+}
+
+impl StackStateReservation {
+    fn acquire(state_path: &Path) -> Result<Self> {
+        let parent = state_path.parent().ok_or_else(|| {
+            invalid_stack_state(format!(
+                "stack state path {} has no parent",
+                state_path.display()
+            ))
+        })?;
+        fs::create_dir_all(parent).map_err(|error| {
+            invalid_stack_state(format!(
+                "could not create stack state directory {}: {error}",
+                parent.display()
+            ))
+        })?;
+        let path = parent.join("state.lock");
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(&path).map_err(|error| {
+            invalid_stack_state(format!(
+                "could not reserve durable stack state {}: {error}",
+                path.display()
+            ))
+        })?;
+        Ok(Self { path, active: true })
+    }
+
+    fn release(mut self) -> Result<()> {
+        fs::remove_file(&self.path).map_err(|error| {
+            invalid_stack_state(format!(
+                "could not release durable stack state reservation {}: {error}",
+                self.path.display()
+            ))
+        })?;
+        self.active = false;
+        Ok(())
+    }
+}
+
+impl Drop for StackStateReservation {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Secret-free values contributed by the resolved workspace bindings.
 ///
 /// Generated secrets remain as committed descriptors until P1B-7 resolves
@@ -2866,6 +2928,7 @@ pub async fn dispatch(
             }
             let state_path = stack_state_path(&context, &table.environment);
             ensure_process_lifecycle_supported()?;
+            let state_reservation = StackStateReservation::acquire(&state_path)?;
             ensure_stack_state_absent(&state_path)?;
             let (base_bundle, tooling_bundle) = materialize_stack_bundles(&context.config).await?;
             let cached_master =
@@ -2998,6 +3061,13 @@ pub async fn dispatch(
                 cancellation.cancel();
                 force_cleanup_spawned_processes(&spawned_processes);
                 while processes.join_next().await.is_some() {}
+                return Err(error);
+            }
+            if let Err(error) = state_reservation.release() {
+                cancellation.cancel();
+                force_cleanup_spawned_processes(&spawned_processes);
+                while processes.join_next().await.is_some() {}
+                remove_stack_state(&state_path)?;
                 return Err(error);
             }
             while let Some(result) = processes.join_next().await {
@@ -3543,6 +3613,25 @@ mod tests {
         ] {
             assert!(!serialized.contains(forbidden), "persisted {forbidden}");
         }
+    }
+
+    #[test]
+    fn stack_state_reservation_serializes_concurrent_up_attempts() {
+        let directory = tempdir().expect("create temporary state directory");
+        let state_path = directory.path().join("stack/state.json");
+
+        let first = super::StackStateReservation::acquire(&state_path)
+            .expect("first up reserves stack state");
+        let error = super::StackStateReservation::acquire(&state_path)
+            .err()
+            .expect("concurrent up must be rejected");
+        assert_eq!(error.code, "stack_state_invalid");
+
+        drop(first);
+        let second = super::StackStateReservation::acquire(&state_path)
+            .expect("reservation is released when the first attempt exits");
+        second.release().expect("release second reservation");
+        assert!(!directory.path().join("stack/state.lock").exists());
     }
 
     #[test]
