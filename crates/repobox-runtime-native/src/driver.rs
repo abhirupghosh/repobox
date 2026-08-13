@@ -309,22 +309,21 @@ impl RuntimeDriver for NativeRuntime {
 
     async fn status(&self) -> Result<RuntimeStatus> {
         let shared = lock_state(&self.shared)?;
-        let (running, state) = match &shared.lifecycle {
-            Lifecycle::Vacant { .. } => (false, "exited"),
-            Lifecycle::Starting { .. } => (false, "starting"),
-            Lifecycle::Owned { .. } => (true, "running"),
-            Lifecycle::Claimed { owner, .. } => (
-                true,
-                match owner {
-                    ClaimOwner::Logs => "streaming",
-                    ClaimOwner::Wait => "running",
-                    ClaimOwner::Stop => "stopping",
-                    ClaimOwner::Restart => "restarting",
-                },
-            ),
+        let state = match &shared.lifecycle {
+            Lifecycle::Vacant { .. } => "exited",
+            Lifecycle::Starting { .. } => "starting",
+            Lifecycle::Owned { .. } => "unknown",
+            Lifecycle::Claimed { owner, .. } => match owner {
+                ClaimOwner::Logs => "streaming",
+                ClaimOwner::Wait => "unknown",
+                ClaimOwner::Stop => "stopping",
+                ClaimOwner::Restart => "restarting",
+            },
         };
         Ok(RuntimeStatus {
-            running,
+            // Ownership alone cannot prove that an unreaped child is still live. Preserve the
+            // CLI's existing null native status instead of inventing a false liveness signal.
+            running: false,
             services: vec![RuntimeServiceStatus {
                 name: self.instance.clone(),
                 state: state.to_owned(),
@@ -382,6 +381,16 @@ impl RuntimeDriver for NativeRuntime {
 #[async_trait]
 impl RuntimeLogDriver for NativeRuntime {
     async fn take_log_stream(&self, _options: &RuntimeLogOptions) -> Result<RuntimeLogStream> {
+        if !self.structured_output {
+            return Err(RepoboxError::new(
+                ErrorKind::Usage,
+                "native_log_stream_unavailable",
+                "the native workload was started without piped output",
+            )
+            .with_suggestion(
+                "Construct the native runtime for structured output before starting the workload.",
+            ));
+        }
         let (child, claim) = self.claim_child(ClaimOwner::Logs)?;
         Ok(RuntimeLogStream::from_managed(
             child,
@@ -633,5 +642,31 @@ mod tests {
         let lines = stdout.lines().collect::<Vec<_>>();
         assert_eq!(lines[0], "preserved-value");
         assert_eq!(Path::new(lines[1]), temporary.path().join("work"));
+    }
+
+    #[tokio::test]
+    async fn human_stdio_refuses_log_transfer_without_claiming_child() {
+        let runtime = runtime(&["sh", "-c", "sleep 5"], false);
+        runtime.start(&BTreeMap::new(), false).await.unwrap();
+        let Err(error) = runtime.take_log_stream(&log_options()).await else {
+            panic!("human stdio cannot produce a piped stream");
+        };
+        assert_eq!(error.code, "native_log_stream_unavailable");
+        assert!(error.suggestion.is_some());
+        runtime.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn status_never_infers_liveness_from_unreaped_ownership() {
+        let runtime = runtime(&["sh", "-c", "exit 0"], false);
+        runtime.start(&BTreeMap::new(), false).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let status = runtime.status().await.unwrap();
+        assert!(!status.running);
+        assert_eq!(status.services[0].state, "unknown");
+        runtime
+            .wait_for_exit(&OperationCancellation::default())
+            .await
+            .unwrap();
     }
 }
