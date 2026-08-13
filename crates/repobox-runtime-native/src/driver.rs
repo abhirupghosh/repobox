@@ -641,7 +641,10 @@ mod tests {
         assert!(stream.wait().await.unwrap().success());
         let lines = stdout.lines().collect::<Vec<_>>();
         assert_eq!(lines[0], "preserved-value");
-        assert_eq!(Path::new(lines[1]), temporary.path().join("work"));
+        assert_eq!(
+            std::fs::canonicalize(lines[1]).unwrap(),
+            std::fs::canonicalize(temporary.path().join("work")).unwrap()
+        );
     }
 
     #[tokio::test]
