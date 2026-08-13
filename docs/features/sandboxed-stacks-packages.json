@@ -2942,8 +2942,8 @@
      "command": "cargo test -p repobox --locked -- --list | grep -qx 'stamp::tests::stamp_contract: test' && cargo test -p repobox --locked -- stamp::tests::stamp_contract --exact"
     },
     {
-     "check": "new error codes are documented",
-     "command": "grep -q 'identity_stamp_missing' docs/agent-contract.md && grep -q 'identity_stamp_mismatch' docs/agent-contract.md && grep -q 'identity_stamp_refused_base_environment' docs/agent-contract.md"
+     "check": "all identity error codes are complete rows in the stable jobs/recovery error table",
+     "command": "sed -n '/^| Error code | Meaning | Agent action |$/,/^$/p' docs/agent-contract.md | grep -Eq '^\\| `identity_stamp_missing` \\| [^|[:space:]][^|]* \\| [^|[:space:]][^|]* \\|$' && sed -n '/^| Error code | Meaning | Agent action |$/,/^$/p' docs/agent-contract.md | grep -Eq '^\\| `identity_stamp_mismatch` \\| [^|[:space:]][^|]* \\| [^|[:space:]][^|]* \\|$' && sed -n '/^| Error code | Meaning | Agent action |$/,/^$/p' docs/agent-contract.md | grep -Eq '^\\| `identity_stamp_refused_base_environment` \\| [^|[:space:]][^|]* \\| [^|[:space:]][^|]* \\|$'"
     },
     {
      "check": "the exact job-ledger checkpoint test exists and passes (zero matched tests is a failure)",
