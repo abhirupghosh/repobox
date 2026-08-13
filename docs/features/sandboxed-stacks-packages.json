@@ -2761,6 +2761,16 @@
    ],
    "changes": [
     {
+     "file": "crates/repobox/Cargo.toml",
+     "action": "edit",
+     "detail": "Add the existing workspace crate as `repobox-provider-xata = { path = \"../repobox-provider-xata\", version = \"0.1.0\" }` so the CLI provider factory can import and construct `XataClient`; do not change any other dependency."
+    },
+    {
+     "file": "Cargo.lock",
+     "action": "edit",
+     "detail": "Commit only Cargo's generated addition of `repobox-provider-xata` to the existing `repobox` package dependency list; no package versions or checksums may change."
+    },
+    {
      "file": "crates/repobox/src/credentials.rs",
      "action": "edit",
      "detail": "Generalize provider credential storage to a per-provider key; keep the literal `provider.planetscale` for PlanetScale (no migration) and add `provider.xata`. Add XataCredentials storage and retrieval."
@@ -2837,7 +2847,8 @@
    "agent_brief": "`crates/repobox/src/app.rs` constructs `PlanetScaleClient` unconditionally: helpers at lines 2516 and 2521, plus call sites at 235, 329, 346, 1138, 1327, 1420, 1432, 1470, 1482, 1532, 1728, 1730, 2064, 2350, 2381. `EnvironmentManager` already takes `&dyn DatabaseProvider` (environment.rs:700), so the seam exists \u2014 only construction is pinned. Turn both helpers into config-driven factories returning `Box<dyn DatabaseProvider>` selected from the service's `RemoteServiceConfig` variant, and update every site. `crates/repobox/src/credentials.rs` also hardcodes `PROVIDER_KEY = \"provider.planetscale\"` and returns a concrete `PlanetScaleCredentials`; generalize it per provider while keeping the existing keyring key literal so no user re-authenticates. Agent-contract constraints: exit codes and error codes stay stable, existing doctor check names are never renamed (add new ones), agent-context gains fields additively, and regenerated schemas must be committed.",
    "corrections": [
     "Size L \u2014 split into: (a) credentials.rs keyring generalization, (b) provider factory + 13 call-site rewiring (app.rs 329,346,1420,1432,1470,1482,1532,1728,2064,2350,2381 + 2516/2521), (c) doctor/agent-context/docs.",
-    "agent-context acceptance must run inside a fixture repo (database_connection_guidance() is static today and takes no config)."
+    "agent-context acceptance must run inside a fixture repo (database_connection_guidance() is static today and takes no config).",
+    "DEPENDENCY FENCE: P2-4 may edit `crates/repobox/Cargo.toml` only to add the existing `repobox-provider-xata` path/version dependency and `Cargo.lock` only for Cargo's generated addition of that dependency to the `repobox` package entry; no other manifest, dependency, version, checksum, workspace-member, or release-array change is authorized."
    ]
   },
   {
