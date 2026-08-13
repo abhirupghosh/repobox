@@ -2857,6 +2857,8 @@
    "goal": "Guarantee a sandbox can never inject a DATABASE_URL for, or run a migration against, preprod or production data \u2014 enforced at the database itself rather than only at repobox's CLI boundary.",
    "repo": "repobox",
    "depends_on": [
+    "P0-7F",
+    "P1B-9",
     "P2-4"
    ],
    "size": "M",
@@ -2878,8 +2880,8 @@
      "why": "all SQL output must pass the redactor"
     },
     {
-     "path": "/tmp/repobox-research/platform/scripts/branch_smoke.sh",
-     "why": "historical spike context only; P0-7F's correction is authoritative for the provider-portable pre-check, limited-ALTER, and post-check role sequence"
+     "path": "../platform/scripts/xata_runtime_role.py",
+     "why": "the landed P0-7F canonical provider-portable pre-check, limited-ALTER, and post-check role sequence"
     },
     {
      "path": "docs/agent-contract.md",
@@ -2930,7 +2932,7 @@
     {
      "file": "crates/repobox/src/main.rs",
      "action": "edit",
-     "detail": "Register the new stamp module with `mod stamp;` and make no other main.rs change."
+     "detail": "Preserve P1B-9's private pre-Clap supervisor routing byte-for-byte, register the new stamp module with `mod stamp;` among the module declarations, and make no other main.rs change."
     }
    ],
    "acceptance": [
@@ -2973,6 +2975,7 @@
    "agent_brief": "Implement the branch identity stamp described in the design (\u00a74.1) and phase-plan invariant 4. On every branch repobox creates, write a single-row `public._repobox_identity` table naming the project, environment, provider, organization, database, branch, namespace, source branch, and creation time; verify it before any `DATABASE_URL` is handed to a process in branch mode and before any migration. A stamp naming preprod/prod/main is a hard refusal. Run a fixed Python program through the workspace backend's locked neura-api uv environment, using asyncpg with ssl=True through an injectable, cancellation-safe subprocess seam rather than psql/libpq or a new Rust Postgres driver. Pass every credential through an explicit environment allowlist, never argv or diagnostics. Mint the runtime role password only with P0-7F's provider-portable pre-check, limited ALTER, and post-check sequence. Both operations become resumable job-ledger steps, and all output passes SecretRedactor.",
    "corrections": [
     "Add 'mod stamp;' registration to crates/repobox/src/main.rs; this file is explicitly inside the P2-5 changes[] fence and no other main.rs edit is permitted.",
+    "INTEGRATION-BASE CORRECTION: dispatch P2-5 only from a base containing P0-7F, the repaired P1B-9 implementation, and P2-4. If all three are not merged to main, create an integration branch that merges those three parent branches and base P2-5 on it. P2-5 is not ready while P0-7F is blocked or while the P1B-9 private pre-Clap supervisor route is absent. Preserve that P1B-9 main.rs route byte-for-byte and add only `mod stamp;` among the module declarations.",
     "XATA CONNECTIVITY OVERRIDE: every drafted psql/libpq instruction is invalid for Xata because its pgwire TLS handshake hangs. Use the workspace backend's locked asyncpg runtime: resolve the active backend member's workspace root, require its pyproject.toml and uv.lock, then execute exactly `uv run --frozen --project <workspace-root> --package neura-api python -` with a fixed program on stdin. The program must import asyncpg and connect with ssl=True. Missing uv, the managed project/lock, neura-api, or asyncpg fails closed before credential handoff. This correction overrides changes[], agent_brief, and issue-prompt language that says psql or an ambient Python interpreter.",
     "The asyncpg subprocess must be cancellation-safe, bounded in time and output, start from an empty environment, and receive only PATH, HOME, XDG_CACHE_HOME, UV_CACHE_DIR when present plus operation-specific non-secret inputs and connection/password secrets. Secrets must not appear in argv, stdout, stderr, or diagnostics; route all captured diagnostics through SecretRedactor.",
     "ROLE SAFETY OVERRIDE: follow P0-7F exactly. Before any password or credential handoff, fail closed if the role has rolsuper, rolbypassrls, or rolreplication. Create an absent role with LOGIN, then inspect it. ALTER only LOGIN, NOCREATEDB, NOCREATEROLE, and PASSWORD. Post-check that rolsuper, rolbypassrls, rolreplication, rolcreatedb, and rolcreaterole are all false and rolcanlogin is true. Never send NOSUPERUSER, NOBYPASSRLS, or NOREPLICATION to managed Xata.",
