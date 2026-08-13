@@ -10,6 +10,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 repobox-core = { path = "../repobox-core", version = "0.1.0" }
 tokio.workspace = true
 
