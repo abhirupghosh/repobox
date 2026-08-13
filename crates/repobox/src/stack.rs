@@ -3,6 +3,7 @@ use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use repobox_core::identity::{namespace_prefix, validate_environment_name};
 use repobox_core::paths::RepoboxPaths;
@@ -17,6 +18,8 @@ use repobox_core::workspace::{
     self, BindingRole, EnvValueConfig, SecretSource, StateEnvBinding, TierOverride, WorkspaceConfig,
 };
 use repobox_core::{ErrorKind, RepoboxError, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::cli::{Cli, StackCommand, StackUpArgs};
@@ -117,6 +120,192 @@ impl Default for BindingObservation {
             detail: None,
         }
     }
+}
+
+const STACK_STATE_VERSION: u32 = 2;
+const STACK_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const STACK_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const STACK_LOCK_BACKOFF: Duration = Duration::from_millis(25);
+
+fn crash_stack_coordinator_at(stage: &str) {
+    if cfg!(debug_assertions) && env::var("REPOBOX_TEST_STACK_CRASH_STAGE").as_deref() == Ok(stage)
+    {
+        std::process::exit(86);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PersistedProcessPhase {
+    Pending,
+    SupervisorRegistered,
+    Running,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedProcessState {
+    binding: String,
+    launch_token_sha256: String,
+    phase: PersistedProcessPhase,
+    supervisor_pid: Option<u32>,
+    process_group_id: Option<i32>,
+    supervisor_start_identity: Option<String>,
+    workload_pid: Option<u32>,
+    workload_start_identity: Option<String>,
+    started_at_unix_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedStackState {
+    state_version: u32,
+    invocation_id: String,
+    launch_complete: bool,
+    status: StackStatus,
+    processes: Vec<PersistedProcessState>,
+    recorded_at_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct StackInvocationIdentity {
+    invocation_id: String,
+}
+
+impl PersistedStackState {
+    fn invocation_identity(&self) -> StackInvocationIdentity {
+        StackInvocationIdentity {
+            invocation_id: self.invocation_id.clone(),
+        }
+    }
+}
+
+/// Persistent same-inode advisory lock for every lifecycle journal operation.
+struct StackStateReservation {
+    _path: PathBuf,
+    lock: Option<nix::fcntl::Flock<fs::File>>,
+}
+
+impl StackStateReservation {
+    fn acquire(state_path: &Path) -> Result<Self> {
+        Self::acquire_named(state_path, "state.lock", "stack lock", STACK_LOCK_TIMEOUT)
+    }
+
+    fn acquire_named(
+        state_path: &Path,
+        file_name: &str,
+        description: &str,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let parent = state_path.parent().ok_or_else(|| {
+            invalid_stack_state(format!(
+                "stack state path {} has no parent",
+                state_path.display()
+            ))
+        })?;
+        fs::create_dir_all(parent).map_err(|error| {
+            invalid_stack_state(format!(
+                "could not create stack state directory {}: {error}",
+                parent.display()
+            ))
+        })?;
+        let path = parent.join(file_name);
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path).map_err(|error| {
+            invalid_stack_state(format!(
+                "could not open {description} {}: {error}",
+                path.display()
+            ))
+        })?;
+        let deadline = std::time::Instant::now() + timeout;
+        let lock = loop {
+            match nix::fcntl::Flock::lock(
+                file.try_clone()
+                    .map_err(|error| invalid_stack_state(error.to_string()))?,
+                nix::fcntl::FlockArg::LockExclusiveNonblock,
+            ) {
+                Ok(lock) => break lock,
+                Err((_, nix::errno::Errno::EWOULDBLOCK))
+                    if std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(STACK_LOCK_BACKOFF);
+                }
+                Err((_, nix::errno::Errno::EWOULDBLOCK)) => {
+                    return Err(invalid_stack_state(format!(
+                        "timed out acquiring {description} {}",
+                        path.display()
+                    )));
+                }
+                Err((_, error)) => {
+                    return Err(invalid_stack_state(format!(
+                        "could not acquire {description} {}: {error}",
+                        path.display()
+                    )));
+                }
+            }
+        };
+        Ok(Self {
+            _path: path,
+            lock: Some(lock),
+        })
+    }
+
+    fn release(&mut self) {
+        self.lock.take();
+    }
+
+    #[cfg(test)]
+    fn acquire_without_waiting(state_path: &Path) -> Result<Self> {
+        Self::acquire_named(state_path, "state.lock", "stack lock", Duration::ZERO)
+    }
+}
+
+/// Coordinator-only ownership lock for the intent-only launch window.
+///
+/// Supervisors never acquire or inherit ownership of this lock. A competing
+/// `stack up` therefore cannot reclaim a pending journal while its coordinator
+/// is alive, while process exit or a host crash releases the advisory lock and
+/// keeps intent-only recovery possible without persisting another PID.
+struct StackLaunchReservation {
+    _reservation: StackStateReservation,
+}
+
+impl StackLaunchReservation {
+    fn acquire(state_path: &Path) -> Result<Self> {
+        StackStateReservation::acquire_named(
+            state_path,
+            "state.launch.lock",
+            "stack launch lock",
+            STACK_LOCK_TIMEOUT,
+        )
+        .map(|reservation| Self {
+            _reservation: reservation,
+        })
+    }
+
+    #[cfg(test)]
+    fn acquire_without_waiting(state_path: &Path) -> Result<Self> {
+        StackStateReservation::acquire_named(
+            state_path,
+            "state.launch.lock",
+            "stack launch lock",
+            Duration::ZERO,
+        )
+        .map(|reservation| Self {
+            _reservation: reservation,
+        })
+    }
+}
+
+fn with_stack_lock<T>(state_path: &Path, action: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _reservation = StackStateReservation::acquire(state_path)?;
+    action()
 }
 
 /// Secret-free values contributed by the resolved workspace bindings.
@@ -2096,6 +2285,751 @@ pub(crate) fn stack_status_from_table(
     }
 }
 
+fn unix_time_ms() -> Result<u64> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| {
+            StackErrorCode::StackStateInvalid
+                .error(format!("system clock precedes Unix epoch: {error}"))
+        })?;
+    u64::try_from(elapsed.as_millis()).map_err(|_| {
+        StackErrorCode::StackStateInvalid
+            .error("current timestamp exceeds the durable stack-state range")
+    })
+}
+
+fn stack_state_path(context: &WorkspaceContext, environment: &str) -> PathBuf {
+    context
+        .paths
+        .workspace_state(context.config.workspace.id, environment)
+        .join("stack")
+        .join("state.json")
+}
+
+fn sanitize_public_url(value: &str) -> Option<String> {
+    let mut url = url::Url::parse(value).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.into())
+}
+
+fn sanitize_status(mut status: StackStatus) -> StackStatus {
+    for row in &mut status.bindings {
+        row.binding.health = None;
+        row.detail = None;
+        row.binding.url = row.binding.url.as_deref().and_then(sanitize_public_url);
+        row.binding.publishes.retain(|_, value| {
+            if !value.contains("://") {
+                return true;
+            }
+            if let Some(sanitized) = sanitize_public_url(value) {
+                *value = sanitized;
+                true
+            } else {
+                false
+            }
+        });
+    }
+    status
+}
+
+fn invalid_stack_state(message: impl Into<String>) -> RepoboxError {
+    StackErrorCode::StackStateInvalid.error(message)
+}
+
+fn validate_persisted_state(state: &PersistedStackState) -> Result<()> {
+    if state.state_version != STACK_STATE_VERSION {
+        return Err(invalid_stack_state(format!(
+            "unsupported stack state version {}; expected {STACK_STATE_VERSION}",
+            state.state_version
+        )));
+    }
+    let valid_invocation_id = Uuid::parse_str(&state.invocation_id)
+        .is_ok_and(|invocation_id| invocation_id.to_string() == state.invocation_id);
+    if !valid_invocation_id {
+        return Err(invalid_stack_state(
+            "stack state contains an invalid invocation id",
+        ));
+    }
+    let binding_names = state
+        .status
+        .bindings
+        .iter()
+        .map(|row| row.binding.name.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut process_bindings = BTreeSet::new();
+    let mut process_ids = BTreeSet::new();
+    for process in &state.processes {
+        let valid_digest = process.launch_token_sha256.len() == 64
+            && process
+                .launch_token_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        let valid_phase = match process.phase {
+            PersistedProcessPhase::Pending => {
+                process.supervisor_pid.is_none()
+                    && process.process_group_id.is_none()
+                    && process.supervisor_start_identity.is_none()
+                    && process.workload_pid.is_none()
+                    && process.workload_start_identity.is_none()
+                    && process.started_at_unix_ms.is_none()
+            }
+            PersistedProcessPhase::SupervisorRegistered => {
+                matches!(
+                    (process.supervisor_pid, process.process_group_id),
+                    (Some(pid), Some(group)) if pid > 0 && i32::try_from(pid).ok() == Some(group)
+                ) && process
+                    .supervisor_start_identity
+                    .as_deref()
+                    .is_some_and(|value| !value.is_empty())
+                    && process.workload_pid.is_none()
+                    && process.workload_start_identity.is_none()
+                    && process.started_at_unix_ms.is_none()
+            }
+            PersistedProcessPhase::Running => {
+                matches!(
+                    (process.supervisor_pid, process.process_group_id),
+                    (Some(pid), Some(group)) if pid > 0 && i32::try_from(pid).ok() == Some(group)
+                ) && process
+                    .supervisor_start_identity
+                    .as_deref()
+                    .is_some_and(|value| !value.is_empty())
+                    && process.workload_pid.is_some_and(|pid| pid > 0)
+                    && process
+                        .workload_start_identity
+                        .as_deref()
+                        .is_some_and(|value| !value.is_empty())
+                    && process.started_at_unix_ms.is_some()
+            }
+        };
+        if process.binding.is_empty()
+            || !valid_digest
+            || !valid_phase
+            || !binding_names.contains(process.binding.as_str())
+            || !process_bindings.insert(process.binding.as_str())
+            || process
+                .supervisor_pid
+                .is_some_and(|pid| !process_ids.insert(pid))
+        {
+            return Err(invalid_stack_state(
+                "stack state contains invalid or ambiguous process identity metadata",
+            ));
+        }
+    }
+    if (state.launch_complete
+        && state
+            .processes
+            .iter()
+            .any(|process| process.phase == PersistedProcessPhase::Pending))
+        || (!state.launch_complete
+            && state
+                .processes
+                .iter()
+                .any(|process| process.phase == PersistedProcessPhase::Running))
+    {
+        return Err(invalid_stack_state(
+            "stack launch gate is inconsistent with its process phases",
+        ));
+    }
+    Ok(())
+}
+
+fn read_stack_state(path: &Path) -> Result<PersistedStackState> {
+    let contents = match fs::read(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StackErrorCode::StackNotRunning.error(format!(
+                "no durable stack state exists at {}",
+                path.display()
+            )));
+        }
+        Err(error) => {
+            return Err(invalid_stack_state(format!(
+                "could not read durable stack state {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    let state: PersistedStackState = serde_json::from_slice(&contents).map_err(|error| {
+        invalid_stack_state(format!(
+            "durable stack state {} is corrupt: {error}",
+            path.display()
+        ))
+    })?;
+    validate_persisted_state(&state)?;
+    Ok(state)
+}
+
+fn write_stack_state(path: &Path, state: &PersistedStackState) -> Result<()> {
+    validate_persisted_state(state)?;
+    let parent = path.parent().ok_or_else(|| {
+        invalid_stack_state(format!("stack state path {} has no parent", path.display()))
+    })?;
+    fs::create_dir_all(parent).map_err(|error| {
+        invalid_stack_state(format!(
+            "could not create stack state directory {}: {error}",
+            parent.display()
+        ))
+    })?;
+    let temporary = parent.join(format!(".state-{}.tmp", Uuid::new_v4()));
+    let write_result = (|| -> Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary).map_err(|error| {
+            invalid_stack_state(format!(
+                "could not create private stack state {}: {error}",
+                temporary.display()
+            ))
+        })?;
+        serde_json::to_writer(&mut file, state).map_err(|error| {
+            invalid_stack_state(format!("could not encode durable stack state: {error}"))
+        })?;
+        file.write_all(b"\n").map_err(|error| {
+            invalid_stack_state(format!("could not finish durable stack state: {error}"))
+        })?;
+        file.sync_all().map_err(|error| {
+            invalid_stack_state(format!("could not sync durable stack state: {error}"))
+        })?;
+        fs::rename(&temporary, path).map_err(|error| {
+            invalid_stack_state(format!(
+                "could not atomically install stack state {}: {error}",
+                path.display()
+            ))
+        })?;
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| {
+                invalid_stack_state(format!(
+                    "could not sync stack state directory {}: {error}",
+                    parent.display()
+                ))
+            })?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    write_result
+}
+
+fn launch_token_digest(token: &str) -> String {
+    use std::fmt::Write as _;
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .fold(String::with_capacity(64), |mut output, byte| {
+            let _ = write!(output, "{byte:02x}");
+            output
+        })
+}
+
+fn constant_time_equal(left: &str, right: &str) -> bool {
+    left.len() == right.len()
+        && left
+            .bytes()
+            .zip(right.bytes())
+            .fold(0_u8, |difference, (left, right)| {
+                difference | (left ^ right)
+            })
+            == 0
+}
+
+pub(crate) fn register_stack_supervisor(path: &Path, binding: &str, token: &str) -> Result<()> {
+    with_stack_lock(path, || {
+        let mut state = read_stack_state(path)?;
+        let process = state
+            .processes
+            .iter_mut()
+            .find(|process| process.binding == binding)
+            .ok_or_else(|| invalid_stack_state("supervisor binding has no launch intent"))?;
+        if process.phase != PersistedProcessPhase::Pending
+            || !constant_time_equal(&process.launch_token_sha256, &launch_token_digest(token))
+        {
+            return Err(invalid_stack_state(
+                "supervisor launch token did not match its intent",
+            ));
+        }
+        let pid = std::process::id();
+        process.phase = PersistedProcessPhase::SupervisorRegistered;
+        process.supervisor_pid = Some(pid);
+        process.process_group_id = Some(
+            i32::try_from(pid)
+                .map_err(|_| invalid_stack_state("supervisor pid exceeds platform range"))?,
+        );
+        process.supervisor_start_identity = Some(process_start_identity(pid)?);
+        write_stack_state(path, &state)
+    })
+}
+
+pub(crate) fn unregister_stack_supervisor(path: &Path, binding: &str) -> Result<()> {
+    with_stack_lock(path, || {
+        let mut state = read_stack_state(path)?;
+        let original_len = state.processes.len();
+        state.processes.retain(|process| process.binding != binding);
+        if state.processes.len() == original_len {
+            return Err(invalid_stack_state(
+                "supervisor binding has no launch intent to clear",
+            ));
+        }
+        write_stack_state(path, &state)
+    })
+}
+
+pub(crate) async fn await_stack_launch_authorization(path: &Path, binding: &str) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + STACK_LOCK_TIMEOUT;
+    loop {
+        let authorized = with_stack_lock(path, || {
+            let state = read_stack_state(path)?;
+            Ok(state.launch_complete
+                && state.processes.iter().any(|process| {
+                    process.binding == binding
+                        && process.phase == PersistedProcessPhase::SupervisorRegistered
+                }))
+        })?;
+        if authorized {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            with_stack_lock(path, || {
+                let mut state = read_stack_state(path)?;
+                if !state.launch_complete {
+                    state.processes.retain(|process| process.binding != binding);
+                    write_stack_state(path, &state)?;
+                }
+                Ok(())
+            })?;
+            return Err(invalid_stack_state(
+                "supervisor launch gate was not authorized",
+            ));
+        }
+        tokio::time::sleep(STACK_LOCK_BACKOFF).await;
+    }
+}
+
+pub(crate) fn record_stack_workload(path: &Path, binding: &str, workload_pid: u32) -> Result<()> {
+    with_stack_lock(path, || {
+        let mut state = read_stack_state(path)?;
+        let process = state
+            .processes
+            .iter_mut()
+            .find(|process| process.binding == binding)
+            .ok_or_else(|| invalid_stack_state("workload binding has no supervisor"))?;
+        if process.phase != PersistedProcessPhase::SupervisorRegistered || !state.launch_complete {
+            return Err(invalid_stack_state("workload launch was not authorized"));
+        }
+        process.phase = PersistedProcessPhase::Running;
+        process.workload_pid = Some(workload_pid);
+        process.workload_start_identity = Some(process_start_identity(workload_pid)?);
+        process.started_at_unix_ms = Some(unix_time_ms()?);
+        write_stack_state(path, &state)
+    })
+}
+
+fn remove_stack_state(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(invalid_stack_state(format!(
+            "could not remove durable stack state {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// Read a lifecycle journal only when it still belongs to the invocation
+/// whose processes were observed by the caller.
+///
+/// The caller must hold the persistent adjacent state lock. The journal may
+/// legitimately have been replaced while process shutdown was in progress;
+/// in that case the replacement is reported as a non-match.
+fn read_stack_state_if_invocation_matches(
+    path: &Path,
+    expected: &StackInvocationIdentity,
+) -> Result<Option<PersistedStackState>> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(_) => {
+            let current = read_stack_state(path)?;
+            if current.invocation_identity() != *expected {
+                return Ok(None);
+            }
+            Ok(Some(current))
+        }
+        Err(error) => Err(invalid_stack_state(format!(
+            "could not inspect durable stack state {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn remove_stack_state_if_invocation_matches(
+    path: &Path,
+    expected: &StackInvocationIdentity,
+) -> Result<bool> {
+    if read_stack_state_if_invocation_matches(path, expected)?.is_none() {
+        return Ok(false);
+    }
+    remove_stack_state(path)?;
+    Ok(true)
+}
+
+fn ensure_stack_state_absent(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => {
+            let state = read_stack_state(path)?;
+            let intent_only = !state.launch_complete
+                && state
+                    .processes
+                    .iter()
+                    .all(|process| process.phase == PersistedProcessPhase::Pending);
+            let no_registered_processes = state.processes.is_empty();
+            let conclusively_gone = state
+                .processes
+                .iter()
+                .map(|process| -> Result<bool> {
+                    let supervisor_gone = match process.supervisor_pid {
+                        Some(pid) => observed_process_start_identity(pid)?.is_none(),
+                        None => true,
+                    };
+                    let group_gone = match process.process_group_id {
+                        Some(group) => !process_group_is_alive(group)?,
+                        None => true,
+                    };
+                    Ok(supervisor_gone && group_gone)
+                })
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .all(std::convert::identity);
+            if intent_only || no_registered_processes || conclusively_gone {
+                remove_stack_state(path)
+            } else {
+                Err(invalid_stack_state(format!(
+                    "durable stack state already exists at {}; refusing to orphan its processes",
+                    path.display()
+                )))
+            }
+        }
+        Err(error) => Err(invalid_stack_state(format!(
+            "could not inspect durable stack state {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn ensure_process_lifecycle_supported() -> Result<()> {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        Ok(())
+    } else {
+        Err(invalid_stack_state(
+            "verified stack process identity is supported only on Linux and macOS",
+        ))
+    }
+}
+
+async fn cleanup_registered_supervisors(
+    path: &Path,
+    expected: &StackInvocationIdentity,
+) -> Result<()> {
+    let Some(mut registered) = with_stack_lock(path, || {
+        read_stack_state_if_invocation_matches(path, expected)
+    })?
+    else {
+        return Ok(());
+    };
+    registered
+        .processes
+        .retain(|process| process.phase != PersistedProcessPhase::Pending);
+    if !registered.processes.is_empty() {
+        // Shutdown is permitted only after the durable PID/start-identity pair
+        // has been re-read and verified. Unregistered supervisors observe the
+        // missing journal and exit without ever starting their workload.
+        stop_persisted_processes(&registered).await?;
+    }
+    with_stack_lock(path, || {
+        remove_stack_state_if_invocation_matches(path, expected).map(|_| ())
+    })
+}
+
+fn registered_process_state(mut state: PersistedStackState) -> PersistedStackState {
+    state
+        .processes
+        .retain(|process| process.phase != PersistedProcessPhase::Pending);
+    state
+}
+
+#[cfg(target_os = "linux")]
+fn observed_process_start_identity(pid: u32) -> Result<Option<String>> {
+    let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(invalid_stack_state(format!(
+                "could not read process identity for pid {pid}: {error}"
+            )));
+        }
+    };
+    let delimiter = stat.rfind(')').ok_or_else(|| {
+        invalid_stack_state(format!(
+            "process identity for pid {pid} has no command delimiter"
+        ))
+    })?;
+    let fields = stat[delimiter + 1..].split_whitespace().collect::<Vec<_>>();
+    if fields.first() == Some(&"Z") {
+        return Ok(None);
+    }
+    let start_ticks = fields.get(19).copied().ok_or_else(|| {
+        invalid_stack_state(format!("process identity for pid {pid} is truncated"))
+    })?;
+    start_ticks.parse::<u64>().map_err(|error| {
+        invalid_stack_state(format!(
+            "process identity for pid {pid} is invalid: {error}"
+        ))
+    })?;
+    Ok(Some(format!("linux-starttime:{start_ticks}")))
+}
+
+#[cfg(target_os = "macos")]
+fn observed_process_start_identity(pid: u32) -> Result<Option<String>> {
+    let pid = i32::try_from(pid)
+        .map_err(|_| invalid_stack_state("process identifier exceeds the macOS pid range"))?;
+    let info = match libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid, 0) {
+        Ok(info) => info,
+        Err(error) => {
+            if matches!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+                Err(nix::errno::Errno::ESRCH)
+            ) {
+                return Ok(None);
+            }
+            return Err(invalid_stack_state(format!(
+                "could not read process identity for pid {pid}: {error}"
+            )));
+        }
+    };
+    Ok(Some(format!(
+        "macos-starttime:{}:{}",
+        info.pbi_start_tvsec, info.pbi_start_tvusec
+    )))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn observed_process_start_identity(pid: u32) -> Result<Option<String>> {
+    Err(invalid_stack_state(format!(
+        "verified process identity is unsupported on this platform for pid {pid}"
+    )))
+}
+
+fn process_start_identity(pid: u32) -> Result<String> {
+    observed_process_start_identity(pid)?.ok_or_else(|| {
+        invalid_stack_state(format!(
+            "process {pid} is unavailable for identity verification"
+        ))
+    })
+}
+
+fn verify_persisted_process_owner(process: &PersistedProcessState) -> Result<()> {
+    let pid = process.supervisor_pid.ok_or_else(|| {
+        invalid_stack_state(format!(
+            "binding {} has no registered supervisor",
+            process.binding
+        ))
+    })?;
+    let start_identity = process
+        .supervisor_start_identity
+        .as_deref()
+        .ok_or_else(|| {
+            invalid_stack_state(format!(
+                "binding {} has no supervisor identity",
+                process.binding
+            ))
+        })?;
+    let group = process.process_group_id.ok_or_else(|| {
+        invalid_stack_state(format!("binding {} has no process group", process.binding))
+    })?;
+    match observed_process_start_identity(pid)? {
+        Some(identity) if identity == start_identity => Ok(()),
+        Some(_) => Err(invalid_stack_state(format!(
+            "process {pid} identity changed; refusing to signal process group {group}"
+        ))),
+        None => Err(invalid_stack_state(format!(
+            "process {pid} identity is unavailable; ownership of process group {group} cannot be proven, so it was not signalled"
+        ))),
+    }
+}
+
+fn status_with_liveness(mut state: PersistedStackState) -> Result<StackStatus> {
+    let processes = state
+        .processes
+        .iter()
+        .map(|process| (process.binding.as_str(), process))
+        .collect::<BTreeMap<_, _>>();
+    for row in &mut state.status.bindings {
+        let Some(process) = processes.get(row.binding.name.as_str()) else {
+            row.health_state = BindingHealth::NotApplicable;
+            row.pid = None;
+            row.detail = None;
+            continue;
+        };
+        row.pid = process.workload_pid.or(process.supervisor_pid);
+        let Some(pid) = process.supervisor_pid else {
+            row.health_state = BindingHealth::Starting;
+            row.detail = None;
+            continue;
+        };
+        match observed_process_start_identity(pid)? {
+            Some(identity)
+                if process.supervisor_start_identity.as_deref() == Some(identity.as_str()) =>
+            {
+                if let (Some(workload_pid), Some(workload_identity)) = (
+                    process.workload_pid,
+                    process.workload_start_identity.as_deref(),
+                ) {
+                    match observed_process_start_identity(workload_pid)? {
+                        Some(identity) if identity == workload_identity => {
+                            row.health_state = BindingHealth::Healthy;
+                            row.detail = None;
+                        }
+                        Some(_) => {
+                            row.health_state = BindingHealth::Unhealthy;
+                            row.detail = Some(
+                                "workload identity mismatch; supervisor retained for cleanup"
+                                    .to_owned(),
+                            );
+                        }
+                        None => {
+                            row.health_state = BindingHealth::Unhealthy;
+                            row.detail = Some(
+                                "workload is no longer running; supervisor retained for cleanup"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                } else {
+                    row.health_state = BindingHealth::Starting;
+                    row.detail = None;
+                }
+            }
+            Some(_) => {
+                row.health_state = BindingHealth::Unhealthy;
+                row.detail =
+                    Some("process identity mismatch; refusing lifecycle signals".to_owned());
+            }
+            None => {
+                row.health_state = BindingHealth::Unhealthy;
+                row.detail = Some("recorded process is no longer running".to_owned());
+            }
+        }
+    }
+    Ok(state.status)
+}
+
+#[cfg(unix)]
+fn signal_process_group(process_group_id: i32, signal: nix::sys::signal::Signal) -> Result<()> {
+    match nix::sys::signal::killpg(nix::unistd::Pid::from_raw(process_group_id), signal) {
+        Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
+        Err(error) => Err(invalid_stack_state(format!(
+            "could not signal verified process group {process_group_id}: {error}"
+        ))),
+    }
+}
+
+#[cfg(unix)]
+fn process_group_is_alive(process_group_id: i32) -> Result<bool> {
+    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(-process_group_id), None) {
+        Ok(()) | Err(nix::errno::Errno::EPERM) => Ok(true),
+        Err(nix::errno::Errno::ESRCH) => Ok(false),
+        Err(error) => Err(invalid_stack_state(format!(
+            "could not inspect verified process group {process_group_id}: {error}"
+        ))),
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_process_group(process_group_id: i32, _signal: ()) -> Result<()> {
+    Err(invalid_stack_state(format!(
+        "process-group signalling is unsupported for {process_group_id} on this platform"
+    )))
+}
+
+#[cfg(not(unix))]
+fn process_group_is_alive(process_group_id: i32) -> Result<bool> {
+    Err(invalid_stack_state(format!(
+        "process-group inspection is unsupported for {process_group_id} on this platform"
+    )))
+}
+
+async fn stop_persisted_processes(state: &PersistedStackState) -> Result<()> {
+    for process in &state.processes {
+        verify_persisted_process_owner(process)?;
+    }
+    #[cfg(unix)]
+    {
+        for process in &state.processes {
+            let pid = process.supervisor_pid.expect("validated supervisor pid");
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(
+                    i32::try_from(pid).map_err(|_| {
+                        invalid_stack_state("supervisor pid exceeds platform range")
+                    })?,
+                ),
+                nix::sys::signal::Signal::SIGTERM,
+            )
+            .map_err(|error| {
+                invalid_stack_state(format!(
+                    "could not signal verified supervisor {pid}: {error}"
+                ))
+            })?;
+        }
+        tokio::time::sleep(STACK_SHUTDOWN_GRACE).await;
+        for process in &state.processes {
+            verify_persisted_process_owner(process)?;
+            signal_process_group(
+                process.process_group_id.expect("validated process group"),
+                nix::sys::signal::Signal::SIGKILL,
+            )?;
+        }
+        let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut still_running = false;
+            for process in &state.processes {
+                if process_group_is_alive(
+                    process.process_group_id.expect("validated process group"),
+                )? {
+                    still_running = true;
+                    break;
+                }
+            }
+            if !still_running {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= kill_deadline {
+                return Err(invalid_stack_state(
+                    "verified stack processes remained after SIGKILL; state was retained",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = state;
+        Err(invalid_stack_state(
+            "verified stack shutdown is unsupported on this platform",
+        ))
+    }
+}
+
 fn resolved_environment_assignments(
     manifest: &WorkspaceConfig,
     attachments: &AttachmentPlan,
@@ -2426,17 +3360,11 @@ pub async fn dispatch(
                     Some("stop the planned stack processes".to_owned()),
                 );
             }
-            if args.detach {
-                return Err(RepoboxError::new(
-                    ErrorKind::Runtime,
-                    "stack_not_implemented",
-                    "detached stack supervision lands with P1B-9",
-                )
-                .with_suggestion(
-                    "Run without --detach until supervised stack state is available.",
-                ));
-            }
-
+            let state_path = stack_state_path(&context, &table.environment);
+            ensure_process_lifecycle_supported()?;
+            let _launch_reservation = StackLaunchReservation::acquire(&state_path)?;
+            let mut state_reservation = StackStateReservation::acquire(&state_path)?;
+            ensure_stack_state_absent(&state_path)?;
             let (base_bundle, tooling_bundle) = materialize_stack_bundles(&context.config).await?;
             let cached_master =
                 cached_workspace_master_key(&context, &tooling_bundle, cli.no_input)?;
@@ -2461,14 +3389,54 @@ pub async fn dispatch(
             output.stream("plan", &plan)?;
 
             let recipes = local_exec_recipes(&context, &table)?;
+            let recorded_at_unix_ms = unix_time_ms()?;
+            let launches = recipes
+                .into_iter()
+                .map(|(binding, working_directory, argv)| {
+                    let token = Uuid::new_v4().to_string();
+                    (binding, working_directory, argv, token)
+                })
+                .collect::<Vec<_>>();
+            let expected_processes = launches.len();
+            let pending_state = PersistedStackState {
+                state_version: STACK_STATE_VERSION,
+                invocation_id: Uuid::new_v4().to_string(),
+                launch_complete: false,
+                status: sanitize_status(stack_status_from_table(&table, &BTreeMap::new())),
+                processes: launches
+                    .iter()
+                    .map(|(binding, _, _, token)| PersistedProcessState {
+                        binding: binding.clone(),
+                        launch_token_sha256: launch_token_digest(token),
+                        phase: PersistedProcessPhase::Pending,
+                        supervisor_pid: None,
+                        process_group_id: None,
+                        supervisor_start_identity: None,
+                        workload_pid: None,
+                        workload_start_identity: None,
+                        started_at_unix_ms: None,
+                    })
+                    .collect(),
+                recorded_at_unix_ms,
+            };
+            let invocation_identity = pending_state.invocation_identity();
+            write_stack_state(&state_path, &pending_state)?;
+            crash_stack_coordinator_at("pending_journal");
+            state_reservation.release();
             let mut processes = tokio::task::JoinSet::new();
+            let mut spawned_receivers = Vec::new();
             let output_lock = std::sync::Arc::new(std::sync::Mutex::new(()));
-            for (binding, working_directory, argv) in recipes {
+            for (binding, working_directory, argv, launch_token) in launches {
+                let recorded_binding = binding.clone();
                 let process_output = output.clone();
                 let variables = environment.variables.clone();
                 let redactor = environment.redactor.clone();
                 let process_cancellation = cancellation.clone();
                 let process_output_lock = output_lock.clone();
+                let detach = args.detach;
+                let (spawned_sender, spawned_receiver) = tokio::sync::oneshot::channel();
+                spawned_receivers.push((recorded_binding.clone(), spawned_receiver));
+                let supervisor_state_path = state_path.clone();
                 processes.spawn(async move {
                     {
                         let _guard = process_output_lock
@@ -2487,10 +3455,17 @@ pub async fn dispatch(
                         crate::app::StackProcessOptions {
                             inherit_stdin: false,
                             output_lock: process_output_lock.clone(),
+                            detach,
+                            spawned: Some(spawned_sender),
+                            supervisor: Some(crate::app::StackSupervisorLaunch {
+                                state_path: supervisor_state_path,
+                                binding: recorded_binding,
+                                launch_token,
+                            }),
                         },
                     )
                     .await;
-                    if result.is_ok() {
+                    if result.is_ok() && !detach {
                         let _guard = process_output_lock
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2500,17 +3475,139 @@ pub async fn dispatch(
                     result
                 });
             }
+            let mut spawn_error = None;
+            let mut launch_authorizations = Vec::new();
+            for (binding, receiver) in spawned_receivers {
+                let Ok(spawned) = receiver.await else {
+                    spawn_error.get_or_insert_with(|| {
+                        RepoboxError::new(
+                            ErrorKind::Runtime,
+                            "native_runtime_failed",
+                            format!(
+                                "stack process `{binding}` exited before identity was recorded"
+                            ),
+                        )
+                        .with_suggestion(
+                            "Inspect the binding's exec recipe, then retry `repobox stack up`.",
+                        )
+                    });
+                    continue;
+                };
+                let Some(authorization) = spawned.authorization else {
+                    spawn_error.get_or_insert_with(|| {
+                        invalid_stack_state(format!(
+                            "stack supervisor `{binding}` did not provide a launch gate"
+                        ))
+                    });
+                    continue;
+                };
+                launch_authorizations.push((binding, authorization));
+            }
+            if let Some(error) = spawn_error {
+                let cleanup =
+                    cleanup_registered_supervisors(&state_path, &invocation_identity).await;
+                cancellation.cancel();
+                while processes.join_next().await.is_some() {}
+                cleanup?;
+                return Err(error);
+            }
+            let registration_deadline = tokio::time::Instant::now() + STACK_LOCK_TIMEOUT;
+            let state = loop {
+                let registered = with_stack_lock(&state_path, || {
+                    let mut state = read_stack_state(&state_path)?;
+                    if state.processes.len() == expected_processes
+                        && state.processes.iter().all(|process| {
+                            process.phase == PersistedProcessPhase::SupervisorRegistered
+                        })
+                    {
+                        state.launch_complete = true;
+                        write_stack_state(&state_path, &state)?;
+                        crash_stack_coordinator_at("launch_complete_before_gate");
+                        Ok(Some(state))
+                    } else {
+                        Ok(None)
+                    }
+                })?;
+                if let Some(state) = registered {
+                    break state;
+                }
+                if tokio::time::Instant::now() >= registration_deadline {
+                    spawn_error = Some(invalid_stack_state(
+                        "timed out waiting for supervisor registration",
+                    ));
+                    break with_stack_lock(&state_path, || read_stack_state(&state_path))?;
+                }
+                tokio::time::sleep(STACK_LOCK_BACKOFF).await;
+            };
+            if let Some(error) = spawn_error {
+                let cleanup =
+                    cleanup_registered_supervisors(&state_path, &invocation_identity).await;
+                cancellation.cancel();
+                while processes.join_next().await.is_some() {}
+                cleanup?;
+                return Err(error);
+            }
+            for (binding, authorization) in launch_authorizations {
+                if authorization.send(()).is_err() {
+                    spawn_error.get_or_insert_with(|| {
+                        invalid_stack_state(format!(
+                            "stack supervisor `{binding}` exited before gate release"
+                        ))
+                    });
+                }
+            }
+            if let Some(error) = spawn_error {
+                let cleanup =
+                    cleanup_registered_supervisors(&state_path, &invocation_identity).await;
+                cancellation.cancel();
+                while processes.join_next().await.is_some() {}
+                cleanup?;
+                return Err(error);
+            }
+            let workload_deadline = tokio::time::Instant::now() + STACK_LOCK_TIMEOUT;
+            loop {
+                let running = with_stack_lock(&state_path, || {
+                    let state = read_stack_state(&state_path)?;
+                    Ok(state.processes.len() == expected_processes
+                        && state
+                            .processes
+                            .iter()
+                            .all(|process| process.phase == PersistedProcessPhase::Running))
+                })?;
+                if running {
+                    break;
+                }
+                if tokio::time::Instant::now() >= workload_deadline {
+                    let error = invalid_stack_state(
+                        "timed out waiting for supervised workloads to become durable",
+                    );
+                    let cleanup =
+                        cleanup_registered_supervisors(&state_path, &invocation_identity).await;
+                    cancellation.cancel();
+                    while processes.join_next().await.is_some() {}
+                    cleanup?;
+                    return Err(error);
+                }
+                tokio::time::sleep(STACK_LOCK_BACKOFF).await;
+            }
+            let _ = state;
             while let Some(result) = processes.join_next().await {
                 match result {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
+                        let cleanup =
+                            cleanup_registered_supervisors(&state_path, &invocation_identity).await;
                         cancellation.cancel();
                         while processes.join_next().await.is_some() {}
+                        cleanup?;
                         return Err(error);
                     }
                     Err(error) => {
+                        let cleanup =
+                            cleanup_registered_supervisors(&state_path, &invocation_identity).await;
                         cancellation.cancel();
                         while processes.join_next().await.is_some() {}
+                        cleanup?;
                         return Err(RepoboxError::new(
                             ErrorKind::Runtime,
                             "native_runtime_failed",
@@ -2518,6 +3615,12 @@ pub async fn dispatch(
                         ));
                     }
                 }
+            }
+            if !args.detach {
+                with_stack_lock(&state_path, || {
+                    remove_stack_state_if_invocation_matches(&state_path, &invocation_identity)
+                        .map(|_| ())
+                })?;
             }
             output.stream_mutation(
                 &plan,
@@ -2599,6 +3702,9 @@ pub async fn dispatch(
                 crate::app::StackProcessOptions {
                     inherit_stdin: !cli.no_input,
                     output_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+                    detach: false,
+                    spawned: None,
+                    supervisor: None,
                 },
             )
             .await?;
@@ -2608,33 +3714,96 @@ pub async fn dispatch(
                 Some("stop any processes started for this stack".to_owned()),
             )
         }
+        StackCommand::Down(args) => {
+            let environment = selected_environment(repository, args.environment.as_deref()).await?;
+            let state_path = stack_state_path(&context, &environment);
+            let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
+            let invocation_identity = state.invocation_identity();
+            let registered = registered_process_state(state.clone());
+            for process in &registered.processes {
+                verify_persisted_process_owner(process)?;
+            }
+            if !cli.dry_run {
+                if !registered.processes.is_empty() {
+                    stop_persisted_processes(&registered).await?;
+                }
+                with_stack_lock(&state_path, || {
+                    remove_stack_state_if_invocation_matches(&state_path, &invocation_identity)
+                        .map(|_| ())
+                })?;
+            }
+            output.mutation(
+                "stack down",
+                &serde_json::json!({
+                    "workspace": state.status.workspace,
+                    "environment": state.status.environment,
+                    "stopped": !cli.dry_run,
+                }),
+                if cli.dry_run {
+                    "stack shutdown validated; no processes were signalled"
+                } else {
+                    "stack processes stopped"
+                },
+                Some(format!(
+                    "repobox stack up --environment {environment} --detach --yes"
+                )),
+                Some("restart the stopped stack processes".to_owned()),
+            )
+        }
         StackCommand::Status(args) => {
             let environment = selected_environment(repository, args.environment.as_deref()).await?;
-            let local =
-                env::var_os("REPOBOX_LOCAL").map(|value| value.to_string_lossy().into_owned());
-            let branch =
-                env::var_os("REPOBOX_BRANCH").map(|value| value.to_string_lossy().into_owned());
-            let table = resolve_modes(
-                &context.config,
-                &environment,
-                &ModeSelections {
-                    flags: BTreeMap::new(),
-                    env: environment_mode_selections(local.as_deref(), branch.as_deref())?,
-                },
-                cli.yes,
-            )?;
-            let status = stack_status_from_table(&table, &BTreeMap::new());
+            let state_path = stack_state_path(&context, &environment);
+            let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
+            let status = status_with_liveness(state)?;
             output.data("stack status", &status)
+        }
+        StackCommand::Url(args) => {
+            let environment = selected_environment(repository, None).await?;
+            let state_path = stack_state_path(&context, &environment);
+            let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
+            let urls = state
+                .status
+                .bindings
+                .iter()
+                .filter(|row| {
+                    args.binding
+                        .as_deref()
+                        .is_none_or(|binding| binding == row.binding.name)
+                })
+                .filter_map(|row| {
+                    row.binding
+                        .url
+                        .as_ref()
+                        .map(|url| (row.binding.name.clone(), url.clone()))
+                })
+                .collect::<BTreeMap<_, _>>();
+            if let Some(binding) = args.binding
+                && !state
+                    .status
+                    .bindings
+                    .iter()
+                    .any(|row| row.binding.name == binding)
+            {
+                return Err(StackErrorCode::UnknownBinding.error(format!(
+                    "binding `{binding}` is not present in the persisted stack status"
+                )));
+            }
+            output.data(
+                "stack url",
+                &serde_json::json!({"environment": environment, "urls": urls}),
+            )
         }
         other => {
             let verb = match other {
-                StackCommand::Down(_) => "down",
-                StackCommand::Url(_) => "url",
                 StackCommand::List(_) => "list",
                 StackCommand::Prune(_) => "prune",
                 StackCommand::Logs(_) => "logs",
                 StackCommand::Restart(_) => "restart",
-                StackCommand::Up(_) | StackCommand::Status(_) | StackCommand::Exec(_) => {
+                StackCommand::Up(_)
+                | StackCommand::Down(_)
+                | StackCommand::Status(_)
+                | StackCommand::Url(_)
+                | StackCommand::Exec(_) => {
                     unreachable!()
                 }
             };
@@ -2930,6 +4099,365 @@ mod tests {
         let _: StackStatus =
             serde_json::from_value(json["data"].clone()).expect("deserialize AX-3 status data");
         assert!(!json.to_string().contains(STATUS_PRIVATE_SENTINEL));
+    }
+
+    #[test]
+    fn persisted_stack_state_is_secret_free() {
+        let status = super::sanitize_status(stack_status_from_table(
+            &status_table_with_private_metadata(),
+            &BTreeMap::new(),
+        ));
+        let state = super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+            launch_complete: true,
+            status,
+            processes: vec![super::PersistedProcessState {
+                binding: "api".to_owned(),
+                launch_token_sha256: "0".repeat(64),
+                phase: super::PersistedProcessPhase::Running,
+                supervisor_pid: Some(4242),
+                process_group_id: Some(4242),
+                supervisor_start_identity: Some("linux-starttime:123".to_owned()),
+                workload_pid: Some(4243),
+                workload_start_identity: Some("linux-starttime:124".to_owned()),
+                started_at_unix_ms: Some(1),
+            }],
+            recorded_at_unix_ms: 2,
+        };
+        let value = serde_json::to_value(&state).expect("serialize persisted state");
+        assert_eq!(
+            value
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "processes",
+                "recorded_at_unix_ms",
+                "state_version",
+                "status",
+                "launch_complete",
+                "invocation_id",
+            ])
+        );
+        let serialized = value.to_string();
+        for forbidden in [
+            STATUS_PRIVATE_SENTINEL,
+            "attachment_env",
+            "build_arg_names",
+            "environment_variables",
+            "argv",
+            "secret",
+        ] {
+            assert!(!serialized.contains(forbidden), "persisted {forbidden}");
+        }
+    }
+
+    fn assert_old_cleanup_preserves_replacement_journal() {
+        let directory = tempdir().expect("create temporary state directory");
+        let state_path = directory.path().join("stack/state.json");
+        let status = super::sanitize_status(stack_status_from_table(
+            &status_table_with_private_metadata(),
+            &BTreeMap::new(),
+        ));
+        let old = super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+            launch_complete: false,
+            status: status.clone(),
+            processes: vec![super::PersistedProcessState {
+                binding: "api".to_owned(),
+                launch_token_sha256: "0".repeat(64),
+                phase: super::PersistedProcessPhase::Pending,
+                supervisor_pid: None,
+                process_group_id: None,
+                supervisor_start_identity: None,
+                workload_pid: None,
+                workload_start_identity: None,
+                started_at_unix_ms: None,
+            }],
+            recorded_at_unix_ms: 1,
+        };
+        let replacement = super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-000000000002".to_owned(),
+            launch_complete: false,
+            status,
+            processes: vec![super::PersistedProcessState {
+                binding: "api".to_owned(),
+                launch_token_sha256: "1".repeat(64),
+                phase: super::PersistedProcessPhase::Pending,
+                supervisor_pid: None,
+                process_group_id: None,
+                supervisor_start_identity: None,
+                workload_pid: None,
+                workload_start_identity: None,
+                started_at_unix_ms: None,
+            }],
+            recorded_at_unix_ms: 2,
+        };
+        let old_identity = old.invocation_identity();
+        let mut progressed_old = old.clone();
+        progressed_old.launch_complete = true;
+        progressed_old.processes[0].phase = super::PersistedProcessPhase::Running;
+        progressed_old.processes[0].supervisor_pid = Some(4242);
+        progressed_old.processes[0].process_group_id = Some(4242);
+        progressed_old.processes[0].supervisor_start_identity =
+            Some("linux-starttime:123".to_owned());
+        progressed_old.processes[0].workload_pid = Some(4243);
+        progressed_old.processes[0].workload_start_identity =
+            Some("linux-starttime:124".to_owned());
+        progressed_old.processes[0].started_at_unix_ms = Some(3);
+        assert_eq!(
+            old_identity,
+            progressed_old.invocation_identity(),
+            "lifecycle transitions changed the invocation identity"
+        );
+        progressed_old.processes.clear();
+        assert_eq!(
+            old_identity,
+            progressed_old.invocation_identity(),
+            "supervisor unregister changed the invocation identity"
+        );
+
+        super::with_stack_lock(&state_path, || super::write_stack_state(&state_path, &old))
+            .expect("write old invocation");
+        // This deterministic replacement models a second `stack up` winning
+        // the state lock after the old cleanup released it to wait for exit.
+        super::with_stack_lock(&state_path, || {
+            super::write_stack_state(&state_path, &replacement)
+        })
+        .expect("install replacement invocation");
+
+        let removed = super::with_stack_lock(&state_path, || {
+            super::remove_stack_state_if_invocation_matches(&state_path, &old_identity)
+        })
+        .expect("compare-and-remove old invocation");
+        assert!(!removed, "old cleanup removed the replacement journal");
+        assert_eq!(
+            super::with_stack_lock(&state_path, || { super::read_stack_state(&state_path) })
+                .expect("replacement journal remains")
+                .invocation_identity(),
+            replacement.invocation_identity()
+        );
+
+        let replacement_identity = replacement.invocation_identity();
+        assert!(
+            super::with_stack_lock(&state_path, || {
+                super::remove_stack_state_if_invocation_matches(&state_path, &replacement_identity)
+            })
+            .expect("remove owned replacement invocation")
+        );
+        assert!(!state_path.exists());
+    }
+
+    #[test]
+    fn failed_launch_cleanup_does_not_delete_replacement_journal() {
+        assert_old_cleanup_preserves_replacement_journal();
+    }
+
+    #[test]
+    fn stack_down_cleanup_does_not_delete_replacement_journal() {
+        assert_old_cleanup_preserves_replacement_journal();
+    }
+
+    #[test]
+    fn natural_exit_cleanup_does_not_delete_replacement_journal() {
+        assert_old_cleanup_preserves_replacement_journal();
+    }
+
+    #[test]
+    fn empty_invocations_in_the_same_millisecond_have_distinct_identities() {
+        let status = super::sanitize_status(stack_status_from_table(
+            &status_table_with_private_metadata(),
+            &BTreeMap::new(),
+        ));
+        let first = super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+            launch_complete: false,
+            status: status.clone(),
+            processes: Vec::new(),
+            recorded_at_unix_ms: 1,
+        };
+        let second = super::PersistedStackState {
+            invocation_id: "00000000-0000-4000-8000-000000000002".to_owned(),
+            ..first.clone()
+        };
+
+        assert_ne!(first.invocation_identity(), second.invocation_identity());
+        super::validate_persisted_state(&first).expect("first empty invocation is valid");
+        super::validate_persisted_state(&second).expect("second empty invocation is valid");
+    }
+
+    #[test]
+    fn stack_state_reservation_is_same_inode_and_exclusive() {
+        let directory = tempdir().expect("create temporary state directory");
+        let state_path = directory.path().join("stack/state.json");
+
+        let first = super::StackStateReservation::acquire(&state_path)
+            .expect("first up reserves stack state");
+        let lock_path = directory.path().join("stack/state.lock");
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&lock_path).expect("lock metadata").ino()
+        };
+        let error = super::StackStateReservation::acquire_without_waiting(&state_path)
+            .err()
+            .expect("concurrent up must be rejected");
+        assert_eq!(error.code, "stack_state_invalid");
+
+        drop(first);
+        let mut second = super::StackStateReservation::acquire(&state_path)
+            .expect("reservation is released when the first attempt exits");
+        second.release();
+        assert!(lock_path.exists(), "persistent lock inode was removed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                fs::metadata(&lock_path).expect("lock metadata").ino(),
+                inode
+            );
+        }
+    }
+
+    #[test]
+    fn live_launch_coordinator_blocks_pending_journal_reclaim() {
+        let directory = tempdir().expect("create temporary state directory");
+        let state_path = directory.path().join("stack/state.json");
+
+        let first = super::StackLaunchReservation::acquire(&state_path)
+            .expect("first coordinator reserves the launch window");
+        let lock_path = directory.path().join("stack/state.launch.lock");
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let metadata = fs::metadata(&lock_path).expect("launch lock metadata");
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+            metadata.ino()
+        };
+        let error = super::StackLaunchReservation::acquire_without_waiting(&state_path)
+            .err()
+            .expect("a live coordinator must block pending-journal reclaim");
+        assert_eq!(error.code, "stack_state_invalid");
+
+        drop(first);
+        let second = super::StackLaunchReservation::acquire(&state_path)
+            .expect("coordinator exit releases the launch window");
+        drop(second);
+        assert!(lock_path.exists(), "persistent launch lock was removed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                fs::metadata(&lock_path)
+                    .expect("launch lock metadata")
+                    .ino(),
+                inode
+            );
+        }
+    }
+
+    #[test]
+    fn stack_state_lock_contention_is_bounded_and_recoverable() {
+        stack_state_reservation_is_same_inode_and_exclusive();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leader_exit_does_not_hide_surviving_process_group_members() {
+        use std::os::unix::process::CommandExt;
+
+        let directory = tempdir().expect("create descendant marker directory");
+        let marker = directory.path().join("descendant.pid");
+        let script = format!(
+            "(trap '' TERM; while :; do sleep 1; done) & echo $! > {}; trap 'exit 0' TERM; wait",
+            marker.display()
+        );
+        let mut child = std::process::Command::new("sh");
+        child.arg("-c").arg(script).process_group(0);
+        let child = child.spawn().expect("spawn isolated process group");
+        let leader_pid = i32::try_from(child.id()).expect("leader pid fits i32");
+        for _ in 0..100 {
+            if marker.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(marker.exists(), "descendant did not start");
+        super::signal_process_group(leader_pid, nix::sys::signal::Signal::SIGTERM)
+            .expect("signal process group");
+        let waiter = std::thread::spawn(move || {
+            let mut child = child;
+            child.wait().expect("reap process-group leader")
+        });
+        let _leader_status = waiter.join().expect("join leader waiter");
+        assert!(
+            super::process_group_is_alive(leader_pid).expect("inspect surviving group"),
+            "missing leader was mistaken for an empty process group"
+        );
+        super::signal_process_group(leader_pid, nix::sys::signal::Signal::SIGKILL)
+            .expect("clean surviving descendant");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_leader_never_authorizes_signalling_surviving_descendants() {
+        use std::os::unix::process::CommandExt;
+
+        let directory = tempdir().expect("create descendant marker directory");
+        let marker = directory.path().join("descendant.pid");
+        let script = format!(
+            "(trap '' TERM; while :; do sleep 1; done) & echo $! > {}; trap 'exit 0' TERM; wait",
+            marker.display()
+        );
+        let mut child = std::process::Command::new("sh");
+        child.arg("-c").arg(script).process_group(0);
+        let mut child = child.spawn().expect("spawn isolated process group");
+        let leader_pid = i32::try_from(child.id()).expect("leader pid fits i32");
+        let recorded = super::PersistedProcessState {
+            binding: "api".to_owned(),
+            launch_token_sha256: "0".repeat(64),
+            phase: super::PersistedProcessPhase::Running,
+            supervisor_pid: Some(child.id()),
+            process_group_id: Some(leader_pid),
+            supervisor_start_identity: Some(
+                super::process_start_identity(child.id()).expect("record leader identity"),
+            ),
+            workload_pid: Some(child.id()),
+            workload_start_identity: Some(
+                super::process_start_identity(child.id()).expect("record workload identity"),
+            ),
+            started_at_unix_ms: Some(1),
+        };
+        for _ in 0..100 {
+            if marker.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(marker.exists(), "descendant did not start");
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(leader_pid),
+            nix::sys::signal::Signal::SIGTERM,
+        )
+        .expect("stop leader only");
+        let status = child.wait().expect("reap process-group leader");
+        assert!(status.success());
+
+        let error = super::verify_persisted_process_owner(&recorded)
+            .expect_err("missing recorded leader must fail closed");
+        assert_eq!(error.code, "stack_state_invalid");
+        assert!(
+            super::process_group_is_alive(leader_pid).expect("inspect surviving group"),
+            "ownership failure unexpectedly signalled the descendant"
+        );
+        super::signal_process_group(leader_pid, nix::sys::signal::Signal::SIGKILL)
+            .expect("clean surviving descendant");
     }
 
     #[test]
