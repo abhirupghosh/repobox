@@ -36,6 +36,12 @@ struct RuntimeLogRelease(Option<Box<dyn FnOnce() + Send + Sync>>);
 
 impl Drop for RuntimeLogRelease {
     fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl RuntimeLogRelease {
+    fn release(&mut self) {
         if let Some(release) = self.0.take() {
             release();
         }
@@ -80,7 +86,9 @@ impl RuntimeLogStream {
 
     /// Waits for the stream child to exit without separating it from its release guard.
     pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        self.child.wait().await
+        let status = self.child.wait().await?;
+        self.release_on_drop.release();
+        Ok(status)
     }
 
     /// Stops an interrupted stream under its validated child-control policy.
@@ -88,7 +96,9 @@ impl RuntimeLogStream {
         &mut self,
         delivery: InterruptDelivery,
     ) -> Result<(std::process::ExitStatus, bool)> {
-        stop_interrupted_runtime(&mut self.child, delivery).await
+        let result = stop_interrupted_runtime(&mut self.child, delivery).await?;
+        self.release_on_drop.release();
+        Ok(result)
     }
 
     /// Returns the validated policy controlling interruption and cleanup.
@@ -659,7 +669,7 @@ mod tests {
     use std::path::Path;
     #[cfg(target_os = "linux")]
     use std::process::Stdio;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     #[cfg(target_os = "linux")]
     use std::time::Duration;
@@ -843,6 +853,37 @@ mod tests {
 
         drop(stream);
         assert!(released.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn reaped_log_stream_releases_reservation_while_retained() {
+        let releases = Arc::new(AtomicUsize::new(0));
+        let release_count = Arc::clone(&releases);
+        let child = tokio::process::Command::new("rustc")
+            .arg("--version")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stream = RuntimeLogStream::new(
+            child,
+            RuntimeChildControl::Immediate,
+            false,
+            "test",
+            "test_logs_failed",
+            "test logs",
+        )
+        .await
+        .unwrap()
+        .with_release_on_drop(move || {
+            release_count.fetch_add(1, Ordering::SeqCst);
+        });
+
+        stream.wait().await.unwrap();
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+        assert_eq!(stream.diagnostic_service, "test");
+        drop(stream);
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
     }
 
     #[test]
