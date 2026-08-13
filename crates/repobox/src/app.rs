@@ -1,8 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
-#[cfg(unix)]
-use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -17,6 +15,13 @@ use repobox_core::runtime::RuntimeDriver;
 use repobox_core::state::EnvironmentStatus;
 use repobox_core::workspace::WorkspaceConfig;
 use repobox_core::{ErrorKind, RepoboxError, Result};
+#[cfg(unix)]
+use repobox_process::configure_native_process_group;
+use repobox_process::{
+    InterruptDelivery, ManagedRuntimeChild, RuntimeChildControl, cancellation_requested,
+    native_child_control, native_inherits_stdin, native_runtime_forced_cleanup_incomplete,
+    stop_interrupted_runtime, wait_native_runtime_child,
+};
 use repobox_provider_planetscale::{
     PlanetScaleClient, PlanetScaleCredentials, PlanetScaleDeviceAuth,
 };
@@ -42,51 +47,6 @@ use crate::environment::{
 use crate::initialize;
 use crate::output::Output;
 use crate::tui::{DashboardEvent, DashboardOptions};
-
-const NATIVE_RUNTIME_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(10);
-const FOREGROUND_SIGNAL_PROPAGATION_GRACE_PERIOD: Duration = Duration::from_millis(50);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RuntimeChildControl {
-    Immediate,
-    NativeForeground,
-    NativeIsolated,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum InterruptDelivery {
-    Forward,
-    ForegroundAlreadySignaled,
-}
-
-impl RuntimeChildControl {
-    fn isolates_process_group(self) -> bool {
-        matches!(self, Self::NativeIsolated)
-    }
-
-    fn supports_graceful_interrupt(self) -> bool {
-        cfg!(unix) && !matches!(self, Self::Immediate)
-    }
-}
-
-fn native_child_control(interactive: bool, structured_output: bool) -> RuntimeChildControl {
-    if interactive && !structured_output {
-        RuntimeChildControl::NativeForeground
-    } else {
-        RuntimeChildControl::NativeIsolated
-    }
-}
-
-fn native_inherits_stdin(interactive: bool, structured_output: bool) -> bool {
-    interactive && !structured_output
-}
-
-#[cfg(unix)]
-fn configure_native_process_group(command: &mut TokioCommand, control: RuntimeChildControl) {
-    if control.isolates_process_group() {
-        command.process_group(0);
-    }
-}
 
 pub async fn run(cli: Cli, output: &Output, cancellation: &OperationCancellation) -> Result<()> {
     maybe_update_notice(&cli, output).await;
@@ -758,302 +718,14 @@ struct LogStreamOptions {
     output_lock: Option<std::sync::Arc<std::sync::Mutex<()>>>,
 }
 
-struct ManagedRuntimeChild {
-    child: tokio::process::Child,
-    #[cfg(unix)]
-    process_group: Option<nix::unistd::Pid>,
-    control: RuntimeChildControl,
-    active: bool,
-}
-
-impl ManagedRuntimeChild {
-    fn new(child: tokio::process::Child, control: RuntimeChildControl) -> Self {
-        #[cfg(unix)]
-        let process_group = control
-            .isolates_process_group()
-            .then(|| child.id())
-            .flatten()
-            .and_then(|id| i32::try_from(id).ok())
-            .map(nix::unistd::Pid::from_raw);
-        Self {
-            child,
-            #[cfg(unix)]
-            process_group,
-            control,
-            active: true,
-        }
-    }
-
-    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        let status = self.child.wait().await?;
-        self.active = false;
-        #[cfg(unix)]
-        {
-            self.process_group = None;
-        }
-        Ok(status)
-    }
-
-    #[cfg(unix)]
-    fn signal_process_group(&self, signal: nix::sys::signal::Signal) -> std::io::Result<()> {
-        let Some(process_group) = self.process_group else {
-            return Ok(());
-        };
-        match nix::sys::signal::killpg(process_group, signal) {
-            Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
-            Err(error) => Err(std::io::Error::from_raw_os_error(error as i32)),
-        }
-    }
-
-    #[cfg(unix)]
-    fn signal_child(&self, signal: nix::sys::signal::Signal) -> std::io::Result<()> {
-        let Some(pid) = self
-            .child
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .map(nix::unistd::Pid::from_raw)
-        else {
-            return Ok(());
-        };
-        match nix::sys::signal::kill(pid, signal) {
-            Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
-            Err(error) => Err(std::io::Error::from_raw_os_error(error as i32)),
-        }
-    }
-
-    fn send_graceful_interrupt(&mut self) -> std::io::Result<bool> {
-        if !self.control.supports_graceful_interrupt() {
-            self.child.start_kill()?;
-            return Ok(false);
-        }
-        #[cfg(unix)]
-        {
-            match self.control {
-                RuntimeChildControl::NativeIsolated => {
-                    self.signal_process_group(nix::sys::signal::Signal::SIGINT)?;
-                    return Ok(true);
-                }
-                RuntimeChildControl::NativeForeground => {
-                    self.signal_child(nix::sys::signal::Signal::SIGINT)?;
-                    return Ok(true);
-                }
-                RuntimeChildControl::Immediate => {}
-            }
-        }
-        debug_assert!(!self.control.supports_graceful_interrupt());
-        self.child.start_kill()?;
-        Ok(false)
-    }
-
-    fn start_kill(&mut self) -> std::io::Result<()> {
-        #[cfg(unix)]
-        if self.control.isolates_process_group() {
-            self.signal_process_group(nix::sys::signal::Signal::SIGKILL)?;
-        }
-        match self.child.start_kill() {
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
-            result => result,
-        }
-    }
-}
-
-impl Drop for ManagedRuntimeChild {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        #[cfg(unix)]
-        if self.control.isolates_process_group() {
-            let _ = self.signal_process_group(nix::sys::signal::Signal::SIGKILL);
-        }
-        let _ = self.child.start_kill();
-    }
-}
-
-async fn stop_interrupted_runtime(
-    child: &mut ManagedRuntimeChild,
-    delivery: InterruptDelivery,
-) -> Result<(std::process::ExitStatus, bool)> {
-    let control = child.control;
-    let graceful = match delivery {
-        InterruptDelivery::Forward => child.send_graceful_interrupt().map_err(|error| {
-            native_runtime_cleanup_io_error(control, "deliver interrupt", error)
-        })?,
-        InterruptDelivery::ForegroundAlreadySignaled => {
-            debug_assert_eq!(child.control, RuntimeChildControl::NativeForeground);
-            true
-        }
-    };
-    if graceful {
-        if let Ok(status) =
-            tokio::time::timeout(NATIVE_RUNTIME_SHUTDOWN_GRACE_PERIOD, child.wait()).await
-        {
-            return status
-                .map(|status| (status, false))
-                .map_err(|error| native_runtime_cleanup_io_error(control, "reap child", error));
-        }
-        child
-            .start_kill()
-            .map_err(|error| native_runtime_cleanup_io_error(control, "force-stop child", error))?;
-        let status = child.wait().await.map_err(|error| {
-            native_runtime_cleanup_io_error(control, "reap forced child", error)
-        })?;
-        return Ok((status, true));
-    }
-    let status = child
-        .wait()
-        .await
-        .map_err(|error| native_runtime_cleanup_io_error(control, "reap child", error))?;
-    Ok((status, false))
-}
-
-async fn foreground_ctrl_c(control: RuntimeChildControl) -> std::io::Result<()> {
-    if control == RuntimeChildControl::NativeForeground {
-        tokio::signal::ctrl_c().await
-    } else {
-        std::future::pending::<std::io::Result<()>>().await
-    }
-}
-
-async fn wait_native_runtime_child(
-    child: tokio::process::Child,
-    cancellation: &OperationCancellation,
-    control: RuntimeChildControl,
-) -> Result<(std::process::ExitStatus, bool)> {
-    let mut child = ManagedRuntimeChild::new(child, control);
-    let foreground_signal = foreground_ctrl_c(control);
-    tokio::pin!(foreground_signal);
-    tokio::select! {
-        biased;
-        signal = &mut foreground_signal => {
-            signal.map_err(|error| {
-                native_runtime_cleanup_io_error(control, "observe foreground Ctrl-C", error)
-            })?;
-            let (status, forced) = stop_interrupted_runtime(
-                &mut child,
-                InterruptDelivery::ForegroundAlreadySignaled,
-            ).await?;
-            if forced {
-                return Err(native_runtime_forced_cleanup_incomplete(control));
-            }
-            Ok((status, true))
-        }
-        () = cancellation.cancelled() => {
-            let delivery = if control == RuntimeChildControl::NativeForeground {
-                match tokio::time::timeout(
-                    FOREGROUND_SIGNAL_PROPAGATION_GRACE_PERIOD,
-                    &mut foreground_signal,
-                ).await {
-                    Ok(signal) => {
-                        signal.map_err(|error| {
-                            native_runtime_cleanup_io_error(
-                                control,
-                                "observe foreground Ctrl-C",
-                                error,
-                            )
-                        })?;
-                        InterruptDelivery::ForegroundAlreadySignaled
-                    }
-                    Err(_) => InterruptDelivery::Forward,
-                }
-            } else {
-                InterruptDelivery::Forward
-            };
-            let (status, forced) =
-                stop_interrupted_runtime(&mut child, delivery).await?;
-            if forced {
-                return Err(native_runtime_forced_cleanup_incomplete(control));
-            }
-            Ok((status, true))
-        }
-        status = child.wait() => {
-            let status = status?;
-            let interrupted = native_foreground_status_was_interrupted(status, control);
-            Ok((status, interrupted))
-        },
-    }
-}
-
-fn native_foreground_status_was_interrupted(
-    status: std::process::ExitStatus,
-    control: RuntimeChildControl,
-) -> bool {
-    if control != RuntimeChildControl::NativeForeground {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        status.signal() == Some(nix::libc::SIGINT) || status.code() == Some(128 + nix::libc::SIGINT)
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
-}
-
-fn native_runtime_cleanup_io_error(
-    control: RuntimeChildControl,
-    action: &str,
-    error: std::io::Error,
-) -> RepoboxError {
-    let cleanup_target = if cfg!(unix) && control.isolates_process_group() {
-        "isolated process-group cleanup"
-    } else {
-        "child-process cleanup"
-    };
-    native_runtime_cleanup_incomplete(
-        format!("failed to {action} during interruption: {error}"),
-        format!("{cleanup_target} could not be confirmed"),
-    )
-}
-
-fn native_runtime_forced_cleanup_incomplete(control: RuntimeChildControl) -> RepoboxError {
-    let forced_cleanup = if cfg!(unix) && control.isolates_process_group() {
-        "its process group was killed"
-    } else {
-        "the child process was killed"
-    };
-    native_runtime_cleanup_incomplete(
-        format!(
-            "native runtime did not exit within {} seconds",
-            NATIVE_RUNTIME_SHUTDOWN_GRACE_PERIOD.as_secs()
-        ),
-        forced_cleanup,
-    )
-}
-
-fn native_runtime_cleanup_incomplete(
-    detail: impl std::fmt::Display,
-    cleanup_outcome: impl std::fmt::Display,
-) -> RepoboxError {
-    RepoboxError::new(
-        ErrorKind::Runtime,
-        "native_runtime_cleanup_incomplete",
-        format!(
-            "{detail}; {cleanup_outcome}, and independently detached descendants may remain",
-        ),
-    )
-    .with_suggestion(
-        "Inspect the native command's descendants and listening ports before running Repobox again.",
-    )
-}
-
-async fn cancellation_requested(cancellation: Option<&OperationCancellation>) {
-    if let Some(cancellation) = cancellation {
-        cancellation.cancelled().await;
-    } else {
-        std::future::pending::<()>().await;
-    }
-}
-
 async fn stream_log_child(
     output: &Output,
     child: tokio::process::Child,
     options: LogStreamOptions,
 ) -> Result<()> {
-    let mut child = ManagedRuntimeChild::new(child, options.child_control);
-    let stdout = child.child.stdout.take().expect("logs stdout is piped");
-    let stderr = child.child.stderr.take().expect("logs stderr is piped");
+    let mut child = ManagedRuntimeChild::new(child, options.child_control).await?;
+    let stdout = child.take_stdout().expect("logs stdout is piped");
+    let stderr = child.take_stderr().expect("logs stderr is piped");
     let (sender, mut receiver) = mpsc::unbounded_channel::<(bool, String)>();
     let stdout_sender = sender.clone();
     tokio::spawn(async move {
@@ -1124,7 +796,7 @@ async fn stream_log_child(
     }
 
     let (status, forced) = if interrupted {
-        stop_interrupted_runtime(&mut child, InterruptDelivery::Forward).await?
+        stop_interrupted_runtime(&mut child, InterruptDelivery::FORWARD).await?
     } else {
         (child.wait().await?, false)
     };
@@ -3513,26 +3185,16 @@ fn read_telemetry(path: &Path) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::path::PathBuf;
-    #[cfg(target_os = "linux")]
-    use std::process::Stdio;
-    #[cfg(target_os = "linux")]
-    use std::time::Duration;
-
     use repobox_core::config::{NativeConfig, RepoboxConfig, RuntimeConfig};
     use repobox_core::{ErrorKind, RepoboxError};
-    #[cfg(target_os = "linux")]
-    use tokio::process::Command as TokioCommand;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
 
     use super::{
-        AuthPending, OperationCancellation, RuntimeChildControl, agent_runtime_guidance,
-        compose_runtime_variables, database_connection_guidance, finish_compose_shutdown,
-        native_child_control, native_inherits_stdin, native_runtime_cleanup_io_error,
-        planning_provider, stack_process_needs_runtime_environment,
+        AuthPending, OperationCancellation, agent_runtime_guidance, compose_runtime_variables,
+        database_connection_guidance, finish_compose_shutdown, planning_provider,
+        stack_process_needs_runtime_environment,
     };
-    #[cfg(target_os = "linux")]
-    use super::{configure_native_process_group, wait_native_runtime_child};
 
     #[test]
     fn stack_process_environment_allowlist_excludes_parent_credentials() {
@@ -3604,52 +3266,6 @@ mod tests {
                 .code,
             "credential_decode_failed"
         );
-    }
-
-    #[test]
-    fn interactive_native_human_output_stays_in_foreground_process_group() {
-        assert_eq!(
-            native_child_control(true, false),
-            RuntimeChildControl::NativeForeground
-        );
-        assert_eq!(
-            native_child_control(true, true),
-            RuntimeChildControl::NativeIsolated
-        );
-        assert_eq!(
-            native_child_control(false, false),
-            RuntimeChildControl::NativeIsolated
-        );
-        assert!(native_inherits_stdin(true, false));
-        assert!(!native_inherits_stdin(false, false));
-        assert!(!native_inherits_stdin(true, true));
-    }
-
-    #[test]
-    fn child_control_graceful_signal_capability_is_platform_accurate() {
-        assert!(!RuntimeChildControl::Immediate.supports_graceful_interrupt());
-        assert_eq!(
-            RuntimeChildControl::NativeForeground.supports_graceful_interrupt(),
-            cfg!(unix)
-        );
-        assert_eq!(
-            RuntimeChildControl::NativeIsolated.supports_graceful_interrupt(),
-            cfg!(unix)
-        );
-    }
-
-    #[test]
-    fn native_interruption_io_failure_preserves_cleanup_diagnostic() {
-        let error = native_runtime_cleanup_io_error(
-            RuntimeChildControl::NativeIsolated,
-            "reap forced child",
-            std::io::Error::other("waitpid failed"),
-        );
-
-        assert_eq!(error.code, "native_runtime_cleanup_incomplete");
-        assert!(error.message.contains("reap forced child"));
-        assert!(error.message.contains("waitpid failed"));
-        assert!(error.message.contains("cleanup could not be confirmed"));
     }
 
     #[test]
@@ -3850,125 +3466,5 @@ services:
         assert!(error.message.contains("compose_stop_failed"));
         assert!(error.message.contains("Docker daemon stopped responding"));
         assert_eq!(error.request_id.as_deref(), Some("stop-request"));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn interactive_native_child_inherits_callers_process_group() {
-        let control = native_child_control(true, false);
-        let mut command = TokioCommand::new("sleep");
-        command
-            .arg("30")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        configure_native_process_group(&mut command, control);
-        let mut child = command.spawn().unwrap();
-        let child_pid = nix::unistd::Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap());
-
-        assert_eq!(
-            nix::unistd::getpgid(Some(child_pid)).unwrap(),
-            nix::unistd::getpgrp(),
-            "interactive native child must share the caller's foreground-capable process group"
-        );
-
-        child.kill().await.unwrap();
-        child.wait().await.unwrap();
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn foreground_native_sigint_exit_is_a_clean_interruption() {
-        let control = RuntimeChildControl::NativeForeground;
-        let mut command = TokioCommand::new("sh");
-        command
-            .args(["-c", "kill -INT $$"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        configure_native_process_group(&mut command, control);
-        let child = command.spawn().unwrap();
-        let cancellation = OperationCancellation::default();
-
-        let (status, interrupted) = tokio::time::timeout(Duration::from_secs(2), async move {
-            wait_native_runtime_child(child, &cancellation, control).await
-        })
-        .await
-        .expect("SIGINT-exited child should be reaped promptly")
-        .unwrap();
-
-        assert!(!status.success());
-        assert!(interrupted);
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn assert_native_interrupt_cleans_detached_descendant(control: RuntimeChildControl) {
-        let temp = tempfile::tempdir().unwrap();
-        let pid_path = temp.path().join("detached.pid");
-        let mut command = TokioCommand::new("sh");
-        command
-            .args([
-                "-c",
-                "detached=; \
-                 cleanup() { kill \"$detached\" 2>/dev/null || true; \
-                 wait \"$detached\" 2>/dev/null || true; exit 0; }; \
-                 trap cleanup INT TERM; \
-                 setsid sleep 30 & detached=$!; \
-                 printf '%s' \"$detached\" > \"$1.tmp\"; \
-                 mv \"$1.tmp\" \"$1\"; \
-                 wait \"$detached\"",
-                "sh",
-            ])
-            .arg(&pid_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        configure_native_process_group(&mut command, control);
-        let child = command.spawn().unwrap();
-        let cancellation = OperationCancellation::default();
-        let operation_cancellation = cancellation.clone();
-        let wait = tokio::spawn(async move {
-            wait_native_runtime_child(child, &operation_cancellation, control).await
-        });
-        for _ in 0..100 {
-            if pid_path.is_file() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let detached_pid = std::fs::read_to_string(&pid_path)
-            .unwrap()
-            .parse::<i32>()
-            .unwrap();
-
-        cancellation.cancel();
-        // `wait_native_runtime_child` owns the production cleanup deadline.
-        // A shorter test-only timeout makes this process-scheduling assertion
-        // flaky on contended CI runners without testing a real contract.
-        let (_, interrupted) = wait.await.unwrap().unwrap();
-
-        assert!(interrupted);
-        assert_eq!(
-            nix::sys::signal::kill(nix::unistd::Pid::from_raw(detached_pid), None),
-            Err(nix::errno::Errno::ESRCH),
-            "native wrapper left its detached descendant running"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn isolated_native_interrupt_allows_parent_to_clean_detached_descendant() {
-        assert_native_interrupt_cleans_detached_descendant(RuntimeChildControl::NativeIsolated)
-            .await;
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn foreground_native_interrupt_allows_parent_to_clean_detached_descendant() {
-        assert_native_interrupt_cleans_detached_descendant(RuntimeChildControl::NativeForeground)
-            .await;
     }
 }
