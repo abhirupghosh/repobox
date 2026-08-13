@@ -1,0 +1,9 @@
+{
+  "error": {
+    "code": "stack_not_running",
+    "kind": "not_found",
+    "message": "no durable stack state exists at <state>/workspaces/0a6d2cb9-23ea-4b7f-a74f-70855a32e680/golden-test-4105d69a8f826f36274c1889da227979/stack/state.json",
+    "suggestion": "Run `repobox stack up` for this workspace and environment, then retry the command."
+  },
+  "schema_version": 1
+}

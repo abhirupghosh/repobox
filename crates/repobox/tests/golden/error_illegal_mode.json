@@ -1,0 +1,9 @@
+{
+  "error": {
+    "code": "illegal_mode_for_kind",
+    "kind": "usage",
+    "message": "code binding `api` cannot use mode `branch`",
+    "suggestion": "Run `repobox agent-context --json` to inspect the binding's legal modes, then choose a listed mode flag."
+  },
+  "schema_version": 1
+}
