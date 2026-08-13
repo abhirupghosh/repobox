@@ -851,7 +851,7 @@
     },
     {
      "check": "no connection string or password appears in evidence or committed files",
-     "command": "git diff --check && ! git diff \"$(git merge-base origin/main HEAD)\"...HEAD -- scripts/branch_smoke.sh scripts/repobox-stack.sh scripts/xata_runtime_role.py tests/governance/test_xata_runtime_role.py | grep -E 'postgres(ql)?://[^[:space:]\"]+:[^@[:space:]\"]+@' >/dev/null && bash -o pipefail -c '! printf \"postgresql://user:secret@example.invalid/db\\ntrailer\\n\" | grep -E \"postgres(ql)?://[^[:space:]\\\"]+:[^@[:space:]\\\"]+@\" >/dev/null' >/dev/null 2>&1"
+        "command": "git diff --check && ! git diff \"$(git merge-base origin/main HEAD)\"...HEAD -- scripts/branch_smoke.sh scripts/repobox-stack.sh scripts/xata_runtime_role.py tests/governance/test_xata_runtime_role.py | grep -E 'postgres(ql)?://[^[:space:]\"]+:[^@[:space:]\"]+@' >/dev/null && bash -o pipefail -c 'printf \"postgresql://user:secret@example.invalid/db\\ntrailer\\n\" | grep -E \"postgres(ql)?://[^[:space:]\\\"]+:[^@[:space:]\\\"]+@\" >/dev/null' >/dev/null 2>&1"
     }
    ],
    "out_of_scope": [
