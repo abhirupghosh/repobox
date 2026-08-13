@@ -1,0 +1,218 @@
+{
+  "base_environment": "preprod",
+  "bindings": [
+    {
+      "default_mode": "shared",
+      "kind": "code",
+      "legal_modes": [
+        "shared",
+        "local",
+        "hosted",
+        "off"
+      ],
+      "member": "backend",
+      "name": "api",
+      "namespace_env": null,
+      "publishes": [
+        "PEPPER_API_URL",
+        "NEURA_API_BASE_URL"
+      ],
+      "role": "http"
+    },
+    {
+      "default_mode": "off",
+      "kind": "state",
+      "legal_modes": [
+        "shared",
+        "branch",
+        "local",
+        "off"
+      ],
+      "member": null,
+      "name": "blob",
+      "namespace_env": "S3_KEY_PREFIX",
+      "publishes": [],
+      "role": null
+    },
+    {
+      "default_mode": "off",
+      "kind": "state",
+      "legal_modes": [
+        "shared",
+        "branch",
+        "local",
+        "off"
+      ],
+      "member": null,
+      "name": "nats",
+      "namespace_env": null,
+      "publishes": [],
+      "role": null
+    },
+    {
+      "default_mode": "shared",
+      "kind": "state",
+      "legal_modes": [
+        "shared",
+        "branch",
+        "local",
+        "off"
+      ],
+      "member": null,
+      "name": "postgres",
+      "namespace_env": null,
+      "publishes": [],
+      "role": null
+    },
+    {
+      "default_mode": "local",
+      "kind": "state",
+      "legal_modes": [
+        "shared",
+        "branch",
+        "local",
+        "off"
+      ],
+      "member": null,
+      "name": "redis",
+      "namespace_env": "REDIS_KEY_PREFIX",
+      "publishes": [],
+      "role": null
+    },
+    {
+      "default_mode": "shared",
+      "kind": "state",
+      "legal_modes": [
+        "shared",
+        "branch",
+        "local",
+        "off"
+      ],
+      "member": null,
+      "name": "temporal",
+      "namespace_env": "NEURA_TEMPORAL_NAMESPACE",
+      "publishes": [],
+      "role": null
+    },
+    {
+      "default_mode": "shared",
+      "kind": "code",
+      "legal_modes": [
+        "shared",
+        "local",
+        "hosted",
+        "off"
+      ],
+      "member": "frontend",
+      "name": "web",
+      "namespace_env": null,
+      "publishes": [
+        "NEURA_APP_BASE_URL"
+      ],
+      "role": "http"
+    },
+    {
+      "default_mode": "shared",
+      "kind": "code",
+      "legal_modes": [
+        "shared",
+        "local",
+        "hosted",
+        "off"
+      ],
+      "member": "backend",
+      "name": "worker",
+      "namespace_env": null,
+      "publishes": [],
+      "role": "queue_consumer"
+    }
+  ],
+  "environment": "golden-test",
+  "guards": [
+    {
+      "code": "shared_temporal_refused",
+      "rule": "a local queue consumer forces temporal to local"
+    },
+    {
+      "code": "migration_against_shared_data_refused",
+      "rule": "migrations are refused while postgres is shared"
+    },
+    {
+      "code": "redis_never_shared",
+      "rule": "redis cannot be shared until the shared service requires authentication"
+    },
+    {
+      "code": "nats_required_for_outbox",
+      "rule": "a local outbox forces nats to local"
+    },
+    {
+      "code": "shared_frontend_is_shared",
+      "rule": "a shared frontend is never repointed to a local api"
+    }
+  ],
+  "id": "<uuid>",
+  "legal_branch": [
+    "blob",
+    "nats",
+    "postgres",
+    "redis",
+    "temporal"
+  ],
+  "legal_hosted": [
+    "api",
+    "web",
+    "worker"
+  ],
+  "legal_local": [
+    "api",
+    "blob",
+    "nats",
+    "postgres",
+    "redis",
+    "temporal",
+    "web",
+    "worker"
+  ],
+  "legal_off": [
+    "api",
+    "blob",
+    "nats",
+    "postgres",
+    "redis",
+    "temporal",
+    "web",
+    "worker"
+  ],
+  "legal_shared": [
+    "api",
+    "blob",
+    "nats",
+    "postgres",
+    "redis",
+    "temporal",
+    "web",
+    "worker"
+  ],
+  "manifest_path": "<manifest_path>",
+  "members": [
+    {
+      "base_branch": "pre-prod",
+      "name": "backend",
+      "path": ".",
+      "repo": "abhirupghosh/platform"
+    },
+    {
+      "base_branch": "main",
+      "name": "frontend",
+      "path": "../neura-frontend",
+      "repo": "abhirupghosh/neura-frontend"
+    }
+  ],
+  "mode_precedence": [
+    "flag",
+    "env",
+    "guard",
+    "manifest"
+  ],
+  "name": "platform"
+}
