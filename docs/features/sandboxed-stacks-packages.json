@@ -5663,7 +5663,7 @@
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "The private supervisor is long-lived process-group leader/reaper and never interpolates argv into shell source. Workload children inherit its group. Supervisor handles graceful TERM by forwarding to the verified direct child PID without recursively signalling itself and must remain alive until every other group member is gone. Status checks supervisor and workload identities. Down byte-verifies supervisor identity immediately before signalling its PID for TERM and again before group SIGKILL escalation; mismatch/unavailable identity degrades status and never permits signalling. Retain portable identity: Linux /proc stat field 22; macOS safe libproc BSDInfo start timeval. Before every journal write sanitize StackStatus url, publishes, and health: absolute values allow only http/https, reject userinfo, strip query/fragment; health may retain an origin-relative path or repobox-generated allowlisted state, never arbitrary response/error text or opaque strings."
+     "detail": "The private supervisor is long-lived process-group leader/reaper and never interpolates argv into shell source. Workload children inherit its group. On the first graceful TERM, the supervisor idempotently suppresses self-recursion, forwards TERM to the whole group so descendants receive it, and remains alive until every other group member is gone; repeated TERM cannot terminate or recursively loop the supervisor. Status checks supervisor and workload identities. Down byte-verifies supervisor identity immediately before signalling its PID for TERM and again before group SIGKILL escalation; mismatch/unavailable identity degrades status and never permits signalling. Retain portable identity: Linux /proc stat field 22; macOS safe libproc BSDInfo start timeval. Before every journal write sanitize StackStatus url, publishes, and health: absolute values allow only http/https, reject userinfo, strip query/fragment; health may retain an origin-relative path or repobox-generated allowlisted state, never arbitrary response/error text or opaque strings."
     },
     {
      "file": "crates/repobox/src/app.rs",
@@ -5729,7 +5729,7 @@
      "command": "cargo test -p repobox --test cli stack_crash_journal_is_incrementally_recoverable"
     },
     {
-     "check": "workload-leader exit with surviving descendants remains safely recoverable through the verified supervisor",
+     "check": "workload-leader exit with surviving descendants remains recoverable and graceful group TERM does not recursively terminate the supervisor",
      "command": "cargo test -p repobox --test cli stack_down_recovers_descendants_after_workload_exit"
     },
     {
