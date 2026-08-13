@@ -2843,6 +2843,13 @@ fn signal_process_group(process_group_id: i32, _signal: ()) -> Result<()> {
     )))
 }
 
+#[cfg(not(unix))]
+fn process_group_is_alive(process_group_id: i32) -> Result<bool> {
+    Err(invalid_stack_state(format!(
+        "process-group inspection is unsupported for {process_group_id} on this platform"
+    )))
+}
+
 async fn stop_persisted_processes(state: &PersistedStackState) -> Result<()> {
     for process in &state.processes {
         verify_persisted_process_owner(process)?;
