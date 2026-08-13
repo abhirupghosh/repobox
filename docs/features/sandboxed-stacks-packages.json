@@ -433,6 +433,36 @@
      "file": "docs/runbooks/local-preprod-e2e-testing.md",
      "action": "edit",
      "detail": "Set frontmatter `status: superseded`, add a top banner stating preprod Postgres moved to Xata on 2026-08-05 and the TCP-proxy steps no longer apply, pointing at db-provider-cutover.md."
+    },
+    {
+     "file": "docs.html/cardinal/SETUP.html",
+     "action": "edit",
+     "detail": "Apply the SETUP.md hostname corrections and matching metadata/changelog update to its manifest-declared HTML pair so docs pair coupling passes."
+    },
+    {
+     "file": "packages/neura-cli-core/src/neura_cli_core/config_store.py",
+     "action": "edit",
+     "detail": "Review-driven runtime correction: repoint the built-in preprod origin to the resolving public host and re-resolve persisted built-in environment labels on load so stale preprod snapshots self-heal; preserve raw URLs and unknown labels verbatim."
+    },
+    {
+     "file": "packages/neura-cli-core/src/neura_cli_core/login.py",
+     "action": "edit",
+     "detail": "Review-driven runtime correction: update the preprod login recovery hint to the resolving public host."
+    },
+    {
+     "file": "packages/neura-cli-core/tests/test_config_cmd.py",
+     "action": "edit",
+     "detail": "Update the config-command expectations for the canonical preprod origin."
+    },
+    {
+     "file": "packages/neura-cli-core/tests/test_config_store.py",
+     "action": "edit",
+     "detail": "Add regression coverage for canonical preprod resolution, stale persisted built-in label self-healing, and preservation of raw URLs and unknown labels."
+    },
+    {
+     "file": "packages/neura-cli-core/tests/test_login_diagnostics.py",
+     "action": "edit",
+     "detail": "Update login diagnostic expectations for the canonical preprod origin."
     }
    ],
    "acceptance": [
@@ -451,6 +481,18 @@
     {
      "check": "docs pair coupling still validates for the changed diff",
      "command": "uv run --package neura-cli-admin neura-admin docs check --since origin/main --format json"
+    },
+    {
+     "check": "the CLI runtime and login hint use the resolving preprod host",
+     "command": "grep -Fq '\"preprod\": \"https://api.preprod.abhirupghosh.com\"' packages/neura-cli-core/src/neura_cli_core/config_store.py && grep -Fq 'https://api.preprod.abhirupghosh.com' packages/neura-cli-core/src/neura_cli_core/login.py"
+    },
+    {
+     "check": "the review-driven CLI regressions pass",
+     "command": "uv run --package neura-cli-core pytest packages/neura-cli-core/tests/test_config_cmd.py packages/neura-cli-core/tests/test_config_store.py packages/neura-cli-core/tests/test_login_diagnostics.py -q"
+    },
+    {
+     "check": "the review-driven CLI files pass lint",
+     "command": "uv run ruff check packages/neura-cli-core/src/neura_cli_core/config_store.py packages/neura-cli-core/src/neura_cli_core/login.py packages/neura-cli-core/tests/test_config_cmd.py packages/neura-cli-core/tests/test_config_store.py packages/neura-cli-core/tests/test_login_diagnostics.py"
     }
    ],
    "out_of_scope": [
@@ -461,7 +503,12 @@
     "Changing production hostnames"
    ],
    "size": "S",
-   "agent_brief": "Two verified documentation defects. First: `preprod.api.abhirupghosh.com` does not resolve; the real public host is `api.preprod.abhirupghosh.com` (confirmed in `neura-frontend/scripts/serve.sh:112`). Fix it in `SETUP.md` lines 457, 987, 1053 and `docs/architecture/environments.md` line 112, and mirror every edit into `docs.html/architecture/environments.html` in the same commit \u2014 the docs harness enforces same-diff md/html pair coupling. Second: `docs/runbooks/local-preprod-e2e-testing.md` documents a Railway TCP proxy to a Railway-hosted preprod Postgres; preprod moved to Xata on 2026-08-05 per `docs/runbooks/db-provider-cutover.md`. Set its frontmatter `status: superseded` and add a banner pointing at the cutover runbook. Do not delete it. Leave the gmail runbooks and ADR-0021's historical quote alone."
+   "agent_brief": "Two verified documentation defects. First: `preprod.api.abhirupghosh.com` does not resolve; the real public host is `api.preprod.abhirupghosh.com` (confirmed in `neura-frontend/scripts/serve.sh:112`). Fix it in `SETUP.md` lines 457, 987, 1053 and `docs/architecture/environments.md` line 112, and mirror every edit into `docs.html/architecture/environments.html` in the same commit \u2014 the docs harness enforces same-diff md/html pair coupling. Second: `docs/runbooks/local-preprod-e2e-testing.md` documents a Railway TCP proxy to a Railway-hosted preprod Postgres; preprod moved to Xata on 2026-08-05 per `docs/runbooks/db-provider-cutover.md`. Set its frontmatter `status: superseded` and add a banner pointing at the cutover runbook. Do not delete it. Leave the gmail runbooks and ADR-0021's historical quote alone.",
+   "corrections": [
+    "REVIEW-DRIVEN FENCE AMENDMENT (2026-08-13): PR abhirupghosh/platform#520 correctly exposed that a docs-only hostname correction left the shipped built-in preprod selector, persisted named-environment configurations, and login recovery hint targeting the non-resolving host. The six additional files in changes[] are binding and supersede the drafted docs-only brief; do not expand beyond the resulting exact ten-file fence.",
+    "Persisted built-in environment labels must resolve through the current ENV_ORIGINS mapping on load so old preprod configurations self-heal. Raw URL configurations and unknown labels must remain verbatim, and loading must not write the config file.",
+    "docs.html/cardinal/SETUP.html is the manifest-declared pair for SETUP.md and is required in the same diff; this is not permission to edit any other documentation pair."
+   ]
   },
   {
    "id": "P0-5",
@@ -2714,6 +2761,16 @@
    ],
    "changes": [
     {
+     "file": "crates/repobox/Cargo.toml",
+     "action": "edit",
+     "detail": "Add the existing workspace crate as `repobox-provider-xata = { path = \"../repobox-provider-xata\", version = \"0.1.0\" }` so the CLI provider factory can import and construct `XataClient`; do not change any other dependency."
+    },
+    {
+     "file": "Cargo.lock",
+     "action": "edit",
+     "detail": "Commit only Cargo's generated addition of `repobox-provider-xata` to the existing `repobox` package dependency list; no package versions or checksums may change."
+    },
+    {
      "file": "crates/repobox/src/credentials.rs",
      "action": "edit",
      "detail": "Generalize provider credential storage to a per-provider key; keep the literal `provider.planetscale` for PlanetScale (no migration) and add `provider.xata`. Add XataCredentials storage and retrieval."
@@ -2790,7 +2847,8 @@
    "agent_brief": "`crates/repobox/src/app.rs` constructs `PlanetScaleClient` unconditionally: helpers at lines 2516 and 2521, plus call sites at 235, 329, 346, 1138, 1327, 1420, 1432, 1470, 1482, 1532, 1728, 1730, 2064, 2350, 2381. `EnvironmentManager` already takes `&dyn DatabaseProvider` (environment.rs:700), so the seam exists \u2014 only construction is pinned. Turn both helpers into config-driven factories returning `Box<dyn DatabaseProvider>` selected from the service's `RemoteServiceConfig` variant, and update every site. `crates/repobox/src/credentials.rs` also hardcodes `PROVIDER_KEY = \"provider.planetscale\"` and returns a concrete `PlanetScaleCredentials`; generalize it per provider while keeping the existing keyring key literal so no user re-authenticates. Agent-contract constraints: exit codes and error codes stay stable, existing doctor check names are never renamed (add new ones), agent-context gains fields additively, and regenerated schemas must be committed.",
    "corrections": [
     "Size L \u2014 split into: (a) credentials.rs keyring generalization, (b) provider factory + 13 call-site rewiring (app.rs 329,346,1420,1432,1470,1482,1532,1728,2064,2350,2381 + 2516/2521), (c) doctor/agent-context/docs.",
-    "agent-context acceptance must run inside a fixture repo (database_connection_guidance() is static today and takes no config)."
+    "agent-context acceptance must run inside a fixture repo (database_connection_guidance() is static today and takes no config).",
+    "DEPENDENCY FENCE: P2-4 may edit `crates/repobox/Cargo.toml` only to add the existing `repobox-provider-xata` path/version dependency and `Cargo.lock` only for Cargo's generated addition of that dependency to the `repobox` package entry; no other manifest, dependency, version, checksum, workspace-member, or release-array change is authorized."
    ]
   },
   {
@@ -5564,6 +5622,14 @@
     {
      "path": "docs/agent-contract.md",
      "why": "envelope, exit codes, undo-field conventions"
+    },
+    {
+     "path": "crates/repobox/Cargo.toml",
+     "why": "macOS-only safe libproc dependency for process identity"
+    },
+    {
+     "path": "Cargo.lock",
+     "why": "generated dependency lock for the macOS-only safe libproc wrapper"
     }
    ],
    "changes": [
@@ -5580,7 +5646,7 @@
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Add a cfg-gated process_start_identity(pid) using only existing dependencies: on Linux parse field 22 (starttime ticks) from /proc/<pid>/stat after the final ')' delimiter; on macOS call nix::libc::proc_pidinfo with PROC_PIDTBSDINFO and encode pbi_start_tvsec/pbi_start_tvusec. Other targets and read/parse failures return StackStateInvalid and never permit signalling. Down verifies the freshly derived identity byte-for-byte before SIGTERM/process-group wait/SIGKILL; mismatch degrades status and refuses to signal. Before persistence, sanitize every StackStatus URL with the existing url crate: allow only http/https, reject/set null when username/password exists, and strip query plus fragment. URL lookup reads only this sanitized snapshot."
+     "detail": "Add a cfg-gated process_start_identity(pid): on Linux parse field 22 (starttime ticks) from /proc/<pid>/stat after the final ')' delimiter; on macOS call the safe libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid, 0) wrapper and encode pbi_start_tvsec/pbi_start_tvusec. Other targets and read/parse failures return StackStateInvalid and never permit signalling. Down verifies the freshly derived identity byte-for-byte before SIGTERM/process-group wait/SIGKILL; mismatch degrades status and refuses to signal. Before persistence, sanitize every StackStatus URL with the existing url crate: allow only http/https, reject/set null when username/password exists, and strip query plus fragment. URL lookup reads only this sanitized snapshot."
     },
     {
      "file": "crates/repobox/src/app.rs",
@@ -5591,6 +5657,16 @@
      "file": "crates/repobox/tests/cli.rs",
      "action": "edit",
      "detail": "Integration tests: up --detach then down; status --json uses AX-3 shape; url --json; stale pid and reused-pid/start-identity mismatch on Linux/macOS helpers; atomic 0600 state; corrupt and unsupported-version StackStateInvalid errors; and absence of environment, secret, credential-userinfo, query-token, and fragment sentinels from persisted JSON."
+    },
+    {
+     "file": "crates/repobox/Cargo.toml",
+     "action": "edit",
+     "detail": "Add exactly libproc = \"0.14.11\" under [target.'cfg(target_os = \"macos\")'.dependencies]. Do not add it to another target, alter workspace dependencies, or weaken unsafe_code = \"forbid\"."
+    },
+    {
+     "file": "Cargo.lock",
+     "action": "edit",
+     "detail": "Commit only Cargo's generated lockfile changes required by the macOS-only libproc 0.14.11 dependency; unrelated package or version churn is out of scope."
     }
    ],
    "acceptance": [
@@ -5636,12 +5712,13 @@
     "new public schemas or edits to AX-3 stack-status-v1.json"
    ],
    "size": "M",
-   "agent_brief": "Implement Phase-1 stack down/status/url using only PersistedStackState: state_version, an AX-3 StackStatus snapshot, and pid/process-group/start identity/timestamps. Use AX-4 StackStateInvalid for corrupt JSON, unsupported versions, or unavailable identities, and StackNotRunning only for missing state. Derive identity portably within existing dependencies: Linux /proc/<pid>/stat field 22 after the final ')'; macOS nix::libc::proc_pidinfo(PROC_PIDTBSDINFO) start timeval. Verify it byte-for-byte before signalling. Sanitize persisted URLs through the url crate: http/https only, no userinfo, query, or fragment; otherwise null. Never persist internal resolver/attachment/env/secret/argv data. Test non-mutating invalid-state behavior, Linux/macOS identity seams, URL sentinels, atomic 0600 writes, stale/reused PIDs, and full gates.",
+   "agent_brief": "Implement Phase-1 stack down/status/url using only PersistedStackState: state_version, an AX-3 StackStatus snapshot, and pid/process-group/start identity/timestamps. Use AX-4 StackStateInvalid for corrupt JSON, unsupported versions, or unavailable identities, and StackNotRunning only for missing state. Derive identity portably: Linux /proc/<pid>/stat field 22 after the final ')'; macOS the safe libproc 0.14.11 pidinfo::<BSDInfo> wrapper over PROC_PIDTBSDINFO, preserving the start timeval. Verify it byte-for-byte before signalling. Do not use raw FFI or weaken the workspace unsafe-code prohibition. Sanitize persisted URLs through the url crate: http/https only, no userinfo, query, or fragment; otherwise null. Never persist internal resolver/attachment/env/secret/argv data. Test non-mutating invalid-state behavior, Linux/macOS identity seams, URL sentinels, atomic 0600 writes, stale/reused PIDs, and full gates.",
    "corrections": [
     "Added by synthesis: reviewers found the Phase-1 exit criterion (\"all three developer flows work\") unreachable \u2014 no P1 package implemented down/status/url.",
     "PersistedStackState is the only durable lifecycle model: AX-3 StackStatus snapshot plus process identity metadata, never internal resolver state or environment/secret values.",
     "Depends directly on AX-4: corrupt/unsupported/unverifiable durable state is StackErrorCode::StackStateInvalid (Conflict); missing state alone is StackNotRunning. AX-4 PR #85 must carry the catalog amendment before dispatch.",
-    "Portable identity and URL contract is binding: Linux proc stat field 22; macOS proc_pidinfo PROC_PIDTBSDINFO start timeval; no signal on unavailable/mismatch. Persist only sanitized http/https URLs without userinfo/query/fragment."
+    "Portable identity and URL contract is binding: Linux proc stat field 22; macOS PROC_PIDTBSDINFO start timeval via the safe libproc 0.14.11 pidinfo::<BSDInfo> wrapper; no signal on unavailable/mismatch. Persist only sanitized http/https URLs without userinfo/query/fragment.",
+    "MACOS SAFETY CORRECTION: the original raw nix::libc::proc_pidinfo instruction is impossible under the workspace-wide unsafe_code = \"forbid\" lint. It is superseded by the safe libproc 0.14.11 wrapper. P1B-9 may edit crates/repobox/Cargo.toml only to add libproc under target cfg(target_os = \"macos\") dependencies and Cargo.lock only for Cargo-generated libproc dependency entries. Raw FFI, any allow/expect lint, root workspace dependency edits, and unrelated lockfile churn remain out of scope."
    ]
   },
   {
