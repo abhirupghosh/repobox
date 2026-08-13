@@ -21,11 +21,13 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
-use tokio::sync::watch;
 use url::Url;
 
 use crate::credentials::CredentialStore;
 use crate::output::Output;
+
+pub use repobox_process::OperationCancellation;
+use repobox_process::operation_interrupted;
 
 /// `PlanetScale` Postgres branches have taken almost twelve minutes to become ready in live smoke
 /// tests. Keep a single named budget for every asynchronous provider resource so a slow-but-valid
@@ -61,57 +63,6 @@ wait "$watcher" 2>/dev/null || true
 trap - EXIT HUP INT TERM
 exit "$status"
 "#;
-
-#[derive(Clone, Debug)]
-pub struct OperationCancellation {
-    sender: watch::Sender<bool>,
-}
-
-impl Default for OperationCancellation {
-    fn default() -> Self {
-        let (sender, _) = watch::channel(false);
-        Self { sender }
-    }
-}
-
-impl OperationCancellation {
-    pub fn cancel(&self) {
-        self.sender.send_replace(true);
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        *self.sender.borrow()
-    }
-
-    pub async fn cancelled(&self) {
-        let mut receiver = self.sender.subscribe();
-        if *receiver.borrow() {
-            return;
-        }
-        while receiver.changed().await.is_ok() {
-            if *receiver.borrow_and_update() {
-                return;
-            }
-        }
-    }
-
-    pub(crate) fn check(&self) -> Result<()> {
-        if self.is_cancelled() {
-            Err(operation_interrupted())
-        } else {
-            Ok(())
-        }
-    }
-}
-
-fn operation_interrupted() -> RepoboxError {
-    RepoboxError::new(
-        ErrorKind::Runtime,
-        "operation_interrupted",
-        "the operation was interrupted after its latest durable checkpoint; cleanup completed",
-    )
-    .with_suggestion("Run `repobox job view latest --json`, then resume the exact job UUID.")
-}
 
 fn interruption_error(error: &RepoboxError) -> bool {
     matches!(

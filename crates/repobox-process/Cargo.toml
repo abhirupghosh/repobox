@@ -1,0 +1,23 @@
+[package]
+name = "repobox-process"
+description = "Reusable child-process supervision and cooperative cancellation for Repobox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+repobox-core = { path = "../repobox-core", version = "0.1.0" }
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
