@@ -134,6 +134,9 @@ Core's object-safe `RuntimeDriver` is the extension point for later E2B, Modal, 
 execution. Every driver exposes a stable instance identity, and orchestration may address runtime
 adapters as `Box<dyn RuntimeDriver>` without importing their concrete types. The core boundary stays
 process-agnostic: its status wire type carries instance identity only as an additive optional field.
+Because `repobox-core` is still pre-1.0, adding that public field is an intentional Rust
+struct-literal source change; schema-version-1 readers remain compatible because absent instances
+deserialize as `None` and `None` is omitted when serialized.
 
 Live log processes belong to `repobox-process`. Its object-safe `RuntimeLogDriver` extension returns
 a `RuntimeLogStream` that owns the supervised child plus rendering and diagnostic metadata, so log
