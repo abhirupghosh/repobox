@@ -798,7 +798,7 @@
     {
      "file": "scripts/branch_smoke.sh",
      "action": "edit",
-     "detail": "Remove every psycopg2/libpq Xata probe and provisioner path. Use the shared asyncpg ssl=True helper for runtime-role provisioning and make the TLS gate asyncpg-only. For --secrets infisical, use one non-nested infisical run --silent invocation with /shared first and the configured service path second; Infisical first-path precedence makes /shared canonical on collisions. Before starting an API or worker, fail closed if SESSION_COOKIE_PASSWORD, WORKOS_API_KEY, or WORKOS_CLIENT_ID is empty, naming missing variables only. Immediately before every API, worker, or test exec, remove Xata tooling and Infisical authentication variables inherited from the outer /repobox acceptance wrapper. Never print or export secret values or put them in argv. Preserve no-baseline, teardown on injection or validation failure, cleanup, redaction, and fail-closed behavior."
+     "detail": "Remove every psycopg2/libpq Xata probe and provisioner path. Use the shared asyncpg ssl=True helper for runtime-role provisioning and make the TLS gate asyncpg-only. For --secrets infisical, use one non-nested infisical run --silent invocation with /shared first and the configured service path second; Infisical first-path precedence makes /shared canonical on collisions. Before starting an API or worker, fail closed if SESSION_COOKIE_PASSWORD, WORKOS_API_KEY, or WORKOS_CLIENT_ID is empty, naming missing variables only. Immediately before every API, worker, or test exec, remove Xata tooling, REPOBOX_WORKSPACE_MASTER_KEY, and Infisical authentication variables inherited from the outer /repobox acceptance wrapper. Never print or export secret values or put them in argv. Preserve no-baseline, teardown on injection or validation failure, cleanup, redaction, and fail-closed behavior."
     },
     {
      "file": "scripts/repobox-stack.sh",
@@ -813,7 +813,7 @@
     {
      "file": "tests/governance/test_xata_runtime_role.py",
      "action": "create",
-     "detail": "Fast isolated regressions for safe existing and missing roles plus SUPERUSER/BYPASSRLS/REPLICATION fail-closed paths. Prove unsafe cases fail before ALTER/password/output-file creation, complete post-state is checked, output is redacted, no password is passed in argv, and the CLI connector requests ssl=True. Also prove one multi-path Infisical invocation uses /shared then the service path, missing or empty required application keys fail before child exec, diagnostics contain names only, executed children receive no Xata tooling or Infisical authentication variables, secrets never enter argv/output, and cleanup still runs after injection or validation refusal."
+     "detail": "Fast isolated regressions for safe existing and missing roles plus SUPERUSER/BYPASSRLS/REPLICATION fail-closed paths. Prove unsafe cases fail before ALTER/password/output-file creation, complete post-state is checked, output is redacted, no password is passed in argv, and the CLI connector requests ssl=True. Also prove one multi-path Infisical invocation uses /shared then the service path, missing or empty required application keys fail before child exec, diagnostics contain names only, executed children receive no Xata tooling, REPOBOX_WORKSPACE_MASTER_KEY, or Infisical authentication variables, secrets never enter argv/output, and cleanup still runs after injection or validation refusal."
     }
    ],
    "acceptance": [
@@ -871,7 +871,7 @@
     "The P0-7F live smoke must pass --no-baseline. P0-8 alone owns the real certified baselines.md row.",
     "/shared is the canonical source for SESSION_COOKIE_PASSWORD, WORKOS_API_KEY, and WORKOS_CLIENT_ID. Never copy them into /api or fall back to /frontend.",
     "Compose application secrets with one repeated-path Infisical invocation, never nested runs, shell exports, or plaintext temporary bundles: /shared first, then the service path. Infisical resolves collisions from the first path, so this order is a security boundary.",
-    "The outer /repobox acceptance wrapper supplies tooling only. API, worker, and test children must not inherit XATA_ORG_API_KEY, XATA_PREPROD_RO_URL, other Xata tooling variables, or Infisical authentication variables.",
+    "The outer /repobox acceptance wrapper supplies tooling only. API, worker, and test children must not inherit XATA_ORG_API_KEY, XATA_PREPROD_RO_URL, other Xata tooling variables, REPOBOX_WORKSPACE_MASTER_KEY, or Infisical authentication variables.",
     "Missing or empty required shared application keys fail before application child creation with names-only diagnostics; the normal cleanup proof remains mandatory on that failure path.",
     "STOP if either live flow cannot pass without leaving the four-file fence or if orphan/process cleanup cannot be proven."
    ]
