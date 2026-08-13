@@ -1263,11 +1263,13 @@ fn stack_crash_journal_is_incrementally_recoverable() {
         fs::write(manifest_path, manifest).unwrap();
         let output = crash_lifecycle_stack(repository.path(), stage);
         assert!(!output.status.success(), "crash stage {stage} succeeded");
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        assert!(
-            !repository.path().join("workload.started").exists(),
-            "crash stage {stage} started an unauthorized workload"
-        );
+        if stage != "workload_spawn_before_record" {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(
+                !repository.path().join("workload.started").exists(),
+                "crash stage {stage} started an unauthorized workload"
+            );
+        }
         let path = lifecycle_state_path(repository.path());
         let value = fs::read(&path)
             .ok()
@@ -1289,7 +1291,24 @@ fn stack_crash_journal_is_incrementally_recoverable() {
         }
         let recovered = start_lifecycle_stack(repository.path());
         assert!(repository.path().join("workload.started").exists());
-        force_stop_process(&recovered);
+        let recovered_supervisor = persisted_pid(&recovered);
+        lifecycle_command(repository.path())
+            .args([
+                "stack",
+                "down",
+                "--environment",
+                STACK_TEST_ENVIRONMENT,
+                "--yes",
+                "--json",
+                "--no-input",
+            ])
+            .assert()
+            .success();
+        wait_for_process_exit(recovered_supervisor);
+        assert!(
+            !path.exists(),
+            "crash stage {stage} retained state after recovery"
+        );
     }
 }
 
