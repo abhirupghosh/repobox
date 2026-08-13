@@ -12,6 +12,7 @@ Repobox v0.1 is a local control plane. Application processes stay on the develop
 | `repobox-provider-planetscale` | Direct PlanetScale HTTPS adapter with OAuth device authorization, Bearer or service-token API auth, revocation, retries, pagination, and typed database/backup/branch/role operations. |
 | `repobox-provider-xata` | Preprod-only Xata HTTPS control-plane adapter for copy-on-write branch lifecycle operations and direct PostgreSQL connection URLs. |
 | `repobox-runtime-compose` | Canonical Compose detection, PostgreSQL classification, transient project transformation, runtime control, status, and logs. |
+| `repobox-runtime-native` | Native argv runtime adapter using core runtime contracts and `repobox-process` supervision, process-group control, graceful interruption, and log streaming. |
 
 Dependency direction is inward: `repobox-process` and adapters depend on `repobox-core`; core has no dependency on process supervision, a concrete provider, runtime, TUI, or CLI.
 
