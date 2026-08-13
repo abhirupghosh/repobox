@@ -1,0 +1,10 @@
+{
+  "command": "stack url",
+  "data": {
+    "environment": "golden-test",
+    "urls": {
+      "web": "https://sandbox.example.test/"
+    }
+  },
+  "schema_version": 1
+}
