@@ -6387,27 +6387,27 @@
     {
      "file": "crates/repobox-core/src/workspace.rs",
      "action": "edit",
-     "detail": "Extend the v1 `SecretsConfig.paths.backend` schema from a scalar into a non-empty ordered vector of strict `BackendSecretPath` descriptors `{ path, allow_overrides }`; retain `#[serde(deny_unknown_fields)]` on all new and existing manifest structs. Validation before any fetch rejects empty lists/paths, duplicate paths, non-absolute or escaping/malformed path segments, duplicate/invalid env-key allow-list entries, allow-lists on the first path, and paths outside the source-specific declared set. Add an explicit compatibility error/suggestion for legacy scalar backend values rather than silently coercing them."
+     "detail": "Extend the v1 `SecretsConfig.paths.backend` input compatibly: an existing scalar remains accepted and normalizes to one `BackendSecretPath` descriptor, while an Infisical ordered list is the canonical new/read-write shape. Each strict descriptor is `{ path, required_keys, allow_overrides }` and retains `#[serde(deny_unknown_fields)]`; custom deserialization must reject every other scalar/map/list union arm rather than accepting arbitrary `serde_yaml::Value`. Serialization and generated schema advertise the canonical descriptor list without making existing scalar v1 manifests unreadable. Validation before any fetch rejects empty lists/paths, duplicate paths, non-absolute or escaping/malformed Infisical paths, duplicate/invalid required or override env keys, and allow-lists on the first path. `SecretSource::Railway` preserves its existing one-service/one-fetch behavior: it accepts the legacy scalar compatibility input, does not interpret or invent Infisical paths, and mechanically rejects ordered multi-path composition before source access."
     },
     {
      "file": "crates/repobox/src/secrets.rs",
      "action": "edit",
-     "detail": "Add a narrow ordered Infisical materialization helper that invokes the existing bounded/cancellation-safe source once per descriptor with the same empty inherited child environment/allowlist policy; it accumulates a SecretRedactor before returning any failure, redacts captured diagnostics, and never writes values, paths, or merged bundles to disk. It is the only new fetch seam; no raw Infisical command, ambient environment, retry-unbounded loop, or second subprocess model."
+     "detail": "Add a narrow ordered Infisical materialization helper that takes `&OperationCancellation` and invokes the existing bounded source once per descriptor with no inherited child environment outside its established allowlist. Before each path, and while its fetch future is in flight, select against cancellation; dropping a cancelled fetch must trigger the existing isolated process-group cleanup. After every successful fetch, register every value with the accumulated SecretRedactor before required-key validation or merge can fail. A descriptor whose `required_keys` entry is absent or empty fails before merge with names-only diagnostics. It is the only new fetch seam: no raw Infisical command, ambient environment, retry-unbounded loop, second subprocess model, or disk persistence. Railway bypasses this helper and retains its existing single service fetch."
     },
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "In the serialized post-P1B-10 resolver, replace single backend materialization with ordered composition. Merge strictly in declaration order: the first path provides a value; a later path can replace the same key only if that later descriptor explicitly allow-lists that exact key; every other duplicate (including ambiguous competing values) fails closed before launch. Preserve source/path/key provenance without changing AX-3 wire types: EnvAssignment.name is the key and source is the canonical non-secret `infisical:<path>` descriptor. Frontend and tooling loading remain byte-for-byte behaviorally unchanged."
+     "detail": "In the serialized post-P1B-10 resolver, normalize legacy Infisical scalar input to one descriptor and implement ordered composition for the canonical list. Validate every descriptor's required keys immediately after its fetch and before merge. Merge strictly in declaration order: the first path provides a value; a later path can replace the same key only if that later descriptor explicitly allow-lists that exact key; every other duplicate (including identical values) fails closed before launch. Preserve source/path/key provenance without changing AX-3 wire types: EnvAssignment.name is the key and source is the canonical non-secret `infisical:<path>` descriptor. For Railway, keep the existing `RailwaySource::new(\"api\")` single fetch and `railway:api` provenance; never loop over or translate Infisical descriptors. Frontend and tooling loading remain byte-for-byte behaviorally unchanged for both sources."
     },
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "`stack up --dry-run --json --no-input` must make zero secret/network/subprocess calls and report only the ordered backend source descriptors and declared allow-list metadata; no concrete key values, merged values, or redaction contents enter plan JSON, diagnostics, generated config, state, or process environment. A path fetch failure or cancellation must fail closed and start zero workloads."
+     "detail": "`stack up --dry-run --json --no-input` must make zero secret/network/subprocess calls and report only canonical ordered Infisical source descriptors plus declared required-key/allow-list names, or the existing non-secret Railway service descriptor. No concrete value, merged value, URL component, or redaction content enters plan JSON, diagnostics, generated config, or state. A path fetch failure, missing/empty required key, merge conflict, or cancellation must fail closed and start zero workloads. Cancellation after the first path completes must prevent every later backend/frontend/tooling fetch as well as launch."
     },
     {
      "file": "crates/repobox/tests/stack_secret_paths.rs",
      "action": "create",
-     "detail": "Hermetic integration tests with local temporary manifests and fake bounded sources: `/shared` then `/api` order; one explicitly allow-listed override; conflicting key outside the allow-list; empty/duplicate/relative/escaping/unknown path and invalid allow-list rejection before fetch; frontend/tooling unchanged; provenance descriptor/name only; cancellation/failure redaction; dry-run zero calls; and zero launch after every failure. Do not modify AX-3 tests/cli.rs or P1A-3's committed fixture."
+     "detail": "Hermetic integration tests with local temporary manifests and fake bounded sources: legacy scalar normalization and canonical list serialization; strict descriptor unknown-field rejection; `/shared` then `/api` order; required `/shared` keys; one explicitly allow-listed override; conflicting key outside the allow-list; empty/duplicate/relative/escaping path and invalid required/allow-list key rejection before fetch; a non-empty partial `/shared` response with a missing/empty required key and names-only diagnostics; Railway single-fetch preservation plus ordered-composition refusal before access; frontend/tooling unchanged; provenance descriptor/name only; later-fetch failure redaction; cancellation after the first fetch with exactly one call and zero later calls; dry-run zero calls; and zero launch after every failure. Do not modify AX-3 tests/cli.rs or P1A-3's committed fixture."
     },
     {
      "file": "docs/schemas/workspace-config-v1.json",
@@ -6417,24 +6417,28 @@
    ],
    "acceptance": [
     {
-     "check": "strict ordered backend-path schema validates only the declared v1 shape",
-     "command": "cargo test -p repobox-core --locked -- workspace::tests::ordered_backend_secret_paths"
+     "check": "legacy scalar v1 input normalizes exactly once and canonical serialization emits the strict descriptor list",
+     "command": "bash -o pipefail -c 'cargo test -p repobox-core --locked workspace::tests::legacy_scalar_backend_normalizes_and_vector_is_canonical -- --list | grep -qx \"workspace::tests::legacy_scalar_backend_normalizes_and_vector_is_canonical: test\"' && cargo test -p repobox-core --locked workspace::tests::legacy_scalar_backend_normalizes_and_vector_is_canonical -- --exact"
     },
     {
-     "check": "ordered composition accepts only explicitly allow-listed later overrides and retains secret-free provenance",
-     "command": "cargo test -p repobox --test stack_secret_paths ordered_backend_paths_merge_with_explicit_override_and_provenance"
+     "check": "ordered composition requires declared keys, accepts only explicitly allow-listed later overrides, and retains secret-free provenance",
+     "command": "bash -o pipefail -c 'cargo test -p repobox --test stack_secret_paths --locked ordered_backend_paths_merge_with_required_keys_override_and_provenance -- --list | grep -qx \"ordered_backend_paths_merge_with_required_keys_override_and_provenance: test\"' && cargo test -p repobox --test stack_secret_paths --locked ordered_backend_paths_merge_with_required_keys_override_and_provenance -- --exact"
     },
     {
-     "check": "invalid paths and ambiguous keys fail before secret access or process launch",
-     "command": "cargo test -p repobox --test stack_secret_paths ordered_backend_paths_reject_invalid_or_ambiguous_input_before_fetch_or_launch"
+     "check": "invalid descriptors, partial required-key bundles, and ambiguous keys fail before merge or launch",
+     "command": "bash -o pipefail -c 'cargo test -p repobox --test stack_secret_paths --locked ordered_backend_paths_reject_invalid_partial_or_ambiguous_input_before_fetch_or_launch -- --list | grep -qx \"ordered_backend_paths_reject_invalid_partial_or_ambiguous_input_before_fetch_or_launch: test\"' && cargo test -p repobox --test stack_secret_paths --locked ordered_backend_paths_reject_invalid_partial_or_ambiguous_input_before_fetch_or_launch -- --exact"
     },
     {
-     "check": "cancellation and source failure are redacted, fail closed, and launch nothing",
-     "command": "cargo test -p repobox --test stack_secret_paths ordered_backend_paths_cancel_or_fail_closed_without_leak_or_launch"
+     "check": "cancellation after the first path prevents every later fetch and source failure remains redacted with zero launch",
+     "command": "bash -o pipefail -c 'cargo test -p repobox --test stack_secret_paths --locked ordered_backend_paths_cancel_after_first_fetch_without_later_call_or_launch -- --list | grep -qx \"ordered_backend_paths_cancel_after_first_fetch_without_later_call_or_launch: test\"' && cargo test -p repobox --test stack_secret_paths --locked ordered_backend_paths_cancel_after_first_fetch_without_later_call_or_launch -- --exact && bash -o pipefail -c 'cargo test -p repobox --test stack_secret_paths --locked ordered_backend_paths_failures_are_redacted_and_launch_nothing -- --list | grep -qx \"ordered_backend_paths_failures_are_redacted_and_launch_nothing: test\"' && cargo test -p repobox --test stack_secret_paths --locked ordered_backend_paths_failures_are_redacted_and_launch_nothing -- --exact"
     },
     {
      "check": "dry-run reports descriptors and makes exactly zero secret/network calls",
-     "command": "cargo test -p repobox --test stack_secret_paths ordered_backend_paths_dry_run_is_descriptor_only_and_offline"
+     "command": "bash -o pipefail -c 'cargo test -p repobox --test stack_secret_paths --locked ordered_backend_paths_dry_run_is_descriptor_only_and_offline -- --list | grep -qx \"ordered_backend_paths_dry_run_is_descriptor_only_and_offline: test\"' && cargo test -p repobox --test stack_secret_paths --locked ordered_backend_paths_dry_run_is_descriptor_only_and_offline -- --exact"
+    },
+    {
+     "check": "Railway keeps one service fetch and rejects Infisical ordered composition before source access",
+     "command": "bash -o pipefail -c 'cargo test -p repobox --test stack_secret_paths --locked railway_backend_preserves_single_fetch_and_rejects_ordered_composition -- --list | grep -qx \"railway_backend_preserves_single_fetch_and_rejects_ordered_composition: test\"' && cargo test -p repobox --test stack_secret_paths --locked railway_backend_preserves_single_fetch_and_rejects_ordered_composition -- --exact"
     },
     {
      "check": "schemas are generated and committed without drift",
@@ -6452,12 +6456,12 @@
     "abhirupghosh/platform/repobox.workspace.yml, Railway/Infisical configuration, secret values, or application code (P1B-11M owns the manifest-only follow-up)",
     "frontend/tooling secret semantics, shared database write escalation, P2-7 prune, and all unrelated secret-source behavior"
    ],
-   "agent_brief": "Implement the strict Phase-1 ordered backend secret composition contract, not a permissive compatibility shim. The v1 manifest declares ordered backend descriptor objects; every later collision is refused unless its exact key appears in that later descriptor's explicit allow-list. Reuse only the bounded Infisical materialization seam, preserve redaction, and use existing EnvAssignment.name plus canonical `infisical:<path>` source metadata for secret-free key/path provenance. `/shared` then `/api` is supported for Neura; frontend/tooling are unchanged. Dry-run is fully offline and descriptor-only. Do not update Neura's manifest: P1B-11M is a separate cross-repo package after this parser/loader lands.",
+   "agent_brief": "Implement the strict Phase-1 ordered Infisical backend composition contract without breaking schema v1 readers. Legacy scalar backend input remains accepted and normalizes to one strict descriptor; the canonical new Infisical shape is an ordered list of `{path, required_keys, allow_overrides}` objects with unknown fields denied. Validate each path's required keys before merge, then refuse every later collision unless that exact key is allow-listed by the later descriptor. Pass OperationCancellation through the ordered helper so cancellation before or during any fetch stops the sequence, kills the isolated source process, and launches nothing. Keep Railway on its existing single-service fetch with no invented Infisical path semantics. Preserve redaction and existing EnvAssignment metadata, keep frontend/tooling unchanged, and make dry-run fully offline and descriptor-only. Do not update Neura's manifest: P1B-11M is the separate cross-repo adoption after this parser/loader lands.",
    "corrections": [
-    "PHASE-0 INPUT-CONTRACT OVERRIDE: P0-8 correctly recorded `/shared` before `/api` as unsupported by the then-current scalar `SecretPaths.backend`; P1B-11 owns the strict Rust schema/resolver repair, while P1B-11M separately adopts the new shape in Neura. Never accept an ignored `shared` key or silently fall back to scalar backend syntax.",
-    "STRICTNESS OVERRIDE: every manifest object retains deny_unknown_fields. `backend` is a non-empty ordered vector of descriptor maps, not an untagged string-or-list compatibility union. Reject duplicate, empty, relative, escaping, malformed, source-undeclared, or first-entry-override paths and duplicate/invalid allow-list keys before any source invocation.",
-    "MERGE OVERRIDE: merge in declared order. Later path values may override only exact names explicitly listed in that later descriptor's allow_overrides. Any other duplicate is a stable fail-closed secret-bundle error; values are never compared, printed, persisted, or used to infer safety. The existing EnvAssignment wire type stays untouched: name is the key, source is exactly canonical non-secret `infisical:<path>`, and no value, query, URL credential, or redaction payload is serialized.",
-    "EXECUTION OVERRIDE: ordered fetching reuses the existing bounded/cancellation-safe Infisical seam with no inherited child environment outside its established allowlist. Accumulate redaction before propagating a later fetch/merge failure. Dry-run makes zero secret, network, or subprocess calls and starts no process; normal failure/cancellation starts no process and leaves no secret persistence.",
+    "PHASE-0 INPUT-CONTRACT OVERRIDE: P0-8 correctly recorded `/shared` before `/api` as unsupported by the then-current scalar `SecretPaths.backend`; P1B-11 owns the strict Rust schema/resolver repair, while P1B-11M separately adopts the canonical new shape in Neura. Backward compatibility is mandatory inside workspace schema version 1: a legacy scalar is accepted and normalizes to one descriptor, never to an ignored `shared` key; canonical serialization for Infisical emits the descriptor list.",
+    "STRICTNESS OVERRIDE: every manifest object retains deny_unknown_fields. Canonical Infisical `backend` is a non-empty ordered vector of strict `{path, required_keys, allow_overrides}` maps. Legacy scalar acceptance is implemented by a narrow custom compatibility deserializer, not an arbitrary YAML-value union. Reject duplicate, empty, relative, escaping, or malformed paths; duplicate/invalid required or override names; and first-entry overrides before source invocation. For Railway, preserve the existing scalar-compatible one-service model and reject ordered multi-path composition before access; do not interpret or invent Railway paths.",
+    "REQUIRED-KEY/MERGE OVERRIDE: immediately after each successful fetch, register all returned values with the redactor, then require every descriptor.required_keys name to be present and non-empty before merge. Diagnostics name missing variables only. Merge in declared order: later path values may override only exact names explicitly listed in that later descriptor's allow_overrides; any other duplicate is a stable fail-closed secret-bundle error even when values match. The existing EnvAssignment wire type stays untouched: name is the key, source is exactly canonical non-secret `infisical:<path>` for Infisical or the existing `railway:api` descriptor for Railway, and no value, query, URL credential, or redaction payload is serialized.",
+    "EXECUTION/CANCELLATION OVERRIDE: the ordered helper accepts `&OperationCancellation`, checks it before each path, and selects cancellation against every in-flight fetch so dropping the future activates the existing process-group cleanup. Cancellation after path one must yield exactly one fetch, zero later backend/frontend/tooling calls, and zero launch. Accumulate redaction before propagating a later required-key/merge/source failure. Dry-run makes zero secret, network, or subprocess calls and starts no process; normal failure/cancellation starts no process and leaves no secret persistence.",
     "SERIALIZATION/OWNERSHIP OVERRIDE: stack.rs follows P1B-10 and precedes P2-7; secrets.rs follows P1B-10; WorkspaceConfig extension is explicitly granted after P1A-3. The existing Neura fixture remains P1A-3-owned; hermetic test manifests belong only in the new P1B-11 test file. Regenerate, never hand-edit, docs/schemas/workspace-config-v1.json."
    ]
   },
@@ -6489,18 +6493,18 @@
     {
      "file": "repobox.workspace.yml",
      "action": "edit",
-     "detail": "After P1B-11 is merged, replace only secrets.paths.backend with the strict ordered descriptor list `/shared` then `/api`, with no allow_overrides unless an exact duplicate key is independently verified and cited in the manifest header. Keep frontend `/frontend`, tooling `/repobox`, source, generated_stable, overrides, and all application/runtime configuration unchanged. Replace the P0-8 blocker prose with the shipped P1B-11 contract and keep the file secret-free."
+     "detail": "After P1B-11 is merged, replace only secrets.paths.backend with the strict ordered descriptor list `/shared` then `/api`. `/shared` declares required_keys `[SESSION_COOKIE_PASSWORD, WORKOS_API_KEY, WORKOS_CLIENT_ID]`; `/api` declares required_keys `[]`. Both declare allow_overrides `[]` unless an exact collision is independently verified and cited in the manifest header. Keep frontend `/frontend`, tooling `/repobox`, source, generated_stable, overrides, and all application/runtime configuration unchanged. Replace the P0-8 blocker prose with the shipped P1B-11 contract and keep the file secret-free."
     },
     {
      "file": "tests/governance/test_repobox_workspace_manifest.py",
      "action": "create",
-     "detail": "Offline PyYAML governance test proving backend descriptors occur exactly as `/shared`, `/api` in order with explicit empty allow-lists, frontend/tooling remain exactly `/frontend` and `/repobox`, and no legacy scalar backend or unrecognized path key is present. It must never invoke Infisical, Railway, network, or the application."
+     "detail": "Offline PyYAML governance test proving backend descriptors occur exactly as `/shared`, `/api` in order; `/shared` has exactly the three canonical required keys; `/api` has an empty required list; both have explicit empty allow-lists; frontend/tooling remain exactly `/frontend` and `/repobox`; and no legacy scalar backend or unrecognized descriptor key is present. It must never invoke Infisical, Railway, network, or the application."
     }
    ],
    "acceptance": [
     {
      "check": "manifest remains valid YAML and uses only the shipped ordered schema",
-     "command": "uv run python -c 'from pathlib import Path; import yaml; data=yaml.safe_load(Path(\"repobox.workspace.yml\").read_text()); backend=data[\"secrets\"][\"paths\"][\"backend\"]; assert [item[\"path\"] for item in backend] == [\"/shared\", \"/api\"]; assert all(item[\"allow_overrides\"] == [] for item in backend); assert data[\"secrets\"][\"paths\"][\"frontend\"] == \"/frontend\"; assert data[\"secrets\"][\"paths\"][\"tooling\"] == \"/repobox\"'"
+     "command": "uv run python -c 'from pathlib import Path; import yaml; data=yaml.safe_load(Path(\"repobox.workspace.yml\").read_text()); backend=data[\"secrets\"][\"paths\"][\"backend\"]; assert [item[\"path\"] for item in backend] == [\"/shared\", \"/api\"]; assert backend[0][\"required_keys\"] == [\"SESSION_COOKIE_PASSWORD\", \"WORKOS_API_KEY\", \"WORKOS_CLIENT_ID\"]; assert backend[1][\"required_keys\"] == []; assert all(item[\"allow_overrides\"] == [] for item in backend); assert all(set(item) == {\"path\", \"required_keys\", \"allow_overrides\"} for item in backend); assert data[\"secrets\"][\"paths\"][\"frontend\"] == \"/frontend\"; assert data[\"secrets\"][\"paths\"][\"tooling\"] == \"/repobox\"'"
     },
     {
      "check": "offline governance test proves ordered backend paths and unchanged non-backend descriptors",
@@ -6508,7 +6512,7 @@
     },
     {
      "check": "no secret or infrastructure file crossed the manifest-only fence",
-     "command": "git diff --check && git diff --name-only origin/main...HEAD | grep -Ex '(repobox.workspace.yml|tests/governance/test_repobox_workspace_manifest.py)' | wc -l | grep -qx 2"
+     "command": "git diff --check && bash -c 'set -euo pipefail; expected=$(printf \"%s\\n\" repobox.workspace.yml tests/governance/test_repobox_workspace_manifest.py | LC_ALL=C sort); actual=$(git diff --name-only origin/main...HEAD | LC_ALL=C sort); test \"$actual\" = \"$expected\"; with_extra=$(printf \"%s\\n%s\\n\" \"$actual\" apps/api/out-of-scope.py | LC_ALL=C sort -u); ! test \"$with_extra\" = \"$expected\"'"
     }
    ],
    "out_of_scope": [
@@ -6516,10 +6520,10 @@
     "Infisical/Railway values, secret reads/writes, environment sync records, and all application/frontend code",
     "Changing frontend/tooling paths, generated_stable, overrides, provider configuration, or deployment configuration"
    ],
-   "agent_brief": "Implement the cross-repository manifest adoption only after P1B-11 lands. Convert Neura's backend path to exact ordered descriptors `/shared` then `/api` with empty explicit allow-lists unless a real duplicate is documented. Keep the manifest secret-free and everything non-backend untouched. Use offline validation only. This Neura PR references `Closes abhirupghosh/repobox#146`; a human must manually close that tracking issue after merging.",
+   "agent_brief": "Implement the cross-repository manifest adoption only after P1B-11 lands. Convert Neura's backend path to exact ordered descriptors `/shared` then `/api`; declare the three canonical shared application keys as `/shared` required_keys, declare no `/api` required keys, and use empty explicit allow-lists unless a real collision is documented. Keep the manifest secret-free and everything non-backend untouched. Use offline validation only and prove the complete changed-path set equals the two-file fence, including a negative extra-path simulation. This Neura PR references `Closes abhirupghosh/repobox#146`; a human must manually close that tracking issue after merging.",
    "corrections": [
     "CROSS-REPOSITORY OVERRIDE: P1B-11M is a normal one-package/one-branch/one-PR Neura package but its tracking issue remains in repobox. Its PR body uses `Closes abhirupghosh/repobox#146`, and the issue is closed manually after merge.",
-    "ORDER/OVERRIDE OVERRIDE: backend is exactly two P1B-11 descriptor maps in declared order `/shared`, then `/api`; each records allow_overrides: [] unless a concrete duplicate key is verified independently and named in the manifest header. Do not guess or add a broad allow-list.",
+    "ORDER/REQUIRED/OVERRIDE OVERRIDE: backend is exactly two P1B-11 descriptor maps in declared order `/shared`, then `/api`. `/shared` required_keys is exactly SESSION_COOKIE_PASSWORD, WORKOS_API_KEY, WORKOS_CLIENT_ID; `/api` required_keys is empty. Each records allow_overrides: [] unless a concrete duplicate key is verified independently and named in the manifest header. Do not guess, broaden the lists, or let `/api` mask a missing shared key.",
     "FENCE OVERRIDE: this package never contacts Infisical or Railway and never changes values. It updates only the real Neura manifest/header and an offline governance test; the Rust parser/loader, generated schemas, and test fixture are P1B-11/P1A-3 surfaces."
    ]
   }
