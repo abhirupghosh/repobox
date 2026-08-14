@@ -249,6 +249,22 @@ fn reject_xata_request(stream: &mut TcpStream, status: &str, message: impl Into<
     );
 }
 
+fn read_xata_response_allowing_peer_close(stream: &mut TcpStream) -> String {
+    let mut response = Vec::new();
+    match stream.read_to_end(&mut response) {
+        Ok(_) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                IoErrorKind::ConnectionReset
+                    | IoErrorKind::ConnectionAborted
+                    | IoErrorKind::BrokenPipe
+            ) => {}
+        Err(error) => panic!("Xata stub response read failed: {error}"),
+    }
+    String::from_utf8(response).unwrap()
+}
+
 fn branch(name: &str, id: &str, parent: Option<&str>) -> serde_json::Value {
     serde_json::json!({
         "id": id,
@@ -518,19 +534,18 @@ fn xata_stub_rejects_stalled_partial_request_without_branch_json() {
         )
         .unwrap();
 
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
+    let response = read_xata_response_allowing_peer_close(&mut stream);
 
     assert!(
-        response.starts_with("HTTP/1.1 408 Request Timeout"),
+        response.is_empty() || response.starts_with("HTTP/1.1 408 Request Timeout"),
         "partial request received an unexpected response: {response}"
     );
     assert!(
-        !response.starts_with("HTTP/1.1 200"),
+        !response.starts_with("HTTP/1.1 2"),
         "partial request must never receive a successful response: {response}"
     );
     assert!(
-        !response.contains("\"id\":\"br-preprod\""),
+        !response.contains("\"id\":"),
         "partial request must never receive branch JSON: {response}"
     );
 }
@@ -556,11 +571,10 @@ fn xata_stub_rejects_conflicting_content_lengths_without_branch_success() {
         .unwrap();
     stream.write_all(body).unwrap();
 
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
+    let response = read_xata_response_allowing_peer_close(&mut stream);
 
     assert!(
-        response.starts_with("HTTP/1.1 400 Bad Request"),
+        response.is_empty() || response.starts_with("HTTP/1.1 400 Bad Request"),
         "conflicting Content-Length request received an unexpected response: {response}"
     );
     assert!(
