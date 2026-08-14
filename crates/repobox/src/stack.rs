@@ -27,7 +27,8 @@ use crate::credentials::{CredentialStore, derive_stable_secret};
 use crate::environment::OperationCancellation;
 use crate::output::Output;
 use crate::secrets::{
-    InfisicalSource, RailwaySource, SharedAppRoleInfisicalSource, materialize_bundle,
+    INFISICAL_WRAPPER_PASSPHRASE, InfisicalSource, RailwaySource, SharedAppRoleInfisicalSource,
+    materialize_bundle_cancellable, materialize_ordered_infisical,
 };
 
 pub(crate) const SERVICE_CONFIG_SOURCE_FILE: &str = "neura.config.deploy.yaml";
@@ -335,6 +336,48 @@ pub(crate) struct StackEnvironment {
     pub(crate) build_args: BTreeMap<String, String>,
     pub(crate) redactor: SecretRedactor,
     pub(crate) layers: BTreeMap<String, &'static str>,
+    /// Non-secret source descriptors for ordered backend values.  Other base
+    /// values deliberately retain the existing generic `base` provenance.
+    pub(crate) base_sources: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy)]
+struct BaseBundleRef<'a> {
+    variables: &'a BTreeMap<String, String>,
+    sources: Option<&'a BTreeMap<String, String>>,
+}
+
+/// Ordered, secret-free source metadata emitted beside a dry-run plan.
+///
+/// This stays private so P1B-11 can expose every descriptor, including paths
+/// with no declared keys, without changing AX-3's public `StackPlan` or
+/// `EnvAssignment` wire types. The surrounding stream envelope supplies the
+/// additive `schema_version: 1` contract.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+struct PlannedSecretSource {
+    source: String,
+    required_keys: Vec<String>,
+    allow_overrides: Vec<String>,
+}
+
+impl<'a> BaseBundleRef<'a> {
+    #[cfg(test)]
+    fn plain(variables: &'a BTreeMap<String, String>) -> Self {
+        Self {
+            variables,
+            sources: None,
+        }
+    }
+
+    fn with_sources(
+        variables: &'a BTreeMap<String, String>,
+        sources: &'a BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            variables,
+            sources: Some(sources),
+        }
+    }
 }
 
 impl std::fmt::Debug for StackEnvironment {
@@ -1040,7 +1083,7 @@ fn resolve_stack_environment(
     manifest: &WorkspaceConfig,
     table: &BindingTable,
     attachments: &AttachmentPlan,
-    base_bundle: &BTreeMap<String, String>,
+    base_bundle: BaseBundleRef<'_>,
     tooling_bundle: &BTreeMap<String, String>,
     app_role_bundle: Option<&BTreeMap<String, String>>,
     cached_master_key: Option<&str>,
@@ -1063,7 +1106,7 @@ fn resolve_stack_environment(
     }
 
     if shared_postgres
-        && (base_bundle.contains_key("DATABASE_URL")
+        && (base_bundle.variables.contains_key("DATABASE_URL")
             || attachments.values.contains_key("DATABASE_URL")
             || attachments.templates.contains_key("DATABASE_URL")
             || attachments.generated.contains_key("DATABASE_URL")
@@ -1087,7 +1130,7 @@ fn resolve_stack_environment(
     let mut variables = BTreeMap::new();
     let mut layers = BTreeMap::new();
     let mut redactor = SecretRedactor::default();
-    for (name, value) in base_bundle {
+    for (name, value) in base_bundle.variables {
         if direct_database_names.contains(name) {
             continue;
         }
@@ -1216,12 +1259,23 @@ fn resolve_stack_environment(
                 .map(|value| (name.clone(), value.clone()))
         })
         .collect();
+    reject_wrapper_control_before_launch(&variables)?;
     Ok(StackEnvironment {
         variables,
         build_args,
         redactor,
         layers,
+        base_sources: base_bundle.sources.cloned().unwrap_or_default(),
     })
+}
+
+fn reject_wrapper_control_before_launch(variables: &BTreeMap<String, String>) -> Result<()> {
+    if variables.contains_key(INFISICAL_WRAPPER_PASSPHRASE) {
+        return Err(StackErrorCode::SecretBundleFailed.error(
+            "a reserved secret-source control variable reached the pre-launch environment",
+        ));
+    }
+    Ok(())
 }
 
 fn insert_environment_value(
@@ -1375,6 +1429,28 @@ fn planned_stack_environment(
         );
     }
     Ok(assignments.into_values().collect())
+}
+
+fn planned_secret_sources(manifest: &WorkspaceConfig) -> Vec<PlannedSecretSource> {
+    match manifest.secrets.source {
+        SecretSource::Infisical => manifest
+            .secrets
+            .paths
+            .backend
+            .descriptors()
+            .iter()
+            .map(|descriptor| PlannedSecretSource {
+                source: format!("infisical:{}", descriptor.path),
+                required_keys: descriptor.required_keys.clone(),
+                allow_overrides: descriptor.allow_overrides.clone(),
+            })
+            .collect(),
+        SecretSource::Railway => vec![PlannedSecretSource {
+            source: "railway:api".to_owned(),
+            required_keys: Vec::new(),
+            allow_overrides: Vec::new(),
+        }],
+    }
 }
 
 fn apply_state_attachment_values(
@@ -3091,6 +3167,12 @@ fn resolved_environment_assignments(
                     "generated_stable".to_owned()
                 } else if manifest_override {
                     "manifest_override".to_owned()
+                } else if *layer == LAYER_BASE {
+                    environment
+                        .base_sources
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| (*layer).to_owned())
                 } else {
                     (*layer).to_owned()
                 },
@@ -3139,37 +3221,56 @@ fn prepare_stack_attachments(
 async fn materialize_stack_bundles(
     manifest: &WorkspaceConfig,
     write_escalation: bool,
+    cancellation: &OperationCancellation,
 ) -> Result<(
+    BTreeMap<String, String>,
     BTreeMap<String, String>,
     BTreeMap<String, String>,
     Option<BTreeMap<String, String>>,
 )> {
     let base_environment = &manifest.data.base_environment;
-    let (backend_bundle, frontend_bundle) = match manifest.secrets.source {
-        SecretSource::Infisical => (
-            materialize_bundle(
+    let (backend_bundle, backend_provenance, frontend_bundle) = match manifest.secrets.source {
+        SecretSource::Infisical => {
+            let (backend, provenance, _) = materialize_ordered_infisical(
                 &InfisicalSource,
                 base_environment,
-                &manifest.secrets.paths.backend,
+                manifest.secrets.paths.backend.descriptors(),
+                cancellation,
             )
-            .await?
-            .0,
-            materialize_bundle(
+            .await?;
+            let frontend = materialize_bundle_cancellable(
                 &InfisicalSource,
                 base_environment,
                 &manifest.secrets.paths.frontend,
+                cancellation,
             )
             .await?
-            .0,
-        ),
-        SecretSource::Railway => (
-            materialize_bundle(&RailwaySource::new("api"), base_environment, "")
-                .await?
-                .0,
-            materialize_bundle(&RailwaySource::new("web"), base_environment, "")
-                .await?
-                .0,
-        ),
+            .0;
+            (backend, provenance, frontend)
+        }
+        SecretSource::Railway => {
+            let backend = materialize_bundle_cancellable(
+                &RailwaySource::new("api"),
+                base_environment,
+                "",
+                cancellation,
+            )
+            .await?
+            .0;
+            let provenance = backend
+                .keys()
+                .map(|name| (name.clone(), "railway:api".to_owned()))
+                .collect();
+            let frontend = materialize_bundle_cancellable(
+                &RailwaySource::new("web"),
+                base_environment,
+                "",
+                cancellation,
+            )
+            .await?
+            .0;
+            (backend, provenance, frontend)
+        }
     };
     let mut base_bundle = backend_bundle;
     for (name, value) in frontend_bundle {
@@ -3184,19 +3285,21 @@ async fn materialize_stack_bundles(
     }
     // The shared-database proof and D4 master key are provisioned at this
     // exact Infisical location independently of the application's L1 source.
-    let tooling_bundle = materialize_bundle(
+    let tooling_bundle = materialize_bundle_cancellable(
         &InfisicalSource,
         "preprod",
         crate::secrets::TOOLING_BUNDLE_PATH,
+        cancellation,
     )
     .await?
     .0;
     let app_role_bundle = if write_escalation {
         Some(
-            materialize_bundle(
+            materialize_bundle_cancellable(
                 &SharedAppRoleInfisicalSource,
                 "preprod",
                 crate::secrets::TOOLING_BUNDLE_PATH,
+                cancellation,
             )
             .await?
             .0,
@@ -3204,7 +3307,12 @@ async fn materialize_stack_bundles(
     } else {
         None
     };
-    Ok((base_bundle, tooling_bundle, app_role_bundle))
+    Ok((
+        base_bundle,
+        backend_provenance,
+        tooling_bundle,
+        app_role_bundle,
+    ))
 }
 
 fn cached_workspace_master_key(
@@ -3352,12 +3460,102 @@ fn reject_shared_migration(table: &BindingTable, argv: &[String]) -> Result<()> 
     Ok(())
 }
 
-async fn selected_environment(repository: &Path, explicit: Option<&str>) -> Result<String> {
+fn local_git_directory(repository: &Path) -> Result<PathBuf> {
+    let dot_git = repository
+        .ancestors()
+        .map(|ancestor| ancestor.join(".git"))
+        .find(|candidate| candidate.exists())
+        .ok_or_else(|| {
+            RepoboxError::new(
+                ErrorKind::Usage,
+                "git_metadata_unavailable",
+                "could not find local .git metadata without invoking Git",
+            )
+            .with_suggestion("Pass `--environment NAME` for an offline dry-run.")
+        })?;
+    if dot_git.is_dir() {
+        return Ok(dot_git);
+    }
+    let pointer = fs::read_to_string(&dot_git).map_err(|error| {
+        RepoboxError::new(
+            ErrorKind::Usage,
+            "git_metadata_unavailable",
+            format!(
+                "could not read local Git metadata at {}: {error}",
+                dot_git.display()
+            ),
+        )
+        .with_suggestion("Pass `--environment NAME` for an offline dry-run.")
+    })?;
+    let path = pointer
+        .trim()
+        .strip_prefix("gitdir:")
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| {
+            RepoboxError::new(
+                ErrorKind::Usage,
+                "git_metadata_unavailable",
+                "the local .git file does not contain a gitdir pointer",
+            )
+            .with_suggestion("Pass `--environment NAME` for an offline dry-run.")
+        })?;
+    let path = PathBuf::from(path);
+    Ok(if path.is_absolute() {
+        path
+    } else {
+        dot_git
+            .parent()
+            .expect("a .git path always has a parent")
+            .join(path)
+    })
+}
+
+fn offline_current_environment(repository: &Path) -> Result<String> {
+    let head_path = local_git_directory(repository)?.join("HEAD");
+    let head = fs::read_to_string(&head_path).map_err(|error| {
+        RepoboxError::new(
+            ErrorKind::Usage,
+            "git_metadata_unavailable",
+            format!(
+                "could not read local Git HEAD at {}: {error}",
+                head_path.display()
+            ),
+        )
+        .with_suggestion("Pass `--environment NAME` for an offline dry-run.")
+    })?;
+    let head = head.trim();
+    if let Some(branch) = head
+        .strip_prefix("ref: refs/heads/")
+        .filter(|branch| !branch.is_empty())
+    {
+        validate_environment_name(branch)?;
+        return Ok(branch.to_owned());
+    }
+    if head.len() >= 12 && head.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let environment = format!("detached-{}", &head[..12]);
+        validate_environment_name(&environment)?;
+        return Ok(environment);
+    }
+    Err(RepoboxError::new(
+        ErrorKind::Usage,
+        "detached_environment_requires_name",
+        "an offline dry-run found malformed or unsupported detached HEAD metadata",
+    )
+    .with_suggestion("Pass `--environment NAME` for an offline dry-run."))
+}
+
+async fn selected_environment(
+    repository: &Path,
+    explicit: Option<&str>,
+    offline: bool,
+) -> Result<String> {
     match explicit {
         Some(environment) => {
             validate_environment_name(environment)?;
             Ok(environment.to_owned())
         }
+        None if offline => offline_current_environment(repository),
         None => crate::git::current_environment(repository).await,
     }
 }
@@ -3415,8 +3613,12 @@ pub async fn dispatch(
     match command {
         StackCommand::Up(args) => {
             validate_explicit_mode_flags(&context.config, &args)?;
-            let environment =
-                selected_environment(repository, args.environment.environment.as_deref()).await?;
+            let environment = selected_environment(
+                repository,
+                args.environment.environment.as_deref(),
+                cli.dry_run,
+            )
+            .await?;
             let flags = explicit_mode_selections(&args)?;
             let local =
                 env::var_os("REPOBOX_LOCAL").map(|value| value.to_string_lossy().into_owned());
@@ -3447,6 +3649,7 @@ pub async fn dispatch(
                     generated_config.as_ref(),
                 );
                 output.stream("plan", &plan)?;
+                output.stream("secret_sources", &planned_secret_sources(&context.config))?;
                 return output.stream_mutation(
                     &plan,
                     Some("repobox stack down".to_owned()),
@@ -3458,15 +3661,15 @@ pub async fn dispatch(
             let _launch_reservation = StackLaunchReservation::acquire(&state_path)?;
             let mut state_reservation = StackStateReservation::acquire(&state_path)?;
             ensure_stack_state_absent(&state_path)?;
-            let (base_bundle, tooling_bundle, app_role_bundle) =
-                materialize_stack_bundles(&context.config, args.write).await?;
+            let (base_bundle, backend_provenance, tooling_bundle, app_role_bundle) =
+                materialize_stack_bundles(&context.config, args.write, cancellation).await?;
             let cached_master =
                 cached_workspace_master_key(&context, &tooling_bundle, cli.no_input)?;
             let environment = resolve_stack_environment(
                 &context.config,
                 &table,
                 &attachments,
-                &base_bundle,
+                BaseBundleRef::with_sources(&base_bundle, &backend_provenance),
                 &tooling_bundle,
                 app_role_bundle.as_ref(),
                 cached_master.as_deref(),
@@ -3737,8 +3940,12 @@ pub async fn dispatch(
                 )
                 .with_suggestion("Run `repobox stack exec -- COMMAND [ARGS...]`."));
             }
-            let environment =
-                selected_environment(repository, args.environment.environment.as_deref()).await?;
+            let environment = selected_environment(
+                repository,
+                args.environment.environment.as_deref(),
+                cli.dry_run,
+            )
+            .await?;
             let local =
                 env::var_os("REPOBOX_LOCAL").map(|value| value.to_string_lossy().into_owned());
             let branch =
@@ -3764,21 +3971,22 @@ pub async fn dispatch(
                     generated_config.as_ref(),
                 );
                 output.stream("plan", &plan)?;
+                output.stream("secret_sources", &planned_secret_sources(&context.config))?;
                 return output.stream_mutation(
                     &plan,
                     Some("repobox stack down".to_owned()),
                     Some("stop any processes started for this stack".to_owned()),
                 );
             }
-            let (base_bundle, tooling_bundle, _) =
-                materialize_stack_bundles(&context.config, false).await?;
+            let (base_bundle, backend_provenance, tooling_bundle, _) =
+                materialize_stack_bundles(&context.config, false, cancellation).await?;
             let cached_master =
                 cached_workspace_master_key(&context, &tooling_bundle, cli.no_input)?;
             let environment = resolve_stack_environment(
                 &context.config,
                 &table,
                 &attachments,
-                &base_bundle,
+                BaseBundleRef::with_sources(&base_bundle, &backend_provenance),
                 &tooling_bundle,
                 None,
                 cached_master.as_deref(),
@@ -3822,7 +4030,8 @@ pub async fn dispatch(
             )
         }
         StackCommand::Down(args) => {
-            let environment = selected_environment(repository, args.environment.as_deref()).await?;
+            let environment =
+                selected_environment(repository, args.environment.as_deref(), false).await?;
             let state_path = stack_state_path(&context, &environment);
             let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
             let invocation_identity = state.invocation_identity();
@@ -3858,14 +4067,15 @@ pub async fn dispatch(
             )
         }
         StackCommand::Status(args) => {
-            let environment = selected_environment(repository, args.environment.as_deref()).await?;
+            let environment =
+                selected_environment(repository, args.environment.as_deref(), false).await?;
             let state_path = stack_state_path(&context, &environment);
             let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
             let status = status_with_liveness(state)?;
             output.data("stack status", &status)
         }
         StackCommand::Url(args) => {
-            let environment = selected_environment(repository, None).await?;
+            let environment = selected_environment(repository, None, false).await?;
             let state_path = stack_state_path(&context, &environment);
             let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
             let urls = state
@@ -3942,15 +4152,72 @@ mod tests {
     };
     use tempfile::tempdir;
 
+    #[test]
+    fn offline_environment_preserves_detached_short_commit_fallback() {
+        let repository = tempdir().expect("detached repository");
+        fs::create_dir(repository.path().join(".git")).unwrap();
+        fs::write(
+            repository.path().join(".git/HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            super::offline_current_environment(repository.path()).unwrap(),
+            "detached-0123456789ab"
+        );
+    }
+
+    #[test]
+    fn offline_environment_resolves_linked_worktree_gitdir() {
+        let repository = tempdir().expect("repository");
+        let linked = repository.path().join("linked/member");
+        let git_directory = repository.path().join("main.git/worktrees/linked");
+        fs::create_dir_all(&linked).unwrap();
+        fs::create_dir_all(&git_directory).unwrap();
+        fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", git_directory.display()),
+        )
+        .unwrap();
+        fs::write(
+            git_directory.join("HEAD"),
+            "ref: refs/heads/feature/linked-worktree\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            super::offline_current_environment(&linked).unwrap(),
+            "feature/linked-worktree"
+        );
+    }
+
+    #[test]
+    fn pre_launch_defense_rejects_wrapper_control_without_echoing_it() {
+        let sentinel = "wrapper-control-sentinel";
+        let variables = BTreeMap::from([(
+            crate::secrets::INFISICAL_WRAPPER_PASSPHRASE.to_owned(),
+            sentinel.to_owned(),
+        )]);
+        let error = super::reject_wrapper_control_before_launch(&variables).unwrap_err();
+        assert_eq!(error.code, "secret_bundle_failed");
+        assert!(!error.message.contains(sentinel));
+        assert!(
+            !error
+                .message
+                .contains(crate::secrets::INFISICAL_WRAPPER_PASSPHRASE)
+        );
+    }
+
     use super::{
-        AttachmentConfig, BindingObservation, BindingTable, GuardOutcome, GuardSeverity,
-        ModeSelections, ResolvedBinding, SERVICE_CONFIG_ENV, SERVICE_CONFIG_OUTPUT_FILE,
-        SERVICE_CONFIG_SOURCE_FILE, WorkspaceContext, affirmative_response,
-        environment_mode_selections, expand_templates, explicit_mode_selections,
-        generate_service_config, plan_service_config, planned_stack_environment,
-        prepare_service_config, reject_shared_migration, resolve_modes, resolve_stack_environment,
-        resolved_environment_assignments, stack_plan, stack_status_from_table,
-        validate_explicit_mode_flags, validate_write_escalation_mode,
+        AttachmentConfig, BaseBundleRef, BindingObservation, BindingTable, GuardOutcome,
+        GuardSeverity, ModeSelections, ResolvedBinding, SERVICE_CONFIG_ENV,
+        SERVICE_CONFIG_OUTPUT_FILE, SERVICE_CONFIG_SOURCE_FILE, WorkspaceContext,
+        affirmative_response, environment_mode_selections, expand_templates,
+        explicit_mode_selections, generate_service_config, plan_service_config,
+        planned_stack_environment, prepare_service_config, reject_shared_migration, resolve_modes,
+        resolve_stack_environment, resolved_environment_assignments, stack_plan,
+        stack_status_from_table, validate_explicit_mode_flags, validate_write_escalation_mode,
     };
     use crate::cli::{EnvironmentSelector, StackUpArgs};
 
@@ -4594,7 +4861,7 @@ mod tests {
             &config,
             &table,
             &attachments,
-            &base,
+            BaseBundleRef::plain(&base),
             &tooling_bundle(),
             None,
             None,
@@ -4689,7 +4956,7 @@ mod tests {
                 &config,
                 &table,
                 &attachments,
-                &BTreeMap::new(),
+                BaseBundleRef::plain(&BTreeMap::new()),
                 &tooling,
                 None,
                 Some("cached-master"),
@@ -4706,7 +4973,7 @@ mod tests {
             &config,
             &table,
             &attachments,
-            &competing,
+            BaseBundleRef::plain(&competing),
             &tooling_bundle(),
             None,
             None,
@@ -4718,7 +4985,7 @@ mod tests {
             &config,
             &table,
             &attachments,
-            &BTreeMap::new(),
+            BaseBundleRef::plain(&BTreeMap::new()),
             &tooling_bundle(),
             None,
             None,
@@ -4748,7 +5015,7 @@ mod tests {
             &collision_config,
             &collision_table,
             &collision_attachments,
-            &BTreeMap::new(),
+            BaseBundleRef::plain(&BTreeMap::new()),
             &tooling_bundle(),
             None,
             None,
@@ -4778,7 +5045,7 @@ mod tests {
             &config,
             &table,
             &attachments,
-            &BTreeMap::new(),
+            BaseBundleRef::plain(&BTreeMap::new()),
             &tooling_bundle(),
             Some(&app_bundle),
             None,
@@ -4806,7 +5073,7 @@ mod tests {
                 &config,
                 &table,
                 &attachments,
-                &BTreeMap::new(),
+                BaseBundleRef::plain(&BTreeMap::new()),
                 &tooling_bundle(),
                 Some(&invalid_bundle),
                 None,
@@ -4842,7 +5109,7 @@ mod tests {
             &config,
             &table,
             &attachments,
-            &base,
+            BaseBundleRef::plain(&base),
             &tooling_bundle(),
             None,
             None,
@@ -4881,6 +5148,45 @@ mod tests {
                 .iter()
                 .any(|assignment| assignment.name == "ALEMBIC_DATABASE_URL")
         );
+    }
+
+    #[test]
+    fn ordered_backend_assignment_uses_non_secret_path_provenance() {
+        let context = workspace();
+        let config = workspace_config();
+        let table = resolved_default_table(&config);
+        let attachments = expand_templates(&table).expect("expand attachments");
+        let secret = "ordered-backend-secret";
+        let base = BTreeMap::from([("ORDERED_BACKEND_KEY".to_owned(), secret.to_owned())]);
+        let sources = BTreeMap::from([(
+            "ORDERED_BACKEND_KEY".to_owned(),
+            "infisical:/api".to_owned(),
+        )]);
+        let environment = resolve_stack_environment(
+            &config,
+            &table,
+            &attachments,
+            BaseBundleRef::with_sources(&base, &sources),
+            &tooling_bundle(),
+            None,
+            None,
+        )
+        .expect("resolve stack environment");
+        let plan = stack_plan(
+            &context,
+            &table,
+            "up",
+            resolved_environment_assignments(&config, &attachments, &environment, false),
+            None,
+        );
+        let assignment = plan
+            .environment_variables
+            .iter()
+            .find(|assignment| assignment.name == "ORDERED_BACKEND_KEY")
+            .expect("ordered backend assignment");
+        assert_eq!(assignment.source, "infisical:/api");
+        assert!(assignment.secret);
+        assert!(!serde_json::to_string(&plan).unwrap().contains(secret));
     }
 
     #[test]

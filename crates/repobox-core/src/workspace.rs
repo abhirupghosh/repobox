@@ -16,7 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use schemars::{JsonSchema, schema_for};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -27,6 +27,7 @@ use crate::{ErrorKind, RepoboxError, Result};
 pub const WORKSPACE_FILE_NAME: &str = "repobox.workspace.yml";
 /// The only supported manifest schema version.
 pub const WORKSPACE_VERSION: u32 = 1;
+const INFISICAL_WRAPPER_CONTROL_NAME: &str = "INFISICAL_VAULT_FILE_PASSPHRASE";
 
 /// Top-level `repobox.workspace.yml` document.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -270,9 +271,71 @@ pub enum SecretSource {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecretPaths {
-    pub backend: String,
+    /// Backend bundle paths.  Schema-v1 readers also accept the historical
+    /// scalar form, but serialization is deliberately canonical: a strict,
+    /// ordered descriptor list.
+    pub backend: BackendSecretPaths,
     pub frontend: String,
     pub tooling: String,
+}
+
+/// Canonical ordered backend-secret-path configuration.
+///
+/// The custom deserializer accepts only the legacy scalar string or the
+/// canonical vector.  In particular it never deserializes through an
+/// arbitrary YAML value, which would let malformed map/scalar shapes evade
+/// the descriptor's strict schema.
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize)]
+#[serde(transparent)]
+#[schemars(with = "BackendSecretPathsSchema")]
+pub struct BackendSecretPaths(Vec<BackendSecretPath>);
+
+/// Schema-only mirror of the intentionally narrow compatibility reader.
+/// Runtime serialization remains canonical-array-only.
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+#[schemars(untagged)]
+enum BackendSecretPathsSchema {
+    LegacyScalar(String),
+    Canonical(Vec<BackendSecretPath>),
+}
+
+impl BackendSecretPaths {
+    pub fn descriptors(&self) -> &[BackendSecretPath] {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for BackendSecretPaths {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Input {
+            LegacyScalar(String),
+            Canonical(Vec<BackendSecretPath>),
+        }
+
+        match Input::deserialize(deserializer)? {
+            Input::LegacyScalar(path) => Ok(Self(vec![BackendSecretPath {
+                path,
+                required_keys: Vec::new(),
+                allow_overrides: Vec::new(),
+            }])),
+            Input::Canonical(paths) => Ok(Self(paths)),
+        }
+    }
+}
+
+/// One strict Infisical backend source in declaration order.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackendSecretPath {
+    pub path: String,
+    pub required_keys: Vec<String>,
+    pub allow_overrides: Vec<String>,
 }
 
 impl WorkspaceConfig {
@@ -477,8 +540,133 @@ impl WorkspaceConfig {
                 config::validate_env_name(env_name)?;
             }
         }
+        validate_backend_secret_paths(&self.secrets)?;
         Ok(())
     }
+}
+
+fn validate_backend_secret_paths(secrets: &SecretsConfig) -> Result<()> {
+    let paths = secrets.paths.backend.descriptors();
+    if paths.is_empty() {
+        return Err(invalid_backend_secret_path(
+            "backend secret paths must contain at least one descriptor",
+        ));
+    }
+    if secrets
+        .overrides
+        .contains_key(INFISICAL_WRAPPER_CONTROL_NAME)
+        || secrets
+            .generated_stable
+            .iter()
+            .any(|name| name == INFISICAL_WRAPPER_CONTROL_NAME)
+        || paths.iter().any(|descriptor| {
+            descriptor
+                .required_keys
+                .iter()
+                .chain(&descriptor.allow_overrides)
+                .any(|name| name == INFISICAL_WRAPPER_CONTROL_NAME)
+        })
+    {
+        return Err(invalid_backend_secret_path(
+            "a reserved secret-source control variable cannot be declared in workspace secrets",
+        ));
+    }
+
+    if secrets.source == SecretSource::Railway {
+        // Railway has no path-scoped API. Keep the historical one-service,
+        // one-fetch contract and reject composition before any source access.
+        if paths.len() != 1
+            || !paths[0].required_keys.is_empty()
+            || !paths[0].allow_overrides.is_empty()
+        {
+            return Err(invalid_backend_secret_path(
+                "Railway supports only the legacy scalar backend secret path",
+            ));
+        }
+        return Ok(());
+    }
+
+    let mut seen_paths = BTreeSet::new();
+    for (index, descriptor) in paths.iter().enumerate() {
+        validate_infisical_path(&descriptor.path)?;
+        if !seen_paths.insert(descriptor.path.as_str()) {
+            return Err(invalid_backend_secret_path(format!(
+                "backend secret path `{}` is declared more than once",
+                descriptor.path
+            )));
+        }
+        validate_secret_key_list(&descriptor.required_keys, "required_keys")?;
+        validate_secret_key_list(&descriptor.allow_overrides, "allow_overrides")?;
+        if index == 0 && !descriptor.allow_overrides.is_empty() {
+            return Err(invalid_backend_secret_path(
+                "the first backend secret path cannot allow overrides",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_infisical_path(path: &str) -> Result<()> {
+    if path.is_empty() || path.trim() != path || !path.starts_with('/') || path == "/" {
+        return Err(invalid_backend_secret_path(
+            "Infisical backend secret paths must be non-empty absolute paths",
+        ));
+    }
+    if path.bytes().any(|byte| byte.is_ascii_control())
+        || path.contains(['?', '#', '@', ':', '\\'])
+        || path.split('/').skip(1).any(|segment| {
+            !segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        })
+    {
+        return Err(invalid_backend_secret_path(
+            "Infisical backend secret paths contain unsupported characters",
+        ));
+    }
+    let parsed = Path::new(path);
+    if path
+        .split('/')
+        .skip(1)
+        .any(|segment| segment.is_empty() || matches!(segment, "." | ".."))
+        || parsed.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::CurDir
+                    | std::path::Component::ParentDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(invalid_backend_secret_path(
+            "Infisical backend secret paths cannot contain relative or escaping components",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_secret_key_list(keys: &[String], field: &str) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for key in keys {
+        config::validate_env_name(key)?;
+        if !seen.insert(key.as_str()) {
+            return Err(invalid_backend_secret_path(format!(
+                "backend secret {field} contains duplicate variable `{key}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn invalid_backend_secret_path(message: impl Into<String>) -> RepoboxError {
+    RepoboxError::new(
+        ErrorKind::Usage,
+        "invalid_backend_secret_path",
+        message.into(),
+    )
+    .with_suggestion(
+        "Use strict absolute Infisical descriptors with unique environment-variable names.",
+    )
 }
 
 /// Walk up from `start` returning the nearest [`WORKSPACE_FILE_NAME`], exactly
@@ -491,5 +679,36 @@ pub fn discover(start: &Path) -> Option<PathBuf> {
             return Some(candidate);
         }
         current = current.parent()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_scalar_backend_normalizes_and_vector_is_canonical() {
+        let paths: BackendSecretPaths = serde_yaml_ng::from_str("/api").unwrap();
+        assert_eq!(
+            paths.descriptors(),
+            [BackendSecretPath {
+                path: "/api".to_owned(),
+                required_keys: Vec::new(),
+                allow_overrides: Vec::new(),
+            }]
+        );
+        let canonical = serde_yaml_ng::to_string(&paths).unwrap();
+        assert!(canonical.contains("- path: /api"));
+        assert!(canonical.contains("required_keys: []"));
+        assert!(canonical.contains("allow_overrides: []"));
+
+        let schema = WorkspaceConfig::json_schema();
+        let backend = &schema["$defs"]["BackendSecretPaths"];
+        let alternatives = backend["anyOf"]
+            .as_array()
+            .or_else(|| backend["oneOf"].as_array())
+            .expect("backend schema exposes the compatibility alternatives");
+        assert!(alternatives.iter().any(|shape| shape["type"] == "string"));
+        assert!(alternatives.iter().any(|shape| shape["type"] == "array"));
     }
 }
