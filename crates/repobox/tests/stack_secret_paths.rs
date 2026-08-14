@@ -2,14 +2,16 @@
 
 //! Hermetic real-dispatch coverage for ordered backend secret paths.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
 use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
+use nix::sys::stat::Mode;
+use nix::unistd::{Pid, mkfifo};
 use repobox_core::workspace::{SecretSource, WorkspaceConfig};
 use serde_json::Value;
 
@@ -17,6 +19,7 @@ const ENVIRONMENT: &str = "feature/p1b11";
 const LATER_FAILURE_SECRET: &str = "later-source-secret-must-not-leak";
 
 struct Fixture {
+    cancel_release: fs::File,
     directory: tempfile::TempDir,
 }
 
@@ -25,6 +28,13 @@ impl Fixture {
         let directory = tempfile::tempdir().expect("create fixture");
         fs::create_dir_all(directory.path().join("bin")).unwrap();
         fs::create_dir_all(directory.path().join(".git")).unwrap();
+        let release_path = directory.path().join("shared-cancel-release");
+        mkfifo(&release_path, Mode::S_IRUSR | Mode::S_IWUSR).expect("create cancel barrier");
+        let cancel_release = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(release_path)
+            .expect("hold cancel barrier open");
         fs::write(
             directory.path().join(".git/HEAD"),
             format!("ref: refs/heads/{ENVIRONMENT}\n"),
@@ -57,7 +67,10 @@ case "$scenario:$path" in
   success:/shared|cancel:/shared) printf 'SHARED_REQUIRED=shared-value\0OVERRIDE=old-value\0' ;;
   cancel_after_shared:/shared)
     printf 'SHARED_REQUIRED=shared-value\0OVERRIDE=old-value\0'
-    kill -INT "$PPID"
+    printf '%s\n' "$$" > shared-cancel-shim.pid
+    : > shared-cancel-output-ready
+    : > shared-cancel-barrier
+    IFS= read -r _ < shared-cancel-release
     ;;
   success:/api) printf 'API_REQUIRED=api-value\0OVERRIDE=new-value\0' ;;
   success:/frontend) printf 'FRONTEND_UNCHANGED=frontend-value\0' ;;
@@ -95,7 +108,10 @@ case "$service" in
 esac
 "#,
         );
-        Self { directory }
+        Self {
+            cancel_release,
+            directory,
+        }
     }
 
     fn path(&self) -> &Path {
@@ -156,6 +172,20 @@ esac
 
     fn launched(&self) -> bool {
         self.path().join("workload-calls.log").exists()
+    }
+
+    fn wait_for_path(&self, name: &str, description: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.path().join(name).exists() {
+            assert!(Instant::now() < deadline, "{description}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn release_shared_cancel_shim(&mut self) {
+        self.cancel_release
+            .write_all(b"release\n")
+            .expect("release shared cancellation shim");
     }
 }
 
@@ -380,11 +410,58 @@ fn ordered_backend_paths_reject_invalid_partial_or_ambiguous_input_before_fetch_
 
 #[test]
 fn ordered_backend_paths_cancel_after_first_fetch_without_later_call_or_launch() {
-    let fixture = Fixture::new("infisical", two_path_backend(), "cancel_after_shared");
-    let output = run_up(&fixture);
+    let mut fixture = Fixture::new("infisical", two_path_backend(), "cancel_after_shared");
+    let child = fixture
+        .std_command()
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            ENVIRONMENT,
+            "--local",
+            "api",
+            "--yes",
+            "--detach",
+            "--json",
+            "--no-input",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn first-source cancellation stack up");
+    fixture.wait_for_path(
+        "shared-cancel-output-ready",
+        "first source did not produce its required output",
+    );
+    fixture.wait_for_path(
+        "shared-cancel-barrier",
+        "first source did not reach its cancellation barrier",
+    );
+    let shim_pid: i32 = fs::read_to_string(fixture.path().join("shared-cancel-shim.pid"))
+        .expect("read shared cancellation shim identity")
+        .trim()
+        .parse()
+        .expect("parse shared cancellation shim identity");
+    kill(
+        Pid::from_raw(child.id().try_into().expect("repobox pid fits i32")),
+        Signal::SIGINT,
+    )
+    .expect("interrupt exact repobox child");
+    fixture.release_shared_cancel_shim();
+    let output = child
+        .wait_with_output()
+        .expect("reap first-source cancellation stack up");
     assert!(!output.status.success());
     assert_eq!(fixture.calls(), ["/shared"]);
     assert!(!fixture.launched());
+    let cleanup_deadline = Instant::now() + Duration::from_secs(5);
+    while kill(Pid::from_raw(shim_pid), None).is_ok() {
+        assert!(
+            Instant::now() < cleanup_deadline,
+            "cancelled first-source shim {shim_pid} survived"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
