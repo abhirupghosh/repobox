@@ -196,6 +196,14 @@ impl<'a> WorkspaceBranchLifecycle<'a> {
         request: &WorkspaceBranchRequest,
     ) -> Result<WorkspaceBranchAuthority> {
         let expected = intent(request)?;
+        if let Some(journal) = read_journal(&self.journal_path)? {
+            if journal.intent != expected {
+                return Err(identity_unverified());
+            }
+            if cleanup_is_pending(&journal.events) {
+                self.compensate_locked(request).await?;
+            }
+        }
         let (mut journal, new_intent) = if let Some(journal) = read_journal(&self.journal_path)? {
             if journal.intent != expected {
                 return Err(identity_unverified());
@@ -974,6 +982,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn authorize_recovers_delete_before_cleanup_complete_without_redeleting() {
+        let temp = TempDir::new().unwrap();
+        let provider = FakeProvider::default();
+        let request = request();
+        lifecycle(&provider, &temp)
+            .ensure_owned(&request)
+            .await
+            .unwrap();
+        let path = temp.path().join("branch-lifecycle.json");
+        let mut journal = read_journal(&path).unwrap().unwrap();
+        journal.events.push(LifecycleEvent::CleanupStarted);
+        write_journal(&path, &journal).unwrap();
+        {
+            let mut state = provider.0.lock().unwrap();
+            state.observations.clear();
+            state.create_result = Some(Ok(branch("br-recreated")));
+        }
+        let gates = Arc::new(Mutex::new(Vec::new()));
+        let captured = gates.clone();
+
+        let authority = WorkspaceBranchLifecycle::new(&provider, path.clone())
+            .authorize_handoff(&request, move |gate, _| {
+                let captured = captured.clone();
+                async move {
+                    captured.lock().unwrap().push(gate);
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(authority.provider_id, "br-recreated");
+        assert_eq!(
+            *gates.lock().unwrap(),
+            ["identity_stamp", "preflight", "handoff"]
+        );
+        assert!(provider.0.lock().unwrap().deletes.is_empty());
+        assert_eq!(
+            read_journal(&path).unwrap().unwrap().events.last(),
+            Some(&LifecycleEvent::HandedOff)
+        );
+    }
+
+    #[tokio::test]
     async fn cleanup_incomplete_retries_exact_id_after_restart() {
         let temp = TempDir::new().unwrap();
         let provider = FakeProvider::default();
@@ -1002,6 +1054,37 @@ mod tests {
             ["br-created", "br-created"]
         );
         assert!(read_journal(&path).unwrap().unwrap().owned.is_none());
+    }
+
+    #[tokio::test]
+    async fn authorize_recovers_cleanup_incomplete_by_exact_id_before_handoff() {
+        let temp = TempDir::new().unwrap();
+        let provider = FakeProvider::default();
+        let request = request();
+        let creator = lifecycle(&provider, &temp);
+        creator.ensure_owned(&request).await.unwrap();
+        provider.0.lock().unwrap().delete_errors_remaining = 1;
+        assert_eq!(
+            creator.compensate(&request).await.unwrap_err().code,
+            "workspace_branch_cleanup_incomplete"
+        );
+        provider.0.lock().unwrap().create_result = Some(Ok(branch("br-recreated")));
+        let path = temp.path().join("branch-lifecycle.json");
+
+        let authority = WorkspaceBranchLifecycle::new(&provider, path.clone())
+            .authorize_handoff(&request, |_, _| async { Ok(()) })
+            .await
+            .unwrap();
+
+        assert_eq!(authority.provider_id, "br-recreated");
+        assert_eq!(
+            provider.0.lock().unwrap().deletes,
+            ["br-created", "br-created"]
+        );
+        assert_eq!(
+            read_journal(&path).unwrap().unwrap().events.last(),
+            Some(&LifecycleEvent::HandedOff)
+        );
     }
 
     #[tokio::test]
