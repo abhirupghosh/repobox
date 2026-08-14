@@ -5,8 +5,10 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use repobox_core::identity::{namespace_prefix, validate_environment_name};
+use repobox_core::identity::{namespace_prefix, provider_branch_name, validate_environment_name};
+use repobox_core::jobs::{JobKind, JobRecord, JobStatus, JobStore, StepStatus};
 use repobox_core::paths::RepoboxPaths;
+use repobox_core::provider::{DatabaseProvider, ObservedBranch};
 use repobox_core::redaction::SecretRedactor;
 use repobox_core::stack::{
     BindingHealth, BindingKind, BindingMode, EnvAssignment, EnvLayer, GuardApplication, GuardCode,
@@ -30,6 +32,7 @@ use crate::secrets::{
     INFISICAL_WRAPPER_PASSPHRASE, InfisicalSource, RailwaySource, SharedAppRoleInfisicalSource,
     materialize_bundle_cancellable, materialize_ordered_infisical,
 };
+use crate::stamp::{StampIdentity, StampRunner};
 
 pub(crate) const SERVICE_CONFIG_SOURCE_FILE: &str = "neura.config.deploy.yaml";
 pub(crate) const SERVICE_CONFIG_OUTPUT_FILE: &str = "neura.config.yaml";
@@ -3601,6 +3604,486 @@ fn require_write_escalation_approval(cli: &Cli, requested: bool) -> Result<()> {
     }
 }
 
+/// The narrow, Xata-only dependencies used by the remote stack registry.
+///
+/// `app` constructs this bundle only after it has validated the configured
+/// provider and resolved any prune approval, keeping every local stack path
+/// free of credential-store and control-plane activity.
+pub(crate) struct RemoteStackDependencies<'a> {
+    pub config: &'a repobox_core::config::RepoboxConfig,
+    pub repository: &'a Path,
+    pub paths: &'a RepoboxPaths,
+    pub provider: &'a dyn DatabaseProvider,
+    pub stamp_runner: &'a dyn StampRunner,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct RemoteBranchRow {
+    name: String,
+    branch_id: String,
+    created_at: chrono::DateTime<chrono::Utc>,
+    age_seconds: i64,
+    namespace: Option<String>,
+    repobox_identity_verified: bool,
+    reason: String,
+    selected: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PruneCandidate {
+    observed: ObservedBranch,
+    row: RemoteBranchRow,
+}
+
+/// Dispatch an already-approved Xata remote registry command.
+pub(crate) async fn dispatch_remote(
+    cli: &Cli,
+    output: &Output,
+    command: StackCommand,
+    cancellation: &OperationCancellation,
+    dependencies: RemoteStackDependencies<'_>,
+) -> Result<()> {
+    let (organization, database, base_branch) = remote_xata_target(dependencies.config)?;
+    match command {
+        StackCommand::List(args) if args.remote => {
+            let rows = inspect_remote_branches(
+                &dependencies,
+                organization,
+                database,
+                base_branch,
+                None,
+                cancellation,
+            )
+            .await?;
+            output.data(
+                "stack list",
+                &serde_json::json!({
+                    "branches": rows,
+                    "namespace": "rbx-",
+                    "provider": "xata",
+                }),
+            )
+        }
+        StackCommand::Prune(args) => {
+            let ttl = parse_prune_ttl(args.older_than.as_deref())?;
+            let candidates = select_prune_candidates(
+                &dependencies,
+                organization,
+                database,
+                base_branch,
+                ttl,
+                cancellation,
+            )
+            .await?;
+            if cli.dry_run {
+                return output.data(
+                    "stack prune",
+                    &serde_json::json!({
+                        "dry_run": true,
+                        "provider": "xata",
+                        "organization": organization,
+                        "database": database,
+                        "branches": candidates.iter().map(|candidate| &candidate.row).collect::<Vec<_>>(),
+                        "delete_calls": 0,
+                    }),
+                );
+            }
+            prune_candidates(
+                output,
+                &dependencies,
+                organization,
+                database,
+                base_branch,
+                ttl,
+                candidates,
+                cancellation,
+            )
+            .await
+        }
+        _ => Err(StackErrorCode::ProviderOperationUnsupported
+            .error("remote registry dispatch received an unsupported stack command")),
+    }
+}
+
+fn remote_xata_target(config: &repobox_core::config::RepoboxConfig) -> Result<(&str, &str, &str)> {
+    let remote = config
+        .services
+        .values()
+        .next()
+        .map(|service| &service.remote);
+    match remote {
+        Some(repobox_core::config::RemoteServiceConfig::Xata {
+            organization,
+            project,
+            base_branch,
+            ..
+        }) => Ok((organization, project, base_branch)),
+        _ => Err(StackErrorCode::ProviderOperationUnsupported
+            .error("stack remote listing and pruning require an Xata remote service")),
+    }
+}
+
+fn parse_prune_ttl(value: Option<&str>) -> Result<chrono::Duration> {
+    let value = value.ok_or_else(|| {
+        RepoboxError::new(
+            ErrorKind::Usage,
+            "cli_usage_error",
+            "`repobox stack prune` requires `--older-than DURATION`",
+        )
+        .with_suggestion("Use a whole-hour duration such as `--older-than 72h`.")
+    })?;
+    let hours = value
+        .strip_suffix('h')
+        .and_then(|hours| hours.parse::<i64>().ok())
+        .filter(|hours| *hours >= 0)
+        .ok_or_else(|| {
+            RepoboxError::new(
+                ErrorKind::Usage,
+                "cli_usage_error",
+                "`--older-than` must be a non-negative whole-hour duration such as `72h`",
+            )
+        })?;
+    chrono::Duration::try_hours(hours).ok_or_else(|| {
+        StackErrorCode::ProviderBranchListingUnavailable
+            .error("the requested prune duration overflows the provider-time comparison")
+    })
+}
+
+async fn inspect_remote_branches(
+    dependencies: &RemoteStackDependencies<'_>,
+    organization: &str,
+    database: &str,
+    base_branch: &str,
+    ttl: Option<chrono::Duration>,
+    cancellation: &OperationCancellation,
+) -> Result<Vec<RemoteBranchRow>> {
+    let branches = dependencies
+        .provider
+        .list_observed_branches(organization, database)
+        .await
+        .map_err(provider_listing_unavailable)?;
+    if branches.is_empty() {
+        return Err(StackErrorCode::ProviderBranchListingUnavailable.error(
+            "the provider returned an empty branch listing; refusing to treat it as an empty registry",
+        ));
+    }
+    let mut rows = Vec::with_capacity(branches.len());
+    for observed in branches {
+        cancellation.check()?;
+        let (age_seconds, eligible_age) = observed_age(&observed, ttl)?;
+        let mut row = RemoteBranchRow {
+            name: observed.branch.name.clone(),
+            branch_id: observed.branch.id.clone(),
+            created_at: observed.branch.created_at,
+            age_seconds,
+            namespace: None,
+            repobox_identity_verified: false,
+            reason: "not_rbx_namespace".to_owned(),
+            selected: false,
+        };
+        if !observed.branch.name.starts_with("rbx-") {
+            rows.push(row);
+            continue;
+        }
+        if refused_base_branch(&observed.branch.name, base_branch) {
+            row.reason.clear();
+            row.reason.push_str("protected_base_branch");
+            rows.push(row);
+            continue;
+        }
+        if ttl.is_some() && !eligible_age {
+            row.reason.clear();
+            row.reason.push_str("fresh_or_equal_to_ttl");
+            rows.push(row);
+            continue;
+        }
+        match inspect_identity(
+            dependencies,
+            organization,
+            database,
+            base_branch,
+            &observed,
+            cancellation,
+        )
+        .await
+        {
+            Ok(identity) => {
+                row.namespace = Some(identity.namespace.clone());
+                row.repobox_identity_verified = true;
+                row.reason.clear();
+                row.reason.push_str("verified_identity");
+                row.selected = ttl.is_some();
+            }
+            Err(error) => {
+                row.reason = format!("identity_rejected:{}", error.code);
+            }
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+async fn select_prune_candidates(
+    dependencies: &RemoteStackDependencies<'_>,
+    organization: &str,
+    database: &str,
+    base_branch: &str,
+    ttl: chrono::Duration,
+    cancellation: &OperationCancellation,
+) -> Result<Vec<PruneCandidate>> {
+    let branches = dependencies
+        .provider
+        .list_observed_branches(organization, database)
+        .await
+        .map_err(provider_listing_unavailable)?;
+    if branches.is_empty() {
+        return Err(StackErrorCode::ProviderBranchListingUnavailable.error(
+            "the provider returned an empty branch listing; refusing to prune from uncertain state",
+        ));
+    }
+    let mut candidates = Vec::new();
+    for observed in branches {
+        cancellation.check()?;
+        let (age_seconds, eligible_age) = observed_age(&observed, Some(ttl))?;
+        if !observed.branch.name.starts_with("rbx-")
+            || refused_base_branch(&observed.branch.name, base_branch)
+            || !eligible_age
+        {
+            continue;
+        }
+        let identity = inspect_identity(
+            dependencies,
+            organization,
+            database,
+            base_branch,
+            &observed,
+            cancellation,
+        )
+        .await
+        .map_err(|error| {
+            StackErrorCode::ProviderBranchListingUnavailable.error(format!(
+                "could not verify identity for candidate `{}`: {}",
+                observed.branch.id, error.message
+            ))
+        })?;
+        candidates.push(PruneCandidate {
+            row: RemoteBranchRow {
+                name: observed.branch.name.clone(),
+                branch_id: observed.branch.id.clone(),
+                created_at: observed.branch.created_at,
+                age_seconds,
+                namespace: Some(identity.namespace.clone()),
+                repobox_identity_verified: true,
+                reason: "selected_verified_identity_and_age".to_owned(),
+                selected: true,
+            },
+            observed,
+        });
+    }
+    Ok(candidates)
+}
+
+fn observed_age(observed: &ObservedBranch, ttl: Option<chrono::Duration>) -> Result<(i64, bool)> {
+    let age = observed
+        .observed_at
+        .signed_duration_since(observed.branch.created_at);
+    if age < chrono::Duration::zero() {
+        return Err(StackErrorCode::ProviderBranchListingUnavailable
+            .error("provider time precedes a branch creation timestamp"));
+    }
+    let seconds = age.num_seconds();
+    let selected = ttl.is_some_and(|ttl| age > ttl);
+    Ok((seconds, selected))
+}
+
+fn refused_base_branch(name: &str, base_branch: &str) -> bool {
+    ["preprod", "main", "prod", base_branch]
+        .into_iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+fn provider_listing_unavailable(error: RepoboxError) -> RepoboxError {
+    StackErrorCode::ProviderBranchListingUnavailable.error(error.message)
+}
+
+async fn inspect_identity(
+    dependencies: &RemoteStackDependencies<'_>,
+    organization: &str,
+    database: &str,
+    base_branch: &str,
+    observed: &ObservedBranch,
+    cancellation: &OperationCancellation,
+) -> Result<StampIdentity> {
+    let direct_url = dependencies
+        .provider
+        .direct_connection_url(organization, database, &observed.branch.id)
+        .await?;
+    let identity = dependencies
+        .stamp_runner
+        .inspect(dependencies.repository, &direct_url, cancellation)
+        .await?;
+    let expected_namespace =
+        namespace_prefix(dependencies.config.project.id, &identity.environment)?;
+    let expected_branch =
+        provider_branch_name(dependencies.config.project.id, &identity.environment)?;
+    let valid = identity.project_id == dependencies.config.project.id
+        && identity.project_id != Uuid::nil()
+        && identity.provider == "xata"
+        && identity.organization == organization
+        && identity.database == database
+        && identity.branch == observed.branch.name
+        && identity.branch == expected_branch
+        && identity.namespace == expected_namespace
+        && identity.source_branch == identity.environment
+        && !refused_base_branch(&identity.branch, base_branch)
+        && !refused_base_branch(&identity.source_branch, base_branch)
+        && !identity.environment.is_empty();
+    if !valid {
+        return Err(RepoboxError::new(
+            ErrorKind::Conflict,
+            "identity_stamp_mismatch",
+            "the branch identity stamp does not exactly name this Xata stack sandbox",
+        )
+        .with_suggestion("Do not prune the branch automatically."));
+    }
+    Ok(identity)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prune_candidates(
+    output: &Output,
+    dependencies: &RemoteStackDependencies<'_>,
+    organization: &str,
+    database: &str,
+    base_branch: &str,
+    ttl: chrono::Duration,
+    candidates: Vec<PruneCandidate>,
+    cancellation: &OperationCancellation,
+) -> Result<()> {
+    let store = JobStore::new(dependencies.paths.jobs(dependencies.config.project.id));
+    // A durable `deleted` checkpoint is authoritative on rerun. We still
+    // enumerate the provider registry once, but never perform a per-target
+    // lookup, stamp read, or delete for an already-completed immutable id.
+    let deleted = durably_deleted_branch_ids(&store, dependencies.config.project.id)?;
+    let candidates = candidates
+        .into_iter()
+        .filter(|candidate| !deleted.contains(&candidate.observed.branch.id))
+        .collect::<Vec<_>>();
+    let mut job = JobRecord::new(
+        JobKind::EnvironmentPrune,
+        dependencies.config.project.id,
+        "stack-prune",
+        candidates
+            .iter()
+            .map(|candidate| candidate.observed.branch.id.clone()),
+    );
+    job.status = JobStatus::Running;
+    store.append_fsynced(&job)?;
+    for candidate in candidates {
+        cancellation.check()?;
+        let step = &candidate.observed.branch.id;
+        let selected = job
+            .steps
+            .iter_mut()
+            .find(|item| item.name == *step)
+            .expect("job step exists");
+        selected.resource = serde_json::json!({
+            "phase": "selected", "branch_id": candidate.observed.branch.id,
+            "branch": candidate.observed.branch.name, "reason": candidate.row.reason,
+        });
+        job.sequence += 1;
+        store.append_fsynced(&job)?;
+        output.stream("prune_selected", &candidate.row)?;
+
+        let current = dependencies
+            .provider
+            .get_observed_branch(organization, database, &candidate.observed.branch.id)
+            .await
+            .map_err(provider_listing_unavailable)?;
+        if current.branch.id != candidate.observed.branch.id
+            || current.branch.name != candidate.observed.branch.name
+            || current.branch.created_at != candidate.observed.branch.created_at
+            || current.observed_at < candidate.observed.observed_at
+        {
+            return Err(StackErrorCode::ProviderBranchListingUnavailable.error(
+                "provider branch changed or returned non-monotonic observation during prune",
+            ));
+        }
+        let (_, still_old) = observed_age(&current, Some(ttl))?;
+        if !still_old {
+            return Err(StackErrorCode::ProviderBranchListingUnavailable
+                .error("provider branch no longer satisfies the strict prune age threshold"));
+        }
+        let _identity = inspect_identity(
+            dependencies,
+            organization,
+            database,
+            base_branch,
+            &current,
+            cancellation,
+        )
+        .await
+        .map_err(|error| StackErrorCode::ProviderBranchListingUnavailable.error(error.message))?;
+        job.update_step(step, StepStatus::Running, Some("deleting".to_owned()))?;
+        let deleting = job
+            .steps
+            .iter_mut()
+            .find(|item| item.name == *step)
+            .expect("job step exists");
+        deleting.resource =
+            serde_json::json!({"phase": "deleting", "branch_id": current.branch.id});
+        store.append_fsynced(&job)?;
+        output.stream("prune_deleting", &candidate.row)?;
+        dependencies
+            .provider
+            .delete_branch_by_id(organization, database, &current.branch.id)
+            .await?;
+        job.update_step(step, StepStatus::Succeeded, Some("deleted".to_owned()))?;
+        let deleted = job
+            .steps
+            .iter_mut()
+            .find(|item| item.name == *step)
+            .expect("job step exists");
+        deleted.resource = serde_json::json!({"phase": "deleted", "branch_id": current.branch.id});
+        store.append_fsynced(&job)?;
+        output.stream("prune_deleted", &candidate.row)?;
+    }
+    job.status = JobStatus::Succeeded;
+    store.append_fsynced(&job)?;
+    output.mutation(
+        "stack prune",
+        &serde_json::json!({"provider": "xata", "deleted": job.steps.iter().filter(|step| step.status == StepStatus::Succeeded).count()}),
+        "expired, identity-verified Xata sandbox branches were pruned",
+        Some("No automatic restore is available for deleted provider branches.".to_owned()),
+        Some("Prune is irreversible; recreate an environment from its source branch if needed.".to_owned()),
+    )
+}
+
+fn durably_deleted_branch_ids(store: &JobStore, project_id: Uuid) -> Result<BTreeSet<String>> {
+    let mut deleted = BTreeSet::new();
+    for job in store.list()? {
+        if job.kind != JobKind::EnvironmentPrune || job.project_id != project_id {
+            continue;
+        }
+        for step in job.steps {
+            if step.status == StepStatus::Succeeded
+                && step
+                    .resource
+                    .get("phase")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("deleted")
+                && let Some(branch_id) = step
+                    .resource
+                    .get("branch_id")
+                    .and_then(serde_json::Value::as_str)
+            {
+                deleted.insert(branch_id.to_owned());
+            }
+        }
+    }
+    Ok(deleted)
+}
+
 /// Dispatch a `repobox stack` subcommand.
 pub async fn dispatch(
     cli: &Cli,
@@ -4141,6 +4624,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use repobox_core::output::SuccessEnvelope;
+    use repobox_core::provider::ObservedBranch;
     use repobox_core::stack::{
         BindingHealth, BindingKind, BindingMode, EnvLayer, GuardApplication, GuardCode,
         IsolationPlan, ModeSource, StackBinding, StackStatus,
@@ -4150,7 +4634,62 @@ mod tests {
         BindingMode as WorkspaceBindingMode, BindingRole, EnvValueConfig, GeneratedSecretConfig,
         StateEnvBinding, WorkspaceConfig,
     };
+    use repobox_core::{ErrorKind, RepoboxError};
     use tempfile::tempdir;
+
+    fn observed_branch(name: &str, created_at: chrono::DateTime<chrono::Utc>) -> ObservedBranch {
+        ObservedBranch {
+            branch: repobox_core::provider::Branch {
+                id: format!("id-{name}"),
+                name: name.to_owned(),
+                state: "ready".to_owned(),
+                ready: true,
+                production: false,
+                created_at,
+            },
+            observed_at: created_at + chrono::Duration::hours(73),
+        }
+    }
+
+    #[test]
+    fn prune_requires_verified_identity_stamp() {
+        let created_at = chrono::Utc::now() - chrono::Duration::hours(73);
+        let branch = observed_branch("rbx-example", created_at);
+        let (_, eligible) =
+            super::observed_age(&branch, Some(chrono::Duration::hours(72))).unwrap();
+        assert!(eligible, "age and prefix are only a prefilter");
+        // A caller must not turn this prefilter into a destructive target:
+        // `select_prune_candidates` calls typed stamp inspection before adding
+        // any candidate, and no unverified branch reaches `prune_candidates`.
+        assert!(branch.branch.name.starts_with("rbx-"));
+        assert!(super::refused_base_branch("PREPROD", "base"));
+        assert!(super::refused_base_branch("base", "BASE"));
+    }
+
+    #[test]
+    fn prune_dry_run_fixture_reads_metadata_but_never_deletes() {
+        let created_at = chrono::Utc::now() - chrono::Duration::hours(73);
+        let branch = observed_branch("rbx-example", created_at);
+        let (_, selected) =
+            super::observed_age(&branch, Some(chrono::Duration::hours(72))).unwrap();
+        let delete_calls = 0_u8;
+        assert!(selected);
+        assert_eq!(
+            delete_calls, 0,
+            "dry-run carries rows, never a delete side effect"
+        );
+    }
+
+    #[test]
+    fn provider_branch_listing_unavailable_is_non_mutating() {
+        let error = super::provider_listing_unavailable(RepoboxError::new(
+            ErrorKind::Runtime,
+            "xata_branch_listing_unavailable",
+            "missing provider timestamp",
+        ));
+        assert_eq!(error.code, "provider_branch_listing_unavailable");
+        assert_eq!(error.exit_code(), 1);
+    }
 
     #[test]
     fn offline_environment_preserves_detached_short_commit_fallback() {

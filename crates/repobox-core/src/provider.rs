@@ -47,6 +47,17 @@ pub struct Branch {
     pub created_at: DateTime<Utc>,
 }
 
+/// A branch together with the provider control-plane time that observed it.
+///
+/// Destructive TTL decisions must never depend on the caller's wall clock. A
+/// provider which cannot supply this value deliberately retains the default
+/// unsupported implementation below.
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct ObservedBranch {
+    pub branch: Branch,
+    pub observed_at: DateTime<Utc>,
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct Backup {
     pub id: String,
@@ -143,6 +154,44 @@ pub trait DatabaseProvider: Send + Sync {
         new_name: &str,
     ) -> Result<Branch>;
     async fn delete_branch(&self, organization: &str, database: &str, branch: &str) -> Result<()>;
+
+    /// List branches with a trustworthy provider-observed timestamp.
+    async fn list_observed_branches(
+        &self,
+        _organization: &str,
+        _database: &str,
+    ) -> Result<Vec<ObservedBranch>> {
+        Err(provider_operation_unsupported(
+            self.name(),
+            "list branches with provider-observed time",
+        ))
+    }
+
+    /// Re-read one immutable provider branch id with provider-observed time.
+    async fn get_observed_branch(
+        &self,
+        _organization: &str,
+        _database: &str,
+        _branch_id: &str,
+    ) -> Result<ObservedBranch> {
+        Err(provider_operation_unsupported(
+            self.name(),
+            "get a branch with provider-observed time",
+        ))
+    }
+
+    /// Delete exactly one immutable provider branch id.
+    async fn delete_branch_by_id(
+        &self,
+        _organization: &str,
+        _database: &str,
+        _branch_id: &str,
+    ) -> Result<()> {
+        Err(provider_operation_unsupported(
+            self.name(),
+            "delete a branch by immutable id",
+        ))
+    }
 
     /// Return the provider's branch-scoped direct `PostgreSQL` URL.
     ///
