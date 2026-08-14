@@ -1437,10 +1437,11 @@ esac
 
     #[test]
     fn runtime_and_backend_metadata_errors_are_actionable() {
+        let ephemeral_password = Uuid::new_v4().to_string();
         let runtime = runtime_url(
             &Url::parse("mailto:invalid@example.test").unwrap(),
             "pepper_app",
-            "password",
+            &ephemeral_password,
         )
         .unwrap_err();
         assert_eq!(runtime.code, "identity_stamp_runtime_url_invalid");
