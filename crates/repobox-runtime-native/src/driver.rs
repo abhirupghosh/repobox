@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -12,11 +13,11 @@ use repobox_core::{ErrorKind, RepoboxError, Result};
 use repobox_process::configure_native_process_group;
 use repobox_process::{
     InterruptDelivery, ManagedRuntimeChild, NativeControlDriver, NativeControlIdentity,
-    NativeControlRequest, NativeControlResponse, NativeRetentionCounters, OperationCancellation,
-    RuntimeChildControl, RuntimeCleanupDriver, RuntimeCleanupFailure, RuntimeCleanupIdentity,
-    RuntimeCleanupReport, RuntimeLogDriver, RuntimeLogOptions, RuntimeLogStream,
-    cleanup_identity_ambiguous, native_child_control, native_control_state_invalid,
-    native_inherits_stdin, native_runtime_forced_cleanup_incomplete, stop_interrupted_runtime,
+    NativeControlRequest, NativeControlResponse, OperationCancellation, RuntimeChildControl,
+    RuntimeCleanupDriver, RuntimeCleanupFailure, RuntimeCleanupIdentity, RuntimeCleanupReport,
+    RuntimeLogDriver, RuntimeLogOptions, RuntimeLogStream, cleanup_identity_ambiguous,
+    native_child_control, native_control_state_invalid, native_inherits_stdin,
+    native_runtime_forced_cleanup_incomplete, stop_interrupted_runtime,
     wait_native_managed_runtime_child,
 };
 use tokio::process::Command;
@@ -33,6 +34,7 @@ pub struct NativeRuntime {
     structured_output: bool,
     child_control: RuntimeChildControl,
     shared: Arc<Mutex<SharedState>>,
+    #[cfg(test)]
     active_follow: Arc<AtomicBool>,
 }
 
@@ -183,10 +185,12 @@ impl NativeRuntime {
                     last_environment: None,
                 },
             })),
+            #[cfg(test)]
             active_follow: Arc::new(AtomicBool::new(false)),
         })
     }
 
+    #[cfg(test)]
     fn claim_follow(&self) -> Result<NativeFollowGuard> {
         self.active_follow
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -307,11 +311,13 @@ impl NativeRuntime {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 struct NativeFollowGuard {
     active: Arc<AtomicBool>,
 }
 
+#[cfg(test)]
 impl Drop for NativeFollowGuard {
     fn drop(&mut self) {
         self.active.store(false, Ordering::Release);
@@ -480,54 +486,17 @@ impl NativeControlDriver for NativeRuntime {
                 "the Native endpoint identity does not match this runtime instance",
             ));
         }
-        match request {
-            NativeControlRequest::Status => {
-                let status = self.status().await?;
-                let service = status.services.first();
-                Ok(NativeControlResponse::Status {
-                    phase: service
-                        .map_or("exited", |service| service.state.as_str())
-                        .to_owned(),
-                    pid: None,
-                    process_start_identity: None,
-                    retention: NativeRetentionCounters::default(),
-                })
-            }
-            NativeControlRequest::Tail { count } => {
-                if *count > repobox_process::NATIVE_LOG_MAX_RECORDS {
-                    return Err(native_control_state_invalid(
-                        "the requested Native log tail exceeds the bounded retention limit",
-                    ));
-                }
-                Ok(NativeControlResponse::Logs {
-                    records: Vec::new(),
-                    retention: NativeRetentionCounters::default(),
-                })
-            }
-            NativeControlRequest::Follow => {
-                let _follow = self.claim_follow()?;
-                Ok(NativeControlResponse::Logs {
-                    records: Vec::new(),
-                    retention: NativeRetentionCounters::default(),
-                })
-            }
-            NativeControlRequest::Restart => {
-                self.restart(None).await?;
-                Ok(NativeControlResponse::Acknowledged {
-                    phase: "running".to_owned(),
-                    pid: None,
-                    process_start_identity: None,
-                })
-            }
-            NativeControlRequest::Down | NativeControlRequest::Reconcile => {
-                self.stop().await?;
-                Ok(NativeControlResponse::Acknowledged {
-                    phase: "down".to_owned(),
-                    pid: None,
-                    process_start_identity: None,
-                })
-            }
-        }
+        let operation = match request {
+            NativeControlRequest::Status => "status",
+            NativeControlRequest::Tail { .. } => "tail",
+            NativeControlRequest::Follow => "follow",
+            NativeControlRequest::Restart => "restart",
+            NativeControlRequest::Down => "down",
+            NativeControlRequest::Reconcile => "reconcile",
+        };
+        Err(native_control_state_invalid(format!(
+            "Native {operation} requires the verified durable supervisor endpoint"
+        )))
     }
 }
 
