@@ -11,9 +11,10 @@ use repobox_core::{ErrorKind, RepoboxError, Result};
 use repobox_process::configure_native_process_group;
 use repobox_process::{
     InterruptDelivery, ManagedRuntimeChild, OperationCancellation, RuntimeChildControl,
-    RuntimeLogDriver, RuntimeLogOptions, RuntimeLogStream, native_child_control,
-    native_inherits_stdin, native_runtime_forced_cleanup_incomplete, stop_interrupted_runtime,
-    wait_native_managed_runtime_child,
+    RuntimeCleanupDriver, RuntimeCleanupFailure, RuntimeCleanupIdentity, RuntimeCleanupReport,
+    RuntimeLogDriver, RuntimeLogOptions, RuntimeLogStream, cleanup_identity_ambiguous,
+    native_child_control, native_inherits_stdin, native_runtime_forced_cleanup_incomplete,
+    stop_interrupted_runtime, wait_native_managed_runtime_child,
 };
 use tokio::process::Command;
 
@@ -403,6 +404,41 @@ impl RuntimeLogDriver for NativeRuntime {
     }
 }
 
+#[async_trait]
+impl RuntimeCleanupDriver for NativeRuntime {
+    async fn cleanup(
+        &self,
+        identity: &RuntimeCleanupIdentity,
+        cancellation: &OperationCancellation,
+    ) -> std::result::Result<RuntimeCleanupReport, RuntimeCleanupFailure> {
+        let fail = |error| RuntimeCleanupFailure {
+            error,
+            report: RuntimeCleanupReport::default(),
+        };
+        identity.validate().map_err(fail)?;
+        if identity.driver_kind != "native"
+            || identity.runtime_instance != self.instance
+            || identity.driver_resource_id != self.instance
+            || identity.authority.is_some()
+        {
+            return Err(fail(cleanup_identity_ambiguous(
+                "native cleanup identity does not match this exact runtime instance",
+            )));
+        }
+        cancellation.check().map_err(fail)?;
+        if matches!(
+            lock_state(&self.shared).map_err(fail)?.lifecycle,
+            Lifecycle::Vacant { .. }
+        ) {
+            return Ok(RuntimeCleanupReport::default());
+        }
+        let (child, claim) = self.claim_child(ClaimOwner::Stop).map_err(fail)?;
+        let result = self.stop_claimed(child).await.map_err(fail);
+        drop(claim);
+        result.map(|()| RuntimeCleanupReport::default())
+    }
+}
+
 fn lock_state(shared: &Arc<Mutex<SharedState>>) -> Result<MutexGuard<'_, SharedState>> {
     shared.lock().map_err(|_| native_state_unavailable())
 }
@@ -458,6 +494,7 @@ fn claim_error(lifecycle: &Lifecycle, requested: ClaimOwner) -> RepoboxError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use repobox_process::RuntimeCleanupIdentity;
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
 
@@ -479,6 +516,33 @@ mod tests {
             follow: true,
             tail: 200,
         }
+    }
+
+    fn cleanup_identity() -> RuntimeCleanupIdentity {
+        RuntimeCleanupIdentity::new(
+            "00000000-0000-0000-0000-000000000001",
+            "native-test",
+            "native",
+            "native-test",
+            None,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cleanup_is_bounded_stop_only() {
+        let runtime = runtime(&["sh", "-c", "sleep 5"], false);
+        runtime.start(&BTreeMap::new(), false).await.unwrap();
+        let report = runtime
+            .cleanup(&cleanup_identity(), &OperationCancellation::default())
+            .await
+            .unwrap();
+        assert_eq!(report, RuntimeCleanupReport::default());
+        let retry = runtime
+            .cleanup(&cleanup_identity(), &OperationCancellation::default())
+            .await
+            .unwrap();
+        assert_eq!(retry, RuntimeCleanupReport::default());
     }
 
     #[test]
