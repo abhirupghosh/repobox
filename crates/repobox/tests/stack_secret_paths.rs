@@ -67,7 +67,6 @@ case "$scenario:$path" in
   success:/shared|cancel:/shared) printf 'SHARED_REQUIRED=shared-value\0OVERRIDE=old-value\0' ;;
   cancel_after_shared:/shared)
     printf 'SHARED_REQUIRED=shared-value\0OVERRIDE=old-value\0'
-    printf '%s\n' "$$" > shared-cancel-shim.pid
     : > shared-cancel-output-ready
     : > shared-cancel-barrier
     IFS= read -r _ < shared-cancel-release
@@ -411,7 +410,7 @@ fn ordered_backend_paths_reject_invalid_partial_or_ambiguous_input_before_fetch_
 #[test]
 fn ordered_backend_paths_cancel_after_first_fetch_without_later_call_or_launch() {
     let mut fixture = Fixture::new("infisical", two_path_backend(), "cancel_after_shared");
-    let child = fixture
+    let mut child = fixture
         .std_command()
         .args([
             "stack",
@@ -437,31 +436,41 @@ fn ordered_backend_paths_cancel_after_first_fetch_without_later_call_or_launch()
         "shared-cancel-barrier",
         "first source did not reach its cancellation barrier",
     );
-    let shim_pid: i32 = fs::read_to_string(fixture.path().join("shared-cancel-shim.pid"))
-        .expect("read shared cancellation shim identity")
-        .trim()
-        .parse()
-        .expect("parse shared cancellation shim identity");
     kill(
         Pid::from_raw(child.id().try_into().expect("repobox pid fits i32")),
         Signal::SIGINT,
     )
     .expect("interrupt exact repobox child");
-    fixture.release_shared_cancel_shim();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .expect("poll exact repobox child after cancellation")
+        {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            fixture.release_shared_cancel_shim();
+            let kill_result = child.kill();
+            let reap_result = child.wait();
+            panic!(
+                "repobox did not cancel and reap the blocked first-source shim before the deadline; exact-child kill={kill_result:?}, reap={reap_result:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     let output = child
         .wait_with_output()
-        .expect("reap first-source cancellation stack up");
+        .expect("collect exact repobox child cancellation output");
+    assert_eq!(output.status, status);
     assert!(!output.status.success());
+    let cancellation = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .find_map(|line| serde_json::from_str::<Value>(line).ok())
+        .expect("structured cancellation result");
+    assert_eq!(cancellation["error"]["code"], "operation_interrupted");
     assert_eq!(fixture.calls(), ["/shared"]);
     assert!(!fixture.launched());
-    let cleanup_deadline = Instant::now() + Duration::from_secs(5);
-    while kill(Pid::from_raw(shim_pid), None).is_ok() {
-        assert!(
-            Instant::now() < cleanup_deadline,
-            "cancelled first-source shim {shim_pid} survived"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
 }
 
 #[test]
