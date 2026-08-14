@@ -3,6 +3,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use repobox_core::runtime::{RuntimeDetection, RuntimeDriver, RuntimeServiceStatus, RuntimeStatus};
@@ -15,7 +16,7 @@ use repobox_process::{
 use repobox_process::{RuntimeChildControl, RuntimeLogDriver, RuntimeLogOptions, RuntimeLogStream};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::detect::{detect_configuration, detect_repository, resolve_project};
@@ -65,6 +66,7 @@ struct DockerResource {
     immutable_id: Option<String>,
     labels: BTreeMap<String, String>,
     attachments: Vec<(RuntimeResourceKind, String)>,
+    attached_container_ids: Vec<String>,
 }
 
 #[derive(Default)]
@@ -78,6 +80,22 @@ struct ClassifiedCleanup {
     volumes: Vec<DockerResource>,
     externals: Vec<DockerResource>,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DockerCaptureError {
+    Io,
+    LimitExceeded,
+}
+
+enum DockerCaptureOutcome {
+    Complete(std::result::Result<(ExitStatus, Vec<u8>, Vec<u8>), DockerCaptureError>),
+    Cancelled,
+    TimedOut,
+}
+
+const DOCKER_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+const DOCKER_OUTPUT_LIMIT: usize = 1024 * 1024;
+const DOCKER_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl Drop for LogStreamReservation {
     fn drop(&mut self) {
@@ -397,7 +415,7 @@ impl ComposeRuntime {
         quiet: bool,
     ) -> Result<()> {
         if let Some(identity) = &self.cleanup_identity {
-            let snapshot = self.inspect_cleanup_resources().await?;
+            let snapshot = self.inspect_cleanup_resources(None).await?;
             classify_snapshot(identity, snapshot)?;
         }
         let managed = self.cleanup_identity.is_some();
@@ -509,32 +527,106 @@ impl ComposeRuntime {
         }
     }
 
-    async fn docker_output(&self, args: &[String], code: &'static str) -> Result<Output> {
-        let output = Command::new(&self.docker_program)
+    async fn docker_output(
+        &self,
+        args: &[String],
+        code: &'static str,
+        cancellation: Option<&OperationCancellation>,
+    ) -> Result<Output> {
+        let mut command = Command::new(&self.docker_program);
+        command
             .current_dir(&self.repository)
             .args(args)
             .envs(&self.global_environment)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
-            .await
-            .map_err(|error| {
-                RepoboxError::new(
-                    ErrorKind::Runtime,
-                    code,
-                    format!("could not run bounded Docker inspection: {error}"),
+            .kill_on_drop(true);
+        let mut child = command.spawn().map_err(|_| {
+            bounded_docker_error(code, "could not spawn the bounded Docker command")
+        })?;
+        let stdout = child
+            .stdout
+            .take()
+            .expect("piped Docker stdout is available");
+        let stderr = child
+            .stderr
+            .take()
+            .expect("piped Docker stderr is available");
+        let outcome = {
+            let capture = async {
+                tokio::try_join!(
+                    async { child.wait().await.map_err(|_| DockerCaptureError::Io) },
+                    read_capped_docker_output(stdout),
+                    read_capped_docker_output(stderr),
                 )
-            })?;
+            };
+            tokio::pin!(capture);
+            if let Some(cancellation) = cancellation {
+                tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => DockerCaptureOutcome::Cancelled,
+                    result = tokio::time::timeout(DOCKER_COMMAND_TIMEOUT, &mut capture) => {
+                        match result {
+                            Ok(result) => DockerCaptureOutcome::Complete(result),
+                            Err(_) => DockerCaptureOutcome::TimedOut,
+                        }
+                    }
+                }
+            } else {
+                match tokio::time::timeout(DOCKER_COMMAND_TIMEOUT, &mut capture).await {
+                    Ok(result) => DockerCaptureOutcome::Complete(result),
+                    Err(_) => DockerCaptureOutcome::TimedOut,
+                }
+            }
+        };
+        let (status, stdout, stderr) = match outcome {
+            DockerCaptureOutcome::Complete(Ok(output)) => output,
+            DockerCaptureOutcome::Complete(Err(DockerCaptureError::LimitExceeded)) => {
+                terminate_and_reap_docker(&mut child, code).await?;
+                return Err(bounded_docker_error(
+                    code,
+                    "Docker output exceeded the bounded capture limit; diagnostics were redacted",
+                ));
+            }
+            DockerCaptureOutcome::Complete(Err(DockerCaptureError::Io)) => {
+                terminate_and_reap_docker(&mut child, code).await?;
+                return Err(bounded_docker_error(
+                    code,
+                    "Docker output could not be captured safely; diagnostics were redacted",
+                ));
+            }
+            DockerCaptureOutcome::Cancelled => {
+                terminate_and_reap_docker(&mut child, code).await?;
+                return Err(repobox_process::operation_interrupted());
+            }
+            DockerCaptureOutcome::TimedOut => {
+                terminate_and_reap_docker(&mut child, code).await?;
+                return Err(bounded_docker_error(
+                    code,
+                    "Docker command timed out and was reaped; diagnostics were redacted",
+                ));
+            }
+        };
+        let output = Output {
+            status,
+            stdout,
+            stderr,
+        };
         if !output.status.success() {
-            return Err(cleanup_identity_ambiguous(
-                "bounded Docker inspection failed; diagnostics were redacted",
+            return Err(bounded_docker_error(
+                code,
+                "bounded Docker command failed; diagnostics were redacted",
             ));
         }
         Ok(output)
     }
 
-    async fn list_resource_ids(&self, kind: RuntimeResourceKind) -> Result<Vec<String>> {
+    async fn list_resource_ids(
+        &self,
+        kind: RuntimeResourceKind,
+        cancellation: Option<&OperationCancellation>,
+    ) -> Result<Vec<String>> {
         let noun = match kind {
             RuntimeResourceKind::Container => "container",
             RuntimeResourceKind::Volume => "volume",
@@ -555,7 +647,7 @@ impl ComposeRuntime {
             },
         ]);
         let output = self
-            .docker_output(&args, "compose_cleanup_identity_ambiguous")
+            .docker_output(&args, "compose_cleanup_identity_ambiguous", cancellation)
             .await?;
         let mut identifiers = String::from_utf8_lossy(&output.stdout)
             .lines()
@@ -576,6 +668,7 @@ impl ComposeRuntime {
         &self,
         kind: RuntimeResourceKind,
         identifier: &str,
+        cancellation: Option<&OperationCancellation>,
     ) -> Result<DockerResource> {
         let noun = match kind {
             RuntimeResourceKind::Container => "container",
@@ -584,7 +677,7 @@ impl ComposeRuntime {
         };
         let args = vec![noun.to_owned(), "inspect".to_owned(), identifier.to_owned()];
         let output = self
-            .docker_output(&args, "compose_cleanup_identity_ambiguous")
+            .docker_output(&args, "compose_cleanup_identity_ambiguous", cancellation)
             .await?;
         let values: Vec<Value> = serde_json::from_slice(&output.stdout)
             .map_err(|_| cleanup_identity_ambiguous("Docker inspect returned malformed JSON"))?;
@@ -596,16 +689,39 @@ impl ComposeRuntime {
         parse_inspected_resource(kind, &values[0])
     }
 
-    async fn inspect_cleanup_resources(&self) -> Result<CleanupSnapshot> {
+    async fn inspect_cleanup_resources(
+        &self,
+        cancellation: Option<&OperationCancellation>,
+    ) -> Result<CleanupSnapshot> {
         let mut resources = Vec::new();
         for kind in [
             RuntimeResourceKind::Container,
             RuntimeResourceKind::Volume,
             RuntimeResourceKind::Network,
         ] {
-            for identifier in self.list_resource_ids(kind).await? {
-                resources.push(self.inspect_resource(kind, &identifier).await?);
+            for identifier in self.list_resource_ids(kind, cancellation).await? {
+                resources.push(
+                    self.inspect_resource(kind, &identifier, cancellation)
+                        .await?,
+                );
             }
+        }
+        let attached_container_ids = resources
+            .iter()
+            .filter(|resource| resource.kind == RuntimeResourceKind::Network)
+            .flat_map(|resource| resource.attached_container_ids.iter().cloned())
+            .collect::<BTreeSet<_>>();
+        for container_id in attached_container_ids {
+            if resources.iter().any(|resource| {
+                resource.kind == RuntimeResourceKind::Container
+                    && resource.immutable_id.as_deref() == Some(&container_id)
+            }) {
+                continue;
+            }
+            resources.push(
+                self.inspect_resource(RuntimeResourceKind::Container, &container_id, cancellation)
+                    .await?,
+            );
         }
         let attachments = resources
             .iter()
@@ -619,7 +735,9 @@ impl ComposeRuntime {
             {
                 continue;
             }
-            let resource = self.inspect_resource(kind, &engine_name).await?;
+            let resource = self
+                .inspect_resource(kind, &engine_name, cancellation)
+                .await?;
             if resource.engine_name != engine_name {
                 return Err(cleanup_identity_ambiguous(
                     "attached Docker resource identity changed during inspection",
@@ -661,45 +779,55 @@ impl ComposeRuntime {
                 ));
             }
         };
-        let mut command = Command::new(&self.docker_program);
-        command.current_dir(&self.repository).arg(noun).arg("rm");
+        let mut args = vec![noun.to_owned(), "rm".to_owned()];
         if matches!(kind, RuntimeResourceKind::Container) {
-            command.arg("--force");
+            args.push("--force".to_owned());
         }
-        command
-            .arg(immutable_id)
-            .envs(&self.global_environment)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = command.spawn().map_err(|error| {
-            RepoboxError::new(
-                ErrorKind::Runtime,
-                "compose_cleanup_incomplete",
-                format!("could not spawn exact-ID Docker cleanup: {error}"),
-            )
-        })?;
-        let status = tokio::select! {
-            status = child.wait() => status.map_err(RepoboxError::from)?,
-            () = cancellation.cancelled() => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(repobox_process::operation_interrupted());
-            }
-        };
-        if status.success() {
-            Ok(())
-        } else {
-            Err(RepoboxError::new(
-                ErrorKind::Runtime,
-                "compose_cleanup_incomplete",
-                format!("exact-ID Docker cleanup exited with {status}"),
-            )
-            .with_suggestion(
-                "Retain the cleanup state and retry the same durable identity after inspection.",
-            ))
-        }
+        args.push(immutable_id.to_owned());
+        self.docker_output(&args, "compose_cleanup_incomplete", Some(cancellation))
+            .await
+            .map(|_| ())
+    }
+}
+
+async fn read_capped_docker_output<R: AsyncRead + Unpin>(
+    reader: R,
+) -> std::result::Result<Vec<u8>, DockerCaptureError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(DOCKER_OUTPUT_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| DockerCaptureError::Io)?;
+    if bytes.len() > DOCKER_OUTPUT_LIMIT {
+        return Err(DockerCaptureError::LimitExceeded);
+    }
+    Ok(bytes)
+}
+
+async fn terminate_and_reap_docker(
+    child: &mut tokio::process::Child,
+    code: &'static str,
+) -> Result<()> {
+    let kill_result = match child.start_kill() {
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+        result => result,
+    };
+    let reap_result = tokio::time::timeout(DOCKER_REAP_TIMEOUT, child.wait()).await;
+    if kill_result.is_err() || !matches!(reap_result, Ok(Ok(_))) {
+        return Err(bounded_docker_error(
+            code,
+            "Docker child could not be terminated and reaped safely; diagnostics were redacted",
+        ));
+    }
+    Ok(())
+}
+
+fn bounded_docker_error(code: &'static str, message: &'static str) -> RepoboxError {
+    if code == "compose_cleanup_identity_ambiguous" {
+        cleanup_identity_ambiguous(message)
+    } else {
+        cleanup_incomplete(message)
     }
 }
 
@@ -1030,6 +1158,7 @@ fn parse_inspected_resource(kind: RuntimeResourceKind, value: &Value) -> Result<
     };
     let labels = parse_inspected_labels(label_value)?;
     let mut attachments = Vec::new();
+    let mut attached_container_ids = Vec::new();
     if kind == RuntimeResourceKind::Container {
         let mounts = object
             .get("Mounts")
@@ -1075,6 +1204,16 @@ fn parse_inspected_resource(kind: RuntimeResourceKind, value: &Value) -> Result<
         );
         attachments.sort();
         attachments.dedup();
+    } else if kind == RuntimeResourceKind::Network {
+        let containers = object
+            .get("Containers")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                cleanup_identity_ambiguous("Docker inspect omitted attached network containers")
+            })?;
+        attached_container_ids.extend(containers.keys().cloned());
+        attached_container_ids.sort();
+        attached_container_ids.dedup();
     }
     Ok(DockerResource {
         kind,
@@ -1082,6 +1221,7 @@ fn parse_inspected_resource(kind: RuntimeResourceKind, value: &Value) -> Result<
         immutable_id,
         labels,
         attachments,
+        attached_container_ids,
     })
 }
 
@@ -1596,7 +1736,7 @@ impl RuntimeCleanupDriver for ComposeRuntime {
         };
         validate_compose_identity(identity, &self.project_name).map_err(empty_failure)?;
         let initial_snapshot = self
-            .inspect_cleanup_resources()
+            .inspect_cleanup_resources(Some(cancellation))
             .await
             .map_err(empty_failure)?;
         let original = classify_snapshot(identity, initial_snapshot).map_err(empty_failure)?;
@@ -1618,7 +1758,7 @@ impl RuntimeCleanupDriver for ComposeRuntime {
             }
         }
 
-        let post_snapshot = match self.inspect_cleanup_resources().await {
+        let post_snapshot = match self.inspect_cleanup_resources(None).await {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 let mut report = RuntimeCleanupReport::default();
