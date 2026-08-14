@@ -83,11 +83,11 @@
  ],
  "hot_files": {
   "crates/repobox/src/cli.rs": "P1A-5 owns the stack grammar including all later flags and keeps mode flags free of Clap env defaults so provenance survives; P1B-10/P2-7/P3-6/P4-4/P4-5/P4-8 edit help text/EXAMPLES only.",
-  "crates/repobox/src/stack.rs": "Created once by P1A-5; serialized edit chain P1A-6 -> P1B-1 -> P1B-2 -> P1B-3 -> P1B-7 -> P1B-8 -> P1B-9 -> P1B-10 -> P1B-11 -> P2-7 -> P3-6 -> P4-4 -> P4-5 -> P4-8 (enforced by depends_on).",
+  "crates/repobox/src/stack.rs": "Created once by P1A-5; serialized edit chain P1A-6 -> P1B-1 -> P1B-2 -> P1B-3 -> P1B-7 -> P1B-8 -> P1B-9 -> P1B-10 -> P1B-11 -> P2-7 -> P2-9 -> P3-6 -> P4-4 -> P4-5 -> P4-8 (enforced by depends_on).",
   "crates/repobox/src/main.rs": "Serialized edit chain P1A-5 -> P1B-4 -> P1B-9 -> P2-5 -> P2-6 -> P3-6 -> P4-3. P1A-5 and P1B-4 already landed their `mod stack;` and `mod secrets;` declarations; the future P1B-9-to-P4-3 tail is enforced by depends_on. Preserve P1B-9's private pre-Clap supervisor route; later packages append module declarations only.",
   "crates/repobox-core/src/stack.rs": "AX-3 sole owner (wire types).",
   "crates/repobox-core/src/identity.rs": "P1A-2 sole owner.",
-  "crates/repobox-core/src/workspace.rs": "P1A-3 creates; P1B-11 is explicitly authorized to extend strict ordered backend secret paths after it; P4-4/P4-8 extend additively after P1B-11.",
+  "crates/repobox-core/src/workspace.rs": "Serialized current chain P1A-3 -> P1B-11 -> P2-9. P1A-3 creates the schema; P1B-11 extends ordered backend secret paths without editing the fixture; P2-9 adds the strict secret-free Xata workspace-branch descriptor and its one fixture transition. Any later editor must first register a package and depend on P2-9.",
   "crates/repobox-core/src/config.rs": "Serialized: P1A-1 -> P2-3 -> P2-4.",
   "crates/repobox/src/app.rs agent_context()": "AX-5 sole owner of the workspace block.",
   "scripts/generate-schemas.sh + contract_schemas()": "AX-3 lands the extension once; P1A-4 and later additions append serialized behind it.",
@@ -95,13 +95,14 @@
   "docs/schemas/": "Regenerated per-PR via scripts/generate-schemas.sh; never hand-edited; rebase before regenerate.",
   "docs/cli-audit.json|md": "Protocol rule: any PR changing CLI surface regenerates both in the same PR.",
   "Cargo.toml [workspace] members + .github/workflows/release.yml crate arrays": "Serialized: P2-2 -> P3-3 -> P3-5 -> P4-2 (rebase-and-append). P3-3 adds repobox-process; P3-5 adds repobox-runtime-native.",
-  "crates/repobox/src/app.rs process/runtime seams + docs/architecture.md runtime sections": "Serialized: P3-3 -> P3-4 -> P3-5 -> P2-5 -> P2-7. P3-3 extracts only reusable process primitives and preserves P1B-9 private supervision; P3-4 consumes process-owned log streaming for Compose; P3-5 delegates the native arm; P2-5 follows with only the three binding-authorized environment_variables call-site awaits/repository arguments and no process/runtime edits; P2-7 then edits only Command::Stack remote list/prune routing, with approval and Xata-only checks before credential/provider construction.",
+  "crates/repobox/src/app.rs process/runtime seams + docs/architecture.md runtime sections": "Serialized: P3-3 -> P3-4 -> P3-5 -> P2-5 -> P2-7 -> P2-9. P3-3 extracts only reusable process primitives and preserves P1B-9 private supervision; P3-4 consumes process-owned log streaming for Compose; P3-5 delegates the native arm; P2-5 follows with only the three binding-authorized environment_variables call-site awaits/repository arguments and no process/runtime edits; P2-7 owns only Command::Stack remote list/prune routing; P2-9 appends only the workspace branch-lifecycle route and may narrowly refactor the existing Xata provider factory behind one shared typed constructor so legacy config and workspace inputs cannot diverge or duplicate factory logic.",
   "crates/repobox/src/stamp.rs": "Serialized: P2-5 -> P2-7. P2-5 owns managed asyncpg write/verify/runtime-role behavior and runner hardening; P2-7 may only append typed non-secret inspection of an enumerated branch, preserving every P2-5 write/verify/runtime-role invariant.",
-  "crates/repobox-core/src/provider.rs observed branch metadata": "Serialized: P2-1 -> P2-2 -> P2-5 -> P2-7. P2-7 may add only additive default-fail-closed provider-observed branch listing/get seams and non-secret observation types; existing provider methods and external implementers remain compatible.",
-  "crates/repobox-provider-xata/src/client.rs observed branch metadata": "Serialized: P2-2 -> P2-5 -> P2-7. P2-7 may only implement the observed listing/get seams by validating the Xata control-plane response Date from the same response; no other provider behavior changes.",
+  "crates/repobox-core/src/provider.rs observed branch metadata": "Serialized: P2-1 -> P2-2 -> P2-5 -> P2-7 -> P2-9. P2-7 adds default-fail-closed observed list/get seams; P2-9 may append only a non-serialized, read-only unresolved-create reconciliation observation carrying immutable ID, canonical name, parent_id, region, postgres image/version, instance_type, and replicas, with a default-unsupported trait method so external implementers remain compatible.",
+  "crates/repobox-provider-xata/src/client.rs observed branch metadata": "Serialized: P2-2 -> P2-5 -> P2-7 -> P2-9. P2-7 implements observed list/get with validated control-plane time; P2-9 may append only exact-name unresolved-create reconciliation mapping that preserves parent and full configuration facts. No mutation, retry, delete, or unrelated provider behavior changes.",
   "crates/repobox-core/src/jobs.rs durable append": "P2-7 may add only an additive append_fsynced checkpoint seam that syncs the record and containing directory before return; existing job schema, append behavior, kinds, and callers remain unchanged.",
   "crates/repobox/tests/cli.rs": "Append-only test modules; concurrent packages use separate #[test] fns; rebase conflicts are trivial.",
-  "crates/repobox/tests/fixtures/neura-workspace/": "P1A-3 sole owner; consumers reference, never copy.",
+  "crates/repobox/tests/fixtures/neura-workspace/": "Serialized current fixture ownership P1A-3 -> P2-9. P1A-3 creates the sole fixture; P2-9 is the only registered successor allowed to edit its postgres branch descriptor. Any later editor must first register a package and depend on P2-9; all other consumers reference it without copying.",
+  "crates/repobox/tests/golden.rs + crates/repobox/tests/golden/stack_plan_branched_backend.json": "AX-6 creates the golden system. P2-9 is the only serialized post-AX-6 editor and may change only the branched-backend test/fixture to record the exact secret-free existing PlannedCall object sequence while proving zero execution; it may not edit public wire types.",
   "crates/repobox/src/secrets.rs": "Serialized secret-materialization chain P1B-4 -> P1B-10 -> P1B-11; P1B-11 adds ordered backend composition only and preserves all existing source behavior."
  },
  "packages": [
@@ -1296,7 +1297,7 @@
    "agent_brief": "Create crates/repobox-core/src/workspace.rs holding the whole repobox.workspace.yml surface described in section 3.4 of docs/features/sandboxed-stacks.md, and register it in lib.rs. Model it on crates/repobox-core/src/config.rs: same load/from_yaml/to_yaml/validate/json_schema shape, same serde(deny_unknown_fields) discipline on every struct, same RepoboxError codes with suggestions, and a discover(start) that walks up parent directories exactly like config::discover does for .repobox.yml. Re-export WorkspaceConfig from config.rs so repobox_core::config::WorkspaceConfig resolves. Commit the sole fixture at crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml, including P0-6's corrected --mode quick preflight, and prove it round-trips, that unknown keys fail at three nesting levels, and that every validate() error code has a test. Do not implement mode resolution, guards, or secrets.",
    "corrections": [
     "Ratified: WorkspaceConfig lives in crates/repobox-core/src/workspace.rs (re-exported), NOT config.rs \u2014 P4-4/P4-8/AX-5 references updated to match.",
-    "Sole owner of the single committed manifest fixture at crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml \u2014 AX-5 and P1B-3 reference it, never copy it. Fixture carries P0-6's corrected --mode quick preflight, not design \u00a73.4 verbatim."
+    "Initial creator of the single committed manifest fixture at crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml; P2-9 is the registered serialized successor for its strict Xata descriptor transition. AX-5, P1B-3, and other consumers reference it without copying. Fixture carries P0-6's corrected --mode quick preflight, not design \u00a73.4 verbatim."
    ]
   },
   {
@@ -1917,7 +1918,7 @@
    "out_of_scope": [
     "secret bundle fetching and generated secrets",
     "all golden files and golden refresh logic (AX-6 sole owner)",
-    "editing or copying the committed workspace fixture (P1A-3 sole owner)",
+    "editing or copying the committed workspace fixture (this consumer is read-only; current edit chain is P1A-3 -> P2-9)",
     "cli.rs and app.rs wiring",
     "container or process spawning",
     "docs/schemas regeneration"
@@ -4044,6 +4045,7 @@
     "P3-4",
     "P3-5",
     "P2-7",
+    "P2-9",
     "P3-7"
    ],
    "context": [
@@ -4160,7 +4162,7 @@
    "corrections": [
     "Size L. stack logs/restart verbs now exist in P1A-5's grammar. Hosted RuntimeDriver::stop is generic no-op success per resolved D9; do not special-case, skip, or expect stop-unsupported errors. Regenerate docs/cli-audit.{json,md} in the same PR.",
     "Resolver boundary: select runtime identity and mode only from ResolvedBinding.wire; obtain final environment values only from P1B-7 StackEnvironment. Never serialize or persist BindingTable/ResolvedBinding or treat manifest descriptors as resolved env values.",
-    "CONTRACT AMENDMENT (2026-08-13): P3-6 depends on both P2-7 and P3-7, preserving the declared P1B-9 -> P2-7 -> P3-6 stack.rs edit chain, and is the serialized stack.rs integration owner for generated Compose. Consume P3-7's public GeneratedComposeSpec/generate_project API only after the supervisor has selected the actual container RuntimeDriver; keep secret values exclusively in StackEnvironment and never in the generated file.",
+    "CONTRACT AMENDMENT (2026-08-14): P3-6 depends on P2-7, P2-9, and P3-7, enforcing the declared P1B-9 -> P2-7 -> P2-9 -> P3-6 stack.rs edit chain. It is the serialized stack.rs integration owner for generated Compose. Consume P3-7's public GeneratedComposeSpec/generate_project API only after the supervisor has selected the actual container RuntimeDriver; keep secret values exclusively in StackEnvironment and never in the generated file.",
     "PROCESS LIFECYCLE AMENDMENT: start_all invokes RuntimeDriver::start exactly once per workload. merged_logs never starts workloads: Native transfers its started child; Compose may spawn one distinct log follower per allowed request. Require exact named lifecycle tests from changes[] and deterministic duplicate/concurrent refusal.",
     "Regenerate and commit both docs/cli-audit.json and docs/cli-audit.md in this package as already required by the size correction."
    ]
@@ -5656,7 +5658,7 @@
     },
     {
      "path": "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml",
-     "why": "P1A-3's sole committed fixture; reference it without creating, copying, or editing it."
+     "why": "The sole committed fixture; this package is a read-only consumer. Current edit chain is P1A-3 -> P2-9."
     },
     {
      "path": "crates/repobox/tests/cli.rs",
@@ -5711,7 +5713,7 @@
    ],
    "out_of_scope": [
     "crates/repobox-core/src/workspace.rs and config.rs \u2014 P1A-3 owns WorkspaceConfig and its re-export; consume them, never modify them",
-    "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml \u2014 P1A-3 owns the sole fixture; reference it, never create/copy/edit it",
+    "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml \u2014 this package is a read-only consumer; current edit chain is P1A-3 -> P2-9",
     "crates/repobox-core/src/stack.rs and stack_errors.rs (AX-3/AX-4 own them)",
     "crates/repobox/src/stack.rs \u2014 the resolver belongs to P1",
     "crates/repobox/src/cli.rs \u2014 no flag changes here",
@@ -5748,7 +5750,7 @@
     },
     {
      "path": "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml",
-     "why": "P1A-3's sole committed fixture manifest that every golden is generated against. Reference the actual path and do not modify it; report a conflict rather than editing the shared fixture."
+     "why": "The sole committed fixture manifest that every golden is generated against. AX-6 is a read-only consumer; current edit chain is P1A-3 -> P2-9. Reference the actual path and report a conflict rather than editing it."
     },
     {
      "path": "crates/repobox-core/src/stack.rs",
@@ -6606,6 +6608,210 @@
     "CROSS-REPOSITORY OVERRIDE: P1B-11M is a normal one-package/one-branch/one-PR Neura package but its tracking issue remains in repobox. Its PR body uses `Closes abhirupghosh/repobox#146`, and the issue is closed manually after merge.",
     "ORDER/REQUIRED/OVERRIDE OVERRIDE: backend is exactly two P1B-11 descriptor maps in declared order `/shared`, then `/api`. `/shared` required_keys is exactly SESSION_COOKIE_PASSWORD, WORKOS_API_KEY, WORKOS_CLIENT_ID; `/api` required_keys is empty. Each records allow_overrides: [] unless a concrete duplicate key is verified independently and named in the manifest header. Do not guess, broaden the lists, or let `/api` mask a missing shared key.",
     "FENCE OVERRIDE: this package never contacts Infisical or Railway and never changes values. It updates only the real Neura manifest/header and an offline governance test; the Rust parser/loader, generated schemas, and test fixture are P1B-11/P1A-3 surfaces."
+   ]
+  },
+  {
+   "id": "P2-9",
+   "title": "Bridge workspace --branch postgres through the stamped Xata lifecycle",
+   "repo": "repobox",
+   "depends_on": [
+    "P0-1",
+    "P0-8",
+    "P1A-3",
+    "P1B-9",
+    "P1B-11",
+    "P2-5",
+    "P2-6",
+    "P2-7"
+   ],
+   "size": "L",
+   "goal": "Make a workspace `--branch postgres` request a safe bridge into the existing Xata EnvironmentManager lifecycle: creation records immutable provider authority, P2-5 stamps and verifies the branch/runtime role, P2-6 preflights it, and every later process or stack-exec credential handoff proves those gates again. Stack dispatch never creates a provider branch itself.",
+   "context": [
+    {
+     "path": "crates/repobox-core/src/workspace.rs",
+     "why": "the strict v1 workspace manifest surface; P2-9 owns only the secret-free Xata branch descriptor after P1B-11"
+    },
+    {
+     "path": "crates/repobox/src/environment.rs",
+     "why": "the existing EnvironmentManager create/resume, P2-5 identity-stamp/runtime-role, and P2-6 preflight gates that this package must reuse"
+    },
+    {
+     "path": "crates/repobox-core/src/provider.rs and crates/repobox-provider-xata/src/client.rs",
+     "why": "P2-7's read-only observation seam currently omits parent/config facts. P2-9 may add only the non-serialized exact-name unresolved-create reconciliation observation needed to reject same-name wrong-parent/config candidates; PlanetScale and mutation behavior remain untouched."
+    },
+    {
+     "path": "crates/repobox/src/app.rs",
+     "why": "the private config-driven provider factory and the stack approval boundary; never duplicate either"
+    },
+    {
+     "path": "crates/repobox/src/stack.rs",
+     "why": "the serialized resolver/runtime composition path that turns the workspace branch choice into a lifecycle request"
+    },
+    {
+     "path": "crates/repobox/src/stamp.rs and crates/repobox/src/preflight.rs",
+     "why": "read-only gate owners; preserve their asyncpg ssl=True, redaction, and fail-closed behavior"
+    },
+    {
+     "path": "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml",
+     "why": "the P1A-3 fixture that P2-9 updates exactly once with the strict non-secret Xata branch descriptor"
+    },
+    {
+     "path": "https://github.com/abhirupghosh/repobox/issues/149",
+     "why": "the tracking issue's coding-agent prompt; this binding and corrections override it"
+    }
+   ],
+   "changes": [
+    {
+     "file": "crates/repobox-core/src/workspace.rs",
+     "action": "edit",
+     "detail": "Extend only StateBranchConfig with a strict `xata` descriptor, retaining deny_unknown_fields and schema_version 1. It is the sole branch-mode provider input and requires provider exactly `xata`, non-empty organization, project, base_branch, region, instance_type, postgres_version, replicas, and runtime_role exactly `pepper_app`; these fields must map exactly to RemoteServiceConfig::Xata plus the runtime role. A configured preprod base_branch is a valid source. Reject every URL, password, token, connection string, generic provider block, alternate role, empty value, derived target named `preprod`, `main`, `prod`, or the configured base_branch, and unknown key before any credential/provider activity. XATA_ORG_API_KEY is an environment credential boundary only: it is never a manifest field, serialized value, schema example, plan/status value, or diagnostic. PlanetScale and all non-Xata branch inputs are invalid."
+    },
+    {
+     "file": "crates/repobox/src/app.rs",
+     "action": "edit",
+     "detail": "Append only the Command::Stack workspace-branch route after P2-7. Resolve `--branch postgres` and every approval outcome before reading credentials, constructing a provider, starting tooling, opening a job, or making any provider/network call. After approval, a narrow typed adapter combines the validated workspace descriptor (organization, project, base_branch, region, instance_type, postgres_version, replicas) with a freshly materialized XATA_ORG_API_KEY and routes through one shared XataClient constructor used by both existing config and workspace callers. It must reject empty credentials, PlanetScale config, descriptor/config mismatches, and stale pre-materialized credentials before construction. This is an authorized narrow refactor of the existing private factory, not a duplicate factory or constructor path. Local/shared/non-branch stack commands keep zero new remote dependency activity; do not edit CLI grammar, process/runtime dispatch, or agent_context."
+    },
+    {
+     "file": "crates/repobox/src/environment.rs",
+     "action": "edit",
+     "detail": "Add only a narrow WorkspaceBranchRequest/EnvironmentManager bridge that consumes the validated Xata descriptor and returns immutable provider branch ID plus canonical name. Lifecycle authority carries typed provenance: CreatedByThisAttempt, ReconciledFromUnresolvedIntent, or AdoptedFromDurableBinding. Compensation is permitted only for CreatedByThisAttempt, and that provenance is granted only when this live create call directly returns the immutable ID and the coordinator durably checkpoints it. Any ID recovered later through observation reconciliation is always ReconciledFromUnresolvedIntent and is non-compensatable, because deterministic name/parent/config cannot distinguish a concurrent coordinator's creation without a provider-echoed attempt token. A matching existing branch outside reconciliation may be adopted only from an exact durable binding. Mismatching, ambiguous, or otherwise unjournaled branches fail closed, and no existing/reconciled branch is ever an implicit-delete candidate. The bridge alone may call the existing create/resume path, P2-5 stamp/runtime-role verification, and P2-6 preflight. It must use the active workspace repository path, preserve the locked asyncpg ssl=True runner boundary, and rerun stamp/runtime-role verification plus preflight before every process or stack-exec credential handoff; a prior successful checkpoint is never sufficient handoff authority."
+    },
+    {
+     "file": "crates/repobox/src/stack.rs",
+     "action": "edit",
+     "detail": "In the serialized post-P2-7 stack path, turn a resolved `--branch postgres` binding into the P2-9 WorkspaceBranchRequest and consume only the returned lifecycle authority. Pure local manifest parsing and in-process environment/mode selection are allowed for refusal and dry-run. The dry-run JSON plan populates the existing `provider_calls: Vec<PlannedCall>` with exactly [{provider: xata, action: create_branch, resource: postgres}, {provider: repobox, action: stamp_identity, resource: postgres}, {provider: repobox, action: ensure_runtime_role, resource: postgres}, {provider: repobox, action: run_preflight, resource: postgres}, {provider: repobox, action: handoff_credentials, resource: postgres}]. These are secret-free objects using the existing wire type, not strings and not a schema edit. Dry-run performs zero external git subprocess/tooling, secret/credential, factory/provider/network, job/state mutation, or process activity. Normal execution may start a process or stack exec only after the lifecycle module proves immutable-ID ownership plus fresh stamp/preflight gates."
+    },
+    {
+     "file": "crates/repobox-core/src/provider.rs",
+     "action": "edit",
+     "detail": "Append one additive, non-serialized CreateReconciliationObservation carrying provider_id, canonical_name, parent_id, region, postgres_image, postgres_version, instance_type, and replicas, plus one default-unsupported read-only exact-name observation method on DatabaseProvider. It exists only to reconcile a durably fsynced unresolved create intent. Preserve every existing method and external implementer; PlanetScale uses the default unsupported behavior. Do not add mutation, delete, retry, serialization, schema, credentials, or generic discovery."
+    },
+    {
+     "file": "crates/repobox-provider-xata/src/client.rs",
+     "action": "edit",
+     "detail": "Implement only the unresolved-create exact-name observation method using Xata's read-only control-plane response, preserving every candidate's immutable ID, canonical name, parent_id, region, postgres image/version, instance type, and replica count without collapsing ambiguity. Validate response shape fail-closed and return all exact-name candidates to the coordinator. Do not create, delete, stamp, retry a mutation, infer missing facts, or change any existing list/get/create behavior."
+    },
+    {
+     "file": "crates/repobox/src/stack_branch_lifecycle.rs",
+     "action": "create",
+     "detail": "Create the private, secret-free lifecycle coordinator and its hermetic tests. Persist and fsync an unresolved create intent before the provider call, containing a deterministic idempotency key, canonical requested name, exact parent identity, and exact Xata sizing/config fingerprint; then append creating -> owned(provider_id, canonical_name, expected identity, provenance) -> stamped -> preflighted -> handed_off plus cancellation/failure/cleanup records. The create call reuses the deterministic request/name, but Xata supplies no echoed attempt token, so this is not creator proof. CreatedByThisAttempt is granted only when this live create call directly returns the immutable ID and it is durably checkpointed; only that provenance permits compensation. If a crash/lost/conflicting response requires observation reconciliation, an exactly matching single candidate is recorded as ReconciledFromUnresolvedIntent and is permanently non-compensatable by this attempt. Zero, multiple, missing-fact, or mismatched candidates preserve the unresolved intent and fail closed. AdoptedFromDurableBinding is reserved for an exact pre-existing durable binding and is also non-compensatable. Never delete from name/observation evidence; deterministic name/parent/config alone never proves creator ownership across coordinators."
+    },
+    {
+     "file": "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml",
+     "action": "edit",
+     "detail": "P2-9 is the authorized serialized fixture editor after P1A-3. Add only the strict secret-free postgres branch xata descriptor using provider xata; verified organization, project, base_branch, region, instance_type, postgres_version, replicas; and runtime_role pepper_app. Do not add XATA_ORG_API_KEY, any URL/password/token, a connection string, a PlanetScale value, or unrelated fixture changes."
+    },
+    {
+     "file": "crates/repobox/tests/stack_branch_lifecycle.rs",
+     "action": "create",
+     "detail": "Add hermetic app/stack integration tests with injected counters above the coordinator. Pure local manifest parsing and in-process environment/mode selection are allowed and asserted separately. Refusal and dry-run must leave external git subprocess/tooling, secret/credential reads, factory construction, provider/network calls, job/state mutations, and process launches at zero. Both stack up and stack exec must prove fresh identity/runtime-role/preflight gates immediately before each credential handoff."
+    },
+    {
+     "file": "crates/repobox/tests/golden.rs",
+     "action": "edit",
+     "detail": "Narrow post-AX-6 edit only to the existing branched-backend golden test: assert the exact secret-free PlannedCall object sequence and prove the dry-run executes none of those calls. Do not modify any other golden test or public wire type."
+    },
+    {
+     "file": "crates/repobox/tests/golden/stack_plan_branched_backend.json",
+     "action": "edit",
+     "detail": "Narrow post-AX-6 update only to the existing provider_calls field, setting exactly [{provider: xata, action: create_branch, resource: postgres}, {provider: repobox, action: stamp_identity, resource: postgres}, {provider: repobox, action: ensure_runtime_role, resource: postgres}, {provider: repobox, action: run_preflight, resource: postgres}, {provider: repobox, action: handoff_credentials, resource: postgres}]. Do not change any other golden byte."
+    },
+    {
+     "file": "docs/agent-contract.md",
+     "action": "edit",
+     "detail": "Append stable rows with non-secret suggestions for `workspace_branch_xata_invalid`, `workspace_branch_confirmation_required`, `workspace_branch_identity_unverified`, `workspace_branch_preflight_required`, and `workspace_branch_cleanup_incomplete`. Each action must direct the agent to inspect the durable lifecycle state or supply --yes where appropriate, never to retry by branch name or bypass stamp/preflight."
+    },
+    {
+     "file": "docs/schemas/workspace-config-v1.json",
+     "action": "edit",
+     "detail": "Commit only the generated output of scripts/generate-schemas.sh for the strict secret-free Xata branch descriptor; never hand-edit this schema."
+    }
+   ],
+   "acceptance": [
+    {
+     "check": "strict workspace Xata inputs accept a configured preprod source base while rejecting a derived base target, secrets, URLs, non-Xata providers, and unknown fields before credentials or provider construction",
+     "command": "cargo test -p repobox-core --locked -- --list | grep -qx 'workspace::tests::xata_workspace_branch_contract_allows_preprod_source_and_refuses_base_target: test' && cargo test -p repobox-core --locked workspace::tests::xata_workspace_branch_contract_allows_preprod_source_and_refuses_base_target -- --exact"
+    },
+    {
+     "check": "the shared typed Xata factory adapter requires exact descriptor/config agreement and a freshly materialized non-empty API key before constructing a client",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'app::tests::workspace_xata_factory_adapter_rejects_empty_planetscale_mismatch_and_stale_credential_before_construction: test' && cargo test -p repobox --locked app::tests::workspace_xata_factory_adapter_rejects_empty_planetscale_mismatch_and_stale_credential_before_construction -- --exact"
+    },
+    {
+     "check": "the lifecycle proves EnvironmentManager ordering: create authority, durable ownership, P2-5 stamp/runtime-role, P2-6 preflight, then handoff",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'stack_branch_lifecycle::tests::workspace_branch_lifecycle_orders_existing_gates_before_handoff: test' && cargo test -p repobox --locked stack_branch_lifecycle::tests::workspace_branch_lifecycle_orders_existing_gates_before_handoff -- --exact"
+    },
+    {
+     "check": "confirmation refusal and dry run allow pure local parsing/selection but prove zero external git tooling, credential, provider, network, job/state mutation, and process activity",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'stack_branch_lifecycle::tests::workspace_branch_confirmation_and_dry_run_are_zero_remote: test' && cargo test -p repobox --locked stack_branch_lifecycle::tests::workspace_branch_confirmation_and_dry_run_are_zero_remote -- --exact"
+    },
+    {
+     "check": "resume uses provider ID rather than a name and reruns stamp/runtime-role plus preflight before every later process or exec handoff",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'stack_branch_lifecycle::tests::provider_id_resume_rejects_reuse_and_reruns_gates_before_each_handoff: test' && cargo test -p repobox --locked stack_branch_lifecycle::tests::provider_id_resume_rejects_reuse_and_reruns_gates_before_each_handoff -- --exact"
+    },
+    {
+     "check": "cancellation/failure cleanup is bounded to the returned owned provider ID and preserves recoverable state on uncertainty",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'stack_branch_lifecycle::tests::owned_provider_id_cleanup_is_bounded_and_recoverable: test' && cargo test -p repobox --locked stack_branch_lifecycle::tests::owned_provider_id_cleanup_is_bounded_and_recoverable -- --exact"
+    },
+    {
+     "check": "typed provenance permits compensation only for a directly returned and durably checkpointed live-create ID; reconciled and adopted IDs are non-compensatable",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'stack_branch_lifecycle::tests::created_reconciled_and_adopted_provenance_bound_compensation: test' && cargo test -p repobox --locked stack_branch_lifecycle::tests::created_reconciled_and_adopted_provenance_bound_compensation -- --exact"
+    },
+    {
+     "check": "a durable idempotent create intent closes the provider-response crash window and ambiguous reconciliation never adopts or deletes",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'stack_branch_lifecycle::tests::create_intent_survives_crash_before_provider_response: test' && cargo test -p repobox --locked stack_branch_lifecycle::tests::create_intent_survives_crash_before_provider_response -- --exact && cargo test -p repobox --locked -- --list | grep -qx 'stack_branch_lifecycle::tests::create_intent_reconciles_after_create_before_id_checkpoint: test' && cargo test -p repobox --locked stack_branch_lifecycle::tests::create_intent_reconciles_after_create_before_id_checkpoint -- --exact && cargo test -p repobox --locked -- --list | grep -qx 'stack_branch_lifecycle::tests::create_intent_ambiguous_matches_preserve_intent_and_delete_nothing: test' && cargo test -p repobox --locked stack_branch_lifecycle::tests::create_intent_ambiguous_matches_preserve_intent_and_delete_nothing -- --exact"
+    },
+    {
+     "check": "the reconciliation observation seam is additive/default-unsupported and Xata preserves exact parent plus complete configuration facts",
+     "command": "cargo test -p repobox-core --locked -- --list | grep -qx 'provider::tests::create_reconciliation_observation_is_additive_default_unsupported: test' && cargo test -p repobox-core --locked provider::tests::create_reconciliation_observation_is_additive_default_unsupported -- --exact && cargo test -p repobox-provider-xata --locked -- --list | grep -qx 'client::tests::create_reconciliation_observation_preserves_parent_and_full_config: test' && cargo test -p repobox-provider-xata --locked client::tests::create_reconciliation_observation_preserves_parent_and_full_config -- --exact"
+    },
+    {
+     "check": "a same-name candidate with the wrong parent or configuration is neither adopted nor deleted",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'stack_branch_lifecycle::tests::same_name_wrong_parent_or_config_is_neither_adopted_nor_deleted: test' && cargo test -p repobox --locked stack_branch_lifecycle::tests::same_name_wrong_parent_or_config_is_neither_adopted_nor_deleted -- --exact"
+    },
+    {
+     "check": "two coordinators with identical deterministic name, parent, and configuration never let the reconciler gain compensating-delete authority over the other's branch",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'stack_branch_lifecycle::tests::two_coordinator_exact_match_reconciliation_never_grants_delete_authority: test' && cargo test -p repobox --locked stack_branch_lifecycle::tests::two_coordinator_exact_match_reconciliation_never_grants_delete_authority -- --exact"
+    },
+    {
+     "check": "app/stack refusal and dry-run allow pure local parsing/selection but have zero activity at every external or mutating boundary",
+     "command": "cargo test -p repobox --test stack_branch_lifecycle --locked -- --list | grep -qx 'stack_branch_refusal_and_dry_run_have_zero_external_activity: test' && cargo test -p repobox --test stack_branch_lifecycle --locked stack_branch_refusal_and_dry_run_have_zero_external_activity -- --exact"
+    },
+    {
+     "check": "both stack up and stack exec rerun every ownership and preflight gate before each credential handoff",
+     "command": "cargo test -p repobox --test stack_branch_lifecycle --locked -- --list | grep -qx 'stack_branch_up_and_exec_rerun_gates_before_each_handoff: test' && cargo test -p repobox --test stack_branch_lifecycle --locked stack_branch_up_and_exec_rerun_gates_before_each_handoff -- --exact"
+    },
+    {
+     "check": "the branched-backend golden carries the exact secret-free PlannedCall object sequence while its integration counters prove zero execution",
+     "command": "cargo test -p repobox --test golden --locked -- --list | grep -qx 'golden_stack_plan_branched_backend: test' && cargo test -p repobox --test golden --locked golden_stack_plan_branched_backend -- --exact && jq -e '.data.provider_calls == [{\"provider\":\"xata\",\"action\":\"create_branch\",\"resource\":\"postgres\"},{\"provider\":\"repobox\",\"action\":\"stamp_identity\",\"resource\":\"postgres\"},{\"provider\":\"repobox\",\"action\":\"ensure_runtime_role\",\"resource\":\"postgres\"},{\"provider\":\"repobox\",\"action\":\"run_preflight\",\"resource\":\"postgres\"},{\"provider\":\"repobox\",\"action\":\"handoff_credentials\",\"resource\":\"postgres\"}]' crates/repobox/tests/golden/stack_plan_branched_backend.json"
+    },
+    {
+     "check": "workspace schema is generated and committed without drift",
+     "command": "scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas"
+    },
+    {
+     "check": "format, lint, locked workspace tests, and the bundled package gate pass",
+     "command": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && cargo test --workspace --all-targets --locked && scripts/verify-package.sh"
+    }
+   ],
+   "out_of_scope": [
+    "crates/repobox/src/cli.rs and every stack grammar/help surface (P1A-5; no new verb or flag)",
+    "crates/repobox-core/src/stack.rs and public stack wire types (AX-3 owns them); every golden except P2-9's narrow post-AX-6 branched-backend provider_calls update",
+    "crates/repobox/src/stamp.rs and crates/repobox/src/preflight.rs (P2-5/P2-6 own their gates)",
+    "every provider/core/Xata edit outside the additive non-serialized read-only create-reconciliation observation seam; any second direct Xata client/factory path; and every PlanetScale/production behavior",
+    "crates/repobox/src/main.rs, secrets.rs, process/runtime seams outside the P2-9 app route, and Neura infrastructure or secret values",
+    "all unregistered future follow-ups and unrelated P3/P4 packages"
+   ],
+   "agent_brief": "Implement the workspace `--branch postgres` bridge as a lifecycle integration, never as a second provider implementation. Strictly validate the manifest's secret-free Xata descriptor before approval or credential activity; a configured preprod base is a valid source, while any derived target equal to a protected/configured base is refused. Resolve `--yes`/interactive confirmation before any external or mutating action, then route the descriptor plus a freshly materialized XATA_ORG_API_KEY through a narrow typed adapter into the one shared XataClient constructor and EnvironmentManager. Before create, fsync an unresolved intent with deterministic name and exact parent/config fingerprint. Xata provides no echoed attempt token, so deterministic equality is not creator proof. Grant CreatedByThisAttempt only when this live create call directly returns the immutable ID and it is durably checkpointed; only then may compensation run. Any ID recovered through the narrow read-only observation seam is ReconciledFromUnresolvedIntent and non-compensatable even when exactly one candidate matches every fact, because another coordinator may have created it. Zero/ambiguity/missing/wrong facts retain the intent and fail closed. AdoptedFromDurableBinding is also non-compensatable. Never delete from observation evidence. Every resume and handoff must refetch and prove the expected owned sandbox. Use the existing P2-5 stamp/runtime-role and P2-6 preflight seams in their existing asyncpg ssl=True/locked-backend form, and run them again before every credential handoff. Dry-run may parse locally but has zero external/mutating activity; provider_calls contains exact secret-free PlannedCall objects. Leave CLI grammar, all other provider behavior, public wire schemas, and every unrelated golden alone.",
+   "corrections": [
+    "INTEGRATION-BASE OVERRIDE: P2-9 is not ready until P0-1, P0-8, P1A-3, P1B-9, P1B-11, P2-5, P2-6, and P2-7 are all present in its explicit integration base. This serializes stack.rs after P2-7 and app.rs after its current P2-7 owner; do not silently omit a parent or reimplement its behavior.",
+    "XATA-ONLY INPUT OVERRIDE: branch-mode workspace input is secret-free and admits only provider xata; non-empty organization, project, base_branch, region, instance_type, postgres_version, replicas; runtime_role pepper_app; and XATA_ORG_API_KEY only at the later credential boundary. A configured preprod base_branch is an allowed source. A derived target equal to preprod, main, prod, or the configured base is refused. Forbid inline URLs, passwords, tokens, connection strings, generic provider maps, arbitrary roles, fallback discovery, and PlanetScale before provider construction. XATA_ORG_API_KEY never enters a schema, plan, state record, test fixture, log, or diagnostic.",
+    "FACTORY ADAPTER OVERRIDE: app.rs may narrowly refactor the existing private Xata factory behind one shared typed constructor used by config and workspace paths. The workspace adapter carries organization/project/base_branch plus region/instance_type/postgres_version/replicas and only a freshly materialized non-empty XATA_ORG_API_KEY after approval. Exact consistency checks reject empty, PlanetScale, descriptor/config mismatch, and stale credentials before client construction. Never create a duplicate factory or XataClient construction path.",
+    "LIFECYCLE/AUTHORITY OVERRIDE: stack.rs and app.rs never call create/delete directly. EnvironmentManager plus the private coordinator own the state machine. Before create, persist+fsync an unresolved intent with deterministic name and exact parent/config fingerprint. Xata has no echoed attempt token. Provenance is exactly CreatedByThisAttempt, ReconciledFromUnresolvedIntent, or AdoptedFromDurableBinding. CreatedByThisAttempt requires the immutable ID returned directly by this live create call to be durably checkpointed and is the only compensatable provenance. Observation-recovered IDs are always ReconciledFromUnresolvedIntent and non-compensatable even on a unique full match; AdoptedFromDurableBinding is also non-compensatable. Zero/ambiguous/mismatched observations retain intent and perform no delete. Deterministic equality never grants creator/delete authority across coordinators.",
+    "RECONCILIATION OBSERVATION OVERRIDE: P2-9 may narrowly extend provider.rs and the Xata client after P2-7 with one additive, default-unsupported, non-serialized, read-only exact-name observation seam carrying immutable ID/name, parent_id, region, postgres image/version, instance_type, and replicas. It is callable only for a durable unresolved create intent. Return all exact-name candidates without collapsing ambiguity; missing or mismatched facts fail closed. A unique full match is recorded only as non-compensatable ReconciledFromUnresolvedIntent, never CreatedByThisAttempt, because no echoed attempt token exists. PlanetScale, mutations, existing methods, public JSON, and all other provider surfaces remain unchanged.",
+    "HANDOFF OVERRIDE: P2-5 stamp/runtime-role verification and P2-6 preflight are required again immediately before every process launch and every stack exec credential handoff, including resume. A historical successful checkpoint is evidence only, never permission to hand off credentials. Preserve P2-5/P2-6's locked workspace backend root, SecretRedactor, bounded child handling, and asyncpg ssl=True rules; psql/libpq and direct SQL are forbidden.",
+    "ZERO-ACTIVITY/INTEGRATION OVERRIDE: pure local manifest parsing and in-process environment/mode selection are allowed before refusal and under dry-run. Resolve confirmation before external git subprocess/tooling, credential reads, provider factory construction, network, job/state mutations, or process activity. Decline/no-input without --yes and `--dry-run --json --no-input` leave injected counters at each external/mutating boundary at zero. Both stack up and stack exec prove fresh gates before every credential handoff.",
+    "GOLDEN OVERRIDE: P2-9 is the registered narrow successor to AX-6 for only crates/repobox/tests/golden.rs and stack_plan_branched_backend.json. Populate the existing Vec<PlannedCall> with exactly {provider:xata,action:create_branch,resource:postgres}, then four {provider:repobox,resource:postgres} objects for stamp_identity, ensure_runtime_role, run_preflight, and handoff_credentials; prove zero execution. These are objects, not strings, and no public wire-type edit is authorized. Every other golden remains AX-6-owned.",
+    "FIXTURE/HOT-FILE OVERRIDE: current serialized ownership is P1A-3 -> P1B-11 -> P2-9 for WorkspaceConfig and P1A-3 -> P2-9 for the sole fixture. P2-9 may edit only the postgres branch descriptor. Regenerate, never hand-edit, workspace-config-v1.json. Any later editor must register a package and depend on P2-9."
    ]
   }
  ]
