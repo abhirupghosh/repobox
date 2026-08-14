@@ -4664,6 +4664,7 @@ async fn workspace_branch_handoff(
     context: &WorkspaceContext,
     table: &BindingTable,
     dependencies: &WorkspaceBranchDependencies<'_>,
+    runtime_role_password: &str,
     cancellation: &OperationCancellation,
 ) -> Result<(crate::environment::WorkspaceBranchRequest, url::Url)> {
     let request =
@@ -4684,10 +4685,41 @@ async fn workspace_branch_handoff(
         &table.environment,
         journal,
         &request,
+        runtime_role_password,
         cancellation,
     )
     .await?;
     Ok((request, runtime))
+}
+
+fn workspace_branch_runtime_role_password(
+    context: &WorkspaceContext,
+    table: &BindingTable,
+    tooling_bundle: &BTreeMap<String, String>,
+    cached_master_key: Option<&str>,
+) -> Result<String> {
+    let master_key = tooling_bundle
+        .get(WORKSPACE_MASTER_KEY)
+        .filter(|value| !value.is_empty())
+        .map(String::as_str)
+        .or(cached_master_key)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            RepoboxError::new(
+                ErrorKind::Usage,
+                "workspace_master_key_missing",
+                "REPOBOX_WORKSPACE_MASTER_KEY is absent from preprod:/repobox and the local cache",
+            )
+            .with_suggestion(
+                "Run `infisical run --env=preprod --path=/repobox -- repobox stack up --no-input` so the machine identity can supply the workspace master key.",
+            )
+        })?;
+    Ok(derive_stable_secret(
+        master_key.as_bytes(),
+        context.config.workspace.id,
+        &table.environment,
+        "XATA_PEPPER_APP_PASSWORD",
+    ))
 }
 
 fn apply_workspace_branch_url(
@@ -4775,7 +4807,9 @@ pub(crate) async fn dispatch_with_workspace_branch(
             ensure_stack_state_absent(&state_path)?;
             let (base_bundle, backend_provenance, mut tooling_bundle, app_role_bundle) =
                 materialize_stack_bundles(&context.config, args.write, cancellation).await?;
-            if workspace_branch_request(
+            let cached_master =
+                cached_workspace_master_key(&context, &tooling_bundle, cli.no_input)?;
+            let workspace_branch_password = if workspace_branch_request(
                 &context,
                 &table,
                 workspace_branch
@@ -4784,19 +4818,32 @@ pub(crate) async fn dispatch_with_workspace_branch(
             )?
             .is_some()
             {
+                let password = workspace_branch_runtime_role_password(
+                    &context,
+                    &table,
+                    &tooling_bundle,
+                    cached_master.as_deref(),
+                )?;
                 let dependencies = workspace_branch.as_ref().ok_or_else(|| {
                     StackErrorCode::WorkspaceBranchConfirmationRequired
                         .error("workspace branch execution requires an approved provider boundary")
                 })?;
-                let (_, runtime) =
-                    workspace_branch_handoff(&context, &table, dependencies, cancellation).await?;
+                let (_, runtime) = workspace_branch_handoff(
+                    &context,
+                    &table,
+                    dependencies,
+                    &password,
+                    cancellation,
+                )
+                .await?;
                 tooling_bundle.insert(
                     WORKSPACE_BRANCH_DATABASE_URL.to_owned(),
                     runtime.as_str().to_owned(),
                 );
-            }
-            let cached_master =
-                cached_workspace_master_key(&context, &tooling_bundle, cli.no_input)?;
+                Some(password)
+            } else {
+                None
+            };
             let environment = resolve_stack_environment(
                 &context.config,
                 &table,
@@ -4861,18 +4908,40 @@ pub(crate) async fn dispatch_with_workspace_branch(
             let mut processes = tokio::task::JoinSet::new();
             let mut spawned_receivers = Vec::new();
             let output_lock = std::sync::Arc::new(std::sync::Mutex::new(()));
-            for (binding, working_directory, argv, launch_token) in launches {
+            let mut launch_runtime_urls = Vec::with_capacity(launches.len());
+            for _ in &launches {
+                let runtime = if let Some(dependencies) = workspace_branch.as_ref()
+                    && workspace_branch_request(&context, &table, &dependencies.parent_id)?
+                        .is_some()
+                {
+                    let password = workspace_branch_password.as_deref().ok_or_else(|| {
+                        StackErrorCode::WorkspaceBranchIdentityUnverified
+                            .error("workspace runtime-role password was unavailable")
+                    })?;
+                    Some(
+                        workspace_branch_handoff(
+                            &context,
+                            &table,
+                            dependencies,
+                            password,
+                            cancellation,
+                        )
+                        .await?
+                        .1,
+                    )
+                } else {
+                    None
+                };
+                launch_runtime_urls.push(runtime);
+            }
+            for ((binding, working_directory, argv, launch_token), runtime) in
+                launches.into_iter().zip(launch_runtime_urls)
+            {
                 let recorded_binding = binding.clone();
                 let process_output = output.clone();
                 let mut variables = environment.variables.clone();
                 let mut redactor = environment.redactor.clone();
-                if let Some(dependencies) = workspace_branch.as_ref()
-                    && workspace_branch_request(&context, &table, &dependencies.parent_id)?
-                        .is_some()
-                {
-                    let (_, runtime) =
-                        workspace_branch_handoff(&context, &table, dependencies, cancellation)
-                            .await?;
+                if let Some(runtime) = runtime {
                     apply_workspace_branch_url(&context.config, &mut variables, &runtime);
                     redactor.add(runtime.as_str());
                 }
@@ -5122,7 +5191,9 @@ pub(crate) async fn dispatch_with_workspace_branch(
             }
             let (base_bundle, backend_provenance, mut tooling_bundle, _) =
                 materialize_stack_bundles(&context.config, false, cancellation).await?;
-            if workspace_branch_request(
+            let cached_master =
+                cached_workspace_master_key(&context, &tooling_bundle, cli.no_input)?;
+            let workspace_branch_password = if workspace_branch_request(
                 &context,
                 &table,
                 workspace_branch
@@ -5131,19 +5202,32 @@ pub(crate) async fn dispatch_with_workspace_branch(
             )?
             .is_some()
             {
+                let password = workspace_branch_runtime_role_password(
+                    &context,
+                    &table,
+                    &tooling_bundle,
+                    cached_master.as_deref(),
+                )?;
                 let dependencies = workspace_branch.as_ref().ok_or_else(|| {
                     StackErrorCode::WorkspaceBranchConfirmationRequired
                         .error("workspace branch execution requires an approved provider boundary")
                 })?;
-                let (_, runtime) =
-                    workspace_branch_handoff(&context, &table, dependencies, cancellation).await?;
+                let (_, runtime) = workspace_branch_handoff(
+                    &context,
+                    &table,
+                    dependencies,
+                    &password,
+                    cancellation,
+                )
+                .await?;
                 tooling_bundle.insert(
                     WORKSPACE_BRANCH_DATABASE_URL.to_owned(),
                     runtime.as_str().to_owned(),
                 );
-            }
-            let cached_master =
-                cached_workspace_master_key(&context, &tooling_bundle, cli.no_input)?;
+                Some(password)
+            } else {
+                None
+            };
             let environment = resolve_stack_environment(
                 &context.config,
                 &table,
@@ -5174,8 +5258,18 @@ pub(crate) async fn dispatch_with_workspace_branch(
             if let Some(dependencies) = workspace_branch.as_ref()
                 && workspace_branch_request(&context, &table, &dependencies.parent_id)?.is_some()
             {
-                let (_, runtime) =
-                    workspace_branch_handoff(&context, &table, dependencies, cancellation).await?;
+                let password = workspace_branch_password.as_deref().ok_or_else(|| {
+                    StackErrorCode::WorkspaceBranchIdentityUnverified
+                        .error("workspace runtime-role password was unavailable")
+                })?;
+                let (_, runtime) = workspace_branch_handoff(
+                    &context,
+                    &table,
+                    dependencies,
+                    password,
+                    cancellation,
+                )
+                .await?;
                 apply_workspace_branch_url(&context.config, &mut variables, &runtime);
                 redactor.add(runtime.as_str());
             }

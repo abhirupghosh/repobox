@@ -231,8 +231,14 @@ fn install_live_shims(repository: &Path, marker: &Path) {
     fs::write(
         &uv,
         format!(
-            "#!/bin/sh\nif [ -n \"${{REPOBOX_STAMP_OPERATION:-}}\" ]; then\n  printf 'stamp:%s\\n' \"$REPOBOX_STAMP_OPERATION\" >> '{}'\n  printf '{{\"status\":\"matching\"}}\\n'\nelse\n  case \"$*\" in\n    *db_preflight.py*)\n      printf 'preflight\\n' >> '{}'\n      printf '{{\"ok\":true,\"checks\":[{}]}}\\n'\n      ;;\n    *)\n      printf 'process\\n' >> '{}'\n      trap 'exit 0' TERM INT\n      sleep 30 &\n      wait\n      ;;\n  esac\nfi\n",
-            marker.display(), marker.display(), checks, marker.display()
+            "#!/bin/sh\nif [ -n \"${{REPOBOX_STAMP_OPERATION:-}}\" ]; then\n  printf 'stamp:%s\\n' \"$REPOBOX_STAMP_OPERATION\" >> '{}'\n  if [ \"$REPOBOX_STAMP_OPERATION\" = runtime_role ]; then\n    if [ -f '{}' ] && [ \"$(sed -n '1p' '{}')\" != \"$REPOBOX_STAMP_PASSWORD\" ]; then\n      exit 92\n    fi\n    umask 077\n    printf '%s\\n' \"$REPOBOX_STAMP_PASSWORD\" > '{}'\n  fi\n  printf '{{\"status\":\"matching\"}}\\n'\nelse\n  case \"$*\" in\n    *db_preflight.py*)\n      printf 'preflight\\n' >> '{}'\n      printf '{{\"ok\":true,\"checks\":[{}]}}\\n'\n      ;;\n    *)\n      printf 'process\\n' >> '{}'\n      trap 'exit 0' TERM INT\n      sleep 30 &\n      wait\n      ;;\n  esac\nfi\n",
+            marker.display(),
+            repository.join("runtime-password").display(),
+            repository.join("runtime-password").display(),
+            repository.join("runtime-password").display(),
+            marker.display(),
+            checks,
+            marker.display()
         ),
     )
     .unwrap();
@@ -366,6 +372,8 @@ fn stack_branch_up_and_exec_rerun_gates_before_each_handoff() {
             "rbx-live",
             "--local",
             "api",
+            "--local",
+            "worker",
             "--branch",
             "postgres",
             "--yes",
@@ -410,6 +418,18 @@ fn stack_branch_up_and_exec_rerun_gates_before_each_handoff() {
     let events = fs::read_to_string(&marker).unwrap();
     let events = events.lines().collect::<Vec<_>>();
     let process = events.iter().position(|event| *event == "process").unwrap();
+    assert_eq!(
+        events[..process]
+            .iter()
+            .filter(|event| **event == "preflight")
+            .count(),
+        3,
+        "every member must be authorized before any process starts"
+    );
+    assert_eq!(
+        events.iter().filter(|event| **event == "process").count(),
+        2
+    );
     assert_eq!(
         events[process - 4..process],
         [
