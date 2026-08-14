@@ -27,7 +27,8 @@ use crate::credentials::{CredentialStore, derive_stable_secret};
 use crate::environment::OperationCancellation;
 use crate::output::Output;
 use crate::secrets::{
-    InfisicalSource, RailwaySource, SharedAppRoleInfisicalSource, materialize_bundle,
+    InfisicalSource, RailwaySource, SharedAppRoleInfisicalSource, materialize_bundle_cancellable,
+    materialize_ordered_infisical,
 };
 
 pub(crate) const SERVICE_CONFIG_SOURCE_FILE: &str = "neura.config.deploy.yaml";
@@ -335,6 +336,9 @@ pub(crate) struct StackEnvironment {
     pub(crate) build_args: BTreeMap<String, String>,
     pub(crate) redactor: SecretRedactor,
     pub(crate) layers: BTreeMap<String, &'static str>,
+    /// Non-secret source descriptors for ordered backend values.  Other base
+    /// values deliberately retain the existing generic `base` provenance.
+    pub(crate) base_sources: BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for StackEnvironment {
@@ -1044,6 +1048,7 @@ fn resolve_stack_environment(
     tooling_bundle: &BTreeMap<String, String>,
     app_role_bundle: Option<&BTreeMap<String, String>>,
     cached_master_key: Option<&str>,
+    base_sources: Option<&BTreeMap<String, String>>,
 ) -> Result<StackEnvironment> {
     let shared_postgres = table
         .bindings
@@ -1221,6 +1226,7 @@ fn resolve_stack_environment(
         build_args,
         redactor,
         layers,
+        base_sources: base_sources.cloned().unwrap_or_default(),
     })
 }
 
@@ -1373,6 +1379,29 @@ fn planned_stack_environment(
                 secret: generated || manifest_override,
             },
         );
+    }
+    if manifest.secrets.source == SecretSource::Infisical {
+        for descriptor in manifest.secrets.paths.backend.descriptors() {
+            for name in descriptor
+                .required_keys
+                .iter()
+                .chain(descriptor.allow_overrides.iter())
+            {
+                // A descriptor is planning metadata, not a resolved value.
+                // Keep the first declared source visible for a duplicate name;
+                // the later allow-list is also represented by that name's
+                // declaration and is enforced only after materialization.
+                assignments
+                    .entry(name.clone())
+                    .or_insert_with(|| EnvAssignment {
+                        name: name.clone(),
+                        layer: EnvLayer::Base,
+                        source: format!("infisical:{}", descriptor.path),
+                        build_arg: false,
+                        secret: true,
+                    });
+            }
+        }
     }
     Ok(assignments.into_values().collect())
 }
@@ -3091,6 +3120,12 @@ fn resolved_environment_assignments(
                     "generated_stable".to_owned()
                 } else if manifest_override {
                     "manifest_override".to_owned()
+                } else if *layer == LAYER_BASE {
+                    environment
+                        .base_sources
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| (*layer).to_owned())
                 } else {
                     (*layer).to_owned()
                 },
@@ -3139,36 +3174,51 @@ fn prepare_stack_attachments(
 async fn materialize_stack_bundles(
     manifest: &WorkspaceConfig,
     write_escalation: bool,
+    cancellation: &OperationCancellation,
 ) -> Result<(
+    BTreeMap<String, String>,
     BTreeMap<String, String>,
     BTreeMap<String, String>,
     Option<BTreeMap<String, String>>,
 )> {
     let base_environment = &manifest.data.base_environment;
-    let (backend_bundle, frontend_bundle) = match manifest.secrets.source {
-        SecretSource::Infisical => (
-            materialize_bundle(
+    let (backend_bundle, backend_provenance, frontend_bundle) = match manifest.secrets.source {
+        SecretSource::Infisical => {
+            let (backend, provenance, _) = materialize_ordered_infisical(
                 &InfisicalSource,
                 base_environment,
-                &manifest.secrets.paths.backend,
+                manifest.secrets.paths.backend.descriptors(),
+                cancellation,
             )
-            .await?
-            .0,
-            materialize_bundle(
+            .await?;
+            let frontend = materialize_bundle_cancellable(
                 &InfisicalSource,
                 base_environment,
                 &manifest.secrets.paths.frontend,
+                cancellation,
+            )
+            .await?
+            .0;
+            (backend, provenance, frontend)
+        }
+        SecretSource::Railway => (
+            materialize_bundle_cancellable(
+                &RailwaySource::new("api"),
+                base_environment,
+                "",
+                cancellation,
             )
             .await?
             .0,
-        ),
-        SecretSource::Railway => (
-            materialize_bundle(&RailwaySource::new("api"), base_environment, "")
-                .await?
-                .0,
-            materialize_bundle(&RailwaySource::new("web"), base_environment, "")
-                .await?
-                .0,
+            BTreeMap::new(),
+            materialize_bundle_cancellable(
+                &RailwaySource::new("web"),
+                base_environment,
+                "",
+                cancellation,
+            )
+            .await?
+            .0,
         ),
     };
     let mut base_bundle = backend_bundle;
@@ -3184,19 +3234,21 @@ async fn materialize_stack_bundles(
     }
     // The shared-database proof and D4 master key are provisioned at this
     // exact Infisical location independently of the application's L1 source.
-    let tooling_bundle = materialize_bundle(
+    let tooling_bundle = materialize_bundle_cancellable(
         &InfisicalSource,
         "preprod",
         crate::secrets::TOOLING_BUNDLE_PATH,
+        cancellation,
     )
     .await?
     .0;
     let app_role_bundle = if write_escalation {
         Some(
-            materialize_bundle(
+            materialize_bundle_cancellable(
                 &SharedAppRoleInfisicalSource,
                 "preprod",
                 crate::secrets::TOOLING_BUNDLE_PATH,
+                cancellation,
             )
             .await?
             .0,
@@ -3204,7 +3256,12 @@ async fn materialize_stack_bundles(
     } else {
         None
     };
-    Ok((base_bundle, tooling_bundle, app_role_bundle))
+    Ok((
+        base_bundle,
+        backend_provenance,
+        tooling_bundle,
+        app_role_bundle,
+    ))
 }
 
 fn cached_workspace_master_key(
@@ -3458,8 +3515,8 @@ pub async fn dispatch(
             let _launch_reservation = StackLaunchReservation::acquire(&state_path)?;
             let mut state_reservation = StackStateReservation::acquire(&state_path)?;
             ensure_stack_state_absent(&state_path)?;
-            let (base_bundle, tooling_bundle, app_role_bundle) =
-                materialize_stack_bundles(&context.config, args.write).await?;
+            let (base_bundle, backend_provenance, tooling_bundle, app_role_bundle) =
+                materialize_stack_bundles(&context.config, args.write, cancellation).await?;
             let cached_master =
                 cached_workspace_master_key(&context, &tooling_bundle, cli.no_input)?;
             let environment = resolve_stack_environment(
@@ -3470,6 +3527,7 @@ pub async fn dispatch(
                 &tooling_bundle,
                 app_role_bundle.as_ref(),
                 cached_master.as_deref(),
+                Some(&backend_provenance),
             )?;
             cache_provisioned_workspace_master_key(&context, &tooling_bundle)?;
             let (attachments, generated_config) =
@@ -3770,8 +3828,8 @@ pub async fn dispatch(
                     Some("stop any processes started for this stack".to_owned()),
                 );
             }
-            let (base_bundle, tooling_bundle, _) =
-                materialize_stack_bundles(&context.config, false).await?;
+            let (base_bundle, backend_provenance, tooling_bundle, _) =
+                materialize_stack_bundles(&context.config, false, cancellation).await?;
             let cached_master =
                 cached_workspace_master_key(&context, &tooling_bundle, cli.no_input)?;
             let environment = resolve_stack_environment(
@@ -3782,6 +3840,7 @@ pub async fn dispatch(
                 &tooling_bundle,
                 None,
                 cached_master.as_deref(),
+                Some(&backend_provenance),
             )?;
             cache_provisioned_workspace_master_key(&context, &tooling_bundle)?;
             let (attachments, generated_config) =
@@ -4598,6 +4657,7 @@ mod tests {
             &tooling_bundle(),
             None,
             None,
+            None,
         )
         .expect("resolve stack environment");
 
@@ -4693,6 +4753,7 @@ mod tests {
                 &tooling,
                 None,
                 Some("cached-master"),
+                None,
             )
             .unwrap_err();
             assert_eq!(error.code, "shared_database_credential_unproven");
@@ -4710,6 +4771,7 @@ mod tests {
             &tooling_bundle(),
             None,
             None,
+            None,
         )
         .unwrap_err();
         assert_eq!(error.code, "shared_database_credential_unproven");
@@ -4720,6 +4782,7 @@ mod tests {
             &attachments,
             &BTreeMap::new(),
             &tooling_bundle(),
+            None,
             None,
             None,
         )
@@ -4752,6 +4815,7 @@ mod tests {
             &tooling_bundle(),
             None,
             None,
+            None,
         )
         .unwrap_err();
         assert_eq!(error.code, "shared_database_credential_unproven");
@@ -4782,6 +4846,7 @@ mod tests {
             &tooling_bundle(),
             Some(&app_bundle),
             None,
+            None,
         )
         .expect("proven app-role credential is accepted");
         assert_eq!(resolved.variables["DATABASE_URL"], app_secret);
@@ -4809,6 +4874,7 @@ mod tests {
                 &BTreeMap::new(),
                 &tooling_bundle(),
                 Some(&invalid_bundle),
+                None,
                 None,
             )
             .unwrap_err();
@@ -4846,6 +4912,7 @@ mod tests {
             &tooling_bundle(),
             None,
             None,
+            None,
         )
         .expect("resolve stack environment");
         let plan = stack_plan(
@@ -4881,6 +4948,46 @@ mod tests {
                 .iter()
                 .any(|assignment| assignment.name == "ALEMBIC_DATABASE_URL")
         );
+    }
+
+    #[test]
+    fn ordered_backend_assignment_uses_non_secret_path_provenance() {
+        let context = workspace();
+        let config = workspace_config();
+        let table = resolved_default_table(&config);
+        let attachments = expand_templates(&table).expect("expand attachments");
+        let secret = "ordered-backend-secret";
+        let base = BTreeMap::from([("ORDERED_BACKEND_KEY".to_owned(), secret.to_owned())]);
+        let sources = BTreeMap::from([(
+            "ORDERED_BACKEND_KEY".to_owned(),
+            "infisical:/api".to_owned(),
+        )]);
+        let environment = resolve_stack_environment(
+            &config,
+            &table,
+            &attachments,
+            &base,
+            &tooling_bundle(),
+            None,
+            None,
+            Some(&sources),
+        )
+        .expect("resolve stack environment");
+        let plan = stack_plan(
+            &context,
+            &table,
+            "up",
+            resolved_environment_assignments(&config, &attachments, &environment, false),
+            None,
+        );
+        let assignment = plan
+            .environment_variables
+            .iter()
+            .find(|assignment| assignment.name == "ORDERED_BACKEND_KEY")
+            .expect("ordered backend assignment");
+        assert_eq!(assignment.source, "infisical:/api");
+        assert!(assignment.secret);
+        assert!(!serde_json::to_string(&plan).unwrap().contains(secret));
     }
 
     #[test]
