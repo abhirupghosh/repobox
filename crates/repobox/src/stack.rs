@@ -3533,8 +3533,19 @@ pub(crate) fn mark_native_restart_gate_released(
     })
 }
 
-pub(crate) fn abort_native_restart(path: &Path, binding: &str, generation: u64) -> Result<()> {
+pub(crate) fn abort_native_restart(
+    path: &Path,
+    binding: &str,
+    generation: u64,
+    absent_classification: &str,
+    retention: repobox_process::NativeRetentionCounters,
+) -> Result<()> {
     with_stack_lock(path, || {
+        if !matches!(absent_classification, "success" | "failure" | "signal") {
+            return Err(invalid_stack_state(
+                "Native restart rollback classification is invalid",
+            ));
+        }
         let mut state = read_stack_state(path)?;
         let process = state
             .processes
@@ -3562,17 +3573,24 @@ pub(crate) fn abort_native_restart(path: &Path, binding: &str, generation: u64) 
             .old_start_identity
             .clone()
             .ok_or_else(|| invalid_stack_state("Native restart rollback has no old identity"))?;
-        match observed_process_start_identity(old_pid)? {
-            Some(observed) if observed == old_identity => {}
-            _ => {
-                return Err(invalid_stack_state(
-                    "Native restart rollback could not verify the old workload",
-                ));
-            }
+        let old_is_exact = observed_process_start_identity(old_pid)?
+            .is_some_and(|observed| observed == old_identity);
+        if old_is_exact {
+            process.workload_pid = Some(old_pid);
+            process.workload_start_identity = Some(old_identity);
+            native.phase = PersistedNativePhase::Running;
+            native.exit_classification = None;
+            native.terminal_at_unix_ms = None;
+        } else {
+            // The exact old identity can disappear naturally between the
+            // restart intent fsync and replacement setup. Resolve that race
+            // atomically under the journal lock instead of restoring an
+            // unverifiable running identity or stranding restart_intent.
+            native.phase = PersistedNativePhase::Exited;
+            native.exit_classification = Some(absent_classification.to_owned());
+            native.terminal_at_unix_ms = Some(unix_time_ms()?);
+            native.retention = retention;
         }
-        process.workload_pid = Some(old_pid);
-        process.workload_start_identity = Some(old_identity);
-        native.phase = PersistedNativePhase::Running;
         native.old_pid = None;
         native.old_start_identity = None;
         native.replacement_pid = None;
@@ -3580,8 +3598,6 @@ pub(crate) fn abort_native_restart(path: &Path, binding: &str, generation: u64) 
         native.replacement_group_guard_pid = None;
         native.replacement_group_guard_start_identity = None;
         native.gate_released = false;
-        native.exit_classification = None;
-        native.terminal_at_unix_ms = None;
         write_stack_state(path, &state)
     })
 }
