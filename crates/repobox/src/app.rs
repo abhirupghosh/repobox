@@ -3433,6 +3433,7 @@ fn verify_native_group_guard(state: &NativeSupervisorState) -> Result<()> {
 async fn stop_pending_native_restart(state: &mut NativeSupervisorState) -> Result<()> {
     if let Some(mut pending) = state.pending_restart.take() {
         stop_exact_native_child(&mut pending.child).await?;
+        reap_native_group_guard(&mut pending.group_guard).await?;
         #[cfg(unix)]
         stop_retained_native_process_group(
             i32::try_from(pending.pid)
@@ -3696,6 +3697,9 @@ async fn restart_native_supervisor(
         return Err(error);
     }
     state.child = None;
+    if let Some(guard) = state.group_guard.as_mut() {
+        reap_native_group_guard(guard).await?;
+    }
     if let Some(process_group) = state.workload_process_group {
         #[cfg(unix)]
         stop_retained_native_process_group(process_group).await?;
@@ -3824,6 +3828,9 @@ async fn handle_native_request(
             verify_native_group_guard(&state)?;
             if let Some(child) = state.child.as_mut() {
                 stop_exact_native_child(child).await?;
+            }
+            if let Some(guard) = state.group_guard.as_mut() {
+                reap_native_group_guard(guard).await?;
             }
             if let Some(process_group) = state.workload_process_group {
                 #[cfg(unix)]
