@@ -134,6 +134,7 @@ enum LifecycleEvent {
     HandedOff,
     Cancelled,
     Failed,
+    CleanupStarted,
     CleanupComplete,
     CleanupIncomplete,
 }
@@ -181,11 +182,19 @@ impl<'a> WorkspaceBranchLifecycle<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn ensure_owned(
         &self,
         request: &WorkspaceBranchRequest,
     ) -> Result<WorkspaceBranchAuthority> {
         let _reservation = CoordinatorReservation::acquire(&self.journal_path)?;
+        self.ensure_owned_locked(request).await
+    }
+
+    async fn ensure_owned_locked(
+        &self,
+        request: &WorkspaceBranchRequest,
+    ) -> Result<WorkspaceBranchAuthority> {
         let expected = intent(request)?;
         let (mut journal, new_intent) = if let Some(journal) = read_journal(&self.journal_path)? {
             if journal.intent != expected {
@@ -283,39 +292,88 @@ impl<'a> WorkspaceBranchLifecycle<'a> {
         F: FnMut(&'static str, &WorkspaceBranchAuthority) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
-        let authority = self.ensure_owned(request).await?;
+        let _reservation = CoordinatorReservation::acquire(&self.journal_path)?;
+        let authority = self.ensure_owned_locked(request).await?;
         let mut journal = read_journal(&self.journal_path)?.ok_or_else(identity_unverified)?;
-        self.revalidate(request, &journal).await?;
-        run_gate("identity_stamp", &authority)
-            .await
-            .map_err(|error| {
-                StackErrorCode::WorkspaceBranchIdentityUnverified.error(format!(
-                    "workspace branch identity or runtime role could not be verified ({})",
-                    error.code
-                ))
+        let gate_result = async {
+            self.revalidate(request, &journal).await?;
+            run_gate("identity_stamp", &authority)
+                .await
+                .map_err(|error| {
+                    StackErrorCode::WorkspaceBranchIdentityUnverified.error(format!(
+                        "workspace branch identity or runtime role could not be verified ({})",
+                        error.code
+                    ))
+                })?;
+            journal.events.push(LifecycleEvent::Stamped);
+            write_journal(&self.journal_path, &journal)?;
+            run_gate("preflight", &authority).await.map_err(|_| {
+                StackErrorCode::WorkspaceBranchPreflightRequired
+                    .error("workspace branch preflight did not pass for this credential handoff")
             })?;
-        journal.events.push(LifecycleEvent::Stamped);
-        write_journal(&self.journal_path, &journal)?;
-        run_gate("preflight", &authority).await.map_err(|_| {
-            StackErrorCode::WorkspaceBranchPreflightRequired
-                .error("workspace branch preflight did not pass for this credential handoff")
-        })?;
-        journal.events.push(LifecycleEvent::Preflighted);
-        write_journal(&self.journal_path, &journal)?;
-        run_gate("handoff", &authority).await?;
-        journal.events.push(LifecycleEvent::HandedOff);
-        write_journal(&self.journal_path, &journal)?;
+            journal.events.push(LifecycleEvent::Preflighted);
+            write_journal(&self.journal_path, &journal)?;
+            run_gate("handoff", &authority).await?;
+            journal.events.push(LifecycleEvent::HandedOff);
+            write_journal(&self.journal_path, &journal)
+        }
+        .await;
+        if let Err(error) = gate_result {
+            if authority.provenance == LifecycleProvenance::CreatedByThisAttempt {
+                self.compensate_locked(request).await?;
+            }
+            return Err(error);
+        }
         Ok(authority)
     }
 
+    #[cfg(test)]
     pub(crate) async fn compensate(&self, request: &WorkspaceBranchRequest) -> Result<()> {
+        let _reservation = CoordinatorReservation::acquire(&self.journal_path)?;
+        self.compensate_locked(request).await
+    }
+
+    async fn compensate_locked(&self, request: &WorkspaceBranchRequest) -> Result<()> {
         let mut journal = read_journal(&self.journal_path)?.ok_or_else(identity_unverified)?;
-        self.revalidate(request, &journal).await?;
+        if journal.intent != intent(request)? {
+            return Err(identity_unverified());
+        }
         let owned = journal.owned.as_ref().ok_or_else(identity_unverified)?;
-        if owned.provenance != LifecycleProvenance::CreatedByThisAttempt
-            || owned.creator_attempt_id.as_deref() != Some(self.attempt_id.as_str())
+        let cleanup_was_started = cleanup_is_pending(&journal.events);
+        let durable_creator_authority = owned.provenance
+            == LifecycleProvenance::CreatedByThisAttempt
+            && owned
+                .creator_attempt_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty());
+        if !durable_creator_authority
+            || (!cleanup_was_started
+                && owned.creator_attempt_id.as_deref() != Some(self.attempt_id.as_str()))
         {
             return Err(cleanup_incomplete());
+        }
+        let observations = self
+            .provider
+            .observe_create_reconciliation(
+                &request.organization,
+                &request.project,
+                &owned.canonical_name,
+            )
+            .await?;
+        if cleanup_was_started && observations.is_empty() {
+            journal.events.push(LifecycleEvent::CleanupComplete);
+            journal.owned = None;
+            return write_journal(&self.journal_path, &journal);
+        }
+        let exact = observations.iter().filter(|candidate| {
+            candidate.provider_id == owned.provider_id && observation_matches(candidate, request)
+        });
+        if observations.len() != 1 || exact.count() != 1 {
+            return Err(identity_unverified());
+        }
+        if !cleanup_was_started {
+            journal.events.push(LifecycleEvent::CleanupStarted);
+            write_journal(&self.journal_path, &journal)?;
         }
         if self
             .provider
@@ -356,6 +414,25 @@ impl<'a> WorkspaceBranchLifecycle<'a> {
             Err(identity_unverified())
         }
     }
+}
+
+fn cleanup_is_pending(events: &[LifecycleEvent]) -> bool {
+    let Some(started) = events
+        .iter()
+        .rposition(|event| *event == LifecycleEvent::CleanupStarted)
+    else {
+        return false;
+    };
+    if events
+        .iter()
+        .rposition(|event| *event == LifecycleEvent::CleanupComplete)
+        .is_some_and(|complete| complete > started)
+    {
+        return false;
+    }
+    events[started + 1..]
+        .iter()
+        .all(|event| *event == LifecycleEvent::CleanupIncomplete)
 }
 
 fn reconcile_observations(
@@ -457,9 +534,10 @@ fn observation_matches(
         && candidate.postgres_version == request.postgres_version
         && candidate.instance_type == request.instance_type
         && candidate.replicas == request.replicas
-        && candidate
-            .postgres_image
-            .starts_with(&format!("postgres:{}", request.postgres_version))
+        && (candidate.postgres_image == format!("postgres:{}", request.postgres_version)
+            || candidate
+                .postgres_image
+                .starts_with(&format!("postgres:{}.", request.postgres_version)))
 }
 
 fn validate_direct_create(created: &Branch, request: &WorkspaceBranchRequest) -> Result<()> {
@@ -471,9 +549,14 @@ fn validate_direct_create(created: &Branch, request: &WorkspaceBranchRequest) ->
 
 fn read_journal(path: &Path) -> Result<Option<LifecycleJournal>> {
     match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|_| identity_unverified()),
+        Ok(bytes) => {
+            let journal: LifecycleJournal =
+                serde_json::from_slice(&bytes).map_err(|_| identity_unverified())?;
+            if journal.schema_version != JOURNAL_VERSION {
+                return Err(identity_unverified());
+            }
+            Ok(Some(journal))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(identity_unverified()),
     }
@@ -528,6 +611,7 @@ mod tests {
         create_result: Option<Result<Branch>>,
         observations: Vec<CreateReconciliationObservation>,
         deletes: Vec<String>,
+        delete_errors_remaining: usize,
     }
 
     #[derive(Clone, Default)]
@@ -576,7 +660,12 @@ mod tests {
             Ok(self.0.lock().unwrap().observations.clone())
         }
         async fn delete_branch_by_id(&self, _: &str, _: &str, id: &str) -> Result<()> {
-            self.0.lock().unwrap().deletes.push(id.to_owned());
+            let mut state = self.0.lock().unwrap();
+            state.deletes.push(id.to_owned());
+            if state.delete_errors_remaining > 0 {
+                state.delete_errors_remaining -= 1;
+                return Err(create_error());
+            }
             Ok(())
         }
     }
@@ -798,6 +887,240 @@ mod tests {
                 .is_err()
         );
         assert!(provider.0.lock().unwrap().deletes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn postgres_image_matching_rejects_adjacent_versions_and_noncanonical_references() {
+        let request = request();
+        assert!(observation_matches(&observation("br-exact"), &request));
+        for image in [
+            "postgres:180",
+            "postgres:18evil",
+            "registry/postgres:18",
+            "postgres@sha256:18",
+        ] {
+            let mut candidate = observation("br-wrong");
+            candidate.postgres_image = image.to_owned();
+            assert!(
+                !observation_matches(&candidate, &request),
+                "accepted noncanonical image {image}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_journal_version_never_grants_lifecycle_authority() {
+        let temp = TempDir::new().unwrap();
+        let provider = FakeProvider::default();
+        let lifecycle = lifecycle(&provider, &temp);
+        lifecycle.ensure_owned(&request()).await.unwrap();
+        let path = temp.path().join("branch-lifecycle.json");
+        let mut journal = read_journal(&path).unwrap().unwrap();
+        journal.schema_version = JOURNAL_VERSION + 1;
+        write_journal(&path, &journal).unwrap();
+
+        assert_eq!(
+            lifecycle.ensure_owned(&request()).await.unwrap_err().code,
+            "workspace_branch_identity_unverified"
+        );
+        assert!(provider.0.lock().unwrap().deletes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cleanup_started_with_absent_exact_id_completes_without_another_delete() {
+        let temp = TempDir::new().unwrap();
+        let provider = FakeProvider::default();
+        let lifecycle = lifecycle(&provider, &temp);
+        let request = request();
+        lifecycle.ensure_owned(&request).await.unwrap();
+        let path = temp.path().join("branch-lifecycle.json");
+        let mut journal = read_journal(&path).unwrap().unwrap();
+        journal.events.push(LifecycleEvent::CleanupStarted);
+        write_journal(&path, &journal).unwrap();
+        provider.0.lock().unwrap().observations.clear();
+
+        lifecycle.compensate(&request).await.unwrap();
+
+        assert!(provider.0.lock().unwrap().deletes.is_empty());
+        let recovered = read_journal(&path).unwrap().unwrap();
+        assert!(recovered.owned.is_none());
+        assert_eq!(
+            recovered.events.last(),
+            Some(&LifecycleEvent::CleanupComplete)
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_started_with_present_exact_id_retries_delete_after_restart() {
+        let temp = TempDir::new().unwrap();
+        let provider = FakeProvider::default();
+        let request = request();
+        lifecycle(&provider, &temp)
+            .ensure_owned(&request)
+            .await
+            .unwrap();
+        let path = temp.path().join("branch-lifecycle.json");
+        let mut journal = read_journal(&path).unwrap().unwrap();
+        journal.events.push(LifecycleEvent::CleanupStarted);
+        write_journal(&path, &journal).unwrap();
+
+        WorkspaceBranchLifecycle::new(&provider, path.clone())
+            .compensate(&request)
+            .await
+            .unwrap();
+
+        assert_eq!(provider.0.lock().unwrap().deletes, ["br-created"]);
+        assert!(read_journal(&path).unwrap().unwrap().owned.is_none());
+    }
+
+    #[tokio::test]
+    async fn cleanup_incomplete_retries_exact_id_after_restart() {
+        let temp = TempDir::new().unwrap();
+        let provider = FakeProvider::default();
+        let request = request();
+        let creator = lifecycle(&provider, &temp);
+        creator.ensure_owned(&request).await.unwrap();
+        provider.0.lock().unwrap().delete_errors_remaining = 1;
+
+        assert_eq!(
+            creator.compensate(&request).await.unwrap_err().code,
+            "workspace_branch_cleanup_incomplete"
+        );
+        let path = temp.path().join("branch-lifecycle.json");
+        assert_eq!(
+            read_journal(&path).unwrap().unwrap().events.last(),
+            Some(&LifecycleEvent::CleanupIncomplete)
+        );
+
+        WorkspaceBranchLifecycle::new(&provider, path.clone())
+            .compensate(&request)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            provider.0.lock().unwrap().deletes,
+            ["br-created", "br-created"]
+        );
+        assert!(read_journal(&path).unwrap().unwrap().owned.is_none());
+    }
+
+    #[tokio::test]
+    async fn cleanup_started_without_durable_creator_authority_fails_closed() {
+        let temp = TempDir::new().unwrap();
+        let provider = FakeProvider::default();
+        let request = request();
+        let lifecycle = lifecycle(&provider, &temp);
+        lifecycle.ensure_owned(&request).await.unwrap();
+        let path = temp.path().join("branch-lifecycle.json");
+        let mut journal = read_journal(&path).unwrap().unwrap();
+        journal.owned.as_mut().unwrap().provenance = LifecycleProvenance::AdoptedFromDurableBinding;
+        journal.events.push(LifecycleEvent::CleanupStarted);
+        write_journal(&path, &journal).unwrap();
+        provider.0.lock().unwrap().observations.clear();
+
+        assert_eq!(
+            lifecycle.compensate(&request).await.unwrap_err().code,
+            "workspace_branch_cleanup_incomplete"
+        );
+        assert!(provider.0.lock().unwrap().deletes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn coordinator_reservation_prevents_delete_and_handoff_overlap() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("branch-lifecycle.json");
+        let provider = Arc::new(FakeProvider::default());
+        let creator = WorkspaceBranchLifecycle::new(provider.as_ref(), path.clone());
+        creator.ensure_owned(&request()).await.unwrap();
+        provider.0.lock().unwrap().observations = vec![observation("br-created")];
+
+        let gate_entered = Arc::new(tokio::sync::Notify::new());
+        let release_gate = Arc::new(tokio::sync::Notify::new());
+        let gate_entered_for_task = gate_entered.clone();
+        let release_gate_for_task = release_gate.clone();
+        let request = request();
+        let authorize = creator.authorize_handoff(&request, move |gate, _| {
+            let gate_entered = gate_entered_for_task.clone();
+            let release_gate = release_gate_for_task.clone();
+            async move {
+                if gate == "identity_stamp" {
+                    gate_entered.notify_one();
+                    release_gate.notified().await;
+                }
+                Ok(())
+            }
+        });
+        let contender = WorkspaceBranchLifecycle::new(provider.as_ref(), path);
+        let contend = async {
+            gate_entered.notified().await;
+            let error = contender.compensate(&request).await.unwrap_err();
+            release_gate.notify_one();
+            error
+        };
+        let (authorized, contention_error) = tokio::join!(authorize, contend);
+        authorized.unwrap();
+        assert_eq!(
+            contention_error.code,
+            "workspace_branch_identity_unverified"
+        );
+        assert!(provider.0.lock().unwrap().deletes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn creator_gate_failure_cannot_race_an_adopter_handoff() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("branch-lifecycle.json");
+        let provider = Arc::new(FakeProvider::default());
+        let creator = WorkspaceBranchLifecycle::new(provider.as_ref(), path.clone());
+        let adopter = WorkspaceBranchLifecycle::new(provider.as_ref(), path);
+        let request = request();
+        let gate_entered = Arc::new(tokio::sync::Notify::new());
+        let release_gate = Arc::new(tokio::sync::Notify::new());
+        let creator_entered = gate_entered.clone();
+        let creator_release = release_gate.clone();
+        let creator_authorize = creator.authorize_handoff(&request, move |gate, _| {
+            let gate_entered = creator_entered.clone();
+            let release_gate = creator_release.clone();
+            async move {
+                if gate == "identity_stamp" {
+                    gate_entered.notify_one();
+                    release_gate.notified().await;
+                    return Err(create_error());
+                }
+                Ok(())
+            }
+        });
+        let adopter_handoffs = Arc::new(Mutex::new(0));
+        let captured_handoffs = adopter_handoffs.clone();
+        let contender = async {
+            gate_entered.notified().await;
+            let result = adopter
+                .authorize_handoff(&request, move |gate, _| {
+                    let captured_handoffs = captured_handoffs.clone();
+                    async move {
+                        if gate == "handoff" {
+                            *captured_handoffs.lock().unwrap() += 1;
+                        }
+                        Ok(())
+                    }
+                })
+                .await;
+            release_gate.notify_one();
+            result
+        };
+
+        let (creator_result, adopter_result) = tokio::join!(creator_authorize, contender);
+
+        assert_eq!(
+            creator_result.unwrap_err().code,
+            "workspace_branch_identity_unverified"
+        );
+        assert_eq!(
+            adopter_result.unwrap_err().code,
+            "workspace_branch_identity_unverified"
+        );
+        assert_eq!(*adopter_handoffs.lock().unwrap(), 0);
+        assert_eq!(provider.0.lock().unwrap().deletes, ["br-created"]);
     }
 
     #[tokio::test]
