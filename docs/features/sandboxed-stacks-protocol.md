@@ -53,7 +53,7 @@ code PR targets (see **Branch and PR rules** for the cross-repo closing rule).
 |---|---|---|
 | P0 — spike + prerequisites | [#11](https://github.com/abhirupghosh/repobox/issues/11) | P0-1 … P0-8, incl. P0-7F |
 | P1A — config + CLI | [#12](https://github.com/abhirupghosh/repobox/issues/12) | P1A-1 … P1A-7 |
-| P1B — resolver + secrets | [#13](https://github.com/abhirupghosh/repobox/issues/13) | P1B-1 … P1B-12, incl. cross-repo P1B-11M [#146](https://github.com/abhirupghosh/repobox/issues/146), whose bounded P0-7F launcher/locked-governance correction remains one package and one Neura PR |
+| P1B — resolver + secrets | [#13](https://github.com/abhirupghosh/repobox/issues/13) | P1B-1 … P1B-12, incl. cross-repo P1B-11M [#146](https://github.com/abhirupghosh/repobox/issues/146), whose five-file manifest/launcher/locked-governance scope remains one M-sized package and one Neura PR; P1-EXIT later removes only launcher-dependent test coverage |
 | P2 — branchable data | [#14](https://github.com/abhirupghosh/repobox/issues/14) | P2-1 … P2-9 |
 | P3 — containers | [#15](https://github.com/abhirupghosh/repobox/issues/15) | P3-1 … P3-8, incl. P3-4A [#157](https://github.com/abhirupghosh/repobox/issues/157) |
 | P4 — hosted + images | [#16](https://github.com/abhirupghosh/repobox/issues/16) | P4-1 … P4-8 |
