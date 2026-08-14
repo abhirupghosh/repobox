@@ -250,7 +250,17 @@ fn documented_command_paths(contract: &str) -> Result<BTreeSet<String>, String> 
     Ok(paths)
 }
 
-fn binary_command_paths() -> BTreeSet<String> {
+fn binary_agent_context() -> serde_json::Value {
+    let output = Command::cargo_bin("repobox")
+        .unwrap()
+        .args(["agent-context", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn binary_command_paths(context: &serde_json::Value) -> BTreeSet<String> {
     fn collect(command: &serde_json::Value, prefix: &str, paths: &mut BTreeSet<String>) {
         let Some(subcommands) = command["subcommands"].as_array() else {
             return;
@@ -269,27 +279,61 @@ fn binary_command_paths() -> BTreeSet<String> {
         }
     }
 
-    let output = Command::cargo_bin("repobox")
-        .unwrap()
-        .args(["agent-context", "--json", "--no-input"])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let context: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let mut paths = BTreeSet::new();
     collect(&context["data"]["commands"], "", &mut paths);
     paths
 }
 
+fn binary_stack_up_repeatable_flags(context: &serde_json::Value) -> BTreeSet<&str> {
+    let stack = context["data"]["commands"]["subcommands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|command| command["name"] == "stack")
+        .expect("binary command manifest contains stack");
+    let up = stack["subcommands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|command| command["name"] == "up")
+        .expect("stack command manifest contains up");
+
+    up["arguments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|argument| argument["action"] == "append")
+        .map(|argument| {
+            argument["long"]
+                .as_str()
+                .expect("repeatable stack-up flag has a long name")
+        })
+        .collect()
+}
+
 #[test]
 fn documented_command_grammar_matches_the_binary() {
-    let documented = documented_command_paths(&agent_contract()).unwrap();
-    let binary = binary_command_paths();
+    let contract = agent_contract();
+    let context = binary_agent_context();
+    let documented = documented_command_paths(&contract).unwrap();
+    let binary = binary_command_paths(&context);
 
     assert_eq!(
         documented, binary,
         "the fenced command grammar must exactly match the binary through its second level"
     );
+
+    let global_controls = contract
+        .split_once("## Global controls")
+        .and_then(|(_, remainder)| remainder.split_once("\n## "))
+        .map(|(section, _)| section)
+        .expect("agent contract contains Global controls");
+    for flag in binary_stack_up_repeatable_flags(&context) {
+        assert!(
+            global_controls.contains(&format!("`--{flag} SERVICE`")),
+            "repeatable stack-up flag `--{flag}` must be documented in Global controls"
+        );
+    }
 }
 
 #[test]
