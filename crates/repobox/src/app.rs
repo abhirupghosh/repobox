@@ -3,6 +3,8 @@ use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -19,8 +21,10 @@ use repobox_core::{ErrorKind, RepoboxError, Result};
 #[cfg(unix)]
 use repobox_process::configure_native_process_group;
 use repobox_process::{
-    InterruptDelivery, RuntimeChildControl, RuntimeLogDriver, RuntimeLogOptions, RuntimeLogStream,
-    cancellation_requested, native_runtime_forced_cleanup_incomplete,
+    InterruptDelivery, NativeControlRequest, NativeControlResponse, NativeLogAssembler,
+    NativeLogRing, NativeLogStream, RuntimeChildControl, RuntimeLogDriver, RuntimeLogOptions,
+    RuntimeLogStream, cancellation_requested, native_control_state_invalid,
+    native_runtime_forced_cleanup_incomplete,
 };
 use repobox_provider_planetscale::{
     PlanetScaleClient, PlanetScaleCredentials, PlanetScaleDeviceAuth,
@@ -29,9 +33,11 @@ use repobox_provider_xata::{XataClient, XataCredentials, XataDefaults};
 use repobox_runtime_compose::{ComposeRuntime, detect_configuration};
 use repobox_runtime_native::NativeRuntime;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command as TokioCommand;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, Semaphore, mpsc};
 use uuid::Uuid;
 
 use crate::cli::{
@@ -2654,7 +2660,7 @@ pub(crate) struct StackSupervisorLaunch {
     pub(crate) launch_token: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct StackSupervisorPayload {
     launch_token: String,
@@ -2828,7 +2834,9 @@ async fn spawn_stack_supervisor(
         .env_clear()
         .envs(std::env::vars_os().filter(|(name, _)| stack_process_needs_runtime_environment(name)))
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        // The private supervisor writes exactly one handoff byte after it has
+        // durably registered and observed the pre-exec gate marker.
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(!detach);
     #[cfg(unix)]
@@ -2838,6 +2846,13 @@ async fn spawn_stack_supervisor(
             ErrorKind::Runtime,
             "native_runtime_failed",
             format!("could not start private stack supervisor: {error}"),
+        )
+    })?;
+    let mut handoff = child.stdout.take().ok_or_else(|| {
+        RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "private supervisor handoff channel unavailable",
         )
     })?;
     let mut payload = serde_json::to_vec(&StackSupervisorPayload {
@@ -2913,6 +2928,25 @@ async fn spawn_stack_supervisor(
         let _ = child.wait().await;
         return Ok(());
     }
+    let mut ready = [0_u8; 1];
+    let handoff_result =
+        tokio::time::timeout(NATIVE_LIFECYCLE_DEADLINE, handoff.read_exact(&mut ready)).await;
+    let handoff_error = match handoff_result {
+        Err(_) => Some("private supervisor gate handoff deadline expired"),
+        Ok(Err(_)) => Some("private supervisor exited before gate handoff"),
+        Ok(Ok(_)) if ready != *b"R" => Some("private supervisor returned an invalid gate handoff"),
+        Ok(Ok(_)) => None,
+    };
+    if let Some(message) = handoff_error {
+        // A detached child is not kill-on-drop. A failed handoff handshake
+        // must therefore stop and reap the private supervisor explicitly.
+        let _ = stop_exact_native_child(&mut child).await;
+        return Err(RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            message,
+        ));
+    }
     if detach {
         drop(child);
         return Ok(());
@@ -2923,8 +2957,1371 @@ async fn spawn_stack_supervisor(
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct NativeWireRequest {
+    version: u8,
+    identity: repobox_process::NativeControlIdentity,
+    request: NativeControlRequest,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct NativeWireReply {
+    response: Option<NativeControlResponse>,
+    error: Option<NativeWireError>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct NativeWireError {
+    code: String,
+    message: String,
+    suggestion: String,
+}
+
+struct NativeSupervisorState {
+    child: Option<tokio::process::Child>,
+    group_guard: Option<tokio::process::Child>,
+    group_guard_identity: Option<String>,
+    workload_process_group: Option<i32>,
+    pending_restart: Option<PendingNativeRestart>,
+    restart_origin_exited: bool,
+    payload: StackSupervisorPayload,
+    ring: Arc<Mutex<NativeLogRing>>,
+    notify: Arc<Notify>,
+    state_path: std::path::PathBuf,
+    binding: String,
+}
+
+struct PendingNativeRestart {
+    child: tokio::process::Child,
+    group_guard: tokio::process::Child,
+    group_guard_identity: String,
+    gate: Option<tokio::process::ChildStdin>,
+    pid: u32,
+    identity: Option<String>,
+    gate_released: bool,
+    gate_handoff: Option<tokio::sync::oneshot::Receiver<Result<()>>>,
+    gate_handed_off: bool,
+}
+
+struct ResetNativeFollow(Arc<AtomicBool>);
+
+impl Drop for ResetNativeFollow {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn native_wire_error(message: impl Into<String>) -> NativeWireReply {
+    let error = native_control_state_invalid(message);
+    NativeWireReply {
+        response: None,
+        error: Some(NativeWireError {
+            code: error.code,
+            message: error.message,
+            suggestion: error.suggestion.unwrap_or_default(),
+        }),
+    }
+}
+
+fn bounded_native_logs_response(
+    mut records: Vec<repobox_process::NativeLogRecord>,
+    retention: repobox_process::NativeRetentionCounters,
+) -> NativeControlResponse {
+    loop {
+        let response = NativeControlResponse::Logs {
+            records: records.clone(),
+            retention: retention.clone(),
+        };
+        let reply = NativeWireReply {
+            response: Some(response.clone()),
+            error: None,
+        };
+        if serde_json::to_vec(&reply)
+            .is_ok_and(|frame| frame.len() < repobox_process::NATIVE_CONTROL_MAX_FRAME_BYTES)
+        {
+            return response;
+        }
+        if records.is_empty() {
+            return NativeControlResponse::Logs { records, retention };
+        }
+        records.remove(0);
+    }
+}
+
+async fn write_native_frame(stream: &mut UnixStream, reply: &NativeWireReply) -> Result<()> {
+    let mut frame = serde_json::to_vec(reply)
+        .map_err(|_| native_control_state_invalid("Native response could not be encoded"))?;
+    if frame.len() >= repobox_process::NATIVE_CONTROL_MAX_FRAME_BYTES {
+        return Err(native_control_state_invalid(
+            "Native response exceeded its bounded frame limit",
+        ));
+    }
+    frame.push(b'\n');
+    tokio::time::timeout(
+        repobox_process::NATIVE_CONTROL_DEADLINE,
+        stream.write_all(&frame),
+    )
+    .await
+    .map_err(|_| native_control_state_invalid("Native response write deadline expired"))?
+    .map_err(|_| native_control_state_invalid("Native response write failed"))
+}
+
+async fn read_native_frame_with_deadline(
+    stream: &mut UnixStream,
+    deadline: Duration,
+) -> Result<Vec<u8>> {
+    let mut frame = Vec::with_capacity(1024);
+    let read = tokio::time::timeout(deadline, async {
+        loop {
+            let byte = stream.read_u8().await?;
+            if byte == b'\n' {
+                return Ok::<_, std::io::Error>(());
+            }
+            if frame.len() >= repobox_process::NATIVE_CONTROL_MAX_FRAME_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "frame limit",
+                ));
+            }
+            frame.push(byte);
+        }
+    })
+    .await;
+    match read {
+        Ok(Ok(())) if !frame.is_empty() => Ok(frame),
+        Ok(_) => Err(native_control_state_invalid(
+            "Native request was empty or exceeded its bounded frame limit",
+        )),
+        Err(_) => Err(native_control_state_invalid(
+            "Native request read or idle deadline expired",
+        )),
+    }
+}
+
+async fn read_native_frame(stream: &mut UnixStream) -> Result<Vec<u8>> {
+    read_native_frame_with_deadline(stream, repobox_process::NATIVE_CONTROL_DEADLINE).await
+}
+
+async fn drain_native_output<R>(
+    mut reader: R,
+    stream: NativeLogStream,
+    ring: Arc<Mutex<NativeLogRing>>,
+    notify: Arc<Notify>,
+    redactor: repobox_core::redaction::SecretRedactor,
+) where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut assembler = NativeLogAssembler::default();
+    let mut chunk = [0_u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(count) => {
+                let mut retained = ring
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                assembler.ingest(stream, &chunk[..count], &redactor, &mut retained);
+                drop(retained);
+                notify.notify_waiters();
+            }
+        }
+    }
+    let mut retained = ring
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assembler.finish(stream, &redactor, &mut retained);
+    drop(retained);
+    notify.notify_waiters();
+}
+
+const NATIVE_GATE_HANDOFF_MARKER: &[u8] = b"\x1eRBX_HANDOFF\x1f";
+const NATIVE_GATE_HANDOFF_DEADLINE: Duration = Duration::from_secs(10);
+// Lifecycle mutations may compose the full five-second grace interval, a
+// ten-second gate handoff failure, and bounded exact-group reaping. Keep this
+// deadline larger than that entire recovery path while leaving generic
+// connect/write/idle reads at NATIVE_CONTROL_DEADLINE.
+const NATIVE_LIFECYCLE_DEADLINE: Duration = Duration::from_secs(20);
+const NATIVE_FULL_GRACE: Duration = Duration::from_secs(5);
+const NATIVE_PENDING_REPLACEMENT_GRACE: Duration = Duration::from_millis(100);
+
+async fn drain_gate_handoff_stderr<R>(
+    mut reader: R,
+    ring: Arc<Mutex<NativeLogRing>>,
+    notify: Arc<Notify>,
+    redactor: repobox_core::redaction::SecretRedactor,
+    handoff: tokio::sync::oneshot::Sender<Result<()>>,
+) where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut marker = [0_u8; NATIVE_GATE_HANDOFF_MARKER.len()];
+    let result = tokio::time::timeout(NATIVE_GATE_HANDOFF_DEADLINE, reader.read_exact(&mut marker))
+        .await
+        .map_err(|_| native_control_state_invalid("Native gate handoff deadline expired"))
+        .and_then(|read| {
+            read.map_err(|_| native_control_state_invalid("Native gate handoff marker was absent"))
+        })
+        .and_then(|_| {
+            if marker == NATIVE_GATE_HANDOFF_MARKER {
+                Ok(())
+            } else {
+                Err(native_control_state_invalid(
+                    "Native gate handoff was invalid",
+                ))
+            }
+        });
+    let handed_off = result.is_ok();
+    let _ = handoff.send(result);
+    if handed_off {
+        drain_native_output(reader, NativeLogStream::Stderr, ring, notify, redactor).await;
+    }
+}
+
+fn native_redactor(
+    variables: &BTreeMap<String, String>,
+) -> repobox_core::redaction::SecretRedactor {
+    let mut redactor = repobox_core::redaction::SecretRedactor::default();
+    for value in variables.values() {
+        redactor.add(value);
+    }
+    redactor
+}
+
+fn spawn_native_command(
+    payload: &StackSupervisorPayload,
+    gated: bool,
+) -> Result<(tokio::process::Child, Option<tokio::process::ChildStdin>)> {
+    let Some((program, arguments)) = payload.argv.split_first() else {
+        return Err(RepoboxError::new(
+            ErrorKind::Usage,
+            "native_command_required",
+            "stack supervisor received an empty command",
+        ));
+    };
+    let mut command = if gated {
+        let mut command = TokioCommand::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("IFS= read -r gate || exit 125; [ \"$gate\" = G ] || exit 125; printf '\\036RBX_HANDOFF\\037' >&2; exec \"$@\"")
+            .arg("repobox-native-gate")
+            .arg(program)
+            .args(arguments)
+            .stdin(Stdio::piped());
+        command
+    } else {
+        let mut command = TokioCommand::new(program);
+        command.args(arguments).stdin(Stdio::null());
+        command
+    };
+    command
+        .current_dir(&payload.working_directory)
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(name, _)| stack_process_needs_runtime_environment(name)))
+        .envs(&payload.variables)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(false);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn().map_err(|_| {
+        RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "private supervisor could not start workload",
+        )
+    })?;
+    let gate = child.stdin.take();
+    Ok((child, gate))
+}
+
+fn spawn_native_group_guard(
+    payload: &StackSupervisorPayload,
+    process_group: i32,
+) -> Result<tokio::process::Child> {
+    let mut command = TokioCommand::new("/bin/sh");
+    command
+        .arg("-c")
+        // Keep one exact, verified member alive through the graceful signal,
+        // so the PGID cannot be reused before the bounded forced signal.
+        .arg("trap '' TERM INT; while IFS= read -r _; do :; done")
+        .current_dir(&payload.working_directory)
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(name, _)| stack_process_needs_runtime_environment(name)))
+        // The parent-owned pipe is also a death bond: an unjournaled guard
+        // exits on EOF if its supervisor dies before durable registration.
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(false);
+    #[cfg(unix)]
+    command.process_group(process_group);
+    command.spawn().map_err(|_| {
+        native_control_state_invalid("Native workload group guard could not be started")
+    })
+}
+
+fn validate_native_program(payload: &StackSupervisorPayload) -> Result<()> {
+    let Some(program) = payload.argv.first() else {
+        return Err(RepoboxError::new(
+            ErrorKind::Usage,
+            "native_command_required",
+            "stack supervisor received an empty command",
+        ));
+    };
+    let program_path = Path::new(program);
+    let candidates = if program_path.components().count() > 1 {
+        vec![if program_path.is_absolute() {
+            program_path.to_path_buf()
+        } else {
+            payload.working_directory.join(program_path)
+        }]
+    } else {
+        let path = payload
+            .variables
+            .get("PATH")
+            .map(std::ffi::OsString::from)
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        std::env::split_paths(&path)
+            .map(|directory| directory.join(program_path))
+            .collect()
+    };
+    let executable = candidates.into_iter().any(|candidate| {
+        fs::metadata(candidate).is_ok_and(|metadata| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                metadata.is_file()
+            }
+        })
+    });
+    if executable {
+        Ok(())
+    } else {
+        Err(RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "private supervisor could not resolve an executable workload program",
+        ))
+    }
+}
+
+fn attach_native_drainers(
+    child: &mut tokio::process::Child,
+    state: &NativeSupervisorState,
+) -> Result<tokio::sync::oneshot::Receiver<Result<()>>> {
+    let stdout = child.stdout.take().ok_or_else(|| {
+        native_control_state_invalid("Native workload stdout capture is unavailable")
+    })?;
+    let stderr = child.stderr.take().ok_or_else(|| {
+        native_control_state_invalid("Native workload stderr capture is unavailable")
+    })?;
+    let redactor = native_redactor(&state.payload.variables);
+    tokio::spawn(drain_native_output(
+        stdout,
+        NativeLogStream::Stdout,
+        Arc::clone(&state.ring),
+        Arc::clone(&state.notify),
+        redactor.clone(),
+    ));
+    let (handoff, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(drain_gate_handoff_stderr(
+        stderr,
+        Arc::clone(&state.ring),
+        Arc::clone(&state.notify),
+        redactor,
+        handoff,
+    ));
+    Ok(receiver)
+}
+
+async fn await_native_gate_handoff(
+    handoff: &mut Option<tokio::sync::oneshot::Receiver<Result<()>>>,
+) -> Result<()> {
+    let receiver = handoff
+        .take()
+        .ok_or_else(|| native_control_state_invalid("Native gate handoff receiver is absent"))?;
+    tokio::time::timeout(NATIVE_GATE_HANDOFF_DEADLINE, receiver)
+        .await
+        .map_err(|_| native_control_state_invalid("Native gate handoff deadline expired"))?
+        .map_err(|_| native_control_state_invalid("Native gate handoff channel closed"))?
+}
+
+async fn await_pending_native_gate_handoff(pending: &mut PendingNativeRestart) -> Result<()> {
+    if pending.gate_handed_off {
+        return Ok(());
+    }
+    await_native_gate_handoff(&mut pending.gate_handoff).await?;
+    pending.gate_handed_off = true;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn remove_exact_native_endpoint(endpoint: &Path, device: u64, inode: u64) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let current = fs::symlink_metadata(endpoint).map_err(|_| {
+        native_control_state_invalid("Native endpoint disappeared before exact removal")
+    })?;
+    if current.dev() != device || current.ino() != inode {
+        return Err(native_control_state_invalid(
+            "Native endpoint identity changed before exact removal",
+        ));
+    }
+    fs::remove_file(endpoint)
+        .map_err(|_| native_control_state_invalid("Native endpoint removal failed"))
+}
+
+async fn stop_exact_native_child(child: &mut tokio::process::Child) -> Result<()> {
+    if child
+        .try_wait()
+        .map_err(|_| native_control_state_invalid("Native child status failed"))?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let pid = child
+        .id()
+        .ok_or_else(|| native_control_state_invalid("Native child pid is absent"))?;
+    #[cfg(unix)]
+    let _ = nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(
+            i32::try_from(pid)
+                .map_err(|_| native_control_state_invalid("Native pid exceeds platform range"))?,
+        ),
+        nix::sys::signal::Signal::SIGTERM,
+    );
+    if tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .is_err()
+    {
+        child
+            .start_kill()
+            .map_err(|_| native_control_state_invalid("Native child kill failed"))?;
+        tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .map_err(|_| native_control_state_invalid("Native child remained after forced stop"))?
+            .map_err(|_| native_control_state_invalid("Native child reap failed"))?;
+    }
+    Ok(())
+}
+
+async fn reap_native_group_guard(guard: &mut tokio::process::Child) -> Result<()> {
+    if tokio::time::timeout(Duration::from_secs(2), guard.wait())
+        .await
+        .is_err()
+    {
+        guard
+            .start_kill()
+            .map_err(|_| native_control_state_invalid("Native group guard kill failed"))?;
+        tokio::time::timeout(Duration::from_secs(2), guard.wait())
+            .await
+            .map_err(|_| native_control_state_invalid("Native group guard remained alive"))?
+            .map_err(|_| native_control_state_invalid("Native group guard reap failed"))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum NativeGroupGrace {
+    Full,
+    PendingReplacement,
+}
+
+#[cfg(unix)]
+async fn stop_retained_native_process_group(
+    process_group: i32,
+    guard_pid: u32,
+    guard_identity: &str,
+    grace: NativeGroupGrace,
+) -> Result<()> {
+    let group = nix::unistd::Pid::from_raw(process_group);
+    let group_alive =
+        || match nix::sys::signal::kill(nix::unistd::Pid::from_raw(-process_group), None) {
+            Ok(()) | Err(nix::errno::Errno::EPERM) => Ok(true),
+            Err(nix::errno::Errno::ESRCH) => Ok(false),
+            Err(error) => Err(native_control_state_invalid(format!(
+                "Native workload group inspection failed: {error}"
+            ))),
+        };
+    if !group_alive()? {
+        return Ok(());
+    }
+    verify_native_group_guard_identity(guard_pid, guard_identity)?;
+    match nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGTERM) {
+        Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+        Err(error) => {
+            return Err(native_control_state_invalid(format!(
+                "Native workload group shutdown failed: {error}"
+            )));
+        }
+    }
+    let grace = match grace {
+        // P1B-9 requires an active/current group to receive the complete
+        // graceful interval even if its workload leader exits early. The
+        // retained guard keeps the exact PGID authoritative throughout.
+        NativeGroupGrace::Full => NATIVE_FULL_GRACE,
+        // A gated replacement has not been committed or exposed as current;
+        // only its pre-exec cleanup may use the bounded short interval.
+        NativeGroupGrace::PendingReplacement => NATIVE_PENDING_REPLACEMENT_GRACE,
+    };
+    tokio::time::sleep(grace).await;
+    if group_alive()? {
+        verify_native_group_guard_identity(guard_pid, guard_identity)?;
+        match nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL) {
+            Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+            Err(error) => {
+                return Err(native_control_state_invalid(format!(
+                    "Native workload group forced shutdown failed: {error}"
+                )));
+            }
+        }
+    }
+    for _ in 0..40 {
+        loop {
+            match nix::sys::wait::waitpid(
+                // Reap only children in this exact process group. A global
+                // waitpid could steal an old workload exit while a gated
+                // replacement is being reconciled.
+                nix::unistd::Pid::from_raw(-process_group),
+                Some(nix::sys::wait::WaitPidFlag::WNOHANG),
+            ) {
+                Ok(nix::sys::wait::WaitStatus::StillAlive) | Err(nix::errno::Errno::ECHILD) => {
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        if !group_alive()? {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Err(native_control_state_invalid(
+        "Native workload group remained after forced shutdown",
+    ))
+}
+
+fn refresh_native_terminal(state: &mut NativeSupervisorState) -> Result<()> {
+    let Some(child) = state.child.as_mut() else {
+        return Ok(());
+    };
+    let Some(status) = child
+        .try_wait()
+        .map_err(|_| native_control_state_invalid("Native child status failed"))?
+    else {
+        return Ok(());
+    };
+    let classification = if status.success() {
+        "success"
+    } else if status.code().is_some() {
+        "failure"
+    } else {
+        "signal"
+    };
+    let retention = state
+        .ring
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .counters();
+    crate::stack::record_native_exit(&state.state_path, &state.binding, classification, retention)?;
+    // Do not discard the cached exit status until the terminal journal write
+    // is durable. The monitor can retry a transient persistence failure.
+    state.child = None;
+    Ok(())
+}
+
+fn native_restart_fault(stage: &str, configured: Option<&str>) -> bool {
+    cfg!(debug_assertions) && configured == Some(stage)
+}
+
+fn injected_native_restart_error(stage: &str) -> RepoboxError {
+    native_control_state_invalid(format!(
+        "injected Native restart transaction abandonment at `{stage}` requires deterministic recovery"
+    ))
+}
+
+fn native_retention(state: &NativeSupervisorState) -> repobox_process::NativeRetentionCounters {
+    state
+        .ring
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .counters()
+}
+
+fn verify_native_group_guard_identity(pid: u32, expected: &str) -> Result<()> {
+    let observed = crate::stack::native_process_start_identity(pid)?;
+    if observed == expected {
+        Ok(())
+    } else {
+        Err(native_control_state_invalid(
+            "Native group guard identity changed before process-group signal",
+        ))
+    }
+}
+
+fn verify_native_group_guard(state: &NativeSupervisorState) -> Result<(u32, String)> {
+    if state.workload_process_group.is_none() {
+        return Err(native_control_state_invalid(
+            "Native process group is absent before guard verification",
+        ));
+    }
+    let pid = state
+        .group_guard
+        .as_ref()
+        .and_then(tokio::process::Child::id)
+        .ok_or_else(|| native_control_state_invalid("Native group guard pid is absent"))?;
+    let expected = state
+        .group_guard_identity
+        .as_deref()
+        .ok_or_else(|| native_control_state_invalid("Native group guard identity is absent"))?;
+    verify_native_group_guard_identity(pid, expected)?;
+    Ok((pid, expected.to_owned()))
+}
+
+async fn stop_native_supervisor_group(state: &mut NativeSupervisorState) -> Result<()> {
+    if state.workload_process_group.is_none() {
+        if state.child.is_none()
+            && state.group_guard.is_none()
+            && state.group_guard_identity.is_none()
+        {
+            // A successful Down clears the exact group authority before the
+            // supervisor receives its final termination signal. Final
+            // teardown must still continue to exact endpoint removal.
+            return Ok(());
+        }
+        return Err(native_control_state_invalid(
+            "Native process group authority is partially absent before shutdown",
+        ));
+    }
+    let (guard_pid, guard_identity) = verify_native_group_guard(state)?;
+    if let Some(process_group) = state.workload_process_group {
+        #[cfg(unix)]
+        stop_retained_native_process_group(
+            process_group,
+            guard_pid,
+            &guard_identity,
+            NativeGroupGrace::Full,
+        )
+        .await?;
+    }
+    state.child = None;
+    state.group_guard = None;
+    state.group_guard_identity = None;
+    state.workload_process_group = None;
+    Ok(())
+}
+
+async fn stop_pending_native_restart(state: &mut NativeSupervisorState) -> Result<()> {
+    if let Some(pending) = state.pending_restart.as_mut() {
+        let guard_pid = pending.group_guard.id().ok_or_else(|| {
+            native_control_state_invalid("Native replacement guard pid is absent")
+        })?;
+        verify_native_group_guard_identity(guard_pid, &pending.group_guard_identity)?;
+        #[cfg(unix)]
+        stop_retained_native_process_group(
+            i32::try_from(pending.pid)
+                .map_err(|_| native_control_state_invalid("Native pid exceeds platform range"))?,
+            guard_pid,
+            &pending.group_guard_identity,
+            NativeGroupGrace::PendingReplacement,
+        )
+        .await?;
+        // Retain every live handle until exact group cleanup succeeds. A
+        // failed re-verification or signal must remain recoverable in memory.
+        state.pending_restart = None;
+    }
+    Ok(())
+}
+
+fn rollback_native_restart(state: &mut NativeSupervisorState, generation: u64) -> Result<()> {
+    let observed_exit = if let Some(child) = state.child.as_mut() {
+        child
+            .try_wait()
+            .map_err(|_| native_control_state_invalid("Native old child status failed"))?
+    } else {
+        None
+    };
+    let classification = observed_exit.as_ref().map_or("failure", |status| {
+        if status.success() {
+            "success"
+        } else if status.code().is_some() {
+            "failure"
+        } else {
+            "signal"
+        }
+    });
+    if observed_exit.is_some() {
+        state.child = None;
+        state.restart_origin_exited = true;
+    }
+    crate::stack::abort_native_restart(
+        &state.state_path,
+        &state.binding,
+        generation,
+        classification,
+        native_retention(state),
+    )
+}
+
+async fn release_pending_native_gate(state: &mut NativeSupervisorState) -> Result<()> {
+    let pending = state
+        .pending_restart
+        .as_mut()
+        .ok_or_else(|| native_control_state_invalid("Native gated replacement is absent"))?;
+    if pending.gate_released {
+        return Ok(());
+    }
+    let mut gate = pending
+        .gate
+        .take()
+        .ok_or_else(|| native_control_state_invalid("gated Native replacement stdin is absent"))?;
+    gate.write_all(b"G\n")
+        .await
+        .map_err(|_| native_control_state_invalid("Native restart gate release failed"))?;
+    gate.shutdown()
+        .await
+        .map_err(|_| native_control_state_invalid("Native restart gate close failed"))?;
+    pending.gate_released = true;
+    Ok(())
+}
+
+fn commit_pending_native_restart(state: &mut NativeSupervisorState, generation: u64) -> Result<()> {
+    let exited = state
+        .pending_restart
+        .as_mut()
+        .ok_or_else(|| native_control_state_invalid("Native gated replacement is absent"))?
+        .child
+        .try_wait()
+        .map_err(|_| native_control_state_invalid("Native replacement status failed"))?
+        .is_some();
+    if exited {
+        crate::stack::commit_owned_exited_native_restart(
+            &state.state_path,
+            &state.binding,
+            generation,
+        )
+    } else {
+        crate::stack::commit_native_restart(&state.state_path, &state.binding, generation)
+    }
+}
+
+async fn recover_native_restart(state: &mut NativeSupervisorState) -> Result<()> {
+    let journal = crate::stack::native_restart_journal_view(&state.state_path, &state.binding)?;
+    match journal.phase {
+        "running" | "exited" => {
+            if state.pending_restart.is_some() {
+                stop_pending_native_restart(state).await?;
+            }
+            Ok(())
+        }
+        "restart_intent" => {
+            stop_pending_native_restart(state).await?;
+            rollback_native_restart(state, journal.generation)
+        }
+        "restart_gated" => {
+            let old_exited = if let Some(old) = state.child.as_mut() {
+                old.try_wait()
+                    .map_err(|_| native_control_state_invalid("Native old child status failed"))?
+                    .is_some()
+            } else {
+                true
+            };
+            if !old_exited {
+                stop_pending_native_restart(state).await?;
+                return rollback_native_restart(state, journal.generation);
+            }
+            state.child = None;
+            if let Err(error) = release_pending_native_gate(state).await {
+                let _ = stop_pending_native_restart(state).await;
+                let _ = crate::stack::abort_native_restart_to_exit(
+                    &state.state_path,
+                    &state.binding,
+                    journal.generation,
+                    native_retention(state),
+                );
+                return Err(error);
+            }
+            crate::stack::mark_native_restart_gate_released(
+                &state.state_path,
+                &state.binding,
+                journal.generation,
+            )?;
+            let pending = state
+                .pending_restart
+                .as_mut()
+                .ok_or_else(|| native_control_state_invalid("Native replacement was lost"))?;
+            if let Err(error) = await_pending_native_gate_handoff(pending).await {
+                let _ = stop_pending_native_restart(state).await;
+                let _ = crate::stack::abort_native_restart_to_exit(
+                    &state.state_path,
+                    &state.binding,
+                    journal.generation,
+                    native_retention(state),
+                );
+                return Err(error);
+            }
+            commit_pending_native_restart(state, journal.generation)?;
+            let pending = state
+                .pending_restart
+                .take()
+                .ok_or_else(|| native_control_state_invalid("Native replacement was lost"))?;
+            state.workload_process_group =
+                Some(i32::try_from(pending.pid).map_err(|_| {
+                    native_control_state_invalid("Native pid exceeds platform range")
+                })?);
+            state.child = Some(pending.child);
+            state.group_guard = Some(pending.group_guard);
+            state.group_guard_identity = Some(pending.group_guard_identity);
+            state.restart_origin_exited = false;
+            refresh_native_terminal(state)
+        }
+        _ => Err(native_control_state_invalid(
+            "Native restart phase is invalid",
+        )),
+    }
+}
+
+async fn recover_native_restart_failure(
+    state: &mut NativeSupervisorState,
+    original: RepoboxError,
+) -> RepoboxError {
+    match recover_native_restart(state).await {
+        Ok(()) => original,
+        Err(recovery) => recovery,
+    }
+}
+
+async fn restart_native_supervisor(
+    state: &mut NativeSupervisorState,
+) -> Result<NativeControlResponse> {
+    recover_native_restart(state).await?;
+    refresh_native_terminal(state)?;
+    let configured = state.payload.crash_stage.clone();
+    if native_restart_fault("before_intent_fsync", configured.as_deref()) {
+        return Err(injected_native_restart_error("before_intent_fsync"));
+    }
+    state.restart_origin_exited = state.child.is_none();
+    let generation = crate::stack::begin_native_restart(&state.state_path, &state.binding)?;
+    if native_restart_fault(
+        "replacement_setup_failure_after_old_exit",
+        configured.as_deref(),
+    ) {
+        let old = state.child.as_mut().ok_or_else(|| {
+            native_control_state_invalid("injected Native old workload was already absent")
+        })?;
+        tokio::time::timeout(Duration::from_secs(2), old.wait())
+            .await
+            .map_err(|_| native_control_state_invalid("injected Native old exit timed out"))?
+            .map_err(|_| native_control_state_invalid("injected Native old exit failed"))?;
+        rollback_native_restart(state, generation)?;
+        return Err(native_control_state_invalid(
+            "injected Native replacement setup failure after old workload exit",
+        ));
+    }
+    if native_restart_fault("after_intent_fsync", configured.as_deref()) {
+        return Err(injected_native_restart_error("after_intent_fsync"));
+    }
+    if native_restart_fault("before_gated_spawn", configured.as_deref()) {
+        return Err(injected_native_restart_error("before_gated_spawn"));
+    }
+    let (mut replacement, gate) = match spawn_native_command(&state.payload, true) {
+        Ok(replacement) => replacement,
+        Err(error) => {
+            rollback_native_restart(state, generation)?;
+            return Err(error);
+        }
+    };
+    let Some(replacement_pid) = replacement.id() else {
+        let _ = stop_exact_native_child(&mut replacement).await;
+        rollback_native_restart(state, generation)?;
+        return Err(native_control_state_invalid(
+            "gated Native replacement pid is absent",
+        ));
+    };
+    let replacement_group = i32::try_from(replacement_pid)
+        .map_err(|_| native_control_state_invalid("Native pid exceeds platform range"))?;
+    let mut replacement_guard = match spawn_native_group_guard(&state.payload, replacement_group) {
+        Ok(guard) => guard,
+        Err(error) => {
+            let _ = stop_exact_native_child(&mut replacement).await;
+            rollback_native_restart(state, generation)?;
+            return Err(error);
+        }
+    };
+    let replacement_guard_pid = replacement_guard.id().ok_or_else(|| {
+        native_control_state_invalid("Native replacement group guard pid is absent")
+    })?;
+    let replacement_guard_identity =
+        match crate::stack::native_process_start_identity(replacement_guard_pid) {
+            Ok(identity) => identity,
+            Err(error) => {
+                let _ = stop_exact_native_child(&mut replacement).await;
+                let _ = reap_native_group_guard(&mut replacement_guard).await;
+                rollback_native_restart(state, generation)?;
+                return Err(error);
+            }
+        };
+    let gate_handoff = match attach_native_drainers(&mut replacement, state) {
+        Ok(handoff) => handoff,
+        Err(error) => {
+            let _ = stop_exact_native_child(&mut replacement).await;
+            rollback_native_restart(state, generation)?;
+            return Err(error);
+        }
+    };
+    state.pending_restart = Some(PendingNativeRestart {
+        child: replacement,
+        group_guard: replacement_guard,
+        group_guard_identity: replacement_guard_identity,
+        gate,
+        pid: replacement_pid,
+        identity: None,
+        gate_released: false,
+        gate_handoff: Some(gate_handoff),
+        gate_handed_off: false,
+    });
+    if native_restart_fault("after_gated_spawn", configured.as_deref())
+        || native_restart_fault("before_identity_verification", configured.as_deref())
+    {
+        let injection_point = if native_restart_fault("after_gated_spawn", configured.as_deref()) {
+            "after_gated_spawn"
+        } else {
+            "before_identity_verification"
+        };
+        return Err(injected_native_restart_error(injection_point));
+    }
+    let replacement_identity = match crate::stack::native_process_start_identity(replacement_pid) {
+        Ok(identity) => identity,
+        Err(error) => return Err(recover_native_restart_failure(state, error).await),
+    };
+    state
+        .pending_restart
+        .as_mut()
+        .expect("stored Native replacement")
+        .identity = Some(replacement_identity.clone());
+    if native_restart_fault("after_identity_verification", configured.as_deref())
+        || native_restart_fault("before_identity_fsync", configured.as_deref())
+    {
+        return Err(injected_native_restart_error(
+            configured.as_deref().expect("matched crash stage"),
+        ));
+    }
+    let persisted_identity = match crate::stack::record_native_restart_gated(
+        &state.state_path,
+        &state.binding,
+        generation,
+        replacement_pid,
+        replacement_guard_pid,
+    ) {
+        Ok(identity) => identity,
+        Err(error) => return Err(recover_native_restart_failure(state, error).await),
+    };
+    if persisted_identity != replacement_identity {
+        let error =
+            native_control_state_invalid("Native replacement identity changed before persistence");
+        return Err(recover_native_restart_failure(state, error).await);
+    }
+    if ["after_identity_fsync", "before_old_child_stop"]
+        .iter()
+        .any(|stage| native_restart_fault(stage, configured.as_deref()))
+    {
+        let injection_point = configured
+            .as_deref()
+            .expect("matched configured crash stage");
+        return Err(injected_native_restart_error(injection_point));
+    }
+    if let Err(error) = stop_native_supervisor_group(state).await {
+        recover_native_restart(state).await?;
+        return Err(error);
+    }
+    if native_restart_fault("after_old_child_stop", configured.as_deref())
+        || native_restart_fault("before_gate_release", configured.as_deref())
+    {
+        return Err(injected_native_restart_error(
+            configured.as_deref().expect("matched crash stage"),
+        ));
+    }
+    if let Err(error) = release_pending_native_gate(state).await {
+        recover_native_restart(state).await?;
+        return Err(error);
+    }
+    if let Err(error) = crate::stack::mark_native_restart_gate_released(
+        &state.state_path,
+        &state.binding,
+        generation,
+    ) {
+        return Err(recover_native_restart_failure(state, error).await);
+    }
+    if native_restart_fault("after_gate_release", configured.as_deref())
+        || native_restart_fault("before_gate_handoff", configured.as_deref())
+    {
+        return Err(injected_native_restart_error(
+            configured.as_deref().expect("matched crash stage"),
+        ));
+    }
+    let pending = state
+        .pending_restart
+        .as_mut()
+        .expect("stored Native replacement");
+    if let Err(error) = await_pending_native_gate_handoff(pending).await {
+        return Err(recover_native_restart_failure(state, error).await);
+    }
+    let replacement_exited = if let Ok(status) = state
+        .pending_restart
+        .as_mut()
+        .expect("stored Native replacement")
+        .child
+        .try_wait()
+    {
+        status.is_some()
+    } else {
+        let error = native_control_state_invalid("Native replacement status failed");
+        return Err(recover_native_restart_failure(state, error).await);
+    };
+    if !replacement_exited {
+        let observed = match crate::stack::native_process_start_identity(replacement_pid) {
+            Ok(identity) => identity,
+            Err(error) => return Err(recover_native_restart_failure(state, error).await),
+        };
+        if observed != replacement_identity {
+            recover_native_restart(state).await?;
+            return Err(native_control_state_invalid(
+                "Native replacement identity changed before gate handoff",
+            ));
+        }
+    }
+    if native_restart_fault("after_gate_handoff", configured.as_deref()) {
+        return Err(injected_native_restart_error("after_gate_handoff"));
+    }
+    if let Err(error) = commit_pending_native_restart(state, generation) {
+        return Err(recover_native_restart_failure(state, error).await);
+    }
+    let pending = state
+        .pending_restart
+        .take()
+        .ok_or_else(|| native_control_state_invalid("Native replacement was lost"))?;
+    state.workload_process_group = Some(
+        i32::try_from(replacement_pid)
+            .map_err(|_| native_control_state_invalid("Native pid exceeds platform range"))?,
+    );
+    state.child = Some(pending.child);
+    state.group_guard = Some(pending.group_guard);
+    state.group_guard_identity = Some(pending.group_guard_identity);
+    state.restart_origin_exited = false;
+    refresh_native_terminal(state)?;
+    let committed = crate::stack::native_journal_view(&state.state_path, &state.binding)?;
+    Ok(NativeControlResponse::Acknowledged {
+        phase: committed.phase.to_owned(),
+        pid: (committed.phase == "running").then_some(replacement_pid),
+        process_start_identity: (committed.phase == "running").then_some(replacement_identity),
+    })
+}
+
+async fn handle_native_request(
+    state: &Arc<tokio::sync::Mutex<NativeSupervisorState>>,
+    request: NativeControlRequest,
+) -> Result<NativeControlResponse> {
+    let mut state = state.lock().await;
+    recover_native_restart(&mut state).await?;
+    refresh_native_terminal(&mut state)?;
+    match request {
+        NativeControlRequest::Status => {
+            let retention = state
+                .ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .counters();
+            crate::stack::update_native_retention(&state.state_path, &state.binding, retention)?;
+            let view = crate::stack::native_journal_view(&state.state_path, &state.binding)?;
+            Ok(NativeControlResponse::Status {
+                phase: view.phase.to_owned(),
+                pid: (view.phase == "running").then_some(view.identity.pid),
+                process_start_identity: (view.phase == "running")
+                    .then_some(view.identity.process_start_identity),
+                retention: view.retention,
+            })
+        }
+        NativeControlRequest::Tail { count } => {
+            if count > repobox_process::NATIVE_LOG_MAX_RECORDS {
+                return Err(native_control_state_invalid(
+                    "Native tail count exceeds retention limit",
+                ));
+            }
+            let ring = state
+                .ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let counters = ring.counters();
+            let response = bounded_native_logs_response(ring.tail(count), counters.clone());
+            drop(ring);
+            crate::stack::update_native_retention(&state.state_path, &state.binding, counters)?;
+            Ok(response)
+        }
+        NativeControlRequest::Restart => restart_native_supervisor(&mut state).await,
+        NativeControlRequest::Down | NativeControlRequest::Reconcile => {
+            stop_native_supervisor_group(&mut state).await?;
+            crate::stack::replace_native_group_guard(
+                &state.state_path,
+                &state.binding,
+                std::process::id(),
+            )?;
+            let retention = state
+                .ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .counters();
+            crate::stack::record_native_exit(
+                &state.state_path,
+                &state.binding,
+                "signal",
+                retention,
+            )?;
+            Ok(NativeControlResponse::Acknowledged {
+                phase: "exited".to_owned(),
+                pid: None,
+                process_start_identity: None,
+            })
+        }
+        NativeControlRequest::Follow => unreachable!("follow uses its dedicated stream path"),
+    }
+}
+
+async fn serve_native_follow(
+    mut stream: UnixStream,
+    state: Arc<tokio::sync::Mutex<NativeSupervisorState>>,
+    follow_active: Arc<AtomicBool>,
+) -> Result<()> {
+    if follow_active
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return write_native_frame(
+            &mut stream,
+            &native_wire_error("the exact Native instance already has an active follow subscriber"),
+        )
+        .await;
+    }
+    let _reset = ResetNativeFollow(follow_active);
+    let (ring, notify) = {
+        let state = state.lock().await;
+        (Arc::clone(&state.ring), Arc::clone(&state.notify))
+    };
+    let mut sequence = None;
+    loop {
+        let records = ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .after(sequence);
+        for record in records {
+            sequence = Some(record.sequence);
+            let retention = ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .counters();
+            let reply = NativeWireReply {
+                response: Some(bounded_native_logs_response(vec![record], retention)),
+                error: None,
+            };
+            if write_native_frame(&mut stream, &reply).await.is_err() {
+                return Ok(());
+            }
+        }
+        if tokio::time::timeout(repobox_process::NATIVE_CONTROL_DEADLINE, notify.notified())
+            .await
+            .is_err()
+        {
+            let retention = ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .counters();
+            let keepalive = NativeWireReply {
+                response: Some(NativeControlResponse::Logs {
+                    records: Vec::new(),
+                    retention,
+                }),
+                error: None,
+            };
+            if write_native_frame(&mut stream, &keepalive).await.is_err() {
+                return Ok(());
+            }
+        }
+    }
+}
+
+async fn serve_native_connection(
+    mut stream: UnixStream,
+    state: Arc<tokio::sync::Mutex<NativeSupervisorState>>,
+    follow_active: Arc<AtomicBool>,
+    owner_uid: u32,
+) -> Result<()> {
+    let peer = stream
+        .peer_cred()
+        .map_err(|_| native_control_state_invalid("Native peer authentication unavailable"))?;
+    if peer.uid() != owner_uid {
+        return Err(native_control_state_invalid(
+            "Native peer uid did not match endpoint owner",
+        ));
+    }
+    let frame = read_native_frame(&mut stream).await?;
+    let wire: NativeWireRequest = serde_json::from_slice(&frame)
+        .map_err(|_| native_control_state_invalid("Native request frame is invalid"))?;
+    if wire.version != repobox_process::NATIVE_CONTROL_PROTOCOL_VERSION {
+        return write_native_frame(
+            &mut stream,
+            &native_wire_error("Native protocol version is unsupported"),
+        )
+        .await;
+    }
+    let expected = {
+        let state = state.lock().await;
+        crate::stack::native_journal_view(&state.state_path, &state.binding)?.identity
+    };
+    if wire.identity != expected {
+        return write_native_frame(
+            &mut stream,
+            &native_wire_error("Native invocation or instance identity changed"),
+        )
+        .await;
+    }
+    if wire.request == NativeControlRequest::Follow {
+        return serve_native_follow(stream, state, follow_active).await;
+    }
+    let reply = match handle_native_request(&state, wire.request).await {
+        Ok(response) => NativeWireReply {
+            response: Some(response),
+            error: None,
+        },
+        Err(error) => native_wire_error(error.message),
+    };
+    write_native_frame(&mut stream, &reply).await
+}
+
+async fn connect_native_control(
+    state_path: &Path,
+    binding: &str,
+    request: NativeControlRequest,
+) -> Result<UnixStream> {
+    let view = crate::stack::native_journal_view(state_path, binding)?;
+    let parent = state_path
+        .parent()
+        .ok_or_else(|| native_control_state_invalid("Native state path has no parent"))?;
+    let original = std::env::current_dir().map_err(|_| {
+        native_control_state_invalid("Native client current directory is unavailable")
+    })?;
+    std::env::set_current_dir(parent).map_err(|_| {
+        native_control_state_invalid("Native client could not enter its state directory")
+    })?;
+    let stream = tokio::time::timeout(
+        repobox_process::NATIVE_CONTROL_DEADLINE,
+        UnixStream::connect(&view.identity.endpoint_name),
+    )
+    .await
+    .map_err(|_| native_control_state_invalid("Native endpoint connect deadline expired"))?
+    .map_err(|_| native_control_state_invalid("Native endpoint connection failed"));
+    let restore = std::env::set_current_dir(original)
+        .map_err(|_| native_control_state_invalid("Native client directory restore failed"));
+    let mut stream = stream?;
+    restore?;
+    let mut frame = serde_json::to_vec(&NativeWireRequest {
+        version: repobox_process::NATIVE_CONTROL_PROTOCOL_VERSION,
+        identity: view.identity,
+        request,
+    })
+    .map_err(|_| native_control_state_invalid("Native request could not be encoded"))?;
+    if frame.len() >= repobox_process::NATIVE_CONTROL_MAX_FRAME_BYTES {
+        return Err(native_control_state_invalid(
+            "Native request exceeded its frame limit",
+        ));
+    }
+    frame.push(b'\n');
+    tokio::time::timeout(
+        repobox_process::NATIVE_CONTROL_DEADLINE,
+        stream.write_all(&frame),
+    )
+    .await
+    .map_err(|_| native_control_state_invalid("Native request write deadline expired"))?
+    .map_err(|_| native_control_state_invalid("Native request write failed"))?;
+    Ok(stream)
+}
+
+pub(crate) async fn native_control_request(
+    state_path: &Path,
+    binding: &str,
+    request: NativeControlRequest,
+) -> Result<NativeControlResponse> {
+    let response_deadline = if matches!(
+        &request,
+        NativeControlRequest::Restart
+            | NativeControlRequest::Down
+            | NativeControlRequest::Reconcile
+    ) {
+        // These operations include P1B-9's unconditional five-second grace
+        // interval. Keep their reply deadline bounded but distinct from the
+        // five-second request/idle-client deadline.
+        NATIVE_LIFECYCLE_DEADLINE
+    } else {
+        repobox_process::NATIVE_CONTROL_DEADLINE
+    };
+    let mut stream = connect_native_control(state_path, binding, request).await?;
+    let reply: NativeWireReply = serde_json::from_slice(
+        &read_native_frame_with_deadline(&mut stream, response_deadline).await?,
+    )
+    .map_err(|_| native_control_state_invalid("Native response frame is invalid"))?;
+    if let Some(error) = reply.error {
+        return Err(native_control_state_invalid(error.message));
+    }
+    let response = reply
+        .response
+        .ok_or_else(|| native_control_state_invalid("Native response was empty"))?;
+    if matches!(response, NativeControlResponse::Acknowledged { .. }) {
+        let _ = crate::stack::native_journal_view(state_path, binding)?;
+    }
+    Ok(response)
+}
+
+pub(crate) async fn stream_native_control_logs(
+    output: &Output,
+    state_path: &Path,
+    binding: &str,
+) -> Result<()> {
+    let mut stream =
+        connect_native_control(state_path, binding, NativeControlRequest::Follow).await?;
+    loop {
+        let reply: NativeWireReply = serde_json::from_slice(&read_native_frame(&mut stream).await?)
+            .map_err(|_| native_control_state_invalid("Native follow response is invalid"))?;
+        if let Some(error) = reply.error {
+            return Err(native_control_state_invalid(error.message));
+        }
+        if let Some(NativeControlResponse::Logs { records, .. }) = reply.response {
+            for record in records {
+                output.stream(
+                    "native_log",
+                    &serde_json::json!({
+                        "binding": binding,
+                        "stream": record.stream,
+                        "sequence": record.sequence,
+                        "line": record.line,
+                    }),
+                )?;
+            }
+        }
+    }
+}
+
 pub(crate) async fn run_private_stack_supervisor(state_path: &Path, binding: &str) -> Result<()> {
     use std::io::{BufRead as _, Read as _};
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
     const MAX_PAYLOAD: u64 = 16 * 1024 * 1024;
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
@@ -2954,33 +4351,59 @@ pub(crate) async fn run_private_stack_supervisor(state_path: &Path, binding: &st
         return Ok(());
     }
     crash_stack_lifecycle_at("supervisor_gate_released", payload.crash_stage.as_deref());
-    if let Err(error) = crate::stack::await_stack_launch_authorization(state_path, binding).await {
-        let _ = crate::stack::unregister_stack_supervisor(state_path, binding);
-        return Err(error);
-    }
-    #[cfg(unix)]
-    let mut terminate =
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(signal) => signal,
-            Err(error) => {
-                crate::stack::unregister_stack_supervisor(state_path, binding)?;
-                return Err(RepoboxError::new(
-                    ErrorKind::Runtime,
-                    "native_runtime_failed",
-                    format!("supervisor signal handler failed: {error}"),
-                ));
-            }
-        };
+    crate::stack::await_stack_launch_authorization(state_path, binding).await?;
     #[cfg(target_os = "linux")]
-    if let Err(error) = nix::sys::prctl::set_child_subreaper(true) {
-        crate::stack::unregister_stack_supervisor(state_path, binding)?;
-        return Err(RepoboxError::new(
+    nix::sys::prctl::set_child_subreaper(true).map_err(|error| {
+        RepoboxError::new(
             ErrorKind::Runtime,
             "native_runtime_failed",
             format!("private supervisor could not become a child reaper: {error}"),
+        )
+    })?;
+    // Install the handler before any workload can exec. If the launching CLI
+    // abandons a failed handoff handshake, its SIGTERM is retained until
+    // this supervisor reaches the teardown loop instead of bypassing cleanup.
+    let mut terminate =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .map_err(|_| native_control_state_invalid("Native supervisor signal handler failed"))?;
+    let parent = state_path
+        .parent()
+        .ok_or_else(|| native_control_state_invalid("Native state path has no private parent"))?;
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|_| {
+        native_control_state_invalid("Native state directory permissions could not be secured")
+    })?;
+    let endpoint_name = format!("native-{binding}.sock");
+    let endpoint = parent.join(&endpoint_name);
+    if fs::symlink_metadata(&endpoint).is_ok() {
+        return Err(native_control_state_invalid(
+            "Native endpoint path already exists; it was retained for inspection",
         ));
     }
+    let original = std::env::current_dir().map_err(|_| {
+        native_control_state_invalid("Native supervisor current directory is unavailable")
+    })?;
+    std::env::set_current_dir(parent).map_err(|_| {
+        native_control_state_invalid("Native supervisor could not enter its state directory")
+    })?;
+    let listener = UnixListener::bind(&endpoint_name).map_err(|error| {
+        native_control_state_invalid(format!(
+            "private Native endpoint could not be bound: {error}"
+        ))
+    });
+    std::env::set_current_dir(original)
+        .map_err(|_| native_control_state_invalid("Native supervisor directory restore failed"))?;
+    let listener = listener?;
+    fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).map_err(|_| {
+        native_control_state_invalid("Native endpoint permissions could not be secured")
+    })?;
+    let metadata = fs::symlink_metadata(&endpoint).map_err(|_| {
+        native_control_state_invalid("Native endpoint identity could not be inspected")
+    })?;
+    let owner_uid = fs::symlink_metadata(parent)
+        .map_err(|_| native_control_state_invalid("Native state owner could not be inspected"))?
+        .uid();
     if cfg!(debug_assertions) && payload.crash_stage.as_deref() == Some("workload_spawn_failure") {
+        let _ = fs::remove_file(&endpoint);
         crate::stack::unregister_stack_supervisor(state_path, binding)?;
         return Err(RepoboxError::new(
             ErrorKind::Runtime,
@@ -2988,91 +4411,134 @@ pub(crate) async fn run_private_stack_supervisor(state_path: &Path, binding: &st
             "injected private supervisor workload spawn failure",
         ));
     }
-    let Some((program, arguments)) = payload.argv.split_first() else {
+    // Resolve the executable before creating the gated child. This preserves
+    // the all-bindings launch barrier without letting a successful shell gate
+    // hide an absent or non-executable workload program.
+    if let Err(error) = validate_native_program(&payload) {
+        let _ = fs::remove_file(&endpoint);
         crate::stack::unregister_stack_supervisor(state_path, binding)?;
-        return Err(RepoboxError::new(
-            ErrorKind::Usage,
-            "native_command_required",
-            "stack supervisor received an empty command",
-        ));
-    };
-    let Ok(mut child) = TokioCommand::new(program)
-        .args(arguments)
-        .current_dir(payload.working_directory)
-        .env_clear()
-        .envs(std::env::vars_os().filter(|(name, _)| stack_process_needs_runtime_environment(name)))
-        .envs(payload.variables)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        crate::stack::unregister_stack_supervisor(state_path, binding)?;
-        return Err(RepoboxError::new(
-            ErrorKind::Runtime,
-            "native_runtime_failed",
-            "private supervisor could not start workload",
-        ));
-    };
-    let Some(workload_pid) = child.id() else {
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-        crate::stack::unregister_stack_supervisor(state_path, binding)?;
-        return Err(RepoboxError::new(
-            ErrorKind::Runtime,
-            "native_runtime_failed",
-            "workload pid unavailable",
-        ));
-    };
-    if cfg!(debug_assertions)
-        && payload.crash_stage.as_deref() == Some("workload_spawn_before_record")
-    {
-        #[cfg(unix)]
-        let _ = nix::sys::signal::killpg(nix::unistd::getpgrp(), nix::sys::signal::Signal::SIGKILL);
-        unreachable!("SIGKILL must terminate the injected supervisor process group");
-    }
-    if let Err(error) = crate::stack::record_stack_workload(state_path, binding, workload_pid) {
-        #[cfg(unix)]
-        let _ = nix::sys::signal::killpg(nix::unistd::getpgrp(), nix::sys::signal::Signal::SIGKILL);
-        let _ = child.start_kill();
-        let _ = child.wait().await;
         return Err(error);
     }
-    #[cfg(unix)]
-    {
-        tokio::select! {
-            _ = child.wait() => {},
-            _ = terminate.recv() => {
-                // The Tokio handler keeps SIGTERM non-fatal for this process,
-                // so forwarding to the whole group reaches descendants without
-                // recursively terminating the persistent supervisor.
-                let _ = nix::sys::signal::killpg(
-                    nix::unistd::getpgrp(),
-                    nix::sys::signal::Signal::SIGTERM,
-                );
-            }
+    let (mut child, mut initial_gate) = match spawn_native_command(&payload, true) {
+        Ok(spawned) => spawned,
+        Err(error) => {
+            let _ = fs::remove_file(&endpoint);
+            crate::stack::unregister_stack_supervisor(state_path, binding)?;
+            return Err(error);
         }
+    };
+    let workload_pid = child
+        .id()
+        .ok_or_else(|| native_control_state_invalid("workload pid unavailable"))?;
+    let workload_group = i32::try_from(workload_pid)
+        .map_err(|_| native_control_state_invalid("Native pid exceeds platform range"))?;
+    let group_guard = spawn_native_group_guard(&payload, workload_group)?;
+    let group_guard_pid = group_guard
+        .id()
+        .ok_or_else(|| native_control_state_invalid("Native group guard pid unavailable"))?;
+    let group_guard_identity = crate::stack::native_process_start_identity(group_guard_pid)?;
+    let mut supervisor = NativeSupervisorState {
+        child: None,
+        group_guard: Some(group_guard),
+        group_guard_identity: Some(group_guard_identity),
+        workload_process_group: Some(workload_group),
+        pending_restart: None,
+        restart_origin_exited: false,
+        payload,
+        ring: Arc::new(Mutex::new(NativeLogRing::default())),
+        notify: Arc::new(Notify::new()),
+        state_path: state_path.to_path_buf(),
+        binding: binding.to_owned(),
+    };
+    let mut initial_gate_handoff = Some(attach_native_drainers(&mut child, &supervisor)?);
+    if cfg!(debug_assertions)
+        && supervisor.payload.crash_stage.as_deref() == Some("workload_spawn_before_record")
+    {
+        stop_exact_native_child(&mut child).await?;
+        if let Some(guard) = supervisor.group_guard.as_mut() {
+            reap_native_group_guard(guard).await?;
+        }
+        let _ = fs::remove_file(&endpoint);
+        crate::stack::unregister_stack_supervisor(state_path, binding)?;
+        return Err(RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "injected private supervisor crash before workload record",
+        ));
+    }
+    crate::stack::record_stack_workload(
+        state_path,
+        binding,
+        workload_pid,
+        endpoint_name,
+        metadata.dev(),
+        metadata.ino(),
+        group_guard_pid,
+    )?;
+    supervisor.child = Some(child);
+    let launch_handoff = async {
+        let initial_gate = initial_gate.as_mut().ok_or_else(|| {
+            native_control_state_invalid("initial Native workload gate is unavailable")
+        })?;
+        initial_gate.write_all(b"G\n").await.map_err(|_| {
+            native_control_state_invalid("initial Native workload gate release failed")
+        })?;
+        initial_gate.shutdown().await.map_err(|_| {
+            native_control_state_invalid("initial Native workload gate close failed")
+        })?;
+        await_native_gate_handoff(&mut initial_gate_handoff).await?;
+        let mut handoff = std::io::stdout().lock();
+        std::io::Write::write_all(&mut handoff, b"R")
+            .map_err(|_| native_control_state_invalid("Native gate handoff failed"))?;
+        std::io::Write::flush(&mut handoff)
+            .map_err(|_| native_control_state_invalid("Native gate handoff flush failed"))
+    }
+    .await;
+    if let Err(error) = launch_handoff {
+        // No post-registration error may bypass exact workload cleanup. Keep
+        // the endpoint when cleanup cannot be proven complete.
+        stop_native_supervisor_group(&mut supervisor).await?;
+        remove_exact_native_endpoint(&endpoint, metadata.dev(), metadata.ino())?;
+        return Err(error);
+    }
+    let supervisor = Arc::new(tokio::sync::Mutex::new(supervisor));
+    let follow_active = Arc::new(AtomicBool::new(false));
+    let connections = Arc::new(Semaphore::new(
+        repobox_process::NATIVE_CONTROL_MAX_CONNECTIONS,
+    ));
+    let monitor = Arc::clone(&supervisor);
+    tokio::spawn(async move {
         loop {
-            loop {
-                match nix::sys::wait::waitpid(
-                    nix::unistd::Pid::from_raw(-1),
-                    Some(nix::sys::wait::WaitPidFlag::WNOHANG),
-                ) {
-                    Ok(nix::sys::wait::WaitStatus::StillAlive) | Err(nix::errno::Errno::ECHILD) => {
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(_) => break,
-                }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut state = monitor.lock().await;
+            let _ = refresh_native_terminal(&mut state);
+        }
+    });
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else { continue };
+                let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let state = Arc::clone(&supervisor);
+                let follows = Arc::clone(&follow_active);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = serve_native_connection(stream, state, follows, owner_uid).await;
+                });
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            _ = terminate.recv() => break,
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = child.wait().await;
-        Ok(())
-    }
+    let teardown = {
+        let mut state = supervisor.lock().await;
+        stop_native_supervisor_group(&mut state).await
+    };
+    teardown?;
+    remove_exact_native_endpoint(&endpoint, metadata.dev(), metadata.ino())?;
+    Ok(())
 }
 
 #[cfg(unix)]
