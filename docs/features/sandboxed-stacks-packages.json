@@ -95,7 +95,7 @@
   "docs/schemas/": "Regenerated per-PR via scripts/generate-schemas.sh; never hand-edited; rebase before regenerate.",
   "docs/cli-audit.json|md": "Protocol rule: any PR changing CLI surface regenerates both in the same PR.",
   "Cargo.toml [workspace] members + .github/workflows/release.yml crate arrays": "Serialized: P2-2 -> P3-3 -> P3-5 -> P4-2 (rebase-and-append). P3-3 adds repobox-process; P3-5 adds repobox-runtime-native.",
-  "crates/repobox/src/app.rs process/runtime seams + docs/architecture.md runtime sections": "Serialized: P3-3 -> P3-4 -> P3-5. P3-3 extracts only reusable process primitives and preserves P1B-9 private supervision; P3-4 consumes process-owned log streaming for Compose; P3-5 delegates the native arm.",
+  "crates/repobox/src/app.rs process/runtime seams + docs/architecture.md runtime sections": "Serialized: P3-3 -> P3-4 -> P3-5 -> P2-5. P3-3 extracts only reusable process primitives and preserves P1B-9 private supervision; P3-4 consumes process-owned log streaming for Compose; P3-5 delegates the native arm; P2-5 follows with only the three binding-authorized environment_variables call-site awaits/repository arguments and no process/runtime edits.",
   "crates/repobox/tests/cli.rs": "Append-only test modules; concurrent packages use separate #[test] fns; rebase conflicts are trivial.",
   "crates/repobox/tests/fixtures/neura-workspace/": "P1A-3 sole owner; consumers reference, never copy."
  },
@@ -2934,7 +2934,22 @@
     {
      "file": "crates/repobox/src/environment.rs",
      "action": "edit",
-     "detail": "Call `verify_stamp` before storing or returning any branch-mode connection URL; propagate the typed error rather than injecting."
+     "detail": "Call the provider-neutral `direct_connection_url` seam, then write/verify the stamp and provision/verify the runtime role before storing or returning any branch-mode connection URL. Make the runtime-variable boundary async and accept the explicit active repository path needed to resolve the backend workspace root; propagate the typed error rather than injecting. Add an injectable-provider regression that proves this direct-URL seam is consumed before stamp/runtime-role work and before any credential handoff."
+    },
+    {
+     "file": "crates/repobox/src/app.rs",
+     "action": "edit",
+     "detail": "At only the three branch-mode `environment_variables` call sites, pass `context.repository` and await the async verification boundary. No provider-factory, command-grammar, or unrelated app.rs edit is permitted."
+    },
+    {
+     "file": "crates/repobox-core/src/provider.rs",
+     "action": "edit",
+     "detail": "Add one async `direct_connection_url(organization, database, branch)` trait seam whose default is `provider_operation_unsupported`; this is the provider-neutral handoff needed before stamping and runtime-role provisioning. Add an exact unit test proving an implementation that does not override the method fails with that stable code."
+    },
+    {
+     "file": "crates/repobox-provider-xata/src/client.rs",
+     "action": "edit",
+     "detail": "Implement the new DatabaseProvider direct-connection seam by delegating to XataClient's existing HTTPS describe/direct-URL implementation. Preserve pooler refusal and add only the focused trait-delegation regression."
     },
     {
      "file": "crates/repobox/src/stamp.rs",
@@ -2974,6 +2989,14 @@
      "command": "cargo test -p repobox --locked -- --list | grep -qx 'stamp::tests::runtime_role_sequence_is_provider_portable: test' && cargo test -p repobox --locked -- stamp::tests::runtime_role_sequence_is_provider_portable --exact"
     },
     {
+     "check": "the provider-neutral direct branch URL seam remains fail-closed and Xata delegates through its existing direct HTTPS path",
+     "command": "cargo test -p repobox-core --locked -- --list | grep -qx 'provider::tests::direct_connection_url_default_is_unsupported: test' && cargo test -p repobox-core --locked -- provider::tests::direct_connection_url_default_is_unsupported --exact && cargo test -p repobox-provider-xata --locked -- --list | grep -qx 'client::tests::database_provider_direct_connection_url_delegates: test' && cargo test -p repobox-provider-xata --locked -- client::tests::database_provider_direct_connection_url_delegates --exact"
+    },
+    {
+     "check": "branch credential handoff consumes the provider-neutral direct URL before stamping, runtime-role provisioning, or returning credentials",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'environment::tests::identity_stamp_consumes_provider_direct_url_before_handoff: test' && cargo test -p repobox --locked -- environment::tests::identity_stamp_consumes_provider_direct_url_before_handoff --exact"
+    },
+    {
      "check": "schemas regenerated, no drift",
      "command": "scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas"
     },
@@ -2986,7 +3009,7 @@
     "scripts/db_preflight.py invocation (P2-6)",
     "stack exec migration refusal wording owned by P1",
     "adding a Rust Postgres client crate dependency; use the binding-required Python asyncpg ssl=True seam",
-    "crates/repobox-provider-xata/**",
+    "all crates/repobox-provider-xata/** edits except the single direct_connection_url trait delegation and its focused test in src/client.rs",
     "docs/features/**"
    ],
    "agent_brief": "Implement the branch identity stamp described in the design (\u00a74.1) and phase-plan invariant 4. On every branch repobox creates, write a single-row `public._repobox_identity` table naming the project, environment, provider, organization, database, branch, namespace, source branch, and creation time; verify it before any `DATABASE_URL` is handed to a process in branch mode and before any migration. A stamp naming preprod/prod/main is a hard refusal. Run a fixed Python program through the workspace backend's locked neura-api uv environment, using asyncpg with ssl=True through an injectable, cancellation-safe subprocess seam rather than psql/libpq or a new Rust Postgres driver. Pass every credential through an explicit environment allowlist, never argv or diagnostics. Mint the runtime role password only with P0-7F's provider-portable pre-check, limited ALTER, and post-check sequence. Both operations become resumable job-ledger steps, and all output passes SecretRedactor.",
@@ -2996,6 +3019,8 @@
     "XATA CONNECTIVITY OVERRIDE: every drafted psql/libpq instruction is invalid for Xata because its pgwire TLS handshake hangs. Use the workspace backend's locked asyncpg runtime: resolve the active backend member's workspace root, require its pyproject.toml and uv.lock, then execute exactly `uv run --frozen --project <workspace-root> --package neura-api python -` with a fixed program on stdin. The program must import asyncpg and connect with ssl=True. Missing uv, the managed project/lock, neura-api, or asyncpg fails closed before credential handoff. This correction overrides changes[], agent_brief, and issue-prompt language that says psql or an ambient Python interpreter.",
     "The asyncpg subprocess must be cancellation-safe, bounded in time and output, start from an empty environment, and receive only PATH, HOME, XDG_CACHE_HOME, UV_CACHE_DIR when present plus operation-specific non-secret inputs and connection/password secrets. Secrets must not appear in argv, stdout, stderr, or diagnostics; route all captured diagnostics through SecretRedactor.",
     "ROLE SAFETY OVERRIDE: follow P0-7F exactly. Before any password or credential handoff, fail closed if the role has rolsuper, rolbypassrls, or rolreplication. Create an absent role with LOGIN, then inspect it. ALTER only LOGIN, NOCREATEDB, NOCREATEROLE, and PASSWORD. Post-check that rolsuper, rolbypassrls, rolreplication, rolcreatedb, and rolcreaterole are all false and rolcanlogin is true. Never send NOSUPERUSER, NOBYPASSRLS, or NOREPLICATION to managed Xata.",
+    "FENCE UNBLOCK (2026-08-14): the runtime credential-return boundary is async and receives the explicit active repository path from exactly three app.rs call sites; never infer it from cwd because `--repo PATH` must remain correct. DatabaseProvider gains only a fail-closed direct_connection_url seam, and Xata delegates it to the already-tested HTTPS describe/direct URL path. Concrete downcasts and direct Xata client construction inside environment.rs are forbidden.",
+    "DIRECT-URL CONSUMER OVERRIDE: the provider-neutral direct_connection_url seam is not merely structural. The branch credential path must consume it before stamp write/verification, runtime-role provisioning, credential storage, or return. An injectable-provider test must prove the call order and that a fail-closed default prevents every later step and all credential handoff.",
     "BEHAVIORAL TEST OVERRIDE: stamp::tests::production_runner_contract_is_fail_closed must exercise the production runner seam and assert exact uv argv, fixed-program stdin containing `import asyncpg` and `ssl=True`, empty-then-allowlisted environment construction, secret absence from argv/output, timeout, output bound, cancellation cleanup, and fail-closed missing uv/project/lock/package/import behavior before handoff. It must also reject any psql, libpq, psycopg, psycopg2, pg8000, or indirect helper executable/module path. stamp::tests::runtime_role_sequence_is_provider_portable must assert the exact pre-check/limited-ALTER/post-check order and unsafe-role refusal before password mutation. The acceptance commands assert these exact test names exist so zero-test success is impossible."
    ]
   },
