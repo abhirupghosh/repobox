@@ -4418,12 +4418,16 @@ async fn drive_prune_job(
         )
         .await
         .map_err(|error| StackErrorCode::ProviderBranchListingUnavailable.error(error.message))?;
-        match dependencies
+        let audit_event = match dependencies
             .provider
             .delete_branch_by_id(organization, database, &saved.branch_id)
             .await
         {
-            Ok(()) => progress.deleted += 1,
+            Ok(()) => {
+                progress.deleted += 1;
+                "deleted_exact_verified_provider_id".clone_into(&mut saved.reason);
+                "prune_deleted"
+            }
             Err(error) if error.kind == ErrorKind::NotFound => {
                 let confirmation = dependencies
                     .provider
@@ -4435,14 +4439,15 @@ async fn drive_prune_job(
                     ));
                 }
                 progress.reconciled_absent += 1;
+                "reconciled_delete_not_found_confirmed_absent".clone_into(&mut saved.reason);
+                "prune_reconciled"
             }
             Err(error) => return Err(error),
-        }
+        };
         saved.phase = PrunePhase::Deleted;
         saved.observed_at = current.observed_at;
-        "deleted_exact_verified_provider_id".clone_into(&mut saved.reason);
         update_checkpoint(store, job, index, &saved)?;
-        output.stream("prune_deleted", &saved)?;
+        output.stream(audit_event, &saved)?;
         if index + 1 < job.steps.len() {
             cancellation.check()?;
         }
@@ -5084,6 +5089,7 @@ mod tests {
         delete_calls: usize,
         events: Vec<&'static str>,
         cancel_on_delete: Option<OperationCancellation>,
+        delete_returns_not_found: bool,
     }
 
     #[derive(Clone, Default)]
@@ -5208,6 +5214,13 @@ mod tests {
             });
             if let Some(cancellation) = state.cancel_on_delete.take() {
                 cancellation.cancel();
+            }
+            if state.delete_returns_not_found {
+                return Err(RepoboxError::new(
+                    ErrorKind::NotFound,
+                    "branch_not_found",
+                    "injected ambiguous delete response",
+                ));
             }
             result
         }
@@ -5775,6 +5788,44 @@ services:
         );
         assert_eq!(progress.reconciled_absent, 0);
 
+        {
+            let mut state = provider.0.lock().unwrap();
+            state
+                .current
+                .insert(branch.branch.id.clone(), branch.clone());
+            state.delete_returns_not_found = true;
+        }
+        let mut ambiguous_delete = repobox_core::jobs::JobRecord::new(
+            repobox_core::jobs::JobKind::EnvironmentPrune,
+            config.project.id,
+            &scope,
+            [branch.branch.id.clone()],
+        );
+        ambiguous_delete.status = repobox_core::jobs::JobStatus::Failed;
+        ambiguous_delete.steps[0].resource =
+            serde_json::to_value(prune_checkpoint(&branch, super::PrunePhase::Deleting)).unwrap();
+        store.append_fsynced(&ambiguous_delete).unwrap();
+        let progress = super::resume_prune_job(
+            &Output::new(false, ColorChoice::Never),
+            &dependencies,
+            &target,
+            chrono::Duration::hours(72),
+            &store,
+            ambiguous_delete.clone(),
+            &OperationCancellation::default(),
+        )
+        .await
+        .unwrap();
+        provider.0.lock().unwrap().delete_returns_not_found = false;
+        assert_eq!(progress.deleted, 0);
+        assert_eq!(progress.reconciled_absent, 1);
+        assert_eq!(
+            super::checkpoint(&store.get(ambiguous_delete.id).unwrap().steps[0])
+                .unwrap()
+                .reason,
+            "reconciled_delete_not_found_confirmed_absent"
+        );
+
         let mut deleting_after_provider_success = repobox_core::jobs::JobRecord::new(
             repobox_core::jobs::JobKind::EnvironmentPrune,
             config.project.id,
@@ -5843,7 +5894,11 @@ services:
             super::checkpoint(&reconciled.steps[0]).unwrap().phase,
             super::PrunePhase::Deleted
         );
-        assert_eq!(provider.0.lock().unwrap().delete_calls, 1);
+        assert_eq!(
+            provider.0.lock().unwrap().delete_calls,
+            2,
+            "one successful delete and one confirmed not-found response were attempted"
+        );
 
         let mut already_deleted = repobox_core::jobs::JobRecord::new(
             repobox_core::jobs::JobKind::EnvironmentPrune,

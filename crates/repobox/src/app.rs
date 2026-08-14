@@ -121,14 +121,25 @@ async fn stack_command(
 }
 
 trait RemoteStackFactory: Send + Sync {
+    fn confirm_prune(&self, cli: &Cli) -> Result<()>;
+
     fn provider(&self, context: &ProjectContext) -> Result<Box<dyn DatabaseProvider>>;
 
     fn stamp_runner(&self) -> &dyn crate::stamp::StampRunner;
+
+    fn paths(&self, context: &ProjectContext) -> RepoboxPaths;
 }
 
 struct ProductionRemoteStackFactory;
 
 impl RemoteStackFactory for ProductionRemoteStackFactory {
+    fn confirm_prune(&self, cli: &Cli) -> Result<()> {
+        confirm(
+            cli,
+            "Prune identity-verified expired Xata sandbox branches?",
+        )
+    }
+
     fn provider(&self, context: &ProjectContext) -> Result<Box<dyn DatabaseProvider>> {
         let store = credential_store(&context.paths);
         provider(&context.config, &store)
@@ -136,6 +147,10 @@ impl RemoteStackFactory for ProductionRemoteStackFactory {
 
     fn stamp_runner(&self) -> &dyn crate::stamp::StampRunner {
         &crate::stamp::MANAGED_STAMP_RUNNER
+    }
+
+    fn paths(&self, context: &ProjectContext) -> RepoboxPaths {
+        context.paths.clone()
     }
 }
 
@@ -156,10 +171,7 @@ async fn stack_command_with_factory(
         // Resolve every refusal/approval before configuration-derived remote
         // dependencies, credentials, provider creation, jobs, or networking.
         // Dry-run never prompts.
-        confirm(
-            cli,
-            "Prune identity-verified expired Xata sandbox branches?",
-        )?;
+        factory.confirm_prune(cli)?;
     }
 
     // This provider gate is deliberately before CredentialStore construction:
@@ -168,6 +180,7 @@ async fn stack_command_with_factory(
     let context = ProjectContext::load(repository)?;
     let targets = crate::stack::remote_xata_targets(&context.config)?;
     let provider = factory.provider(&context)?;
+    let paths = factory.paths(&context);
     crate::stack::dispatch_remote(
         cli,
         output,
@@ -176,7 +189,7 @@ async fn stack_command_with_factory(
         crate::stack::RemoteStackDependencies {
             config: &context.config,
             repository: &context.repository,
-            paths: &context.paths,
+            paths: &paths,
             provider: provider.as_ref(),
             stamp_runner: factory.stamp_runner(),
             targets,
@@ -3269,10 +3282,20 @@ fn read_telemetry(path: &Path) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::future::Future;
+    use std::path::Path;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    use async_trait::async_trait;
     use repobox_core::config::{NativeConfig, RepoboxConfig, RuntimeConfig};
-    use repobox_core::provider::DatabaseProvider;
+    use repobox_core::identity::{namespace_prefix, provider_branch_name};
+    use repobox_core::paths::RepoboxPaths;
+    use repobox_core::provider::{
+        Branch, CreateBranchRequest, Database, DatabaseProvider, ObservedBranch,
+        ObservedBranchListing, ProviderCapabilities,
+    };
     use repobox_core::{ErrorKind, RepoboxError};
     use std::collections::BTreeMap;
     use std::fs;
@@ -3288,30 +3311,270 @@ mod tests {
         Cli, ColorChoice, EnvironmentSelector, StackCommand, StackListArgs, StackPruneArgs,
     };
     use crate::output::Output;
+    use crate::stamp::{StampIdentity, StampRequest, StampRunner};
+    use url::Url;
+
+    #[derive(Clone)]
+    struct AppFakeProvider {
+        branch: ObservedBranch,
+        present: Arc<AtomicBool>,
+        network_reads: Arc<AtomicUsize>,
+        deletes: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl DatabaseProvider for AppFakeProvider {
+        fn name(&self) -> &'static str {
+            "fake-xata"
+        }
+
+        async fn validate_auth(&self) -> repobox_core::Result<ProviderCapabilities> {
+            Ok(ProviderCapabilities::default())
+        }
+
+        async fn list_databases(&self, _organization: &str) -> repobox_core::Result<Vec<Database>> {
+            unreachable!("not used by stack routing proof")
+        }
+
+        async fn list_branches(
+            &self,
+            _organization: &str,
+            _database: &str,
+        ) -> repobox_core::Result<Vec<Branch>> {
+            unreachable!("observed listing is required")
+        }
+
+        async fn get_branch(
+            &self,
+            _organization: &str,
+            _database: &str,
+            _branch: &str,
+        ) -> repobox_core::Result<Branch> {
+            unreachable!("observed lookup is required")
+        }
+
+        async fn create_branch(
+            &self,
+            _request: &CreateBranchRequest,
+        ) -> repobox_core::Result<Branch> {
+            unreachable!("not used by stack routing proof")
+        }
+
+        async fn rename_branch(
+            &self,
+            _organization: &str,
+            _database: &str,
+            _branch: &str,
+            _new_name: &str,
+        ) -> repobox_core::Result<Branch> {
+            unreachable!("not used by stack routing proof")
+        }
+
+        async fn delete_branch(
+            &self,
+            _organization: &str,
+            _database: &str,
+            _branch: &str,
+        ) -> repobox_core::Result<()> {
+            unreachable!("immutable delete is required")
+        }
+
+        async fn list_observed_branches(
+            &self,
+            _organization: &str,
+            _database: &str,
+        ) -> repobox_core::Result<ObservedBranchListing> {
+            self.network_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(ObservedBranchListing {
+                branches: vec![self.branch.branch.clone()],
+                observed_at: self.branch.observed_at,
+            })
+        }
+
+        async fn get_observed_branch(
+            &self,
+            _organization: &str,
+            _database: &str,
+            _branch_id: &str,
+        ) -> repobox_core::Result<ObservedBranch> {
+            self.network_reads.fetch_add(1, Ordering::SeqCst);
+            if self.present.load(Ordering::SeqCst) {
+                Ok(self.branch.clone())
+            } else {
+                Err(RepoboxError::new(
+                    ErrorKind::NotFound,
+                    "branch_not_found",
+                    "fake branch absent",
+                ))
+            }
+        }
+
+        async fn delete_branch_by_id(
+            &self,
+            _organization: &str,
+            _database: &str,
+            _branch_id: &str,
+        ) -> repobox_core::Result<()> {
+            self.deletes.fetch_add(1, Ordering::SeqCst);
+            self.present.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn direct_connection_url(
+            &self,
+            _organization: &str,
+            _database: &str,
+            _branch: &str,
+        ) -> repobox_core::Result<Url> {
+            self.network_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(Url::parse("postgresql://localhost/fake").unwrap())
+        }
+    }
+
+    struct AppFakeStamp {
+        identity: StampIdentity,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl StampRunner for AppFakeStamp {
+        fn write<'a>(
+            &'a self,
+            _repository: &'a Path,
+            _direct_url: &'a Url,
+            _request: &'a StampRequest,
+            _cancellation: &'a OperationCancellation,
+        ) -> Pin<Box<dyn Future<Output = repobox_core::Result<()>> + Send + 'a>> {
+            Box::pin(async { unreachable!("not used by stack routing proof") })
+        }
+
+        fn verify<'a>(
+            &'a self,
+            _repository: &'a Path,
+            _direct_url: &'a Url,
+            _request: &'a StampRequest,
+            _cancellation: &'a OperationCancellation,
+        ) -> Pin<Box<dyn Future<Output = repobox_core::Result<()>> + Send + 'a>> {
+            Box::pin(async { unreachable!("not used by stack routing proof") })
+        }
+
+        fn runtime_role<'a>(
+            &'a self,
+            _repository: &'a Path,
+            _direct_url: &'a Url,
+            _request: &'a StampRequest,
+            _role: &'a str,
+            _password: &'a str,
+            _cancellation: &'a OperationCancellation,
+        ) -> Pin<Box<dyn Future<Output = repobox_core::Result<Url>> + Send + 'a>> {
+            Box::pin(async { unreachable!("not used by stack routing proof") })
+        }
+
+        fn inspect<'a>(
+            &'a self,
+            _repository: &'a Path,
+            _direct_url: &'a Url,
+            _cancellation: &'a OperationCancellation,
+        ) -> Pin<Box<dyn Future<Output = repobox_core::Result<StampIdentity>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                Ok(self.identity.clone())
+            })
+        }
+    }
 
     struct CountingRemoteFactory {
-        credential_loads: AtomicUsize,
-        provider_calls: AtomicUsize,
-        network_reads: AtomicUsize,
-        deletes: AtomicUsize,
+        credential_loads: Arc<AtomicUsize>,
+        provider_calls: Arc<AtomicUsize>,
+        network_reads: Arc<AtomicUsize>,
+        deletes: Arc<AtomicUsize>,
+        stamp_reads: Arc<AtomicUsize>,
+        provider: AppFakeProvider,
+        stamp: AppFakeStamp,
+        interactive: bool,
+        response: &'static str,
+        paths: RepoboxPaths,
+    }
+
+    impl CountingRemoteFactory {
+        fn new(interactive: bool, response: &'static str) -> Self {
+            let project_id = uuid::Uuid::parse_str("018f2c9a-1234-7123-8123-123456789abc").unwrap();
+            let environment = "feature-app-routing";
+            let name = provider_branch_name(project_id, environment).unwrap();
+            let created_at = chrono::Utc::now() - chrono::Duration::hours(100);
+            let branch = ObservedBranch {
+                branch: Branch {
+                    id: "branch-id-app-routing".to_owned(),
+                    name: name.clone(),
+                    state: "ready".to_owned(),
+                    ready: true,
+                    production: false,
+                    created_at,
+                },
+                observed_at: created_at + chrono::Duration::hours(100),
+            };
+            let network_reads = Arc::new(AtomicUsize::new(0));
+            let deletes = Arc::new(AtomicUsize::new(0));
+            let stamp_reads = Arc::new(AtomicUsize::new(0));
+            let root = tempfile::tempdir().unwrap().keep();
+            Self {
+                credential_loads: Arc::new(AtomicUsize::new(0)),
+                provider_calls: Arc::new(AtomicUsize::new(0)),
+                network_reads: Arc::clone(&network_reads),
+                deletes: Arc::clone(&deletes),
+                stamp_reads: Arc::clone(&stamp_reads),
+                provider: AppFakeProvider {
+                    branch,
+                    present: Arc::new(AtomicBool::new(true)),
+                    network_reads,
+                    deletes,
+                },
+                stamp: AppFakeStamp {
+                    identity: StampIdentity {
+                        project_id,
+                        environment: environment.to_owned(),
+                        provider: "xata".to_owned(),
+                        organization: "acme".to_owned(),
+                        database_name: "prj_demo".to_owned(),
+                        branch: name,
+                        namespace: namespace_prefix(project_id, environment).unwrap(),
+                        source_branch: environment.to_owned(),
+                    },
+                    reads: stamp_reads,
+                },
+                interactive,
+                response,
+                paths: RepoboxPaths {
+                    config_dir: root.join("config"),
+                    state_dir: root.join("state"),
+                    cache_dir: root.join("cache"),
+                },
+            }
+        }
     }
 
     impl RemoteStackFactory for CountingRemoteFactory {
+        fn confirm_prune(&self, cli: &Cli) -> repobox_core::Result<()> {
+            confirm_with(cli, "confirm?", self.interactive, || {
+                Ok(self.response.to_owned())
+            })
+        }
+
         fn provider(
             &self,
             _context: &crate::context::ProjectContext,
         ) -> repobox_core::Result<Box<dyn DatabaseProvider>> {
             self.credential_loads.fetch_add(1, Ordering::SeqCst);
             self.provider_calls.fetch_add(1, Ordering::SeqCst);
-            Err(RepoboxError::new(
-                ErrorKind::Runtime,
-                "injected_provider_construction",
-                "provider construction reached",
-            ))
+            Ok(Box::new(self.provider.clone()))
         }
 
         fn stamp_runner(&self) -> &dyn crate::stamp::StampRunner {
-            &crate::stamp::MANAGED_STAMP_RUNNER
+            &self.stamp
+        }
+
+        fn paths(&self, _context: &crate::context::ProjectContext) -> RepoboxPaths {
+            self.paths.clone()
         }
     }
 
@@ -3505,12 +3768,7 @@ services:
         assert_eq!(targets[0].database, "prj_demo");
         assert_eq!(targets[1].database, "prj_other");
 
-        let factory = CountingRemoteFactory {
-            credential_loads: AtomicUsize::new(0),
-            provider_calls: AtomicUsize::new(0),
-            network_reads: AtomicUsize::new(0),
-            deletes: AtomicUsize::new(0),
-        };
+        let factory = CountingRemoteFactory::new(false, "");
         let repository = tempfile::tempdir().unwrap();
         let local = stack_command_with_factory(
             &Cli {
@@ -3608,12 +3866,7 @@ services:
         .unwrap();
 
         for (dry_run, yes) in [(false, true), (true, false)] {
-            let allowed = CountingRemoteFactory {
-                credential_loads: AtomicUsize::new(0),
-                provider_calls: AtomicUsize::new(0),
-                network_reads: AtomicUsize::new(0),
-                deletes: AtomicUsize::new(0),
-            };
+            let allowed = CountingRemoteFactory::new(false, "");
             let result = stack_command_with_factory(
                 &Cli {
                     dry_run,
@@ -3633,11 +3886,83 @@ services:
                 &allowed,
             )
             .await;
-            assert_eq!(result.unwrap_err().code, "injected_provider_construction");
+            assert!(result.is_ok());
             assert_eq!(allowed.credential_loads.load(Ordering::SeqCst), 1);
             assert_eq!(allowed.provider_calls.load(Ordering::SeqCst), 1);
-            assert_eq!(allowed.network_reads.load(Ordering::SeqCst), 0);
-            assert_eq!(allowed.deletes.load(Ordering::SeqCst), 0);
+            assert!(allowed.network_reads.load(Ordering::SeqCst) > 0);
+            assert!(allowed.stamp_reads.load(Ordering::SeqCst) > 0);
+            assert_eq!(
+                allowed.deletes.load(Ordering::SeqCst),
+                usize::from(!dry_run)
+            );
+        }
+
+        for manifest in [
+            r#"
+version: 1
+project: { id: 018f2c9a-1234-7123-8123-123456789abc, name: demo }
+runtime: { driver: native, native: { command: ["true"] } }
+services:
+  db:
+    kind: postgres
+    primary: true
+    local: {}
+    remote: { provider: planetscale, organization: acme, database: demo, base_branch: main }
+    env: { pooled: DATABASE_URL, direct: DIRECT_DATABASE_URL }
+"#,
+            r#"
+version: 1
+project: { id: 018f2c9a-1234-7123-8123-123456789abc, name: demo }
+runtime: { driver: native, native: { command: ["true"] } }
+services:
+  xata:
+    kind: postgres
+    primary: true
+    local: {}
+    remote: { provider: xata, organization: acme, project: prj_demo, base_branch: preprod }
+    env: { pooled: DATABASE_URL, direct: DIRECT_DATABASE_URL }
+  planetscale:
+    kind: postgres
+    primary: false
+    local: {}
+    remote: { provider: planetscale, organization: acme, database: demo, base_branch: main }
+    env: { pooled: OTHER_URL, direct: OTHER_DIRECT_URL }
+"#,
+        ] {
+            fs::write(
+                repository
+                    .path()
+                    .join(repobox_core::config::CONFIG_FILE_NAME),
+                manifest,
+            )
+            .unwrap();
+            let refused = CountingRemoteFactory::new(false, "");
+            let error = stack_command_with_factory(
+                &Cli {
+                    dry_run: true,
+                    json: false,
+                    yes: false,
+                    no_input: true,
+                    repo: None,
+                    color: ColorChoice::Never,
+                    command: None,
+                },
+                &Output::new(false, ColorChoice::Never),
+                repository.path(),
+                StackCommand::List(StackListArgs {
+                    environment: EnvironmentSelector::default(),
+                    remote: true,
+                }),
+                &OperationCancellation::default(),
+                &refused,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, "provider_operation_unsupported");
+            assert_eq!(refused.credential_loads.load(Ordering::SeqCst), 0);
+            assert_eq!(refused.provider_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(refused.network_reads.load(Ordering::SeqCst), 0);
+            assert_eq!(refused.deletes.load(Ordering::SeqCst), 0);
         }
     }
 
@@ -3652,12 +3977,7 @@ services:
             color: ColorChoice::Never,
             command: None,
         };
-        let factory = CountingRemoteFactory {
-            credential_loads: AtomicUsize::new(0),
-            provider_calls: AtomicUsize::new(0),
-            network_reads: AtomicUsize::new(0),
-            deletes: AtomicUsize::new(0),
-        };
+        let factory = CountingRemoteFactory::new(false, "");
         let repository = tempfile::tempdir().unwrap();
         let result = stack_command_with_factory(
             &cli,
@@ -3675,6 +3995,25 @@ services:
         assert_eq!(factory.provider_calls.load(Ordering::SeqCst), 0);
         assert_eq!(factory.network_reads.load(Ordering::SeqCst), 0);
         assert_eq!(factory.deletes.load(Ordering::SeqCst), 0);
+
+        fs::write(
+            repository
+                .path()
+                .join(repobox_core::config::CONFIG_FILE_NAME),
+            r#"
+version: 1
+project: { id: 018f2c9a-1234-7123-8123-123456789abc, name: demo }
+runtime: { driver: native, native: { command: ["true"] } }
+services:
+  db:
+    kind: postgres
+    primary: true
+    local: {}
+    remote: { provider: xata, organization: acme, project: prj_demo, base_branch: preprod }
+    env: { pooled: DATABASE_URL, direct: DIRECT_DATABASE_URL }
+"#,
+        )
+        .unwrap();
 
         for (dry_run, yes, no_input, interactive, response, expected_code) in [
             (false, true, true, false, "", None),
@@ -3707,13 +4046,32 @@ services:
                 color: ColorChoice::Never,
                 command: None,
             };
-            let decision = confirm_with(&decision_cli, "confirm?", interactive, || {
-                Ok(response.to_owned())
-            });
+            let routed = CountingRemoteFactory::new(interactive, response);
+            let decision = stack_command_with_factory(
+                &decision_cli,
+                &Output::new(false, ColorChoice::Never),
+                repository.path(),
+                StackCommand::Prune(StackPruneArgs {
+                    older_than: Some("72h".to_owned()),
+                }),
+                &OperationCancellation::default(),
+                &routed,
+            )
+            .await;
             if let Some(code) = expected_code {
                 assert_eq!(decision.unwrap_err().code, code);
+                assert_eq!(routed.credential_loads.load(Ordering::SeqCst), 0);
+                assert_eq!(routed.provider_calls.load(Ordering::SeqCst), 0);
+                assert_eq!(routed.network_reads.load(Ordering::SeqCst), 0);
+                assert_eq!(routed.stamp_reads.load(Ordering::SeqCst), 0);
+                assert_eq!(routed.deletes.load(Ordering::SeqCst), 0);
             } else {
                 assert!(decision.is_ok());
+                assert_eq!(routed.credential_loads.load(Ordering::SeqCst), 1);
+                assert_eq!(routed.provider_calls.load(Ordering::SeqCst), 1);
+                assert!(routed.network_reads.load(Ordering::SeqCst) > 0);
+                assert!(routed.stamp_reads.load(Ordering::SeqCst) > 0);
+                assert_eq!(routed.deletes.load(Ordering::SeqCst), usize::from(!dry_run));
             }
         }
     }
