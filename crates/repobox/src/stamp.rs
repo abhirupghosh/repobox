@@ -49,6 +49,27 @@ pub trait StampRunner: Send + Sync {
         password: &'a str,
         cancellation: &'a OperationCancellation,
     ) -> Pin<Box<dyn Future<Output = Result<Url>> + Send + 'a>>;
+
+    /// Read the one non-secret identity row used to decide whether an
+    /// enumerated branch is eligible for pruning. Implementations which do
+    /// not support inspection fail closed by default.
+    fn inspect<'a>(
+        &'a self,
+        _repository: &'a Path,
+        _direct_url: &'a Url,
+        _cancellation: &'a OperationCancellation,
+    ) -> Pin<Box<dyn Future<Output = Result<StampIdentity>> + Send + 'a>> {
+        Box::pin(async {
+            Err(RepoboxError::new(
+                ErrorKind::Runtime,
+                "identity_stamp_inspection_unavailable",
+                "the identity-stamp runner cannot inspect this branch",
+            )
+            .with_suggestion(
+                "Do not prune the branch automatically; inspect its identity manually.",
+            ))
+        })
+    }
 }
 
 pub struct ManagedStampRunner;
@@ -93,6 +114,15 @@ impl StampRunner for ManagedStampRunner {
             password,
             cancellation,
         ))
+    }
+
+    fn inspect<'a>(
+        &'a self,
+        repository: &'a Path,
+        direct_url: &'a Url,
+        cancellation: &'a OperationCancellation,
+    ) -> Pin<Box<dyn Future<Output = Result<StampIdentity>> + Send + 'a>> {
+        Box::pin(inspect_stamp(repository, direct_url, cancellation))
     }
 }
 
@@ -198,6 +228,25 @@ async def main():
             result = await verify(connection, request)
             if result['status'] == 'matching':
                 result = await runtime_role(connection, os.environ['REPOBOX_STAMP_ROLE'], os.environ['REPOBOX_STAMP_PASSWORD'])
+        elif operation == 'inspect':
+            try:
+                rows = await connection.fetch('''
+                    SELECT project_id, environment, provider, organization, database_name,
+                           branch, namespace, source_branch
+                    FROM public._repobox_identity ORDER BY created_at DESC LIMIT 2
+                ''')
+            except asyncpg.UndefinedTableError:
+                rows = []
+            if len(rows) != 1:
+                result = {'status': 'missing'}
+            else:
+                row = rows[0]
+                result = {'status': 'identity', 'identity': {
+                    'project_id': row['project_id'], 'environment': row['environment'],
+                    'provider': row['provider'], 'organization': row['organization'],
+                    'database': row['database_name'], 'branch': row['branch'],
+                    'namespace': row['namespace'], 'source_branch': row['source_branch'],
+                }}
         else:
             raise RuntimeError('unknown identity stamp operation')
     finally:
@@ -220,6 +269,19 @@ pub struct StampRequest {
     pub base_branch: String,
 }
 
+/// Non-secret data read from exactly one `_repobox_identity` row.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StampIdentity {
+    pub project_id: Uuid,
+    pub environment: String,
+    pub provider: String,
+    pub organization: String,
+    pub database: String,
+    pub branch: String,
+    pub namespace: String,
+    pub source_branch: String,
+}
+
 impl StampRequest {
     #[must_use]
     pub fn json(&self) -> String {
@@ -232,6 +294,7 @@ enum Operation {
     Write,
     Verify,
     RuntimeRole,
+    Inspect,
 }
 
 impl Operation {
@@ -240,6 +303,7 @@ impl Operation {
             Self::Write => "write",
             Self::Verify => "verify",
             Self::RuntimeRole => "runtime_role",
+            Self::Inspect => "inspect",
         }
     }
 }
@@ -247,6 +311,8 @@ impl Operation {
 #[derive(Debug, Deserialize)]
 struct RunnerResponse {
     status: String,
+    #[serde(default)]
+    identity: Option<StampIdentity>,
 }
 
 pub async fn write_stamp(
@@ -329,6 +395,42 @@ pub async fn provision_runtime_role(
     .await?;
     interpret_identity(result)?;
     runtime_url(direct_url, role, password)
+}
+
+pub async fn inspect_stamp(
+    repository: &Path,
+    direct_url: &Url,
+    cancellation: &OperationCancellation,
+) -> Result<StampIdentity> {
+    let request = StampRequest {
+        project_id: Uuid::nil(),
+        environment: "inspection".to_owned(),
+        provider: "inspection".to_owned(),
+        organization: "inspection".to_owned(),
+        database: "inspection".to_owned(),
+        branch: "inspection".to_owned(),
+        namespace: "inspection".to_owned(),
+        source_branch: "inspection".to_owned(),
+        base_branch: "inspection-base".to_owned(),
+    };
+    let response = Box::pin(run(
+        repository,
+        direct_url,
+        &request,
+        Operation::Inspect,
+        None,
+        cancellation,
+    ))
+    .await?;
+    match response.status.as_str() {
+        "identity" => response.identity.ok_or_else(runner_protocol_error),
+        "missing" => Err(stamp_error(
+            "identity_stamp_missing",
+            "the database branch has no single _repobox_identity stamp",
+            "Do not prune the branch automatically.",
+        )),
+        _ => Err(runner_protocol_error()),
+    }
 }
 
 fn validate_request(request: &StampRequest) -> Result<()> {
@@ -1413,6 +1515,7 @@ esac
         assert!(
             interpret_identity(RunnerResponse {
                 status: "matching".to_owned(),
+                identity: None,
             })
             .is_ok()
         );
@@ -1427,6 +1530,7 @@ esac
             assert_eq!(
                 interpret_identity(RunnerResponse {
                     status: status.to_owned(),
+                    identity: None,
                 })
                 .unwrap_err()
                 .code,

@@ -35,7 +35,7 @@ use uuid::Uuid;
 
 use crate::cli::{
     AuthCommand, BootstrapChoice, Cli, Command, CompletionShell, ConfigCommand, EnvCommand,
-    HelpArgs, InitArgs, InitRuntime, JobCommand, ServiceCommand, TelemetryCommand,
+    HelpArgs, InitArgs, InitRuntime, JobCommand, ServiceCommand, StackCommand, TelemetryCommand,
 };
 use crate::context::{ProjectContext, requested_repository};
 use crate::credentials::CredentialStore;
@@ -71,7 +71,7 @@ pub async fn run(cli: Cli, output: &Output, cancellation: &OperationCancellation
             .await
         }
         Command::Stack(command) => {
-            let mut operation = Box::pin(crate::stack::dispatch(
+            let mut operation = Box::pin(stack_command(
                 &cli,
                 output,
                 &repository,
@@ -100,6 +100,59 @@ pub async fn run(cli: Cli, output: &Output, cancellation: &OperationCancellation
         Command::AgentContext(args) => agent_context(output, &repository, args.schemas).await,
         Command::Help(args) => help(output, &args),
     }
+}
+
+async fn stack_command(
+    cli: &Cli,
+    output: &Output,
+    repository: &Path,
+    command: StackCommand,
+    cancellation: &OperationCancellation,
+) -> Result<()> {
+    let remote_registry = matches!(&command, StackCommand::List(args) if args.remote)
+        || matches!(&command, StackCommand::Prune(_));
+    if !remote_registry {
+        return crate::stack::dispatch(cli, output, repository, command, cancellation).await;
+    }
+    if matches!(&command, StackCommand::Prune(_)) {
+        // Resolve every refusal/approval before configuration-derived remote
+        // dependencies, credentials, provider creation, jobs, or networking.
+        // Dry-run never prompts.
+        confirm(
+            cli,
+            "Prune identity-verified expired Xata sandbox branches?",
+        )?;
+    }
+
+    // This provider gate is deliberately before CredentialStore construction:
+    // local stack commands and unsupported remote configurations must not load
+    // a secret or authenticate just because a user asked for registry help.
+    let context = ProjectContext::load(repository)?;
+    if !matches!(
+        provider_remote(&context.config)?,
+        Some(RemoteServiceConfig::Xata { .. })
+    ) {
+        return Err(
+            repobox_core::stack_errors::StackErrorCode::ProviderOperationUnsupported
+                .error("stack remote listing and pruning are available only for Xata projects"),
+        );
+    }
+    let store = credential_store(&context.paths);
+    let provider = provider(&context.config, &store)?;
+    crate::stack::dispatch_remote(
+        cli,
+        output,
+        command,
+        cancellation,
+        crate::stack::RemoteStackDependencies {
+            config: &context.config,
+            repository: &context.repository,
+            paths: &context.paths,
+            provider: provider.as_ref(),
+            stamp_runner: &crate::stamp::MANAGED_STAMP_RUNNER,
+        },
+    )
+    .await
 }
 
 async fn maybe_update_notice(cli: &Cli, output: &Output) {
