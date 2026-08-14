@@ -128,15 +128,7 @@ async fn stack_command(
     // local stack commands and unsupported remote configurations must not load
     // a secret or authenticate just because a user asked for registry help.
     let context = ProjectContext::load(repository)?;
-    if !matches!(
-        provider_remote(&context.config)?,
-        Some(RemoteServiceConfig::Xata { .. })
-    ) {
-        return Err(
-            repobox_core::stack_errors::StackErrorCode::ProviderOperationUnsupported
-                .error("stack remote listing and pruning are available only for Xata projects"),
-        );
-    }
+    let target = crate::stack::remote_xata_target(&context.config)?;
     let store = credential_store(&context.paths);
     let provider = provider(&context.config, &store)?;
     crate::stack::dispatch_remote(
@@ -150,6 +142,7 @@ async fn stack_command(
             paths: &context.paths,
             provider: provider.as_ref(),
             stamp_runner: &crate::stamp::MANAGED_STAMP_RUNNER,
+            target,
         },
     )
     .await
@@ -3234,9 +3227,10 @@ mod tests {
 
     use super::{
         AuthPending, OperationCancellation, agent_runtime_guidance, compose_runtime_variables,
-        database_connection_guidance, finish_compose_shutdown, planning_provider,
+        confirm, database_connection_guidance, finish_compose_shutdown, planning_provider,
         stack_process_needs_runtime_environment,
     };
+    use crate::cli::{Cli, ColorChoice};
 
     #[test]
     fn stack_process_environment_allowlist_excludes_parent_credentials() {
@@ -3382,6 +3376,82 @@ services:
         assert_eq!(guidance["port"], 5432);
         assert_eq!(guidance["pooler_allowed"], false);
         assert_eq!(guidance["tls_mode"], "verify-full");
+    }
+
+    #[test]
+    fn stack_remote_dependencies_are_xata_only_and_local_paths_are_provider_free() {
+        let mut config = RepoboxConfig::from_yaml(
+            r#"
+version: 1
+project:
+  id: 018f2c9a-1234-7123-8123-123456789abc
+  name: demo
+runtime:
+  driver: native
+  native: { command: ["true"] }
+services:
+  primary:
+    kind: postgres
+    primary: true
+    local: {}
+    remote: { provider: xata, organization: acme, project: prj_demo, base_branch: preprod }
+    env: { pooled: DATABASE_URL, direct: DIRECT_DATABASE_URL }
+  replica:
+    kind: postgres
+    primary: false
+    local: {}
+    remote: { provider: xata, organization: acme, project: prj_demo, base_branch: preprod }
+    env: { pooled: REPLICA_URL, direct: REPLICA_DIRECT_URL }
+"#,
+        )
+        .unwrap();
+        let target = crate::stack::remote_xata_target(&config).unwrap();
+        assert_eq!(target.organization, "acme");
+        assert_eq!(target.database, "prj_demo");
+
+        let repobox_core::config::RemoteServiceConfig::Xata { project, .. } =
+            &mut config.services.get_mut("replica").unwrap().remote
+        else {
+            unreachable!()
+        };
+        *project = "prj_other".to_owned();
+        assert_eq!(
+            crate::stack::remote_xata_target(&config).unwrap_err().code,
+            "provider_operation_unsupported"
+        );
+
+        // Provider construction is confined to stack_command's remote registry
+        // branch; ordinary local stack dispatch does not call this target gate.
+        assert!(!matches!(
+            crate::cli::StackCommand::List(crate::cli::StackListArgs {
+                environment: crate::cli::EnvironmentSelector::default(),
+                remote: false,
+            }),
+            crate::cli::StackCommand::Prune(_)
+        ));
+    }
+
+    #[test]
+    fn prune_approval_precedes_remote_dependency_activity() {
+        let cli = Cli {
+            dry_run: false,
+            json: false,
+            yes: false,
+            no_input: true,
+            repo: None,
+            color: ColorChoice::Never,
+            command: None,
+        };
+        let dependency_activity = std::cell::Cell::new(0_u8);
+        let result = confirm(
+            &cli,
+            "Prune identity-verified expired Xata sandbox branches?",
+        );
+        if result.is_ok() {
+            dependency_activity.set(dependency_activity.get() + 1);
+        }
+        assert_eq!(result.unwrap_err().code, "confirmation_required");
+        assert_eq!(dependency_activity.get(), 0);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use url::Url;
 
 use repobox_core::provider::{
     Branch, ConnectionUrls, CreateBranchRequest, Database, DatabaseProvider, DatabaseRole,
-    ObservedBranch, ProviderCapabilities,
+    ObservedBranch, ObservedBranchListing, ProviderCapabilities,
 };
 use repobox_core::{ErrorKind, RepoboxError, Result};
 
@@ -758,17 +758,14 @@ impl DatabaseProvider for XataClient {
         &self,
         organization: &str,
         database: &str,
-    ) -> Result<Vec<ObservedBranch>> {
+    ) -> Result<ObservedBranchListing> {
         let (branches, observed_at) = self
             .list_observed_branch_responses(organization, database)
             .await?;
-        Ok(branches
-            .into_iter()
-            .map(|branch| ObservedBranch {
-                branch: map_branch(branch),
-                observed_at,
-            })
-            .collect())
+        Ok(ObservedBranchListing {
+            branches: branches.into_iter().map(map_branch).collect(),
+            observed_at,
+        })
     }
 
     async fn get_observed_branch(
@@ -1095,6 +1092,48 @@ mod tests {
         assert_eq!(branches[0].name, "rbx-example");
         assert_eq!(branches[0].state, "unknown");
         assert!(!branches[0].ready);
+    }
+
+    #[tokio::test]
+    async fn observed_branch_time_requires_same_response_date() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/organizations/acme/projects/prj_123/branches"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("date", "Fri, 14 Aug 2026 05:00:00 GMT")
+                    .set_body_json(serde_json::json!({"branches": [branch_summary()]})),
+            )
+            .mount(&server)
+            .await;
+        let client = XataClient::with_base_url(credentials(), defaults(), server.uri()).unwrap();
+        let listing = client
+            .list_observed_branches("acme", "prj_123")
+            .await
+            .unwrap();
+        assert_eq!(listing.branches.len(), 1);
+        assert_eq!(
+            listing.observed_at,
+            DateTime::parse_from_rfc2822("Fri, 14 Aug 2026 05:00:00 GMT")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+
+        let invalid_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("date", "not-an-http-date")
+                    .set_body_json(serde_json::json!({"branches": [branch_summary()]})),
+            )
+            .mount(&invalid_server)
+            .await;
+        let invalid = XataClient::with_base_url(credentials(), defaults(), invalid_server.uri())
+            .unwrap()
+            .list_observed_branches("acme", "prj_123")
+            .await
+            .unwrap_err();
+        assert_eq!(invalid.code, "xata_branch_listing_unavailable");
     }
 
     #[tokio::test]

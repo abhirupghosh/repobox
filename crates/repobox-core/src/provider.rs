@@ -58,6 +58,15 @@ pub struct ObservedBranch {
     pub observed_at: DateTime<Utc>,
 }
 
+/// A complete branch listing and the control-plane time from the exact
+/// response that supplied it. This operational type is intentionally absent
+/// from the public contract-schema registry.
+#[derive(Clone, Debug)]
+pub struct ObservedBranchListing {
+    pub branches: Vec<Branch>,
+    pub observed_at: DateTime<Utc>,
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct Backup {
     pub id: String,
@@ -160,7 +169,7 @@ pub trait DatabaseProvider: Send + Sync {
         &self,
         _organization: &str,
         _database: &str,
-    ) -> Result<Vec<ObservedBranch>> {
+    ) -> Result<ObservedBranchListing> {
         Err(provider_operation_unsupported(
             self.name(),
             "list branches with provider-observed time",
@@ -448,6 +457,24 @@ mod tests {
         assert_unsupported(block_on_ready(
             provider.direct_connection_url("org", "db", "branch"),
         ));
+    }
+
+    #[test]
+    fn observed_branch_methods_default_to_unsupported() {
+        let provider = BranchOnlyProvider;
+        assert_unsupported(block_on_ready(
+            provider.list_observed_branches("org", "database"),
+        ));
+        assert_unsupported(block_on_ready(provider.get_observed_branch(
+            "org",
+            "database",
+            "branch-id",
+        )));
+        assert_unsupported(block_on_ready(provider.delete_branch_by_id(
+            "org",
+            "database",
+            "branch-id",
+        )));
     }
 
     #[test]
