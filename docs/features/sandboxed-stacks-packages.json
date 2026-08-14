@@ -4659,10 +4659,11 @@
    "repo": "repobox",
    "depends_on": [
     "AX-5",
-    "P1A-3",
-    "P1A-5",
-    "P1B-3",
-    "P4-3"
+   "P1A-3",
+   "P1A-5",
+   "P1B-3",
+    "P1B-12",
+   "P4-3"
    ],
    "context": [
     {
@@ -6926,7 +6927,8 @@
     "REACHABLE-ONLY OVERRIDE: select/start a state only if it is both reachable and resolved local. Apply guards only within that same closure. `web` local consuming `api` shared reaches zero state, even if api or unrelated state declarations contain local recipes. A non-local or unreachable incomplete local recipe remains parseable and inactive.",
     "VALIDATION/ZERO-ACTIVITY OVERRIDE: `container_port` is optional at parse time but, together with image, host_port, and non-empty command, mandatory for a reachable local state. Reject unknown targets, self/cycles, missing local-code exec, and incomplete reachable recipes before any secrets, credential/provider/network activity, job/state write, guard, generated file, or runtime/process construction. Tests must prove this with injected counters, not source inspection.",
     "COMPATIBILITY OVERRIDE: retain schema_version 1 and deny_unknown_fields. Do not silently map legacy ambiguous `port`/`args` onto host/container/command semantics. The committed fixture explicitly migrates to the new fields; regenerate workspace-config-v1.json rather than hand editing it. Preserve AX-3 wire types and defer all final JSON goldens to AX-6.",
-    "FIXTURE OVERRIDE: add only verified explicit dependencies to the committed fixture. Keep its web-local -> api-shared topology testable as a zero-state case. Do not add secrets, URLs, provider data, or a guessed Temporal/Redis/NATS edge."
+    "FIXTURE OVERRIDE: add only verified explicit dependencies to the committed fixture. Keep its web-local -> api-shared topology testable as a zero-state case. Do not add secrets, URLs, provider data, or a guessed Temporal/Redis/NATS edge.",
+    "SUCCESSOR OVERRIDE: P4-4 directly depends on P1B-12 for its declared workspace successor edit, while P4-8 remains serialized after P4-4. The stack.rs successor path remains P1B-12 -> P3-6 -> P4-4 -> P4-8. Do not remove or replace these edges with prose-only ordering."
    ]
   }
  ]
