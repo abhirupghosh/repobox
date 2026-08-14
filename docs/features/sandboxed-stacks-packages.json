@@ -45,7 +45,7 @@
    "id": "D7",
    "decision": "Reusable process supervision without adding tokio/nix process APIs to repobox-core",
    "blocks": [],
-   "recommendation": "RESOLVED 2026-08-13 (user): new published repobox-process workspace crate, no feature flag; dependency direction repobox-core <- repobox-process <- runtime adapters; add it to both release arrays and docs/architecture.md."
+   "recommendation": "RESOLVED 2026-08-13 (user): new published repobox-process workspace crate, no feature flag; dependency direction repobox-core <- repobox-process <- runtime adapters; live-child, log-stream, cancellation, and destructive-cleanup extensions remain process-owned; add the crate to both release arrays and docs/architecture.md."
   },
   {
    "id": "D8",
@@ -103,7 +103,9 @@
   "crates/repobox/tests/cli.rs": "Append-only test modules; concurrent packages use separate #[test] fns; rebase conflicts are trivial.",
   "crates/repobox/tests/fixtures/neura-workspace/": "Serialized current fixture ownership P1A-3 -> P2-9 -> P1B-12. P1A-3 creates the sole fixture; P2-9 edits only its postgres branch descriptor; P1B-12 owns only the explicit topology/container-field transition. Any later editor must register a package and depend on P1B-12; all other consumers reference it without copying.",
   "crates/repobox/tests/golden.rs + crates/repobox/tests/golden/stack_plan_branched_backend.json": "AX-6 creates the golden system. P2-9 is the only serialized post-AX-6 editor and may change only the branched-backend test/fixture to record the exact secret-free existing PlannedCall object sequence while proving zero execution; it may not edit public wire types.",
-  "crates/repobox/src/secrets.rs": "Serialized secret-materialization chain P1B-4 -> P1B-10 -> P1B-11; P1B-11 adds ordered backend composition only and preserves all existing source behavior."
+  "crates/repobox/src/secrets.rs": "Serialized secret-materialization chain P1B-4 -> P1B-10 -> P1B-11; P1B-11 adds ordered backend composition only and preserves all existing source behavior.",
+  "crates/repobox-process/src/lib.rs runtime extensions": "Serialized registered-package chain P3-3 -> P3-4 -> P3-5 -> P3-4A. Merged corrective PRs #134 and #136 refined the P3-4 seam but are not package IDs or dependency nodes. P3-4A adds only the process-owned object-safe cleanup extension plus secret-free identity/report types; core remains free of process and cancellation APIs.",
+  "crates/repobox-runtime-compose destructive cleanup": "Serialized P3-1 -> P3-2 -> P3-4 -> P3-4A -> P3-6. P3-4A owns pre-start volume validation, exact-label injection/inspection, and immutable-ID-bounded destructive Compose cleanup in the transient resolved model; P3-6 only persists/consumes the identity and report, while P3-7's pure generator remains unchanged."
  },
  "packages": [
   {
@@ -3904,6 +3906,145 @@
    ]
   },
   {
+   "id": "P3-4A",
+   "title": "Ownership-bounded destructive Compose cleanup",
+   "goal": "Give the process-owned runtime extension a fail-closed destructive-cleanup seam and make Compose remove only resources proven to belong to one durable stack invocation, so stack down and failed-start rollback can be idempotent without deleting a same-name foreign project or an external/shared volume.",
+   "repo": "repobox",
+   "depends_on": [
+    "P1B-9",
+    "P3-2",
+    "P3-4",
+    "P3-5"
+   ],
+   "context": [
+    {
+     "path": "crates/repobox-process/src/lib.rs",
+     "why": "P3-4's object-safe process-owned runtime extension and OperationCancellation live here; destructive cleanup needs the same dependency direction and must not put cancellation or live-process APIs in repobox-core."
+    },
+    {
+     "path": "crates/repobox-runtime-compose/src/driver.rs",
+     "why": "ComposeRuntime currently implements stop as transformed `docker compose stop`; this package adds pre-start volume validation, exact ownership inspection, and immutable-ID-bounded destructive cleanup without changing ordinary stop/restart/status/log behavior."
+    },
+    {
+     "path": "crates/repobox-runtime-native/src/driver.rs",
+     "why": "NativeRuntime must implement the new extension source-compatibly as bounded process cleanup only; it never gains Docker/resource deletion behavior."
+    },
+    {
+     "path": "crates/repobox/src/stack.rs",
+     "why": "Read-only context for P1B-9's UUID invocation identity, same-inode journal lock, compare-and-remove discipline, and recoverable cleanup semantics. P3-4A must not edit or duplicate this journal; P3-6 persists the cleanup identity/report."
+    },
+    {
+     "path": "docs/architecture.md",
+     "why": "Document the stop-versus-destroy boundary, exact-label authority, external-resource preservation, and inspect-before-delete invariant."
+    },
+    {
+     "path": "docs/agent-contract.md",
+     "why": "Register stable ambiguity and incomplete-cleanup codes with suggestions; callers must distinguish safe retry from a conflict that forbids mutation."
+    },
+    {
+     "path": "https://github.com/abhirupghosh/repobox/issues/157",
+     "why": "The tracking issue and coding-agent prompt; packages.json and corrections remain binding."
+    }
+   ],
+   "changes": [
+    {
+     "file": "crates/repobox-process/src/lib.rs",
+     "action": "edit",
+     "detail": "Add secret-free serializable RuntimeCleanupIdentity, RuntimeCleanupAuthority, RuntimeDeclaredExternal, RuntimeOwnedResource, RuntimeCleanupReport, RuntimeCleanupFailure, and an object-safe RuntimeCleanupDriver extension over RuntimeLogDriver. Identity contains a typed canonical stack invocation UUID, runtime instance, driver kind, driver resource id (Compose project name), and an optional driver-prepared authority (None for Native). Compose authority is schema_version 1 plus a deterministic sorted/deduplicated list of exact normalized declared external volume/network kind+engine-name pairs and a lowercase SHA-256 of the canonical secret-free transformed ownership projection that produced the list; the projection includes service-to-resource attachments, resource kind/name/external disposition, and reserved ownership labels but excludes all environment/build values, commands, credentials, and other secret-bearing fields. Validate every field, reject duplicate/unknown kinds and malformed hashes, and never accept an authority derived from a reread mutable file after start. The method receives OperationCancellation and returns either a report or a failure carrying both RepoboxError and a deterministic deleted/preserved/remaining report so P3-6 can persist recovery state. Each report entry carries resource kind plus immutable ID where Docker supplies one and an explicit owned/non-owned disposition. A preserved non-external volume carries its inspected name and no-immutable-delete-authority reason and is also remaining; a declared external may be reported as non-owned/preserved but is never remaining. Native cleanup is stop-only and reports no resource deletion. Keep all process/cancellation types out of repobox-core and prove Box<dyn RuntimeCleanupDriver> object safety."
+    },
+    {
+     "file": "crates/repobox-process/Cargo.toml",
+     "action": "edit",
+     "detail": "Add serde.workspace and uuid.workspace for the secret-free durable cleanup types; preserve every existing dependency and lint."
+    },
+    {
+     "file": "Cargo.lock",
+     "action": "edit",
+     "detail": "Commit only Cargo's generated repobox-process dependency-list change; never hand-edit or churn unrelated versions."
+    },
+    {
+     "file": "crates/repobox-runtime-compose/src/driver.rs",
+     "action": "edit",
+     "detail": "Add an optional validated cleanup identity to ComposeRuntime through an additive builder/constructor seam used later by P3-6; existing callers remain stop-only. When identity is present, reject every anonymous volume declaration or service mount before `docker compose up` or any Docker mutation with stable Usage code compose_cleanup_anonymous_volume_unsupported and a corrective suggestion. Then inject deterministic `com.neura.repobox.*` labels for managed=true, invocation, instance, driver, and driver-resource into every surviving service and every non-external named volume/network in the transient resolved ComposeProject, adding an explicit labeled default network when necessary. Reject conflicting reserved labels before `up`. External volumes/networks are never relabeled or included in the owned set. Before any Docker start/mutation, prepare and return the secret-free normalized RuntimeCleanupAuthority from this exact validated transformed project; P3-6 must fsync the completed identity+authority before calling start. Managed start must remove/forbid `--remove-orphans` and every equivalent start-time orphan-pruning or project-wide mutation. After the durable authority is supplied back to the runtime and before spawning `up`, inspect every pre-existing container, volume, and network selected by the exact Compose project label plus their Docker resource attachments. Permit an exact durable declared external without ownership labels, and permit an existing managed resource only when its complete ownership-label tuple matches this exact durable invocation/instance/project identity. This is the sole resume/idempotent-start path. Any foreign, unlabeled, mismatched, duplicate, or uninspectable same-project resource or undeclared attachment returns compose_cleanup_identity_ambiguous with zero mutation; it survives and blocks start. `up` may then reconcile only the transformed services/resources without orphan pruning. On cleanup/retry require the durable authority and use it without rereading or regenerating mutable Compose input. Implement RuntimeCleanupDriver without changing RuntimeDriver::stop."
+    },
+    {
+     "file": "crates/repobox-runtime-compose/src/driver.rs",
+     "action": "edit",
+     "detail": "Destructive cleanup requires a validated identity whose instance and driver-resource exactly match this runtime and a valid durable RuntimeCleanupAuthority prepared before start. Inspect the complete Docker resource set selected by the exact Compose project label across containers, volumes, and networks and every mount/resource referenced by each exact-owned container. Before the ownership-tuple gate, classify an attachment as external only when its exact kind+engine-name occurs in the durable normalized authority; structurally classified bind mounts remain non-Docker attachments outside the owned-resource set. An attachment matching exactly one durable declared external is preserved, may be listed as non-owned/preserved in the report, and is excluded from ownership candidates; it does not require repobox labels and can never authorize deletion. Every Docker resource attachment absent from that durable external set remains an ownership candidate and must carry the complete exact ownership-label tuple. Any unlabeled, mismatched, duplicate, uninspectable, multiply-classified, missing-authority, or otherwise ambiguous candidate returns Conflict code compose_cleanup_identity_ambiguous with a zero-mutation report before any destructive command. Cleanup may optionally regenerate a secret-free projection only to compare its hash for drift diagnostics; mismatch never blocks use of the durable authority and never adds/removes an exclusion. Never classify from current manifest/generated content, name, project label, prefix, container attachment alone, repository path, or a post-start regenerated hash. Capture immutable Docker IDs only for the exact-owned containers and networks, and mutate only those captured identities using direct argv (`docker container rm --force <container-id>`, then `docker network rm <network-id>`); never invoke project-scoped `docker compose down`, a shell, or a name/prefix-based delete loop. A same-project resource created after the inspection snapshot is not in the captured ID set and must survive. Docker volumes have no immutable-ID compare-and-delete authority, so cleanup must preserve every non-external volume, include it in the typed remaining report, and return Runtime code compose_cleanup_incomplete with an actionable manual-cleanup suggestion; automatic successful cleanup is supported only when the exact-owned volume set is empty. Durable declared external attachments do not make cleanup incomplete. On success, nonzero exit, cancellation, or lost response, re-inspect the exact identity. An absent owned set is idempotent success. Any remaining exact-owned container, network, or preserved non-external volume returns compose_cleanup_incomplete; do not claim completion or broaden the next retry. Cap and redact diagnostics through existing process conventions."
+    },
+    {
+     "file": "crates/repobox-runtime-compose/tests/cleanup.rs",
+     "action": "create",
+     "detail": "Hermetic fake-Docker tests record argv/stdin and model inspect responses without a daemon. Cover exact immutable-ID removal, a same-project-name foreign/unlabeled resource causing zero mutation, a foreign same-project resource injected after inspection surviving exact-ID cleanup, and successful exact-ID deletion of owned containers/networks while durable declared external volume/network attachments are present, survive byte-identical, never require ownership labels, and never appear in delete argv. Add foreign_same_project_orphan_blocks_start_without_pruning: inject a pre-existing unlabeled same-project orphan before start, assert the start and delete argv contain no `--remove-orphans` or equivalent pruning command, and prove compose_cleanup_identity_ambiguous with zero mutation while the orphan survives. In the same table prove a retry with only pre-existing resources carrying the complete exact durable identity tuple plus exact durable externals is allowed and invokes `up` without orphan pruning. Add durable_external_authority_is_not_broadened_by_mutated_input: prepare authority, simulate its fsynced reload after a crash, mutate both manifest/generated Compose input between up and down, and prove cleanup still uses only the original authority; originally declared externals survive, a newly declared or renamed exclusion gains no authority, and an undeclared/unlabeled attachment fails closed with zero mutation. Also cover missing/invalid authority failing closed, rejection of an anonymous volume before any resource-creation invocation, preservation/reporting of a non-external named volume because Docker lacks immutable volume deletion authority, partial exact-ID removal leaving typed remaining resources, cancellation that kills/reaps the child and retains a retryable report, and retry/idempotent absent-state success. Assert exact stable codes, suggestions, and that neither secret-bearing project fields nor unbounded Docker diagnostics enter authority/identity/report/error text."
+    },
+    {
+     "file": "crates/repobox-runtime-native/src/driver.rs",
+     "action": "edit",
+     "detail": "Implement RuntimeCleanupDriver with the source-compatible stop-only semantics: verify the identity names this exact native instance, use the existing managed-child bounded shutdown/reap path, and report no Docker/resource deletion. Preserve every native error and log lifecycle invariant."
+    },
+    {
+     "file": "docs/architecture.md",
+     "action": "edit",
+     "detail": "Add the Compose destructive-cleanup boundary: stop is reversible process control; cleanup is exact-invocation destruction; inspect and exact-label match precede mutation; external/shared/foreign resources are preserved; partial/cancelled cleanup remains recoverable and retryable."
+    },
+    {
+     "file": "docs/agent-contract.md",
+     "action": "edit",
+     "detail": "Append compose_cleanup_anonymous_volume_unsupported (Usage: replace the anonymous mount with an explicitly managed or external named volume before start), compose_cleanup_identity_ambiguous (Conflict: inspect identity; never retry destructively unchanged), and compose_cleanup_incomplete (Runtime: retain state/report and retry the same identity after inspection or perform the reported manual volume cleanup) to the stable error table."
+    }
+   ],
+   "acceptance": [
+    {
+     "check": "the process-owned cleanup extension is object-safe and native defaults to bounded stop-only cleanup",
+     "command": "bash -o pipefail -c 'cargo test -p repobox-process --lib --locked runtime_cleanup_extension_is_object_safe -- --list | grep -qx \"tests::runtime_cleanup_extension_is_object_safe: test\"' && cargo test -p repobox-process --lib --locked tests::runtime_cleanup_extension_is_object_safe -- --exact && bash -o pipefail -c 'cargo test -p repobox-runtime-native --lib --locked cleanup_is_bounded_stop_only -- --list | grep -qx \"driver::tests::cleanup_is_bounded_stop_only: test\"' && cargo test -p repobox-runtime-native --lib --locked driver::tests::cleanup_is_bounded_stop_only -- --exact"
+    },
+    {
+     "check": "exact labels and immutable Docker IDs authorize cleanup while same-name and post-inspection foreign resources survive",
+     "command": "bash -o pipefail -c 'cargo test -p repobox-runtime-compose --test cleanup --locked exact_owned_resources_are_removed -- --list | grep -qx \"exact_owned_resources_are_removed: test\"' && cargo test -p repobox-runtime-compose --test cleanup --locked exact_owned_resources_are_removed -- --exact && bash -o pipefail -c 'cargo test -p repobox-runtime-compose --test cleanup --locked same_name_foreign_project_fails_before_mutation -- --list | grep -qx \"same_name_foreign_project_fails_before_mutation: test\"' && cargo test -p repobox-runtime-compose --test cleanup --locked same_name_foreign_project_fails_before_mutation -- --exact && bash -o pipefail -c 'cargo test -p repobox-runtime-compose --test cleanup --locked foreign_same_project_resource_created_after_snapshot_survives_exact_id_cleanup -- --list | grep -qx \"foreign_same_project_resource_created_after_snapshot_survives_exact_id_cleanup: test\"' && cargo test -p repobox-runtime-compose --test cleanup --locked foreign_same_project_resource_created_after_snapshot_survives_exact_id_cleanup -- --exact"
+    },
+    {
+     "check": "managed start never prunes orphans, blocks a pre-existing foreign same-project orphan with zero mutation, and permits only exact-identity resume",
+     "command": "bash -o pipefail -c 'cargo test -p repobox-runtime-compose --test cleanup --locked foreign_same_project_orphan_blocks_start_without_pruning -- --list | grep -qx \"foreign_same_project_orphan_blocks_start_without_pruning: test\"' && cargo test -p repobox-runtime-compose --test cleanup --locked foreign_same_project_orphan_blocks_start_without_pruning -- --exact"
+    },
+    {
+     "check": "declared external attachments allow exact-owned cleanup and survive, anonymous volumes fail before creation, and non-external named volumes fail closed without immutable delete authority",
+     "command": "bash -o pipefail -c 'cargo test -p repobox-runtime-compose --test cleanup --locked external_and_foreign_resources_are_preserved -- --list | grep -qx \"external_and_foreign_resources_are_preserved: test\"' && cargo test -p repobox-runtime-compose --test cleanup --locked external_and_foreign_resources_are_preserved -- --exact && bash -o pipefail -c 'cargo test -p repobox-runtime-compose --test cleanup --locked durable_external_authority_is_not_broadened_by_mutated_input -- --list | grep -qx \"durable_external_authority_is_not_broadened_by_mutated_input: test\"' && cargo test -p repobox-runtime-compose --test cleanup --locked durable_external_authority_is_not_broadened_by_mutated_input -- --exact && bash -o pipefail -c 'cargo test -p repobox-runtime-compose --test cleanup --locked anonymous_volumes_are_rejected_before_resource_creation -- --list | grep -qx \"anonymous_volumes_are_rejected_before_resource_creation: test\"' && cargo test -p repobox-runtime-compose --test cleanup --locked anonymous_volumes_are_rejected_before_resource_creation -- --exact && bash -o pipefail -c 'cargo test -p repobox-runtime-compose --test cleanup --locked named_volumes_without_immutable_delete_authority_are_preserved_and_reported -- --list | grep -qx \"named_volumes_without_immutable_delete_authority_are_preserved_and_reported: test\"' && cargo test -p repobox-runtime-compose --test cleanup --locked named_volumes_without_immutable_delete_authority_are_preserved_and_reported -- --exact"
+    },
+    {
+     "check": "partial removal, cancellation, retry, and already-absent state stay machine-recoverable and idempotent",
+     "command": "bash -o pipefail -c 'cargo test -p repobox-runtime-compose --test cleanup --locked partial_removal_reports_exact_remaining_resources -- --list | grep -qx \"partial_removal_reports_exact_remaining_resources: test\"' && cargo test -p repobox-runtime-compose --test cleanup --locked partial_removal_reports_exact_remaining_resources -- --exact && bash -o pipefail -c 'cargo test -p repobox-runtime-compose --test cleanup --locked cancellation_is_reaped_and_retry_is_idempotent -- --list | grep -qx \"cancellation_is_reaped_and_retry_is_idempotent: test\"' && cargo test -p repobox-runtime-compose --test cleanup --locked cancellation_is_reaped_and_retry_is_idempotent -- --exact"
+    },
+    {
+     "check": "stable cleanup errors are documented and public schemas do not drift",
+     "command": "grep -q 'compose_cleanup_anonymous_volume_unsupported' docs/agent-contract.md && grep -q 'compose_cleanup_identity_ambiguous' docs/agent-contract.md && grep -q 'compose_cleanup_incomplete' docs/agent-contract.md && scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas"
+    },
+    {
+     "check": "format, lint, locked workspace tests, and the bundled package gate pass",
+     "command": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && cargo test --workspace --all-targets --locked && scripts/verify-package.sh"
+    }
+   ],
+   "out_of_scope": [
+    "crates/repobox-core/src/runtime.rs and every public AX-3 stack wire type/schema; process-owned cleanup/cancellation must not create a core dependency cycle.",
+    "crates/repobox/src/app.rs, stack.rs, main.rs, supervisor.rs, CLI grammar, durable stack journal writes, stack down wiring, and failed-start rollback orchestration; P3-6 persists and consumes this seam.",
+    "Provider/Xata branch deletion, P2 jobs/stamps/preflight/prune, database credentials, Infisical, or any remote resource cleanup.",
+    "Deleting any Docker resource based only on name, Compose project label, prefix, repository path, current manifest, or absence from the current generated file.",
+    "External volumes/networks, shared resources, bind mounts, images, build cache, and resources owned by another invocation or tool.",
+    "P3-8 TUI behavior and every P4 hosted/image/registry surface."
+   ],
+   "agent_brief": "Implement the process-owned destructive-cleanup extension and exact-ownership Compose adapter, not stack orchestration. Use P1B-9's canonical invocation UUID plus runtime instance and exact Compose project as a secret-free RuntimeCleanupIdentity. Reject anonymous volumes before any Docker creation call, then inject the complete label tuple only into ComposeRuntime's transient resolved project before up; do not edit P3-7's pure generated source YAML. Prepare a schema-v1 secret-free RuntimeCleanupAuthority containing the normalized exact declared external volume/network set and canonical ownership-projection hash for P3-6 to fsync before start. Managed start must never pass `--remove-orphans` or perform equivalent broad pruning. Before `up`, inspect the complete pre-existing same-project resource/attachment set: allow only exact durable externals or resources carrying the complete current durable identity tuple. This permits an exact-identity resume; every foreign/unlabeled/mismatched resource survives and blocks start with zero mutation. On cleanup/retry use only the durable authority; mutable reread/regenerated input may diagnose drift but never broaden or remove exclusions. Every attachment absent from the durable external set must carry the full exact tuple and ambiguity means zero mutation. Capture immutable exact-owned container/network IDs and delete only those IDs, never project-scoped Compose down. Preserve and report non-external volumes because Docker exposes no immutable-ID compare-and-delete seam. Re-inspect after mutation, cancellation, or failure and return a typed deleted/preserved/remaining report. External/shared/foreign resources are never targets. A fully absent exact-owned set is idempotent success. Native cleanup remains bounded stop-only. Keep all cancellation/live-process APIs out of core and leave fsynced persistence/wiring to P3-6.",
+   "size": "M",
+   "corrections": [
+    "DEPENDENCY/HOT-FILE OVERRIDE: the registered chain is P3-4 -> P3-5 -> P3-4A. Merged corrective PRs #134 and #136 refined the P3-4 process extension but are not package IDs or dependency nodes. P3-4A also follows the merged P1B-9 lifecycle and P3-2 transform safety. P3-6 depends directly on P3-4A and is the only owner of app.rs/stack.rs/supervisor persistence and orchestration. P3-7 remains a separate converging dependency of P3-6; P3-4A must not edit its pure generator API.",
+    "D7 OVERRIDE: cleanup identity/report/cancellation and RuntimeCleanupDriver live in repobox-process beside RuntimeLogDriver. Do not add process, cancellation, Docker, or cleanup APIs to repobox-core::RuntimeDriver. RuntimeCleanupDriver must remain object-safe.",
+    "AUTHORITY OVERRIDE: Compose project name or Docker Compose's project label is necessary but never sufficient. Before start, prepare a secret-free schema-v1 authority from the validated transient ComposeProject: normalized sorted exact declared external kind+engine-name pairs plus a canonical ownership-projection SHA-256. P3-6 fsyncs it with the identity before Docker mutation. Cleanup partitions only durable declared externals as non-owned/preserved; mutable reread/regenerated input cannot broaden or remove exclusions. Destruction requires the complete exact repobox ownership-label tuple to match the validated durable invocation/instance/project identity on every remaining candidate; one missing-authority, undeclared, ambiguous, or uninspectable candidate means zero mutation.",
+    "START-SAFETY OVERRIDE: a cleanup-aware Compose start must never pass `--remove-orphans` or invoke any equivalent orphan-pruning, project-scoped deletion, or broad mutation. After P3-6 has durably fsynced identity+authority and before spawning `up`, inspect all pre-existing containers/volumes/networks selected by the exact Compose project label and every attached Docker resource. Exact durable declared externals are allowed without ownership labels. Every other resource must carry the complete exact current invocation/instance/project label tuple; that exact match is the only resume/idempotent-start authorization. A foreign, unlabeled, mismatched, duplicate, or uninspectable resource survives and returns compose_cleanup_identity_ambiguous with zero mutation. Acceptance must inspect all recorded start/delete argv and prove no orphan-pruning flag or command exists.",
+    "RESOURCE OVERRIDE: reject anonymous volume declarations and mounts before `docker compose up` or any Docker mutation. The owned set is containers plus non-external Compose volumes/networks for this exact identity. Inject ownership labels only into the transient resolved project before up; leave P3-7 generated source YAML unchanged. Normalize declared external volume/network names from that transformed model into durable authority before start, preserve them without requiring repobox labels, and exclude only exact durable declared external attachments from the ownership-candidate gate. An attachment newly declared/renamed only in mutable post-start input gains no authority; an undeclared/unlabeled attachment remains ambiguous and fails before mutation. Bind mounts, images, build cache, shared resources, and foreign/unlabeled resources are never deleted. Add an explicit labeled default network so it is classifiable. Preserve and report every non-external named volume because Docker does not provide immutable-ID compare-and-delete authority; durable declared externals may be reported as non-owned/preserved but do not make cleanup incomplete.",
+    "RECOVERY OVERRIDE: inspect before mutation and re-inspect after success, nonzero exit, cancellation, or lost response. Persist nothing here; return deterministic typed deleted/preserved/remaining resources with explicit owned/non-owned disposition. P3-6 retains its durable journal until the same identity reports no remaining owned resources; a preserved non-external volume is remaining recoverable state, while a declared external is non-owned/preserved and never blocks completion.",
+    "COMMAND OVERRIDE: after one complete identity snapshot, delete only captured immutable exact-owned IDs using direct argv `docker container rm --force <container-id>` followed by `docker network rm <network-id>`. Never invoke project-scoped `docker compose down`, shell, interpolate identifiers, write YAML to disk, delete volumes by mutable name, or fall back to broad name/project/prefix-based loops. A resource created after the snapshot is outside the captured ID set and must survive.",
+    "TEST OVERRIDE: every named acceptance test must first be discovered with `--list` and then run with `--exact`. Tests are hermetic fake-Docker scenarios and must prove command ordering/zero-mutation, not merely source strings."
+   ]
+  },
+  {
    "id": "P3-5",
    "title": "New crate repobox-runtime-native using core and repobox-process traits",
    "goal": "Route the existing native argv execution path through a new runtime adapter implementing core RuntimeDriver and process RuntimeLogDriver while preserving behavior and error codes byte for byte.",
@@ -4036,7 +4177,7 @@
   {
    "id": "P3-6",
    "title": "RuntimeSupervisor: run N runtime instances and wire it into repobox stack",
-   "goal": "One `repobox stack up` supervises N runtime instances (one per `local` binding) with ordered start, reverse-order stop, mid-start rollback, per-instance status and logs, and a machine-readable per-instance JSON envelope.",
+   "goal": "One `repobox stack up` supervises N runtime instances (one per reachable `local` binding) with ordered start, reverse-order exact-identity cleanup, recoverable mid-start rollback, per-instance status and logs, and machine-readable runtime/cleanup state.",
    "repo": "repobox",
    "depends_on": [
    "P1A-5",
@@ -4047,7 +4188,8 @@
     "P3-5",
     "P2-7",
     "P2-9",
-    "P3-7"
+    "P3-7",
+    "P3-4A"
    ],
    "context": [
     {
@@ -4060,7 +4202,7 @@
     },
     {
      "path": "crates/repobox/src/stack.rs",
-     "why": "Track P1's internal BindingTable contains ResolvedBinding rows. This package is the serialized owner of the narrow adapter that selects local runtime instances, consumes P3-7's GeneratedComposeSpec types for container runtimes, and receives each final environment from P1B-7 StackEnvironment; never serialize or persist internal manifest metadata."
+     "why": "Track P1's internal BindingTable contains ResolvedBinding rows. This package is the serialized owner of the narrow adapter that selects local runtime instances, consumes P3-7's GeneratedComposeSpec types for container runtimes, and receives each final environment from P1B-7 StackEnvironment. It may persist only P3-4A's secret-free cleanup identity/authority projection in the P1B-9 lifecycle journal; never serialize or persist BindingTable, ResolvedBinding, environment values, or other internal manifest metadata."
     },
     {
      "path": "crates/repobox-runtime-compose/src/generate.rs",
@@ -4083,12 +4225,12 @@
     {
      "file": "crates/repobox/src/supervisor.rs",
      "action": "create",
-     "detail": "New module with ordered Box<dyn RuntimeLogDriver> instances. start_all starts each workload exactly once. merged_logs never starts a workload: for Native it transfers the already-started workload child once; for Compose it requests exactly one separate log-follow child per allowed stream under P3-4's duplicate/concurrency policy. Preserve order, reverse stop, rollback diagnostics, status, and tagged logs. Named tests: supervisor_starts_each_workload_once, supervisor_native_logs_transfer_started_child, supervisor_compose_logs_spawn_one_follower, supervisor_duplicate_log_request_is_refused, plus the existing ordering/rollback/not-found cases."
+     "detail": "New module with ordered Box<dyn RuntimeCleanupDriver> instances. start_all starts each workload exactly once. merged_logs never starts a workload: for Native it transfers the already-started workload child once; for Compose it requests exactly one separate log-follow child per allowed stream under P3-4's duplicate/concurrency policy. cleanup_all calls P3-4A cleanup in exact reverse start order with the same durable identity: Native is bounded stop-only and Compose is destructive exact-owned cleanup. Preserve order, typed deleted/preserved/remaining reports, rollback diagnostics, status, and tagged logs. Named tests: supervisor_starts_each_workload_once, supervisor_native_logs_transfer_started_child, supervisor_compose_logs_spawn_one_follower, supervisor_duplicate_log_request_is_refused, supervisor_cleanup_uses_durable_identity_in_reverse_order, plus the existing ordering/rollback/not-found cases."
     },
     {
      "file": "crates/repobox/src/supervisor.rs",
      "action": "create",
-     "detail": "In the same file, a `#[cfg(test)] mod tests` with a `FakeDriver` (async-trait is already a dev-dependency of the repobox crate) recording calls, covering: start order equals declared order; stop order is exactly reversed; a failure on instance N stops instances 1..N-1 in reverse and surfaces the original error; a rollback failure surfaces `runtime_supervisor_cleanup_incomplete`; an unknown instance in `restart` yields `runtime_instance_not_found` with `ErrorKind::NotFound`."
+     "detail": "In the same file, a `#[cfg(test)] mod tests` with a `FakeDriver` (async-trait is already a dev-dependency of the repobox crate) recording calls, covering: start order equals declared order; cleanup order is exactly reversed; a failure on instance N cleans instances 1..N-1 in reverse and surfaces the original error; a partial/cancelled rollback persists the typed remaining set and surfaces `runtime_supervisor_cleanup_incomplete`; retry passes the byte-identical identity; an unknown instance in `restart` yields `runtime_instance_not_found` with `ErrorKind::NotFound`."
     },
     {
      "file": "crates/repobox/src/main.rs",
@@ -4098,12 +4240,27 @@
     {
      "file": "crates/repobox/src/stack.rs",
      "action": "edit",
-     "detail": "Serialized integration owner after the P1 stack.rs chain. Once this package has selected each local binding's actual RuntimeDriver identity, add the narrow resolver-private adapter that constructs P3-7 `GeneratedComposeSpec` values for the container instances only. Resolve member checkout paths from WorkspaceContext into absolute `build.context` values; obtain environment and build-argument NAMES from existing resolver metadata while concrete VALUES remain exclusively in the P1B-7 StackEnvironment passed to the driver; write `<workspace state dir>/<environment>/compose.generated.yml` with `RepoboxPaths::ensure_parent`; and include that path in the files passed to `ComposeRuntime::new`. Do not change mode resolution, guard behavior, manifest parsing, or public BindingTable serialization."
+     "detail": "Serialized integration owner after the P1 stack.rs chain. Once this package has selected each local binding's actual RuntimeDriver identity, add the narrow resolver-private adapter that constructs P3-7 `GeneratedComposeSpec` values for the container instances only. Resolve member checkout paths from WorkspaceContext into absolute `build.context` values; obtain environment and build-argument NAMES from existing resolver metadata while concrete VALUES remain exclusively in the P1B-7 StackEnvironment passed to the driver; write `<workspace state dir>/<environment>/compose.generated.yml` with `RepoboxPaths::ensure_parent`; and include that path in the files passed to `ComposeRuntime::new`. Ask the P3-4A Compose adapter to prepare RuntimeCleanupAuthority from the final validated transformed project; do not duplicate external-name resolution or projection hashing in stack.rs. The only persisted manifest-derived data is this secret-free normalized authority. Do not change mode resolution, guard behavior, manifest parsing, or public BindingTable serialization."
     },
     {
      "file": "crates/repobox/src/app.rs",
      "action": "edit",
-     "detail": "Wire the supervisor into the `stack up`, `stack down`, `stack status`, `stack logs`, and `stack restart` handlers introduced by P1: consume P1B-12's private reachability result rather than recomputing topology, then build one driver per reachable local workload (ComposeRuntime for container recipes, NativeRuntime for exec recipes). Pass only the final P1B-7 StackEnvironment variables into each driver. Do not read environment values from or serialize ResolvedBinding/BindingTable. Emit the per-instance JSON envelope `{\"schema_version\":1,\"command\":\"stack status\",\"data\":{\"instances\":[{\"name\":..,\"member\":..,\"driver\":..,\"services\":[..]}]}}`. `--dry-run` must list the instances that would start without spawning any process or making a provider call. `stack down` returns an undo command (`repobox stack up ...`); `stack up --detach` returns `repobox stack down` as its undo."
+     "detail": "Wire the supervisor into the `stack up`, `stack down`, `stack status`, `stack logs`, and `stack restart` handlers introduced by P1: consume P1B-12's private reachability result rather than recomputing topology, then build one driver per reachable local workload (ComposeRuntime for container recipes, NativeRuntime for exec recipes). Before any start, derive one RuntimeCleanupIdentity from the already-durable P1B-9 invocation UUID, exact runtime instance, driver, and Compose project; for Compose, obtain the final schema-v1 RuntimeCleanupAuthority from P3-4A after transformation/validation. Persist the complete secret-free identity+authority under the same journal lock, atomically flush and file `sync_all`, then directory `sync_all`, and only after those succeed call any Docker start/mutation. Pass the byte-identical durable identity to the driver. On crash/retry/down, deserialize and validate the durable authority and never reconstruct deletion exclusions from the current manifest or generated file; optional recomputation is drift diagnostics only. Legacy Compose journal entries missing authority fail closed with compose_cleanup_identity_ambiguous and remain recoverable/manual, while Native/absent-state records preserve existing compatibility. Pass only the final P1B-7 StackEnvironment variables into each driver. Do not read environment values from or serialize ResolvedBinding/BindingTable. Emit the per-instance JSON envelope `{\"schema_version\":1,\"command\":\"stack status\",\"data\":{\"instances\":[{\"name\":..,\"member\":..,\"driver\":..,\"services\":[..]}]}}`. `--dry-run` must list secret-free identity/authority descriptors without spawning, writing state, or making a provider call. `stack down` and every failed-start rollback call cleanup_all and retain the journal plus typed report until remaining is empty; only then may compare-and-remove clear state. `stack down` returns an undo command (`repobox stack up ...`); `stack up --detach` returns `repobox stack down` as its undo."
+    },
+    {
+     "file": "crates/repobox/src/app.rs",
+     "action": "edit",
+     "detail": "After identity+authority file and directory fsync succeed, call P3-4A's complete pre-start ownership inspection before the supervisor invokes start. Do not append `--remove-orphans`, request equivalent orphan pruning, or bypass a compose_cleanup_identity_ambiguous refusal. A resumed invocation may start only when every pre-existing same-project candidate carries the complete byte-identical durable identity tuple or is an exact durable declared external; foreign/unlabeled resources survive and block start with zero mutation."
+    },
+    {
+     "file": "crates/repobox/src/stack.rs",
+     "action": "edit",
+     "detail": "Add the named fake-journal/write-order test `compose_cleanup_authority_is_fsynced_and_immutable_across_retry`. Inject counters around atomic replacement, file sync, containing-directory sync, and Docker start to prove both syncs complete before the first Docker mutation. Simulate a crash/reload, mutate both the workspace manifest and generated Compose file, and prove the retry consumes the byte-identical durable authority: owned exact-ID resources still clean up, originally declared externals survive, newly declared or renamed exclusions gain no authority, and an undeclared/unlabelled attachment returns compose_cleanup_identity_ambiguous with zero mutation. Also cover a legacy Compose record missing authority remaining retained/fail-closed and preserve Native plus absent-state compatibility."
+    },
+    {
+     "file": "crates/repobox/src/stack.rs",
+     "action": "edit",
+     "detail": "Extend the same named test with an injected P3-4A pre-start-inspection counter after both fsync counters and before Docker start. A pre-existing foreign same-project orphan must propagate compose_cleanup_identity_ambiguous with no start/delete invocation; a complete exact-identity labeled resume plus exact durable externals reaches exactly one start whose argv contains no orphan-pruning flag."
     },
     {
      "file": "crates/repobox/src/app.rs",
@@ -4127,9 +4284,17 @@
     }
    ],
    "acceptance": [
-    {
+   {
      "check": "Supervisor unit tests (ordering, rollback, aggregate errors, unknown instance) pass",
      "command": "cargo test -p repobox supervisor:: -- --nocapture"
+    },
+    {
+     "check": "destructive cleanup uses the durable identity in reverse order and retains partial state until exact-owned resources are absent",
+     "command": "bash -o pipefail -c 'cargo test -p repobox --bin repobox --locked supervisor::tests::supervisor_cleanup_uses_durable_identity_in_reverse_order -- --list | grep -qx \"supervisor::tests::supervisor_cleanup_uses_durable_identity_in_reverse_order: test\"' && cargo test -p repobox --bin repobox --locked supervisor::tests::supervisor_cleanup_uses_durable_identity_in_reverse_order -- --exact && bash -o pipefail -c 'cargo test -p repobox --bin repobox --locked stack::tests::cleanup_report_is_retained_until_exact_owned_resources_are_absent -- --list | grep -qx \"stack::tests::cleanup_report_is_retained_until_exact_owned_resources_are_absent: test\"' && cargo test -p repobox --bin repobox --locked stack::tests::cleanup_report_is_retained_until_exact_owned_resources_are_absent -- --exact"
+    },
+    {
+     "check": "Compose cleanup authority is fsynced before start and mutable manifest/generated input cannot broaden retry exclusions",
+     "command": "bash -o pipefail -c 'cargo test -p repobox --bin repobox --locked stack::tests::compose_cleanup_authority_is_fsynced_and_immutable_across_retry -- --list | grep -qx \"stack::tests::compose_cleanup_authority_is_fsynced_and_immutable_across_retry: test\"' && cargo test -p repobox --bin repobox --locked stack::tests::compose_cleanup_authority_is_fsynced_and_immutable_across_retry -- --exact"
     },
     {
      "check": "agent-context advertises multi-instance runtimes and the instances array",
@@ -4153,7 +4318,7 @@
     }
    ],
    "out_of_scope": [
-    "Binding resolver algorithms, ResolvedBinding shape, manifest parsing, guards, and `stack exec`/`list`/`prune` (track P1/P2 own them) \u2014 the narrow stack.rs adapter may consume existing ResolvedBinding and P1B-7 StackEnvironment data for runtime construction, but must not modify resolver semantics or serialize/persist resolver internals.",
+    "Binding resolver algorithms, ResolvedBinding shape, manifest parsing, guards, and `stack exec`/`list`/`prune` (track P1/P2 own them) \u2014 the narrow stack.rs adapter may consume existing ResolvedBinding and P1B-7 StackEnvironment data for runtime construction and persist only P3-4A's normalized secret-free cleanup authority, but must not modify resolver semantics or serialize/persist resolver internals or values.",
     "Implementing compose YAML serialization or names-only validation (P3-7 owns the generator); this package only consumes P3-7's public generation API.",
     "The TUI (P3-8) \u2014 in this package the human path may reuse the existing single-pane dashboard fed by merged logs.",
     "Changing `repobox run`'s single-runtime behavior or its JSON events."
@@ -4162,11 +4327,13 @@
    "size": "L",
    "corrections": [
     "Size L. stack logs/restart verbs now exist in P1A-5's grammar. Hosted RuntimeDriver::stop is generic no-op success per resolved D9; do not special-case, skip, or expect stop-unsupported errors. Regenerate docs/cli-audit.{json,md} in the same PR.",
-    "Resolver boundary: select runtime identity and mode only from ResolvedBinding.wire; obtain final environment values only from P1B-7 StackEnvironment. Never serialize or persist BindingTable/ResolvedBinding or treat manifest descriptors as resolved env values.",
+    "Resolver boundary: select runtime identity and mode only from ResolvedBinding.wire; obtain final environment values only from P1B-7 StackEnvironment. Never serialize or persist BindingTable/ResolvedBinding or treat manifest descriptors as resolved env values. The sole manifest-derived persistence exception is P3-4A's normalized secret-free RuntimeCleanupAuthority prepared from the final validated transformed project before Docker mutation.",
     "CONTRACT AMENDMENT (2026-08-14): P3-6 depends on P2-7, P2-9, and P3-7, enforcing the declared P1B-9 -> P2-7 -> P2-9 -> P3-6 stack.rs edit chain. It is the serialized stack.rs integration owner for generated Compose. Consume P3-7's public GeneratedComposeSpec/generate_project API only after the supervisor has selected the actual container RuntimeDriver; keep secret values exclusively in StackEnvironment and never in the generated file.",
     "PROCESS LIFECYCLE AMENDMENT: start_all invokes RuntimeDriver::start exactly once per workload. merged_logs never starts workloads: Native transfers its started child; Compose may spawn one distinct log follower per allowed request. Require exact named lifecycle tests from changes[] and deterministic duplicate/concurrent refusal.",
     "Regenerate and commit both docs/cli-audit.json and docs/cli-audit.md in this package as already required by the size correction.",
-    "TOPOLOGY CONTRACT AMENDMENT: P3-6 depends on P1B-12 and consumes only its private reachable-local workload result. Do not infer state dependencies, reapply global guards, or start an unreachable local state; P1B-12 owns all topology and pre-secret/runtime validation."
+    "TOPOLOGY CONTRACT AMENDMENT: P3-6 depends on P1B-12 and consumes only its private reachable-local workload result. Do not infer state dependencies, reapply global guards, or start an unreachable local state; P1B-12 owns all topology and pre-secret/runtime validation.",
+    "START-SAFETY AMENDMENT: after the complete identity+authority has been file-and-directory-fsynced, P3-6 must call P3-4A's pre-start ownership inspection and preserve its zero-mutation refusal. Never append `--remove-orphans`, request equivalent orphan pruning, or otherwise permit broad start-time deletion. Only complete exact-current-identity tuples and exact durable declared externals authorize a resume; every foreign/unlabeled same-project resource survives and blocks start.",
+    "DESTRUCTIVE CLEANUP AMENDMENT: P3-6 depends directly on P3-4A. Construct one exact RuntimeCleanupIdentity per Compose instance, ask P3-4A to prepare its schema-v1 normalized declared-external set plus canonical secret-free ownership-projection hash, and atomically fsync the complete identity+authority in the P1B-9 journal (file then containing directory) before any Docker start/mutation. Store only that secret-free authority plus deterministic deleted/preserved/remaining typed resources. On `stack down`, mid-start rollback, cancellation, crash recovery, and retry, call RuntimeCleanupDriver in reverse order with the byte-identical durable authority; current manifest/generated input may diagnose hash drift but cannot add/remove exclusions. A legacy Compose record missing authority fails closed and remains retained; no best-effort reconstruction is allowed. Retain the same invocation journal until every exact-owned resource reports absent. A preserved non-external volume is remaining recoverable state and must never clear the journal; a durable declared external is non-owned and never blocks completion. Never replace this with RuntimeDriver::stop, a project-name-only down, a broad Docker delete loop, mutable-input reconstruction, or state removal after incomplete/ambiguous cleanup."
    ]
   },
   {
@@ -6359,7 +6526,9 @@
     "P2-7",
     "P1B-11",
     "P1B-11M",
-    "P1B-12"
+    "P1B-12",
+    "P3-4A",
+    "P3-6"
    ],
    "size": "M",
    "goal": "The single scripted run that proves the experiment succeeded. scripts/certify-stack.sh executes all three design flows against REAL preprod, then replays them headless as an agent would, asserting isolation, refusal guards, cleanup, agent parity, and time budgets. P1-EXIT depends on this passing.",
@@ -6413,7 +6582,7 @@
    ],
    "out_of_scope": [
     "Modifying repobox source",
-    "Phase 3/4 modes (containers, hosted, image)",
+    "Phase 3/4 modes other than the P3-6 local-container instances required by the three certified flows; hosted and image modes remain excluded",
     "branch_smoke.sh/db_preflight.py edits"
    ],
    "agent_brief": "Build the certification harness that defines \"the experiment worked\". Reuse branch_smoke.sh patterns (timing rows, teardown traps, Xata lifecycle) rather than reinventing. The marker-row technique: insert a uniquely-named row through the running stack, then prove its presence/absence on each side of the branch boundary with direct asyncpg connections using ssl=True (the read-only role for preprod). Every flow must tear down completely on failure (trap), and the final summary must be machine-readable (--json) so a CI wrapper or agent can gate on it.",
@@ -6421,7 +6590,9 @@
     "Added 2026-08-10 (user decision): gates Phase 1 \u2014 P1-EXIT now depends on this package.",
     "DEPENDENCY REPAIR (2026-08-13): Flow B requires P2-6 and P2-7 before dispatch. Those edges transitively require the Xata provider factory, P0-7F provider-portable role provisioning, the P2-5 identity stamp, and the P1B-9 lifecycle; certification must consume, not recreate or bypass, those implementations in the platform harness.",
     "XATA CONNECTIVITY FINDING (verified 2026-08-10 on a dev laptop): Xata pgwire connections from a developer laptop must use asyncpg with ssl=True through the app's locked runtime; other PostgreSQL client paths hang during the TLS handshake and are forbidden. Xata control plane over HTTPS 443 (`xata` CLI, org API key) works fine.",
-    "Marker-row isolation checks must use asyncpg with ssl=True for the read-only preprod probe \u2014 see the XATA CONNECTIVITY FINDING."
+    "Marker-row isolation checks must use asyncpg with ssl=True for the read-only preprod probe \u2014 see the XATA CONNECTIVITY FINDING.",
+    "COMPOSE START-SAFETY GATE (2026-08-14): before each certified local-container start, pre-create an unlabeled foreign container carrying the same deterministic Compose project label but absent from the transformed project. Ordinary `repobox stack up` must return compose_cleanup_identity_ambiguous before any mutation; the sentinel survives byte-identical and captured Docker argv contains no `--remove-orphans`, orphan-pruning command, start, or delete. Then remove only the test sentinel out of band, seed a complete exact durable-identity labeled resume set plus an exact durable external, and prove the normal CLI resume succeeds without orphan pruning. Certification must exercise public CLI behavior only.",
+    "COMPOSE CLEANUP GATE (2026-08-14): certification depends directly on P3-4A and its P3-6 consumer. Every supported generated flow that starts a local container must snapshot pre-existing Docker resources, prove exact-invocation labels on the created set, prove that it declares and creates zero exact-owned volumes, run ordinary `repobox stack down` (including one injected mid-start failure), and assert zero remaining exact-owned containers/networks while a pre-created, explicitly declared external-volume sentinel and a confusable-name but different-project foreign sentinel remain byte-identical. The external sentinel must be attached to a managed service and the cleanup must still succeed, proving declared externals are classified as non-owned before the tuple gate and never enter delete argv. Certification must also snapshot the fsynced schema-v1 cleanup authority before start, then mutate both the manifest and generated Compose file before down/retry: owned exact-ID cleanup still uses the durable authority, originally declared externals survive, newly declared/renamed exclusions gain no authority, and an undeclared/unlabeled attachment fails closed with zero mutation. A separate anonymous-volume fixture must fail with compose_cleanup_anonymous_volume_unsupported before any resource creation. A separate non-external named-volume fixture must preserve the volume, return compose_cleanup_incomplete, and expose it as preserved/remaining recoverable state because Docker has no immutable-ID compare-and-delete authority. A foreign same-project container/network injected after the inspection snapshot must survive exact-ID cleanup; a foreign same-project or undeclared/unlabeled attachment already present in the inspection snapshot must instead produce compose_cleanup_identity_ambiguous with zero mutation. Partial/cancelled container/network cleanup must retain recoverable state and succeed on retry with compose_cleanup_incomplete observable on the failed attempt. The harness consumes public CLI behavior only and never calls project/name/prefix-scoped or mutable-volume-name cleanup."
    ]
   },
   {
