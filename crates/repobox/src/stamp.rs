@@ -369,6 +369,7 @@ fn runtime_url(admin_url: &Url, role: &str, password: &str) -> Result<Url> {
             "identity_stamp_runtime_url_invalid",
             "the runtime role cannot be encoded in the branch URL",
         )
+        .with_suggestion("Do not hand off credentials. Inspect the provider direct URL and retry with a valid PostgreSQL branch URL.")
     })?;
     url.set_password(Some(password)).map_err(|()| {
         RepoboxError::new(
@@ -376,6 +377,7 @@ fn runtime_url(admin_url: &Url, role: &str, password: &str) -> Result<Url> {
             "identity_stamp_runtime_url_invalid",
             "the runtime password cannot be encoded in the branch URL",
         )
+        .with_suggestion("Do not hand off credentials. Inspect the provider direct URL and retry with a valid PostgreSQL branch URL.")
     })?;
     Ok(url)
 }
@@ -665,14 +667,8 @@ fn backend_workspace_root(repository: &Path) -> Result<PathBuf> {
             ));
         }
     }
-    let package =
-        std::fs::read_to_string(root.join("apps/api/pyproject.toml")).map_err(|error| {
-            RepoboxError::new(
-                ErrorKind::Runtime,
-                "identity_stamp_backend_runtime_missing",
-                error.to_string(),
-            )
-        })?;
+    let package = std::fs::read_to_string(root.join("apps/api/pyproject.toml"))
+        .map_err(backend_runtime_read_error)?;
     if !package.contains("name = \"neura-api\"") {
         return Err(RepoboxError::new(
             ErrorKind::Usage,
@@ -682,6 +678,17 @@ fn backend_workspace_root(repository: &Path) -> Result<PathBuf> {
         .with_suggestion("Use the locked neura-api workspace for branch identity checks."));
     }
     Ok(root.clone())
+}
+
+fn backend_runtime_read_error(error: std::io::Error) -> RepoboxError {
+    RepoboxError::new(
+        ErrorKind::Runtime,
+        "identity_stamp_backend_runtime_missing",
+        error.to_string(),
+    )
+    .with_suggestion(
+        "Restore readable locked neura-api workspace metadata before requesting credentials.",
+    )
 }
 
 fn require_uv(path: Option<&std::ffi::OsStr>) -> Result<()> {
@@ -1426,6 +1433,25 @@ esac
                 code
             );
         }
+    }
+
+    #[test]
+    fn runtime_and_backend_metadata_errors_are_actionable() {
+        let runtime = runtime_url(
+            &Url::parse("mailto:invalid@example.test").unwrap(),
+            "pepper_app",
+            "password",
+        )
+        .unwrap_err();
+        assert_eq!(runtime.code, "identity_stamp_runtime_url_invalid");
+        assert!(runtime.suggestion.is_some());
+
+        let backend = backend_runtime_read_error(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "unreadable package metadata",
+        ));
+        assert_eq!(backend.code, "identity_stamp_backend_runtime_missing");
+        assert!(backend.suggestion.is_some());
     }
 
     #[cfg(unix)]
