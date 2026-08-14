@@ -661,10 +661,7 @@ fn xata_stub_rejects_conflicting_content_lengths_without_branch_success() {
 
     let response = read_xata_response_allowing_peer_close(&mut stream);
 
-    let expected_statuses = [
-        "HTTP/1.1 400 Bad Request",
-        "HTTP/1.1 408 Request Timeout",
-    ];
+    let expected_statuses = ["HTTP/1.1 400 Bad Request", "HTTP/1.1 408 Request Timeout"];
     assert!(
         expected_statuses
             .iter()
