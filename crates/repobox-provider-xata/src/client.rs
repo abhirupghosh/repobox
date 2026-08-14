@@ -11,8 +11,8 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 use repobox_core::provider::{
-    Branch, ConnectionUrls, CreateBranchRequest, Database, DatabaseProvider, DatabaseRole,
-    ObservedBranch, ObservedBranchListing, ProviderCapabilities,
+    Branch, ConnectionUrls, CreateBranchRequest, CreateReconciliationObservation, Database,
+    DatabaseProvider, DatabaseRole, ObservedBranch, ObservedBranchListing, ProviderCapabilities,
 };
 use repobox_core::{ErrorKind, RepoboxError, Result};
 
@@ -792,6 +792,31 @@ impl DatabaseProvider for XataClient {
         self.delete_branch(organization, database, branch_id).await
     }
 
+    async fn observe_create_reconciliation(
+        &self,
+        organization: &str,
+        database: &str,
+        canonical_name: &str,
+    ) -> Result<Vec<CreateReconciliationObservation>> {
+        let candidates = self
+            .list_branch_responses(organization, database)
+            .await?
+            .into_iter()
+            .filter(|branch| branch.name == canonical_name)
+            .collect::<Vec<_>>();
+        let mut observations = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            // Listing responses are intentionally not trusted for lifecycle
+            // identity: re-read each immutable id and require the complete
+            // detail response without collapsing same-name ambiguity.
+            let detail = self
+                .get_branch_response(organization, database, &candidate.id)
+                .await?;
+            observations.push(reconciliation_observation(detail, canonical_name)?);
+        }
+        Ok(observations)
+    }
+
     async fn direct_connection_url(
         &self,
         organization: &str,
@@ -810,6 +835,46 @@ impl DatabaseProvider for XataClient {
             direct,
         })
     }
+}
+
+fn reconciliation_observation(
+    response: BranchResponse,
+    canonical_name: &str,
+) -> Result<CreateReconciliationObservation> {
+    let configuration = response.configuration.ok_or_else(|| {
+        branch_listing_unavailable("Xata omitted branch configuration during create reconciliation")
+    })?;
+    let parent_id = response.parent_id.ok_or_else(|| {
+        branch_listing_unavailable("Xata omitted parent identity during create reconciliation")
+    })?;
+    let postgres_version = postgres_major(&configuration.image)
+        .ok_or_else(|| {
+            branch_listing_unavailable(
+                "Xata returned an unrecognized PostgreSQL image during create reconciliation",
+            )
+        })?
+        .to_owned();
+    if response.id.is_empty()
+        || response.name != canonical_name
+        || parent_id.is_empty()
+        || response.region.is_empty()
+        || configuration.image.is_empty()
+        || configuration.instance_type.is_empty()
+    {
+        return Err(branch_listing_unavailable(
+            "Xata returned incomplete identity facts during create reconciliation",
+        ));
+    }
+    Ok(CreateReconciliationObservation {
+        provider_id: response.id,
+        canonical_name: response.name,
+        parent_id,
+        region: response.region,
+        postgres_image: configuration.image,
+        postgres_version,
+        instance_type: configuration.instance_type,
+        replicas: configuration.replicas,
+    })
 }
 
 fn verify_created_identity(response: &BranchResponse, requested_name: &str) -> Result<()> {
@@ -1134,6 +1199,41 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(invalid.code, "xata_branch_listing_unavailable");
+    }
+
+    #[tokio::test]
+    async fn create_reconciliation_observation_preserves_parent_and_full_config() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/organizations/acme/projects/prj_123/branches"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "branches": [branch_summary()]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/organizations/acme/projects/prj_123/branches/br_123"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(branch_detail(HEALTHY_STATUS)))
+            .mount(&server)
+            .await;
+        let client = XataClient::with_base_url(credentials(), defaults(), server.uri()).unwrap();
+        let observed = client
+            .observe_create_reconciliation("acme", "prj_123", "rbx-example")
+            .await
+            .unwrap();
+        assert_eq!(
+            observed,
+            [CreateReconciliationObservation {
+                provider_id: "br_123".to_owned(),
+                canonical_name: "rbx-example".to_owned(),
+                parent_id: "br_parent".to_owned(),
+                region: "us-west-2".to_owned(),
+                postgres_image: "postgres:18.4".to_owned(),
+                postgres_version: "18".to_owned(),
+                instance_type: "xata.small".to_owned(),
+                replicas: 1,
+            }]
+        );
     }
 
     #[tokio::test]

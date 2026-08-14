@@ -755,7 +755,16 @@ bindings: {}
 state:
   postgres:
     default_mode: branch
-    branch: { provider: xata, database: fixture, base_branch: preprod }
+    branch:
+      provider: xata
+      organization: test-org
+      project: test-project
+      base_branch: preprod
+      region: us-west-2
+      instance_type: xata.small
+      postgres_version: '18'
+      replicas: 1
+      runtime_role: pepper_app
     preflight: [python, scripts/db_preflight.py, --mode, quick]
 secrets:
   source: infisical

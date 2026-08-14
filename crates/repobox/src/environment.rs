@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use url::Url;
+use uuid::Uuid;
 
 use crate::credentials::CredentialStore;
 use crate::output::Output;
@@ -646,6 +647,49 @@ struct BranchDeletionTarget {
 
 type EnvironmentDeletionTargets = BTreeMap<String, BTreeMap<BranchDeletionTarget, bool>>;
 
+/// Validated, secret-free input to the private workspace-branch lifecycle.
+/// Credentials are materialized later and are intentionally absent here.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct WorkspaceBranchRequest {
+    pub organization: String,
+    pub project: String,
+    pub base_branch: String,
+    pub parent_id: String,
+    pub canonical_name: String,
+    pub region: String,
+    pub instance_type: String,
+    pub postgres_version: String,
+    pub replicas: u8,
+    pub runtime_role: String,
+}
+
+impl WorkspaceBranchRequest {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.runtime_role != "pepper_app"
+            || self.replicas == 0
+            || self.canonical_name.is_empty()
+            || ["preprod", "main", "prod", self.base_branch.as_str()]
+                .iter()
+                .any(|protected| self.canonical_name.eq_ignore_ascii_case(protected))
+            || [
+                &self.organization,
+                &self.project,
+                &self.base_branch,
+                &self.parent_id,
+                &self.region,
+                &self.instance_type,
+                &self.postgres_version,
+            ]
+            .iter()
+            .any(|value| value.is_empty() || value.trim() != value.as_str())
+        {
+            return Err(StackErrorCode::WorkspaceBranchXataInvalid
+                .error("workspace Xata branch request is incomplete or targets a protected base"));
+        }
+        Ok(())
+    }
+}
+
 pub struct EnvironmentManager<'a> {
     config: &'a RepoboxConfig,
     repository: PathBuf,
@@ -660,6 +704,124 @@ pub struct EnvironmentManager<'a> {
 }
 
 impl<'a> EnvironmentManager<'a> {
+    /// The sole bridge from stack workspace mode into provider lifecycle,
+    /// identity/runtime-role verification, and the locked preflight runner.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn workspace_branch_handoff(
+        provider: &dyn DatabaseProvider,
+        stamp_runner: &dyn crate::stamp::StampRunner,
+        repository: &Path,
+        workspace_id: Uuid,
+        environment: &str,
+        journal_path: PathBuf,
+        request: &WorkspaceBranchRequest,
+        runtime_role_password: &str,
+        cancellation: &OperationCancellation,
+    ) -> Result<Url> {
+        let lifecycle =
+            crate::stack_branch_lifecycle::WorkspaceBranchLifecycle::new(provider, journal_path);
+        let runtime_url = std::sync::Arc::new(std::sync::Mutex::new(None::<Url>));
+        let captured_runtime = runtime_url.clone();
+        let repository = repository.to_path_buf();
+        let environment = environment.to_owned();
+        let request = request.clone();
+        let gate_request = request.clone();
+        let runtime_role_password = runtime_role_password.to_owned();
+        lifecycle
+            .authorize_handoff(&request, move |stage, authority| {
+                let runtime_url = captured_runtime.clone();
+                let repository = repository.clone();
+                let environment = environment.clone();
+                let request = gate_request.clone();
+                let authority = authority.clone();
+                let runtime_role_password = runtime_role_password.clone();
+                async move {
+                    match stage {
+                        "identity_stamp" => {
+                            let direct = provider
+                                .direct_connection_url(
+                                    &request.organization,
+                                    &request.project,
+                                    &authority.provider_id,
+                                )
+                                .await?;
+                            let stamp = crate::stamp::StampRequest {
+                                project_id: workspace_id,
+                                environment: environment.clone(),
+                                provider: "xata".to_owned(),
+                                organization: request.organization.clone(),
+                                database: request.project.clone(),
+                                branch: authority.canonical_name.clone(),
+                                namespace: namespace_prefix(workspace_id, &environment)?,
+                                source_branch: environment.clone(),
+                                base_branch: request.base_branch.clone(),
+                            };
+                            if authority.provenance
+                                == crate::stack_branch_lifecycle::LifecycleProvenance::CreatedByThisAttempt
+                            {
+                                stamp_runner
+                                    .write(&repository, &direct, &stamp, cancellation)
+                                    .await?;
+                            } else {
+                                stamp_runner
+                                    .verify(&repository, &direct, &stamp, cancellation)
+                                    .await?;
+                            }
+                            let runtime = stamp_runner
+                                .runtime_role(
+                                    &repository,
+                                    &direct,
+                                    &stamp,
+                                    "pepper_app",
+                                    &runtime_role_password,
+                                    cancellation,
+                                )
+                                .await?;
+                            stamp_runner
+                                .verify(&repository, &direct, &stamp, cancellation)
+                                .await?;
+                            *runtime_url
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some(runtime);
+                            Ok(())
+                        }
+                        "preflight" => {
+                            let runtime = runtime_url
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone()
+                                .ok_or_else(|| {
+                                    StackErrorCode::WorkspaceBranchPreflightRequired.error(
+                                        "runtime role was unavailable before preflight",
+                                    )
+                                })?;
+                            let preflight = crate::preflight::resolve(&repository)?.ok_or_else(|| {
+                                StackErrorCode::WorkspaceBranchPreflightRequired.error(
+                                    "workspace database preflight is required for branch mode",
+                                )
+                            })?;
+                            crate::preflight::run_preflight(
+                                &preflight.argv,
+                                &runtime,
+                                &preflight.backend_root,
+                                cancellation,
+                            )
+                            .await
+                        }
+                        "handoff" => Ok(()),
+                        _ => unreachable!("lifecycle emits a closed gate set"),
+                    }
+                }
+            })
+            .await?;
+        std::sync::Arc::try_unwrap(runtime_url)
+            .map_err(|_| identity_unverified_environment())?
+            .into_inner()
+            .map_err(|_| identity_unverified_environment())?
+            .ok_or_else(identity_unverified_environment)
+    }
+
     pub fn new(
         config: &'a RepoboxConfig,
         repository: impl Into<PathBuf>,
@@ -3059,6 +3221,11 @@ impl<'a> EnvironmentManager<'a> {
     }
 }
 
+fn identity_unverified_environment() -> RepoboxError {
+    StackErrorCode::WorkspaceBranchIdentityUnverified
+        .error("workspace branch runtime credential handoff was not completed")
+}
+
 enum StreamDatabaseCopyExit {
     Completed {
         transfer_result: std::io::Result<()>,
@@ -5096,7 +5263,16 @@ bindings: {}
 state:
   postgres:
     default_mode: branch
-    branch: { provider: xata, database: fixture, base_branch: preprod }
+    branch:
+      provider: xata
+      organization: test-org
+      project: test-project
+      base_branch: preprod
+      region: us-west-2
+      instance_type: xata.small
+      postgres_version: '18'
+      replicas: 1
+      runtime_role: pepper_app
 secrets:
   source: infisical
   paths: { backend: /api, frontend: /frontend, tooling: /repobox }

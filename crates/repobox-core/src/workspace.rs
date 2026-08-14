@@ -20,7 +20,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::config::{self, GitConfig};
+use crate::config::{self, GitConfig, RemoteServiceConfig};
+use crate::stack_errors::StackErrorCode;
 use crate::{ErrorKind, RepoboxError, Result};
 
 /// Committed manifest file name, discovered by walking up from the cwd.
@@ -180,12 +181,93 @@ pub struct StateSharedConfig {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StateBranchConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub database: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_branch: Option<String>,
+    pub provider: String,
+    pub organization: String,
+    pub project: String,
+    pub base_branch: String,
+    pub region: String,
+    pub instance_type: String,
+    pub postgres_version: String,
+    pub replicas: u32,
+    pub runtime_role: String,
+}
+
+impl StateBranchConfig {
+    /// Validate the intentionally narrow workspace branch descriptor before
+    /// any credential or provider boundary is reached.
+    pub fn validate_xata(&self) -> Result<()> {
+        if self.provider != "xata" {
+            return Err(invalid_workspace_xata(
+                "workspace branch provider must be exactly `xata`",
+            ));
+        }
+        for (field, value) in [
+            ("organization", self.organization.as_str()),
+            ("project", self.project.as_str()),
+            ("base_branch", self.base_branch.as_str()),
+            ("region", self.region.as_str()),
+            ("instance_type", self.instance_type.as_str()),
+            ("postgres_version", self.postgres_version.as_str()),
+        ] {
+            if value.is_empty()
+                || value.trim() != value
+                || value.bytes().any(|byte| byte.is_ascii_control())
+                || value.contains("://")
+                || value.contains(['@', '?', '#'])
+            {
+                return Err(invalid_workspace_xata(format!(
+                    "workspace branch `{field}` must be non-empty, trimmed, and printable"
+                )));
+            }
+        }
+        if self.runtime_role != "pepper_app" {
+            return Err(invalid_workspace_xata(
+                "workspace branch runtime_role must be exactly `pepper_app`",
+            ));
+        }
+        if self.replicas == 0 || u8::try_from(self.replicas).is_err() {
+            return Err(invalid_workspace_xata(
+                "workspace branch replicas must be between 1 and 255",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuse a derived sandbox target that aliases a protected or configured
+    /// source branch. A configured `preprod` source is valid; only the target
+    /// is protected by this check.
+    pub fn validate_target(&self, target: &str) -> Result<()> {
+        self.validate_xata()?;
+        if target.is_empty()
+            || ["preprod", "main", "prod", self.base_branch.as_str()]
+                .iter()
+                .any(|protected| target.eq_ignore_ascii_case(protected))
+        {
+            return Err(invalid_workspace_xata(
+                "derived workspace branch target aliases a protected or configured base",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Map the committed secret-free descriptor onto the existing provider
+    /// configuration shape. The API key remains a later environment boundary.
+    pub fn xata_remote(&self) -> Result<RemoteServiceConfig> {
+        self.validate_xata()?;
+        Ok(RemoteServiceConfig::Xata {
+            organization: self.organization.clone(),
+            project: self.project.clone(),
+            base_branch: self.base_branch.clone(),
+            region: self.region.clone(),
+            instance_type: self.instance_type.clone(),
+            postgres_version: self.postgres_version.clone(),
+            replicas: self.replicas,
+        })
+    }
+}
+
+fn invalid_workspace_xata(message: impl Into<String>) -> RepoboxError {
+    StackErrorCode::WorkspaceBranchXataInvalid.error(message)
 }
 
 /// The local-container configuration for a stateful dependency.
@@ -536,6 +618,9 @@ impl WorkspaceConfig {
                 )
                 .with_suggestion("Add a `local` image/port block for the service."));
             }
+            if let Some(branch) = &service.branch {
+                branch.validate_xata()?;
+            }
             for env_name in service.env.keys() {
                 config::validate_env_name(env_name)?;
             }
@@ -710,5 +795,50 @@ mod tests {
             .expect("backend schema exposes the compatibility alternatives");
         assert!(alternatives.iter().any(|shape| shape["type"] == "string"));
         assert!(alternatives.iter().any(|shape| shape["type"] == "array"));
+    }
+
+    #[test]
+    fn xata_workspace_branch_contract_allows_preprod_source_and_refuses_base_target() {
+        let raw =
+            include_str!("../../repobox/tests/fixtures/neura-workspace/repobox.workspace.yml");
+        let config = WorkspaceConfig::from_yaml(raw).unwrap();
+        let branch = config.state["postgres"].branch.as_ref().unwrap();
+        branch.validate_target("rbx-pr-149").unwrap();
+        assert_eq!(
+            branch.validate_target("preprod").unwrap_err().code,
+            "workspace_branch_xata_invalid"
+        );
+        assert_eq!(
+            branch.validate_target("main").unwrap_err().code,
+            "workspace_branch_xata_invalid"
+        );
+        assert_eq!(
+            branch.validate_target("prod").unwrap_err().code,
+            "workspace_branch_xata_invalid"
+        );
+
+        for invalid in [
+            raw.replace("provider: xata", "provider: planetscale"),
+            raw.replace("organization: 4pki1d", "organization: ''"),
+            raw.replace(
+                "organization: 4pki1d",
+                "organization: https://forbidden.example",
+            ),
+            raw.replace("runtime_role: pepper_app", "runtime_role: postgres"),
+            raw.replace(
+                "runtime_role: pepper_app",
+                "runtime_role: pepper_app\n      token: forbidden",
+            ),
+            raw.replace(
+                "runtime_role: pepper_app",
+                "runtime_role: pepper_app\n      connection_string: postgresql://forbidden",
+            ),
+            raw.replace(
+                "runtime_role: pepper_app",
+                "runtime_role: pepper_app\n      unknown: forbidden",
+            ),
+        ] {
+            assert!(WorkspaceConfig::from_yaml(&invalid).is_err());
+        }
     }
 }
