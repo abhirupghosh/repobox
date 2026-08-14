@@ -715,6 +715,7 @@ impl<'a> EnvironmentManager<'a> {
         environment: &str,
         journal_path: PathBuf,
         request: &WorkspaceBranchRequest,
+        runtime_role_password: &str,
         cancellation: &OperationCancellation,
     ) -> Result<Url> {
         let lifecycle =
@@ -725,14 +726,15 @@ impl<'a> EnvironmentManager<'a> {
         let environment = environment.to_owned();
         let request = request.clone();
         let gate_request = request.clone();
-        let initial_authority = lifecycle.ensure_owned(&request).await?;
-        let handoff = lifecycle
+        let runtime_role_password = runtime_role_password.to_owned();
+        lifecycle
             .authorize_handoff(&request, move |stage, authority| {
                 let runtime_url = captured_runtime.clone();
                 let repository = repository.clone();
                 let environment = environment.clone();
                 let request = gate_request.clone();
                 let authority = authority.clone();
+                let runtime_role_password = runtime_role_password.clone();
                 async move {
                     match stage {
                         "identity_stamp" => {
@@ -765,18 +767,13 @@ impl<'a> EnvironmentManager<'a> {
                                     .verify(&repository, &direct, &stamp, cancellation)
                                     .await?;
                             }
-                            let password = format!(
-                                "{}{}",
-                                Uuid::new_v4().simple(),
-                                Uuid::new_v4().simple()
-                            );
                             let runtime = stamp_runner
                                 .runtime_role(
                                     &repository,
                                     &direct,
                                     &stamp,
                                     "pepper_app",
-                                    &password,
+                                    &runtime_role_password,
                                     cancellation,
                                 )
                                 .await?;
@@ -817,15 +814,7 @@ impl<'a> EnvironmentManager<'a> {
                     }
                 }
             })
-            .await;
-        if let Err(error) = handoff {
-            if initial_authority.provenance
-                == crate::stack_branch_lifecycle::LifecycleProvenance::CreatedByThisAttempt
-            {
-                lifecycle.compensate(&request).await?;
-            }
-            return Err(error);
-        }
+            .await?;
         std::sync::Arc::try_unwrap(runtime_url)
             .map_err(|_| identity_unverified_environment())?
             .into_inner()
