@@ -128,7 +128,7 @@ async fn stack_command(
     // local stack commands and unsupported remote configurations must not load
     // a secret or authenticate just because a user asked for registry help.
     let context = ProjectContext::load(repository)?;
-    let target = crate::stack::remote_xata_target(&context.config)?;
+    let targets = crate::stack::remote_xata_targets(&context.config)?;
     let store = credential_store(&context.paths);
     let provider = provider(&context.config, &store)?;
     crate::stack::dispatch_remote(
@@ -142,7 +142,7 @@ async fn stack_command(
             paths: &context.paths,
             provider: provider.as_ref(),
             stamp_runner: &crate::stamp::MANAGED_STAMP_RUNNER,
-            target,
+            targets,
         },
     )
     .await
@@ -3405,9 +3405,10 @@ services:
 "#,
         )
         .unwrap();
-        let target = crate::stack::remote_xata_target(&config).unwrap();
-        assert_eq!(target.organization, "acme");
-        assert_eq!(target.database, "prj_demo");
+        let targets = crate::stack::remote_xata_targets(&config).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].organization, "acme");
+        assert_eq!(targets[0].database, "prj_demo");
 
         let repobox_core::config::RemoteServiceConfig::Xata { project, .. } =
             &mut config.services.get_mut("replica").unwrap().remote
@@ -3415,10 +3416,10 @@ services:
             unreachable!()
         };
         *project = "prj_other".to_owned();
-        assert_eq!(
-            crate::stack::remote_xata_target(&config).unwrap_err().code,
-            "provider_operation_unsupported"
-        );
+        let targets = crate::stack::remote_xata_targets(&config).unwrap();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].database, "prj_demo");
+        assert_eq!(targets[1].database, "prj_other");
 
         // Provider construction is confined to stack_command's remote registry
         // branch; ordinary local stack dispatch does not call this target gate.
