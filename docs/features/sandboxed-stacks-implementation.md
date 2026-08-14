@@ -68,7 +68,7 @@ The reviewers' biggest structural finding: three tracks drafted independently ha
 | `agent_context()` workspace block | **AX-5** |
 | `generate-schemas.sh` loop + `contract_schemas()` | **AX-3** extends once; additions append behind it |
 | Golden files | **AX-6** creates the single system; **P2-9** is the registered narrow successor for only `golden.rs` and `stack_plan_branched_backend.json` provider calls |
-| Committed workspace-manifest fixture | **P1A-3 → P2-9** (one copy; P2-9 performs the registered Xata descriptor transition; other consumers are read-only) |
+| Committed workspace-manifest fixture | **P1A-3 → P2-9 → P1B-12** (one copy; P2-9 performs the Xata descriptor transition, then P1B-12 performs only the explicit topology/container-field transition; other consumers are read-only) |
 | `repobox help stack` | **AX-4** creates the topic and not-found wiring; **P1A-7** only appends workspace/configuration guidance after AX-4 |
 | `agent-contract.md` error-code table | Append-only; **AX-4** owns format + drift test |
 | `Cargo.toml` members + `release.yml` crate arrays | Serialized **P2-2 → P3-3 → P3-5 → P4-2**; P3-3 adds `repobox-process`, P3-5 adds `repobox-runtime-native` |
