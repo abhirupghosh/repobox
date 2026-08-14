@@ -4220,6 +4220,10 @@
      "why": "Exit-code table, the stable error-code table (new supervisor codes must be added), and the rule that every mutation returns an undo command or an explicit reason none exists."
     },
     {
+     "path": "crates/repobox-core/src/stack_errors.rs",
+     "why": "The exhaustive StackErrorCode catalog and its frozen kinds, codes, suggestions, and catalog-contract tests; the three supervisor codes must be registered here before they can be documented."
+    },
+    {
      "path": "crates/repobox-process/src/lib.rs",
      "why": "`OperationCancellation`, `RuntimeLogDriver`, and `RuntimeLogOptions` for cooperative interrupt and merged logs across all instances. Core deliberately has no process module."
     }
@@ -4276,6 +4280,11 @@
      "detail": "Add `runtime_supervisor_cleanup_incomplete`, `runtime_supervisor_stop_failed`, and `runtime_instance_not_found` to the stable error-code table with agent actions, and add the `stack` subtree verbs used here to the command grammar tree."
     },
     {
+     "file": "crates/repobox-core/src/stack_errors.rs",
+     "action": "edit",
+     "detail": "Append exactly `RuntimeSupervisorCleanupIncomplete`, `RuntimeSupervisorStopFailed`, and `RuntimeInstanceNotFound` to StackErrorCode and ALL; map them respectively to `runtime_supervisor_cleanup_incomplete` (Runtime), `runtime_supervisor_stop_failed` (Runtime), and `runtime_instance_not_found` (NotFound, exit 3); add a concrete recovery suggestion for each; and extend the catalog tests with an exact assertion of each variant/code/kind/suggestion. Do not alter existing catalog entries, kinds, suggestions, ordering, or the AX-4-owned catalog format."
+    },
+    {
      "file": "docs/cli-audit.json",
      "action": "edit",
      "detail": "Regenerate after the app/agent-context runtime surface changes; never hand-edit."
@@ -4308,6 +4317,10 @@
      "command": "grep -q 'runtime_supervisor_cleanup_incomplete' docs/agent-contract.md && grep -q 'runtime_instance_not_found' docs/agent-contract.md"
     },
     {
+     "check": "Supervisor catalog entries are exhaustive and contract documentation has no drift",
+     "command": "bash -o pipefail -c 'cargo test -p repobox-core --locked -- --list | grep -qx \"stack_errors::tests::supervisor_catalog_entries_are_stable: test\"' && cargo test -p repobox-core --locked stack_errors::tests::supervisor_catalog_entries_are_stable -- --exact && cargo test -p repobox --test contract_docs --locked stack_error_codes_are_documented -- --exact"
+    },
+    {
      "check": "Every stack subcommand has a concrete EXAMPLES block (the repo's help-surface gate)",
      "command": "scripts/audit-help.sh"
     },
@@ -4336,7 +4349,8 @@
     "Regenerate and commit both docs/cli-audit.json and docs/cli-audit.md in this package as already required by the size correction.",
     "TOPOLOGY CONTRACT AMENDMENT: P3-6 depends on P1B-12 and consumes only its private reachable-local workload result. Do not infer state dependencies, reapply global guards, or start an unreachable local state; P1B-12 owns all topology and pre-secret/runtime validation.",
     "START-SAFETY AMENDMENT: after the complete identity+authority has been file-and-directory-fsynced, P3-6 must call P3-4A's pre-start ownership inspection and preserve its zero-mutation refusal. Never append `--remove-orphans`, request equivalent orphan pruning, or otherwise permit broad start-time deletion. Only complete exact-current-identity tuples and exact durable declared externals authorize a resume; every foreign/unlabeled same-project resource survives and blocks start.",
-    "DESTRUCTIVE CLEANUP AMENDMENT: P3-6 depends directly on P3-4A. Construct one exact RuntimeCleanupIdentity per Compose instance, ask P3-4A to prepare its schema-v1 normalized declared-external set plus canonical secret-free ownership-projection hash, and atomically fsync the complete identity+authority in the P1B-9 journal (file then containing directory) before any Docker start/mutation. Store only that secret-free authority plus deterministic deleted/preserved/remaining typed resources. On `stack down`, mid-start rollback, cancellation, crash recovery, and retry, call RuntimeCleanupDriver in reverse order with the byte-identical durable authority; current manifest/generated input may diagnose hash drift but cannot add/remove exclusions. A legacy Compose record missing authority fails closed and remains retained; no best-effort reconstruction is allowed. Retain the same invocation journal until every exact-owned resource reports absent. A preserved non-external volume is remaining recoverable state and must never clear the journal; a durable declared external is non-owned and never blocks completion. Never replace this with RuntimeDriver::stop, a project-name-only down, a broad Docker delete loop, mutable-input reconstruction, or state removal after incomplete/ambiguous cleanup."
+    "DESTRUCTIVE CLEANUP AMENDMENT: P3-6 depends directly on P3-4A. Construct one exact RuntimeCleanupIdentity per Compose instance, ask P3-4A to prepare its schema-v1 normalized declared-external set plus canonical secret-free ownership-projection hash, and atomically fsync the complete identity+authority in the P1B-9 journal (file then containing directory) before any Docker start/mutation. Store only that secret-free authority plus deterministic deleted/preserved/remaining typed resources. On `stack down`, mid-start rollback, cancellation, crash recovery, and retry, call RuntimeCleanupDriver in reverse order with the byte-identical durable authority; current manifest/generated input may diagnose hash drift but cannot add/remove exclusions. A legacy Compose record missing authority fails closed and remains retained; no best-effort reconstruction is allowed. Retain the same invocation journal until every exact-owned resource reports absent. A preserved non-external volume is remaining recoverable state and must never clear the journal; a durable declared external is non-owned and never blocks completion. Never replace this with RuntimeDriver::stop, a project-name-only down, a broad Docker delete loop, mutable-input reconstruction, or state removal after incomplete/ambiguous cleanup.",
+    "CATALOG FENCE CORRECTION (2026-08-14): P3-6 exclusively owns the three supervisor catalog additions in `crates/repobox-core/src/stack_errors.rs`: `RuntimeSupervisorCleanupIncomplete`/`runtime_supervisor_cleanup_incomplete` (Runtime), `RuntimeSupervisorStopFailed`/`runtime_supervisor_stop_failed` (Runtime), and `RuntimeInstanceNotFound`/`runtime_instance_not_found` (NotFound, exit 3). Append only those enum, ALL, code, kind, suggestion, and exact catalog-test entries; preserve every existing entry and the AX-4 catalog format. The acceptance must run the exact catalog test and `contract_docs::stack_error_codes_are_documented`; the documented table alone is not evidence."
    ]
   },
   {
