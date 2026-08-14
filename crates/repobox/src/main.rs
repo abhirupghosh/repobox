@@ -10,6 +10,7 @@ mod output;
 mod preflight;
 mod secrets;
 mod stack;
+mod stack_branch_lifecycle;
 mod stamp;
 mod tui;
 

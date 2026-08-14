@@ -264,7 +264,33 @@
       }
     },
     "operation": "up",
-    "provider_calls": [],
+    "provider_calls": [
+      {
+        "action": "create_branch",
+        "provider": "xata",
+        "resource": "postgres"
+      },
+      {
+        "action": "stamp_identity",
+        "provider": "repobox",
+        "resource": "postgres"
+      },
+      {
+        "action": "ensure_runtime_role",
+        "provider": "repobox",
+        "resource": "postgres"
+      },
+      {
+        "action": "run_preflight",
+        "provider": "repobox",
+        "resource": "postgres"
+      },
+      {
+        "action": "handoff_credentials",
+        "provider": "repobox",
+        "resource": "postgres"
+      }
+    ],
     "warnings": [
       {
         "code": "shared_frontend_is_shared",

@@ -67,6 +67,20 @@ pub struct ObservedBranchListing {
     pub observed_at: DateTime<Utc>,
 }
 
+/// Complete, non-serialized facts used only to reconcile a durably recorded
+/// create intent whose mutation response was lost.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreateReconciliationObservation {
+    pub provider_id: String,
+    pub canonical_name: String,
+    pub parent_id: String,
+    pub region: String,
+    pub postgres_image: String,
+    pub postgres_version: String,
+    pub instance_type: String,
+    pub replicas: u8,
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct Backup {
     pub id: String,
@@ -199,6 +213,20 @@ pub trait DatabaseProvider: Send + Sync {
         Err(provider_operation_unsupported(
             self.name(),
             "delete a branch by immutable id",
+        ))
+    }
+
+    /// Observe every exact-name candidate for one unresolved durable create
+    /// intent. This is deliberately read-only and unsupported by default.
+    async fn observe_create_reconciliation(
+        &self,
+        _organization: &str,
+        _database: &str,
+        _canonical_name: &str,
+    ) -> Result<Vec<CreateReconciliationObservation>> {
+        Err(provider_operation_unsupported(
+            self.name(),
+            "observe an unresolved branch create",
         ))
     }
 
@@ -474,6 +502,16 @@ mod tests {
             "org",
             "database",
             "branch-id",
+        )));
+    }
+
+    #[test]
+    fn create_reconciliation_observation_is_additive_default_unsupported() {
+        let provider = BranchOnlyProvider;
+        assert_unsupported(block_on_ready(provider.observe_create_reconciliation(
+            "org",
+            "database",
+            "rbx-feature",
         )));
     }
 
