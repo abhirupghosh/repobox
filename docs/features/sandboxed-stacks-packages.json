@@ -83,11 +83,11 @@
  ],
  "hot_files": {
   "crates/repobox/src/cli.rs": "P1A-5 owns the stack grammar including all later flags and keeps mode flags free of Clap env defaults so provenance survives; P1B-10/P2-7/P3-6/P4-4/P4-5/P4-8 edit help text/EXAMPLES only.",
-  "crates/repobox/src/stack.rs": "Created once by P1A-5; serialized edit chain P1A-6 -> P1B-1 -> P1B-2 -> P1B-3 -> P1B-7 -> P1B-8 -> P1B-9 -> P1B-10 -> P1B-11 -> P2-7 -> P2-9 -> P3-6 -> P4-4 -> P4-5 -> P4-8 (enforced by depends_on).",
+  "crates/repobox/src/stack.rs": "Created once by P1A-5; serialized edit chain P1A-6 -> P1B-1 -> P1B-2 -> P1B-3 -> P1B-7 -> P1B-8 -> P1B-9 -> P1B-10 -> P1B-11 -> P2-7 -> P2-9 -> P1B-12 -> P3-6 -> P4-4 -> P4-5 -> P4-8 (enforced by depends_on).",
   "crates/repobox/src/main.rs": "Serialized edit chain P1A-5 -> P1B-4 -> P1B-9 -> P2-5 -> P2-6 -> P3-6 -> P4-3. P1A-5 and P1B-4 already landed their `mod stack;` and `mod secrets;` declarations; the future P1B-9-to-P4-3 tail is enforced by depends_on. Preserve P1B-9's private pre-Clap supervisor route; later packages append module declarations only.",
   "crates/repobox-core/src/stack.rs": "AX-3 sole owner (wire types).",
   "crates/repobox-core/src/identity.rs": "P1A-2 sole owner.",
-  "crates/repobox-core/src/workspace.rs": "P1A-3 creates; P1B-11 is explicitly authorized to extend strict ordered backend secret paths after it; P2-9 then owns the strict secret-free Xata workspace-branch descriptor and its fixture transition; P1B-12, P4-4/P4-8 append additively after P2-9.",
+  "crates/repobox-core/src/workspace.rs": "P1A-3 creates; P1B-11 is explicitly authorized to extend strict ordered backend secret paths after it; P2-9 then owns the strict secret-free Xata workspace-branch descriptor and its fixture transition; P1B-12 then owns explicit state-reachability topology plus optional-at-parse local-container fields and the fixture transition; P4-4/P4-8 append additively after P1B-12.",
   "crates/repobox-core/src/config.rs": "Serialized: P1A-1 -> P2-3 -> P2-4.",
   "crates/repobox/src/app.rs agent_context()": "AX-5 sole owner of the workspace block.",
   "scripts/generate-schemas.sh + contract_schemas()": "AX-3 lands the extension once; P1A-4 and later additions append serialized behind it.",
@@ -4038,9 +4038,10 @@
    "goal": "One `repobox stack up` supervises N runtime instances (one per `local` binding) with ordered start, reverse-order stop, mid-start rollback, per-instance status and logs, and a machine-readable per-instance JSON envelope.",
    "repo": "repobox",
    "depends_on": [
-    "P1A-5",
-    "P1B-3",
-    "P2-6",
+   "P1A-5",
+   "P1B-3",
+    "P1B-12",
+   "P2-6",
     "P3-4",
     "P3-5",
     "P2-7",
@@ -4100,7 +4101,7 @@
     {
      "file": "crates/repobox/src/app.rs",
      "action": "edit",
-     "detail": "Wire the supervisor into the `stack up`, `stack down`, `stack status`, `stack logs`, and `stack restart` handlers introduced by P1: build one driver per ResolvedBinding whose wire.mode is local (ComposeRuntime for container recipes, NativeRuntime for exec recipes), and pass only the final P1B-7 StackEnvironment variables into each driver. Do not read environment values from or serialize ResolvedBinding/BindingTable. Emit the per-instance JSON envelope `{\"schema_version\":1,\"command\":\"stack status\",\"data\":{\"instances\":[{\"name\":..,\"member\":..,\"driver\":..,\"services\":[..]}]}}`. `--dry-run` must list the instances that would start without spawning any process or making a provider call. `stack down` returns an undo command (`repobox stack up ...`); `stack up --detach` returns `repobox stack down` as its undo."
+     "detail": "Wire the supervisor into the `stack up`, `stack down`, `stack status`, `stack logs`, and `stack restart` handlers introduced by P1: consume P1B-12's private reachability result rather than recomputing topology, then build one driver per reachable local workload (ComposeRuntime for container recipes, NativeRuntime for exec recipes). Pass only the final P1B-7 StackEnvironment variables into each driver. Do not read environment values from or serialize ResolvedBinding/BindingTable. Emit the per-instance JSON envelope `{\"schema_version\":1,\"command\":\"stack status\",\"data\":{\"instances\":[{\"name\":..,\"member\":..,\"driver\":..,\"services\":[..]}]}}`. `--dry-run` must list the instances that would start without spawning any process or making a provider call. `stack down` returns an undo command (`repobox stack up ...`); `stack up --detach` returns `repobox stack down` as its undo."
     },
     {
      "file": "crates/repobox/src/app.rs",
@@ -4162,7 +4163,8 @@
     "Resolver boundary: select runtime identity and mode only from ResolvedBinding.wire; obtain final environment values only from P1B-7 StackEnvironment. Never serialize or persist BindingTable/ResolvedBinding or treat manifest descriptors as resolved env values.",
     "CONTRACT AMENDMENT (2026-08-13): P3-6 depends on both P2-7 and P3-7, preserving the declared P1B-9 -> P2-7 -> P3-6 stack.rs edit chain, and is the serialized stack.rs integration owner for generated Compose. Consume P3-7's public GeneratedComposeSpec/generate_project API only after the supervisor has selected the actual container RuntimeDriver; keep secret values exclusively in StackEnvironment and never in the generated file.",
     "PROCESS LIFECYCLE AMENDMENT: start_all invokes RuntimeDriver::start exactly once per workload. merged_logs never starts workloads: Native transfers its started child; Compose may spawn one distinct log follower per allowed request. Require exact named lifecycle tests from changes[] and deterministic duplicate/concurrent refusal.",
-    "Regenerate and commit both docs/cli-audit.json and docs/cli-audit.md in this package as already required by the size correction."
+    "Regenerate and commit both docs/cli-audit.json and docs/cli-audit.md in this package as already required by the size correction.",
+    "TOPOLOGY CONTRACT AMENDMENT: P3-6 depends on P1B-12 and consumes only its private reachable-local workload result. Do not infer state dependencies, reapply global guards, or start an unreachable local state; P1B-12 owns all topology and pre-secret/runtime validation."
    ]
   },
   {
@@ -6353,7 +6355,8 @@
     "P2-6",
     "P2-7",
     "P1B-11",
-    "P1B-11M"
+    "P1B-11M",
+    "P1B-12"
    ],
    "size": "M",
    "goal": "The single scripted run that proves the experiment succeeded. scripts/certify-stack.sh executes all three design flows against REAL preprod, then replays them headless as an agent would, asserting isolation, refusal guards, cleanup, agent parity, and time budgets. P1-EXIT depends on this passing.",
@@ -6737,6 +6740,118 @@
     "HANDOFF OVERRIDE: P2-5 stamp/runtime-role verification and P2-6 preflight are required again immediately before every process launch and every stack exec credential handoff, including resume. A historical successful checkpoint is evidence only, never permission to hand off credentials. Preserve P2-5/P2-6's locked workspace backend root, SecretRedactor, bounded child handling, and asyncpg ssl=True rules; psql/libpq and direct SQL are forbidden.",
     "ZERO-ACTIVITY OVERRIDE: resolve confirmation before credential reads, provider factory construction, tooling, network, jobs, durable state, or process activity. Decline/no-input without --yes has zero such activity. `--dry-run --json --no-input` has zero such activity too and reports only truthful non-secret future calls; AX-6A, not P2-9, owns final golden files. Tests must inject counters/fakes at every boundary rather than relying on source greps.",
     "FIXTURE/HOT-FILE OVERRIDE: P2-9 is the sole serialized fixture editor between P1A-3 and P1B-12 and may edit only the postgres branch descriptor. Regenerate, never hand-edit, workspace-config-v1.json. Do not define P2-9M, P1B-12, or any P3 package in this PR; they remain out of scope."
+   ]
+  },
+  {
+   "id": "P1B-12",
+   "title": "Explicit state reachability and local-container topology contract",
+   "repo": "repobox",
+   "depends_on": [
+    "P1B-3",
+    "P1B-11",
+    "P2-9"
+   ],
+   "size": "M",
+   "goal": "Make state startup a deterministic consequence of declared, resolved topology: a local code root traverses only explicit `consumes` edges, stops at non-local nodes, and starts only the reachable local state recipes whose complete container contracts have been validated before any secret or runtime activity. This is the sole topology contract consumed by P3-6; it preserves AX-3's public wire types.",
+   "context": [
+    {
+     "path": "crates/repobox-core/src/workspace.rs",
+     "why": "the strict v1 manifest parser and generated workspace schema surface; P1B-12 owns the serialized state-topology extension after P2-9"
+    },
+    {
+     "path": "crates/repobox/src/stack.rs",
+     "why": "the serialized post-P2-9 private resolver path where reachability must be computed before secrets, guards, or runtime construction"
+    },
+    {
+     "path": "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml",
+     "why": "the one committed workspace fixture; P1B-12 makes its explicit code-to-state edges and container ports unambiguous"
+    },
+    {
+     "path": "docs/features/sandboxed-stacks.md",
+     "why": "the verified service/state graph and the explicit prohibition against changing shared deployments"
+    },
+    {
+     "path": "docs/features/sandboxed-stacks-packages.json",
+     "why": "the P2-9 and P3-6 serialized ownership boundaries that this package bridges"
+    },
+    {
+     "path": "https://github.com/abhirupghosh/repobox/issues/153",
+     "why": "the tracking issue's coding-agent prompt; this binding and corrections override it"
+    }
+   ],
+   "changes": [
+    {
+     "file": "crates/repobox-core/src/workspace.rs",
+     "action": "edit",
+     "detail": "Extend only the strict v1 manifest surface after P2-9: add default-empty explicit `consumes` edges to StateBindingConfig, so both code bindings and states can be graph nodes; retain deny_unknown_fields. Replace the ambiguous StateLocalConfig `port`/`args` shape with optional-at-parse `image`, `host_port`, `container_port`, and non-empty `command` fields. Do not silently treat legacy `port` as either port or infer an image command. A missing field is parseable only so unreachable/non-local declarations remain representable; the private reachability validation below rejects every reachable local state missing/empty image, zero/missing host port, zero/missing container port, or missing/empty command. Preserve schema_version 1 and AX-3 types; regenerate, never hand-edit, workspace-config-v1.json."
+    },
+    {
+     "file": "crates/repobox/src/stack.rs",
+     "action": "edit",
+     "detail": "Append only the serialized post-P2-9 private StateReachability computation. Its roots are resolved local code bindings; traverse solely manifest-declared `consumes` edges in deterministic declaration/name order. Stop traversal at a shared, off, branch, or hosted node; do not inspect or start any dependency beyond it. Emit/start state only when it is both reachable and resolved local. Reject an unknown target, self-edge/cycle, missing local code exec, or an incomplete reachable local state recipe before any SecretRedactor/materialization, credential/provider/network/job activity, guard evaluation, generated-file write, or runtime/process construction. Guards evaluate only nodes in this reachable closure. Never add implicit Temporal, Redis, NATS, or role-derived edges, and never change AX-3's BindingMode/ModeSource/GuardCode/StackPlan/StackStatus shapes or final goldens."
+    },
+    {
+     "file": "crates/repobox/tests/state_reachability.rs",
+     "action": "create",
+     "detail": "Create hermetic integration tests using temporary manifests plus counters/fakes for secrets, guards, and runtime. Prove: local roots traverse only declared edges and stop at shared/off/branch/hosted; only reachable local state is selected; web local consuming api shared starts zero state; Redis/NATS/Temporal are never inferred; unreachable incomplete local recipes parse and do not block; reachable incomplete image/host_port/container_port/command fails before every downstream counter increments; cycles/self-edges and missing targets fail before downstream activity; and guards run only for reachable nodes. Keep all tests out of AX-3's cli.rs/golden ownership."
+    },
+    {
+     "file": "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml",
+     "action": "edit",
+     "detail": "P1B-12 is the sole serialized fixture editor after P2-9. Express every intended code/state dependency with explicit consumes edges, migrate each declared local state to verified `host_port`, `container_port`, and non-empty command values, and retain web -> api as the fixture proof that web-local with api-shared reaches no state. Do not infer, add, or copy a Temporal/Redis/NATS edge merely because a role or service name suggests one; retain only dependencies verified from the existing fixture/application commands. No secrets, URLs, provider credentials, or unrelated fixture changes."
+    },
+    {
+     "file": "docs/schemas/workspace-config-v1.json",
+     "action": "edit",
+     "detail": "Commit only the output of scripts/generate-schemas.sh for explicit state consumes and optional-at-parse local container fields; never hand-edit the generated schema."
+    }
+   ],
+   "acceptance": [
+    {
+     "check": "declared edges alone define the reachable local state closure and non-local nodes stop traversal",
+     "command": "bash -o pipefail -c 'cargo test -p repobox --test state_reachability --locked local_roots_traverse_declared_edges_and_stop_at_non_local_nodes -- --list | grep -qx \"local_roots_traverse_declared_edges_and_stop_at_non_local_nodes: test\"' && cargo test -p repobox --test state_reachability --locked local_roots_traverse_declared_edges_and_stop_at_non_local_nodes -- --exact"
+    },
+    {
+     "check": "a local web consuming shared api starts zero state and Temporal/Redis/NATS are never inferred",
+     "command": "bash -o pipefail -c 'cargo test -p repobox --test state_reachability --locked web_local_api_shared_reaches_zero_state_without_implicit_edges -- --list | grep -qx \"web_local_api_shared_reaches_zero_state_without_implicit_edges: test\"' && cargo test -p repobox --test state_reachability --locked web_local_api_shared_reaches_zero_state_without_implicit_edges -- --exact"
+    },
+    {
+     "check": "container_port is optional at parse time but every incomplete reachable local recipe fails before secrets, guards, or runtime",
+     "command": "bash -o pipefail -c 'cargo test -p repobox --test state_reachability --locked reachable_local_state_requires_complete_container_recipe_before_downstream_activity -- --list | grep -qx \"reachable_local_state_requires_complete_container_recipe_before_downstream_activity: test\"' && cargo test -p repobox --test state_reachability --locked reachable_local_state_requires_complete_container_recipe_before_downstream_activity -- --exact"
+    },
+    {
+     "check": "unknown edges and cycles fail before downstream activity while unreachable incomplete local state remains parseable",
+     "command": "bash -o pipefail -c 'cargo test -p repobox --test state_reachability --locked topology_rejects_unknown_targets_and_cycles_before_downstream_activity -- --list | grep -qx \"topology_rejects_unknown_targets_and_cycles_before_downstream_activity: test\"' && cargo test -p repobox --test state_reachability --locked topology_rejects_unknown_targets_and_cycles_before_downstream_activity -- --exact && bash -o pipefail -c 'cargo test -p repobox --test state_reachability --locked unreachable_incomplete_local_state_is_parseable_and_ignored -- --list | grep -qx \"unreachable_incomplete_local_state_is_parseable_and_ignored: test\"' && cargo test -p repobox --test state_reachability --locked unreachable_incomplete_local_state_is_parseable_and_ignored -- --exact"
+    },
+    {
+     "check": "guards evaluate only nodes in the reachable closure",
+     "command": "bash -o pipefail -c 'cargo test -p repobox --test state_reachability --locked guards_apply_only_to_reachable_nodes -- --list | grep -qx \"guards_apply_only_to_reachable_nodes: test\"' && cargo test -p repobox --test state_reachability --locked guards_apply_only_to_reachable_nodes -- --exact"
+    },
+    {
+     "check": "workspace schema is generated and committed without drift",
+     "command": "scripts/generate-schemas.sh && git diff --exit-code -- docs/schemas"
+    },
+    {
+     "check": "format, lint, locked workspace tests, and the bundled package gate pass",
+     "command": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && cargo test --workspace --all-targets --locked && scripts/verify-package.sh"
+    }
+   ],
+   "out_of_scope": [
+    "crates/repobox-core/src/stack.rs and every public stack wire type/schema other than generated workspace-config-v1.json (AX-3 owns the wire shapes)",
+    "crates/repobox/src/cli.rs, app.rs, main.rs, environment.rs, stamp.rs, preflight.rs, secrets.rs, provider factories, jobs, and every CLI or lifecycle surface",
+    "crates/repobox/src/supervisor.rs, RuntimeDriver implementations, Compose generation, generated compose files, and all P3 runtime behavior (P3-6/P3-7 own them)",
+    "docs/agent-contract.md, cli-audit files, JSON goldens, and agent-context (AX packages own those surfaces)",
+    "Neura application code, external manifests, Infisical/Railway/Xata configuration, secret values, and provider credentials",
+    "P4 and every package not named in this binding"
+   ],
+   "agent_brief": "Implement a private topology proof, not a runtime. Parse explicit state consumes and local-container descriptors strictly but defer completeness requirements until a state is in the resolved local closure. Start from local code only, follow only explicit consumes edges, stop at non-local nodes, and make guards/state startup operate only on the resulting closure. Validate all topology and reachable local recipe errors before any secret, provider, job, file, guard, or process activity. The fixture must prove that local web consuming shared api starts zero state, without role-based Temporal/Redis/NATS inference. Preserve AX-3 wire types and leave all runtime construction to P3-6.",
+   "corrections": [
+    "ORDER/HOT-FILE OVERRIDE: P1B-12 is serialized after P2-9 in both workspace.rs/fixture and stack.rs, and P3-6 depends on P1B-12. Do not edit any P2-9 lifecycle code or run P3 runtime construction early. Its package-specific test file is the only new test surface.",
+    "TOPOLOGY OVERRIDE: the closure roots are only code bindings whose resolved mode is local. Traverse only explicit `consumes` names, deterministically, across code/state nodes; a shared, off, branch, or hosted target is a terminal boundary. No service role, state name, preflight command, environment key, or historical behavior creates an edge. In particular, do not infer Redis, NATS, or Temporal.",
+    "REACHABLE-ONLY OVERRIDE: select/start a state only if it is both reachable and resolved local. Apply guards only within that same closure. `web` local consuming `api` shared reaches zero state, even if api or unrelated state declarations contain local recipes. A non-local or unreachable incomplete local recipe remains parseable and inactive.",
+    "VALIDATION/ZERO-ACTIVITY OVERRIDE: `container_port` is optional at parse time but, together with image, host_port, and non-empty command, mandatory for a reachable local state. Reject unknown targets, self/cycles, missing local-code exec, and incomplete reachable recipes before any secrets, credential/provider/network activity, job/state write, guard, generated file, or runtime/process construction. Tests must prove this with injected counters, not source inspection.",
+    "COMPATIBILITY OVERRIDE: retain schema_version 1 and deny_unknown_fields. Do not silently map legacy ambiguous `port`/`args` onto host/container/command semantics. The committed fixture explicitly migrates to the new fields; regenerate workspace-config-v1.json rather than hand editing it. Preserve AX-3 wire types and defer all final JSON goldens to AX-6.",
+    "FIXTURE OVERRIDE: add only verified explicit dependencies to the committed fixture. Keep its web-local -> api-shared topology testable as a zero-state case. Do not add secrets, URLs, provider data, or a guessed Temporal/Redis/NATS edge."
    ]
   }
  ]
