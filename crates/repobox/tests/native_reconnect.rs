@@ -467,6 +467,39 @@ fn native_restart_is_crash_atomic_at_every_fsync_gate_boundary() {
             "stage {stage} left a survivor after down"
         );
     }
+
+    let terminal_race = Fixture::new_with_stage(
+        "sleep 0.5; exit 0",
+        Some("replacement_setup_failure_after_old_exit"),
+    );
+    terminal_race.start();
+    let restart = terminal_race.run(&[
+        "stack",
+        "restart",
+        "app",
+        "--environment",
+        ENVIRONMENT,
+        "--yes",
+        "--json",
+        "--no-input",
+    ]);
+    assert_eq!(restart.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&restart.stderr).contains("stack_state_invalid"));
+    assert_eq!(
+        terminal_race.state()["processes"][0]["native_control"]["phase"],
+        "exited",
+        "an old workload exit racing replacement failure stranded restart intent"
+    );
+    let status = terminal_race.run(&[
+        "stack",
+        "status",
+        "--environment",
+        ENVIRONMENT,
+        "--json",
+        "--no-input",
+    ]);
+    assert_success(&status, "fresh status after restart terminal race");
+    terminal_race.down();
 }
 
 #[test]

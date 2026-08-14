@@ -3444,17 +3444,34 @@ async fn stop_pending_native_restart(state: &mut NativeSupervisorState) -> Resul
     Ok(())
 }
 
-fn rollback_native_restart(state: &NativeSupervisorState, generation: u64) -> Result<()> {
-    if state.restart_origin_exited || state.child.is_none() {
-        crate::stack::abort_native_restart_to_exit(
-            &state.state_path,
-            &state.binding,
-            generation,
-            native_retention(state),
-        )
+fn rollback_native_restart(state: &mut NativeSupervisorState, generation: u64) -> Result<()> {
+    let observed_exit = if let Some(child) = state.child.as_mut() {
+        child
+            .try_wait()
+            .map_err(|_| native_control_state_invalid("Native old child status failed"))?
     } else {
-        crate::stack::abort_native_restart(&state.state_path, &state.binding, generation)
+        None
+    };
+    let classification = observed_exit.as_ref().map_or("failure", |status| {
+        if status.success() {
+            "success"
+        } else if status.code().is_some() {
+            "failure"
+        } else {
+            "signal"
+        }
+    });
+    if observed_exit.is_some() {
+        state.child = None;
+        state.restart_origin_exited = true;
     }
+    crate::stack::abort_native_restart(
+        &state.state_path,
+        &state.binding,
+        generation,
+        classification,
+        native_retention(state),
+    )
 }
 
 async fn release_pending_native_gate(state: &mut NativeSupervisorState) -> Result<()> {
@@ -3582,6 +3599,22 @@ async fn restart_native_supervisor(
     }
     state.restart_origin_exited = state.child.is_none();
     let generation = crate::stack::begin_native_restart(&state.state_path, &state.binding)?;
+    if native_restart_fault(
+        "replacement_setup_failure_after_old_exit",
+        configured.as_deref(),
+    ) {
+        let old = state.child.as_mut().ok_or_else(|| {
+            native_control_state_invalid("injected Native old workload was already absent")
+        })?;
+        tokio::time::timeout(Duration::from_secs(2), old.wait())
+            .await
+            .map_err(|_| native_control_state_invalid("injected Native old exit timed out"))?
+            .map_err(|_| native_control_state_invalid("injected Native old exit failed"))?;
+        rollback_native_restart(state, generation)?;
+        return Err(native_control_state_invalid(
+            "injected Native replacement setup failure after old workload exit",
+        ));
+    }
     if native_restart_fault("after_intent_fsync", configured.as_deref()) {
         return Err(injected_native_restart_error("after_intent_fsync"));
     }
