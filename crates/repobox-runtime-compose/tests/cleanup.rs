@@ -171,6 +171,7 @@ if [ "$verb" = rm ]; then
   id=$1
   [ "$kind" != container ] || { [ "$id" != --force ] || id=$2; }
   if [ -f "$state/spin_rm" ]; then
+    touch "$state/rm_started"
     while [ -f "$state/spin_rm" ]; do :; done
   fi
   if [ -f "$state/fail_${kind}_${id}" ]; then
@@ -800,8 +801,15 @@ async fn cancellation_is_reaped_and_retry_is_idempotent() {
     fs::write(fake.state.join("spin_rm"), "").unwrap();
     let cancellation = OperationCancellation::default();
     let cancelling = cancellation.clone();
+    let rm_started = fake.state.join("rm_started");
     let trigger = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !rm_started.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("fake Docker removal starts before cancellation");
         cancelling.cancel();
     });
     let failure = runtime.cleanup(&identity, &cancellation).await.unwrap_err();
