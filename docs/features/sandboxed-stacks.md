@@ -393,12 +393,19 @@ Two things worth calling out:
 
 ### 3.5 Generated artifacts
 
-Under `~/.local/state/repobox/<workspace-id>/<environment>/`:
+Generated runtime artifacts obtain their environment directory from
+`RepoboxPaths::workspace_state(workspace_id, environment)`; consumers must not reconstruct it
+from manifest strings. On Linux the resulting layout is
+`$XDG_STATE_HOME/repobox/workspaces/<workspace-uuid>/<sanitized-environment>-<32hex-discriminator>/`
+(normally `~/.local/state/repobox/workspaces/...` when `XDG_STATE_HOME` is unset). The
+environment discriminator prevents distinct names that sanitize to the same slug from sharing
+durable state. Other platforms use the platform state directory selected by `RepoboxPaths`.
 
-- **`neura.config.yaml`** — a copy of the committed `neura.config.deploy.yaml` with per-dependency tier rewrites applied (e.g. `storage.tier: platform` when blob is `off`), exported as `NEURA_CONFIG_PATH`. repobox drives the tier system the repo already has (`Tier = customer | docker | platform`) rather than inventing a parallel abstraction.
+- **`generated-config/neura.config.yaml`** — a copy of the committed `neura.config.deploy.yaml` with per-dependency tier rewrites applied (e.g. `storage.tier: platform` when blob is `off`), exported as `NEURA_CONFIG_PATH`. repobox drives the tier system the repo already has (`Tier = customer | docker | platform`) rather than inventing a parallel abstraction.
+- **`stack/state.json`** and its adjacent persistent lock files — durable supervised-process lifecycle state.
 - **`compose.generated.yml`** (Phase 3) — only the containerized local services.
 
-Nothing is ever written inside either repository.
+Generated runtime artifacts are never written inside either repository.
 
 ### 3.6 Reusing the existing runtime — what carries over and what does not
 

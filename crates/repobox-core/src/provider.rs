@@ -47,6 +47,40 @@ pub struct Branch {
     pub created_at: DateTime<Utc>,
 }
 
+/// A branch together with the provider control-plane time that observed it.
+///
+/// Destructive TTL decisions must never depend on the caller's wall clock. A
+/// provider which cannot supply this value deliberately retains the default
+/// unsupported implementation below.
+#[derive(Clone, Debug)]
+pub struct ObservedBranch {
+    pub branch: Branch,
+    pub observed_at: DateTime<Utc>,
+}
+
+/// A complete branch listing and the control-plane time from the exact
+/// response that supplied it. This operational type is intentionally absent
+/// from the public contract-schema registry.
+#[derive(Clone, Debug)]
+pub struct ObservedBranchListing {
+    pub branches: Vec<Branch>,
+    pub observed_at: DateTime<Utc>,
+}
+
+/// Complete, non-serialized facts used only to reconcile a durably recorded
+/// create intent whose mutation response was lost.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreateReconciliationObservation {
+    pub provider_id: String,
+    pub canonical_name: String,
+    pub parent_id: String,
+    pub region: String,
+    pub postgres_image: String,
+    pub postgres_version: String,
+    pub instance_type: String,
+    pub replicas: u8,
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct Backup {
     pub id: String,
@@ -143,6 +177,76 @@ pub trait DatabaseProvider: Send + Sync {
         new_name: &str,
     ) -> Result<Branch>;
     async fn delete_branch(&self, organization: &str, database: &str, branch: &str) -> Result<()>;
+
+    /// List branches with a trustworthy provider-observed timestamp.
+    async fn list_observed_branches(
+        &self,
+        _organization: &str,
+        _database: &str,
+    ) -> Result<ObservedBranchListing> {
+        Err(provider_operation_unsupported(
+            self.name(),
+            "list branches with provider-observed time",
+        ))
+    }
+
+    /// Re-read one immutable provider branch id with provider-observed time.
+    async fn get_observed_branch(
+        &self,
+        _organization: &str,
+        _database: &str,
+        _branch_id: &str,
+    ) -> Result<ObservedBranch> {
+        Err(provider_operation_unsupported(
+            self.name(),
+            "get a branch with provider-observed time",
+        ))
+    }
+
+    /// Delete exactly one immutable provider branch id.
+    async fn delete_branch_by_id(
+        &self,
+        _organization: &str,
+        _database: &str,
+        _branch_id: &str,
+    ) -> Result<()> {
+        Err(provider_operation_unsupported(
+            self.name(),
+            "delete a branch by immutable id",
+        ))
+    }
+
+    /// Observe every exact-name candidate for one unresolved durable create
+    /// intent. This is deliberately read-only and unsupported by default.
+    async fn observe_create_reconciliation(
+        &self,
+        _organization: &str,
+        _database: &str,
+        _canonical_name: &str,
+    ) -> Result<Vec<CreateReconciliationObservation>> {
+        Err(provider_operation_unsupported(
+            self.name(),
+            "observe an unresolved branch create",
+        ))
+    }
+
+    /// Return the provider's branch-scoped direct `PostgreSQL` URL.
+    ///
+    /// This is deliberately separate from a role URL: safety checks that run
+    /// before a runtime credential is materialized need the provider-owned
+    /// branch URL, and providers that cannot prove that target must fail
+    /// closed.
+    async fn direct_connection_url(
+        &self,
+        _organization: &str,
+        _database: &str,
+        _branch: &str,
+    ) -> Result<Url> {
+        Err(provider_operation_unsupported(
+            self.name(),
+            "get a direct branch connection URL",
+        ))
+    }
 
     async fn list_backups(
         &self,
@@ -373,6 +477,42 @@ mod tests {
         assert_unsupported(block_on_ready(
             provider.delete_role("org", "db", "branch", "role", None),
         ));
+    }
+
+    #[test]
+    fn direct_connection_url_default_is_unsupported() {
+        let provider = BranchOnlyProvider;
+        assert_unsupported(block_on_ready(
+            provider.direct_connection_url("org", "db", "branch"),
+        ));
+    }
+
+    #[test]
+    fn observed_branch_methods_default_to_unsupported() {
+        let provider = BranchOnlyProvider;
+        assert_unsupported(block_on_ready(
+            provider.list_observed_branches("org", "database"),
+        ));
+        assert_unsupported(block_on_ready(provider.get_observed_branch(
+            "org",
+            "database",
+            "branch-id",
+        )));
+        assert_unsupported(block_on_ready(provider.delete_branch_by_id(
+            "org",
+            "database",
+            "branch-id",
+        )));
+    }
+
+    #[test]
+    fn create_reconciliation_observation_is_additive_default_unsupported() {
+        let provider = BranchOnlyProvider;
+        assert_unsupported(block_on_ready(provider.observe_create_reconciliation(
+            "org",
+            "database",
+            "rbx-feature",
+        )));
     }
 
     #[test]

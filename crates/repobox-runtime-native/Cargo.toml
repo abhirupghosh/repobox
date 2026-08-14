@@ -1,0 +1,22 @@
+[package]
+name = "repobox-runtime-native"
+description = "Native process runtime adapter for Repobox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+repobox-core = { path = "../repobox-core", version = "0.1.0" }
+repobox-process = { path = "../repobox-process", version = "0.1.0" }
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -8,11 +8,13 @@ Repobox v0.1 is a local control plane. Application processes stay on the develop
 |---|---|
 | `repobox` | CLI grammar, orchestration, credential resolution, managed agent guides, TUI, and user output. |
 | `repobox-core` | Strict config, deterministic identity, provider/runtime traits, structured envelopes/errors, atomic state, durable jobs, paths, and redaction. |
+| `repobox-process` | Reusable process-group supervision, cooperative cancellation, graceful interruption, reaping, and cleanup diagnostics; depends inward on `repobox-core`. |
 | `repobox-provider-planetscale` | Direct PlanetScale HTTPS adapter with OAuth device authorization, Bearer or service-token API auth, revocation, retries, pagination, and typed database/backup/branch/role operations. |
 | `repobox-provider-xata` | Preprod-only Xata HTTPS control-plane adapter for copy-on-write branch lifecycle operations and direct PostgreSQL connection URLs. |
 | `repobox-runtime-compose` | Canonical Compose detection, PostgreSQL classification, transient project transformation, runtime control, status, and logs. |
+| `repobox-runtime-native` | Native argv runtime adapter using core runtime contracts and `repobox-process` supervision, process-group control, graceful interruption, and log streaming. |
 
-Dependency direction is inward: adapters depend on `repobox-core`; core has no dependency on a concrete provider, runtime, TUI, or CLI.
+Dependency direction is inward: `repobox-process` and adapters depend on `repobox-core`; core has no dependency on process supervision, a concrete provider, runtime, TUI, or CLI.
 
 ## Database providers
 
@@ -100,6 +102,31 @@ Credentials do not appear in a temporary file or command-line argument.
 Only `depends_on` references are rewritten. A surviving service that reaches a removed service
 through `links`, `network_mode: "service:x"`, or `volumes_from` is a hard error.
 
+### Ownership-bounded Compose cleanup
+
+Compose `stop` remains reversible process control. Destructive cleanup is a separate,
+process-owned extension authorized only by one durable stack invocation UUID, runtime instance,
+driver, exact Compose project, and a schema-version-1 authority prepared from the transient
+resolved project before start. The authority contains only a normalized declared-external
+volume/network set and the hash of a secret-free ownership projection. Mutable Compose input may
+diagnose drift after start, but it cannot add or remove an exclusion.
+
+Cleanup-aware start rejects anonymous volumes, injects the complete reserved ownership-label
+tuple into surviving services and non-external named resources in memory, and never uses
+`--remove-orphans`. After the lifecycle owner has durably synced identity and authority, start
+inspects every pre-existing same-project container, volume, network, and attached Docker resource.
+Only exact declared externals or a complete current ownership tuple may proceed; foreign,
+unlabelled, mismatched, duplicate, or uninspectable resources survive and block all mutation.
+
+Destructive cleanup repeats that inspect-before-mutate gate, snapshots immutable IDs, and invokes
+only `docker container rm --force <id>` followed by `docker network rm <id>`. It never calls
+project-scoped Compose down and never deletes by name or prefix. External and foreign resources
+are preserved. Named non-external volumes are also preserved and reported as remaining because
+Docker has no immutable-ID compare-and-delete authority for volumes. Success, failure,
+cancellation, and lost responses are followed by reinspection; partial state remains typed,
+recoverable, and safe to retry with the same durable identity. Native cleanup stays bounded
+stop-and-reap only and does not gain Docker deletion behavior.
+
 ## Secret boundary
 
 Provider credentials resolve in this order:
@@ -129,7 +156,22 @@ The presenter allows at most one frame in flight and caps repaint frequency at r
 
 ## Hosted compute seam
 
-`RuntimeDriver` is the extension point for later E2B, Modal, or similar execution. A hosted adapter will need code synchronization, process lifecycle, logs, status, secret injection, and terminal passthrough, but should not change environment identity, provider jobs, configuration discovery, or JSON contracts.
+Core's object-safe `RuntimeDriver` is the extension point for later E2B, Modal, or similar
+execution. Every driver exposes a stable instance identity, and orchestration may address runtime
+adapters as `Box<dyn RuntimeDriver>` without importing their concrete types. The core boundary stays
+process-agnostic: its status wire type carries instance identity only as an additive optional field.
+Because `repobox-core` is still pre-1.0, adding that public field is an intentional Rust
+struct-literal source change; schema-version-1 readers remain compatible because absent instances
+deserialize as `None` and `None` is omitted when serialized.
+
+Live log processes belong to `repobox-process`. Its object-safe `RuntimeLogDriver` extension returns
+a `RuntimeLogStream` that owns the supervised child plus rendering and diagnostic metadata, so log
+consumers may use `Box<dyn RuntimeLogDriver>` without knowing whether an adapter is Compose, native,
+or hosted. Compose keeps its workload lifecycle separate and spawns at most one active follower for
+an identical `(service, follow, tail)` request; the reservation is released when that stream is
+reaped or dropped. A hosted adapter will still need code synchronization, process lifecycle, logs,
+status, secret injection, and terminal passthrough, but should not change environment identity,
+provider jobs, configuration discovery, or JSON contracts.
 
 ## Durable files
 

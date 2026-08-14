@@ -344,7 +344,7 @@ pub struct StackUpArgs {
     #[arg(long, value_name = "BINDING", action = ArgAction::Append)]
     pub image: Vec<String>,
 
-    /// Persist the resolved bindings to the workspace manifest.
+    /// Grant shared Postgres app-role access for this invocation; requires confirmation.
     #[arg(long)]
     pub write: bool,
 
@@ -387,14 +387,14 @@ pub struct StackListArgs {
     #[command(flatten)]
     pub environment: EnvironmentSelector,
 
-    /// Include remote sandbox branches reaped by prefix.
+    /// Include Xata sandbox branches and their verified Repobox identity status.
     #[arg(long)]
     pub remote: bool,
 }
 
 #[derive(Clone, Debug, Args)]
 pub struct StackPruneArgs {
-    /// Only reap sandboxes older than this duration (for example `168h`).
+    /// Only reap identity-stamped Xata sandboxes strictly older than this duration (for example `168h`).
     #[arg(long, value_name = "DURATION")]
     pub older_than: Option<String>,
 }

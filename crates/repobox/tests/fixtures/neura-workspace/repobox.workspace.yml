@@ -203,7 +203,16 @@ state:
   postgres:
     default_mode: shared
     shared: { provider: xata, database: platform, branch: preprod, role: readonly }
-    branch: { provider: xata, database: platform, base_branch: preprod }
+    branch:
+      provider: xata
+      organization: 4pki1d
+      project: prj_oqn12ctbsl58t7ovdg9l5ajomk
+      base_branch: preprod
+      region: us-west-2
+      instance_type: xata.small
+      postgres_version: "18"
+      replicas: 1
+      runtime_role: pepper_app
     local:  { image: "pgvector/pgvector:pg18", port: 16432 }
     env:
       DATABASE_URL:         pooled

@@ -16,17 +16,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use schemars::{JsonSchema, schema_for};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::config::{self, GitConfig};
+use crate::config::{self, GitConfig, RemoteServiceConfig};
+use crate::stack_errors::StackErrorCode;
 use crate::{ErrorKind, RepoboxError, Result};
 
 /// Committed manifest file name, discovered by walking up from the cwd.
 pub const WORKSPACE_FILE_NAME: &str = "repobox.workspace.yml";
 /// The only supported manifest schema version.
 pub const WORKSPACE_VERSION: u32 = 1;
+const INFISICAL_WRAPPER_CONTROL_NAME: &str = "INFISICAL_VAULT_FILE_PASSPHRASE";
 
 /// Top-level `repobox.workspace.yml` document.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -179,12 +181,93 @@ pub struct StateSharedConfig {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StateBranchConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub database: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_branch: Option<String>,
+    pub provider: String,
+    pub organization: String,
+    pub project: String,
+    pub base_branch: String,
+    pub region: String,
+    pub instance_type: String,
+    pub postgres_version: String,
+    pub replicas: u32,
+    pub runtime_role: String,
+}
+
+impl StateBranchConfig {
+    /// Validate the intentionally narrow workspace branch descriptor before
+    /// any credential or provider boundary is reached.
+    pub fn validate_xata(&self) -> Result<()> {
+        if self.provider != "xata" {
+            return Err(invalid_workspace_xata(
+                "workspace branch provider must be exactly `xata`",
+            ));
+        }
+        for (field, value) in [
+            ("organization", self.organization.as_str()),
+            ("project", self.project.as_str()),
+            ("base_branch", self.base_branch.as_str()),
+            ("region", self.region.as_str()),
+            ("instance_type", self.instance_type.as_str()),
+            ("postgres_version", self.postgres_version.as_str()),
+        ] {
+            if value.is_empty()
+                || value.trim() != value
+                || value.bytes().any(|byte| byte.is_ascii_control())
+                || value.contains("://")
+                || value.contains(['@', '?', '#'])
+            {
+                return Err(invalid_workspace_xata(format!(
+                    "workspace branch `{field}` must be non-empty, trimmed, and printable"
+                )));
+            }
+        }
+        if self.runtime_role != "pepper_app" {
+            return Err(invalid_workspace_xata(
+                "workspace branch runtime_role must be exactly `pepper_app`",
+            ));
+        }
+        if self.replicas == 0 || u8::try_from(self.replicas).is_err() {
+            return Err(invalid_workspace_xata(
+                "workspace branch replicas must be between 1 and 255",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuse a derived sandbox target that aliases a protected or configured
+    /// source branch. A configured `preprod` source is valid; only the target
+    /// is protected by this check.
+    pub fn validate_target(&self, target: &str) -> Result<()> {
+        self.validate_xata()?;
+        if target.is_empty()
+            || ["preprod", "main", "prod", self.base_branch.as_str()]
+                .iter()
+                .any(|protected| target.eq_ignore_ascii_case(protected))
+        {
+            return Err(invalid_workspace_xata(
+                "derived workspace branch target aliases a protected or configured base",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Map the committed secret-free descriptor onto the existing provider
+    /// configuration shape. The API key remains a later environment boundary.
+    pub fn xata_remote(&self) -> Result<RemoteServiceConfig> {
+        self.validate_xata()?;
+        Ok(RemoteServiceConfig::Xata {
+            organization: self.organization.clone(),
+            project: self.project.clone(),
+            base_branch: self.base_branch.clone(),
+            region: self.region.clone(),
+            instance_type: self.instance_type.clone(),
+            postgres_version: self.postgres_version.clone(),
+            replicas: self.replicas,
+        })
+    }
+}
+
+fn invalid_workspace_xata(message: impl Into<String>) -> RepoboxError {
+    StackErrorCode::WorkspaceBranchXataInvalid.error(message)
 }
 
 /// The local-container configuration for a stateful dependency.
@@ -270,9 +353,71 @@ pub enum SecretSource {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecretPaths {
-    pub backend: String,
+    /// Backend bundle paths.  Schema-v1 readers also accept the historical
+    /// scalar form, but serialization is deliberately canonical: a strict,
+    /// ordered descriptor list.
+    pub backend: BackendSecretPaths,
     pub frontend: String,
     pub tooling: String,
+}
+
+/// Canonical ordered backend-secret-path configuration.
+///
+/// The custom deserializer accepts only the legacy scalar string or the
+/// canonical vector.  In particular it never deserializes through an
+/// arbitrary YAML value, which would let malformed map/scalar shapes evade
+/// the descriptor's strict schema.
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize)]
+#[serde(transparent)]
+#[schemars(with = "BackendSecretPathsSchema")]
+pub struct BackendSecretPaths(Vec<BackendSecretPath>);
+
+/// Schema-only mirror of the intentionally narrow compatibility reader.
+/// Runtime serialization remains canonical-array-only.
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+#[schemars(untagged)]
+enum BackendSecretPathsSchema {
+    LegacyScalar(String),
+    Canonical(Vec<BackendSecretPath>),
+}
+
+impl BackendSecretPaths {
+    pub fn descriptors(&self) -> &[BackendSecretPath] {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for BackendSecretPaths {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Input {
+            LegacyScalar(String),
+            Canonical(Vec<BackendSecretPath>),
+        }
+
+        match Input::deserialize(deserializer)? {
+            Input::LegacyScalar(path) => Ok(Self(vec![BackendSecretPath {
+                path,
+                required_keys: Vec::new(),
+                allow_overrides: Vec::new(),
+            }])),
+            Input::Canonical(paths) => Ok(Self(paths)),
+        }
+    }
+}
+
+/// One strict Infisical backend source in declaration order.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackendSecretPath {
+    pub path: String,
+    pub required_keys: Vec<String>,
+    pub allow_overrides: Vec<String>,
 }
 
 impl WorkspaceConfig {
@@ -473,12 +618,140 @@ impl WorkspaceConfig {
                 )
                 .with_suggestion("Add a `local` image/port block for the service."));
             }
+            if let Some(branch) = &service.branch {
+                branch.validate_xata()?;
+            }
             for env_name in service.env.keys() {
                 config::validate_env_name(env_name)?;
             }
         }
+        validate_backend_secret_paths(&self.secrets)?;
         Ok(())
     }
+}
+
+fn validate_backend_secret_paths(secrets: &SecretsConfig) -> Result<()> {
+    let paths = secrets.paths.backend.descriptors();
+    if paths.is_empty() {
+        return Err(invalid_backend_secret_path(
+            "backend secret paths must contain at least one descriptor",
+        ));
+    }
+    if secrets
+        .overrides
+        .contains_key(INFISICAL_WRAPPER_CONTROL_NAME)
+        || secrets
+            .generated_stable
+            .iter()
+            .any(|name| name == INFISICAL_WRAPPER_CONTROL_NAME)
+        || paths.iter().any(|descriptor| {
+            descriptor
+                .required_keys
+                .iter()
+                .chain(&descriptor.allow_overrides)
+                .any(|name| name == INFISICAL_WRAPPER_CONTROL_NAME)
+        })
+    {
+        return Err(invalid_backend_secret_path(
+            "a reserved secret-source control variable cannot be declared in workspace secrets",
+        ));
+    }
+
+    if secrets.source == SecretSource::Railway {
+        // Railway has no path-scoped API. Keep the historical one-service,
+        // one-fetch contract and reject composition before any source access.
+        if paths.len() != 1
+            || !paths[0].required_keys.is_empty()
+            || !paths[0].allow_overrides.is_empty()
+        {
+            return Err(invalid_backend_secret_path(
+                "Railway supports only the legacy scalar backend secret path",
+            ));
+        }
+        return Ok(());
+    }
+
+    let mut seen_paths = BTreeSet::new();
+    for (index, descriptor) in paths.iter().enumerate() {
+        validate_infisical_path(&descriptor.path)?;
+        if !seen_paths.insert(descriptor.path.as_str()) {
+            return Err(invalid_backend_secret_path(format!(
+                "backend secret path `{}` is declared more than once",
+                descriptor.path
+            )));
+        }
+        validate_secret_key_list(&descriptor.required_keys, "required_keys")?;
+        validate_secret_key_list(&descriptor.allow_overrides, "allow_overrides")?;
+        if index == 0 && !descriptor.allow_overrides.is_empty() {
+            return Err(invalid_backend_secret_path(
+                "the first backend secret path cannot allow overrides",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_infisical_path(path: &str) -> Result<()> {
+    if path.is_empty() || path.trim() != path || !path.starts_with('/') || path == "/" {
+        return Err(invalid_backend_secret_path(
+            "Infisical backend secret paths must be non-empty absolute paths",
+        ));
+    }
+    if path.bytes().any(|byte| byte.is_ascii_control())
+        || path.contains(['?', '#', '@', ':', '\\'])
+        || path.split('/').skip(1).any(|segment| {
+            !segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        })
+    {
+        return Err(invalid_backend_secret_path(
+            "Infisical backend secret paths contain unsupported characters",
+        ));
+    }
+    let parsed = Path::new(path);
+    if path
+        .split('/')
+        .skip(1)
+        .any(|segment| segment.is_empty() || matches!(segment, "." | ".."))
+        || parsed.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::CurDir
+                    | std::path::Component::ParentDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(invalid_backend_secret_path(
+            "Infisical backend secret paths cannot contain relative or escaping components",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_secret_key_list(keys: &[String], field: &str) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for key in keys {
+        config::validate_env_name(key)?;
+        if !seen.insert(key.as_str()) {
+            return Err(invalid_backend_secret_path(format!(
+                "backend secret {field} contains duplicate variable `{key}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn invalid_backend_secret_path(message: impl Into<String>) -> RepoboxError {
+    RepoboxError::new(
+        ErrorKind::Usage,
+        "invalid_backend_secret_path",
+        message.into(),
+    )
+    .with_suggestion(
+        "Use strict absolute Infisical descriptors with unique environment-variable names.",
+    )
 }
 
 /// Walk up from `start` returning the nearest [`WORKSPACE_FILE_NAME`], exactly
@@ -491,5 +764,81 @@ pub fn discover(start: &Path) -> Option<PathBuf> {
             return Some(candidate);
         }
         current = current.parent()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_scalar_backend_normalizes_and_vector_is_canonical() {
+        let paths: BackendSecretPaths = serde_yaml_ng::from_str("/api").unwrap();
+        assert_eq!(
+            paths.descriptors(),
+            [BackendSecretPath {
+                path: "/api".to_owned(),
+                required_keys: Vec::new(),
+                allow_overrides: Vec::new(),
+            }]
+        );
+        let canonical = serde_yaml_ng::to_string(&paths).unwrap();
+        assert!(canonical.contains("- path: /api"));
+        assert!(canonical.contains("required_keys: []"));
+        assert!(canonical.contains("allow_overrides: []"));
+
+        let schema = WorkspaceConfig::json_schema();
+        let backend = &schema["$defs"]["BackendSecretPaths"];
+        let alternatives = backend["anyOf"]
+            .as_array()
+            .or_else(|| backend["oneOf"].as_array())
+            .expect("backend schema exposes the compatibility alternatives");
+        assert!(alternatives.iter().any(|shape| shape["type"] == "string"));
+        assert!(alternatives.iter().any(|shape| shape["type"] == "array"));
+    }
+
+    #[test]
+    fn xata_workspace_branch_contract_allows_preprod_source_and_refuses_base_target() {
+        let raw =
+            include_str!("../../repobox/tests/fixtures/neura-workspace/repobox.workspace.yml");
+        let config = WorkspaceConfig::from_yaml(raw).unwrap();
+        let branch = config.state["postgres"].branch.as_ref().unwrap();
+        branch.validate_target("rbx-pr-149").unwrap();
+        assert_eq!(
+            branch.validate_target("preprod").unwrap_err().code,
+            "workspace_branch_xata_invalid"
+        );
+        assert_eq!(
+            branch.validate_target("main").unwrap_err().code,
+            "workspace_branch_xata_invalid"
+        );
+        assert_eq!(
+            branch.validate_target("prod").unwrap_err().code,
+            "workspace_branch_xata_invalid"
+        );
+
+        for invalid in [
+            raw.replace("provider: xata", "provider: planetscale"),
+            raw.replace("organization: 4pki1d", "organization: ''"),
+            raw.replace(
+                "organization: 4pki1d",
+                "organization: https://forbidden.example",
+            ),
+            raw.replace("runtime_role: pepper_app", "runtime_role: postgres"),
+            raw.replace(
+                "runtime_role: pepper_app",
+                "runtime_role: pepper_app\n      token: forbidden",
+            ),
+            raw.replace(
+                "runtime_role: pepper_app",
+                "runtime_role: pepper_app\n      connection_string: postgresql://forbidden",
+            ),
+            raw.replace(
+                "runtime_role: pepper_app",
+                "runtime_role: pepper_app\n      unknown: forbidden",
+            ),
+        ] {
+            assert!(WorkspaceConfig::from_yaml(&invalid).is_err());
+        }
     }
 }

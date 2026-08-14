@@ -1,9 +1,11 @@
 [workspace]
 members = [
   "crates/repobox-core",
+  "crates/repobox-process",
   "crates/repobox-provider-planetscale",
   "crates/repobox-provider-xata",
   "crates/repobox-runtime-compose",
+  "crates/repobox-runtime-native",
   "crates/repobox",
 ]
 resolver = "3"

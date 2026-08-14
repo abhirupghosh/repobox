@@ -576,9 +576,11 @@ jobs:
           version="$RELEASE_VERSION"
           artifacts=(
             "target/package/repobox-core-$version.crate"
+            "target/package/repobox-process-$version.crate"
             "target/package/repobox-provider-planetscale-$version.crate"
             "target/package/repobox-provider-xata-$version.crate"
             "target/package/repobox-runtime-compose-$version.crate"
+            "target/package/repobox-runtime-native-$version.crate"
             "target/package/repobox-$version.crate"
           )
           for artifact in "${artifacts[@]}"; do
@@ -774,9 +776,11 @@ jobs:
 
           packages=(
             repobox-core
+            repobox-process
             repobox-provider-planetscale
             repobox-provider-xata
             repobox-runtime-compose
+            repobox-runtime-native
             repobox
           )
           for package in "${packages[@]}"; do
