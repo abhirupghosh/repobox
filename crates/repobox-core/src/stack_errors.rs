@@ -31,6 +31,11 @@ pub enum StackErrorCode {
     SecretSourceUnauthorized,
     SharedDatabaseCredentialUnproven,
     WriteEscalationInvalidMode,
+    WorkspaceBranchXataInvalid,
+    WorkspaceBranchConfirmationRequired,
+    WorkspaceBranchIdentityUnverified,
+    WorkspaceBranchPreflightRequired,
+    WorkspaceBranchCleanupIncomplete,
 }
 
 impl StackErrorCode {
@@ -62,6 +67,11 @@ impl StackErrorCode {
         Self::SecretSourceUnauthorized,
         Self::SharedDatabaseCredentialUnproven,
         Self::WriteEscalationInvalidMode,
+        Self::WorkspaceBranchXataInvalid,
+        Self::WorkspaceBranchConfirmationRequired,
+        Self::WorkspaceBranchIdentityUnverified,
+        Self::WorkspaceBranchPreflightRequired,
+        Self::WorkspaceBranchCleanupIncomplete,
     ];
 
     /// The stable `snake_case` value carried in a JSON error envelope.
@@ -93,6 +103,11 @@ impl StackErrorCode {
             Self::SecretSourceUnauthorized => "secret_source_unauthorized",
             Self::SharedDatabaseCredentialUnproven => "shared_database_credential_unproven",
             Self::WriteEscalationInvalidMode => "write_escalation_invalid_mode",
+            Self::WorkspaceBranchXataInvalid => "workspace_branch_xata_invalid",
+            Self::WorkspaceBranchConfirmationRequired => "workspace_branch_confirmation_required",
+            Self::WorkspaceBranchIdentityUnverified => "workspace_branch_identity_unverified",
+            Self::WorkspaceBranchPreflightRequired => "workspace_branch_preflight_required",
+            Self::WorkspaceBranchCleanupIncomplete => "workspace_branch_cleanup_incomplete",
         }
     }
 
@@ -111,7 +126,9 @@ impl StackErrorCode {
             | Self::UnknownTemplateReference
             | Self::BindingCycleDetected
             | Self::ProviderOperationUnsupported
-            | Self::WriteEscalationInvalidMode => ErrorKind::Usage,
+            | Self::WriteEscalationInvalidMode
+            | Self::WorkspaceBranchXataInvalid
+            | Self::WorkspaceBranchConfirmationRequired => ErrorKind::Usage,
             Self::SharedTemporalRefused
             | Self::MigrationAgainstSharedDataRefused
             | Self::RedisNeverShared
@@ -120,7 +137,10 @@ impl StackErrorCode {
             | Self::LocalPortUnavailable
             | Self::BaseEnvironmentAttachOnly
             | Self::StackStateInvalid
-            | Self::SharedDatabaseCredentialUnproven => ErrorKind::Conflict,
+            | Self::SharedDatabaseCredentialUnproven
+            | Self::WorkspaceBranchIdentityUnverified
+            | Self::WorkspaceBranchPreflightRequired
+            | Self::WorkspaceBranchCleanupIncomplete => ErrorKind::Conflict,
             Self::SecretsBundleUnavailable
             | Self::ProviderBranchListingUnavailable
             | Self::SecretBundleFailed => ErrorKind::Runtime,
@@ -206,6 +226,21 @@ impl StackErrorCode {
             }
             Self::WriteEscalationInvalidMode => {
                 "Remove --write, or select shared postgres before requesting one-invocation app-role access."
+            }
+            Self::WorkspaceBranchXataInvalid => {
+                "Inspect the committed workspace descriptor and choose a derived `rbx-` target; never add a credential or connection URL to the manifest."
+            }
+            Self::WorkspaceBranchConfirmationRequired => {
+                "Review the dry-run plan, then re-run the same command with `--yes`; do not bypass lifecycle checks."
+            }
+            Self::WorkspaceBranchIdentityUnverified => {
+                "Inspect the durable lifecycle state and immutable provider ID; never retry or delete by branch name."
+            }
+            Self::WorkspaceBranchPreflightRequired => {
+                "Inspect the durable lifecycle state and rerun the locked preflight after correcting its reported check; never bypass it."
+            }
+            Self::WorkspaceBranchCleanupIncomplete => {
+                "Inspect the durable lifecycle state and immutable provider ID; never infer a delete target from the branch name."
             }
         }
     }
@@ -360,5 +395,47 @@ mod tests {
                 .suggestion()
                 .contains("`repobox stack list --remote --json`")
         );
+    }
+
+    #[test]
+    fn workspace_branch_catalog_entries_are_stable() {
+        let cases = [
+            (
+                StackErrorCode::WorkspaceBranchXataInvalid,
+                ErrorKind::Usage,
+                "workspace_branch_xata_invalid",
+                "Inspect the committed workspace descriptor and choose a derived `rbx-` target; never add a credential or connection URL to the manifest.",
+            ),
+            (
+                StackErrorCode::WorkspaceBranchConfirmationRequired,
+                ErrorKind::Usage,
+                "workspace_branch_confirmation_required",
+                "Review the dry-run plan, then re-run the same command with `--yes`; do not bypass lifecycle checks.",
+            ),
+            (
+                StackErrorCode::WorkspaceBranchIdentityUnverified,
+                ErrorKind::Conflict,
+                "workspace_branch_identity_unverified",
+                "Inspect the durable lifecycle state and immutable provider ID; never retry or delete by branch name.",
+            ),
+            (
+                StackErrorCode::WorkspaceBranchPreflightRequired,
+                ErrorKind::Conflict,
+                "workspace_branch_preflight_required",
+                "Inspect the durable lifecycle state and rerun the locked preflight after correcting its reported check; never bypass it.",
+            ),
+            (
+                StackErrorCode::WorkspaceBranchCleanupIncomplete,
+                ErrorKind::Conflict,
+                "workspace_branch_cleanup_incomplete",
+                "Inspect the durable lifecycle state and immutable provider ID; never infer a delete target from the branch name.",
+            ),
+        ];
+
+        for (entry, kind, code, suggestion) in cases {
+            assert_eq!(entry.kind(), kind);
+            assert_eq!(entry.code(), code);
+            assert_eq!(entry.suggestion(), suggestion);
+        }
     }
 }
