@@ -3191,10 +3191,6 @@
      "why": "list_branches and Branch.created_at"
     },
     {
-     "path": "/tmp/repobox-research/platform/scripts/branch_smoke.sh",
-     "why": "the reap-selection doctrine to mirror exactly"
-    },
-    {
      "path": "docs/agent-contract.md",
      "why": "cancellation, undo fields, error-code table"
     }
@@ -3236,6 +3232,16 @@
      "detail": "Unit tests cover an unstamped rbx- branch, a stamped-but-fresh rbx- sandbox, a stamped expired rbx- sandbox, a mismatched stamp, sbx-smoke, preprod/base branches, and listing uncertainty. Only the stamped, identity-matching, expired rbx- sandbox is selected; every other row has an explicit rejection reason."
     },
     {
+     "file": "crates/repobox/src/app.rs",
+     "action": "edit",
+     "detail": "In the existing `Command::Stack` dispatch arm only, construct a `RemoteStackDependencies` bundle for `stack list --remote` and `stack prune`: load the active repository's ProjectContext and paths, load CredentialStore, and reuse the existing private config-driven `provider(config, store)` factory. Inject that narrow bundle into stack dispatch. Local stack commands and every non-remote stack path must neither construct/authenticate a provider nor load remote credentials; retain all unrelated app.rs ownership boundaries."
+    },
+    {
+     "file": "crates/repobox/src/stamp.rs",
+     "action": "edit",
+     "detail": "Append a P2-5-compatible `StampRunner` inspect/read operation for an already-enumerated branch. It returns only validated, typed, non-secret identity fields (`project_id`, `environment`, `provider`, `organization`, `database_name`, `branch`, `namespace`, and source/base branch) and never returns a connection URL, role, password, stderr, or raw runner document. `verify_stamp(expected_request)` remains the create/resume guard and must not be misused for arbitrary branches."
+    },
+    {
      "file": "docs/agent-contract.md",
      "action": "edit",
      "detail": "Add `stack list` and `stack prune` to the command grammar tree. Do not edit the AX-4-owned error-code table."
@@ -3257,6 +3263,22 @@
     {
      "check": "listing uncertainty uses the AX-4 stable provider error before mutation",
      "command": "cargo test -p repobox --all-targets -- stack::tests::provider_branch_listing_unavailable_is_non_mutating"
+    },
+    {
+     "check": "the typed non-secret identity inspection API is present and exact",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'stamp::tests::inspect_identity_returns_validated_non_secret_fields: test' && cargo test -p repobox --locked stamp::tests::inspect_identity_returns_validated_non_secret_fields -- --exact"
+    },
+    {
+     "check": "remote provider construction is unreachable from local stack dispatch",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'stack::tests::local_stack_dispatch_never_constructs_remote_provider: test' && cargo test -p repobox --locked stack::tests::local_stack_dispatch_never_constructs_remote_provider -- --exact"
+    },
+    {
+     "check": "prune re-fetches identity and branch metadata immediately before deleting, and failures remain read-only",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'stack::tests::prune_revalidates_target_immediately_before_delete: test' && cargo test -p repobox --locked stack::tests::prune_revalidates_target_immediately_before_delete -- --exact"
+    },
+    {
+     "check": "prune persists each target checkpoint and observes cancellation only between targets",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'stack::tests::prune_cancellation_is_between_durable_targets: test' && cargo test -p repobox --locked stack::tests::prune_cancellation_is_between_durable_targets -- --exact"
     },
     {
      "check": "prune without --yes on a non-TTY is a usage error, exit 2",
@@ -3293,7 +3315,11 @@
     "cli.rs flags (--remote/--older-than) are declared by P1A-5; this package implements Xata-side listing/reaping behind that grammar and edits help text only.",
     "Reap guard uses the real type: Branch.created_at is non-optional. Any listing/timestamp uncertainty maps to AX-4 provider_branch_listing_unavailable and aborts before stamp reads or deletion; P2-2 owns Xata-specific decoding. Unstamped rbx- branches are read-only.",
     "Dry-run acceptance is a hermetic committed-fixture test with a fake provider: read-only list and identity-verification calls are permitted and asserted, while delete mutation count must be exactly zero. Regenerate docs/cli-audit.{json,md} in the same PR.",
-    "D2 RESOLVED: exact rbx- prefix is a list/prune prefilter, never sufficient destructive authority. Reap eligibility additionally requires P2-5 `_repobox_identity` verification plus age > TTL immediately before delete; unstamped/mismatched branches are read-only. P2-5 is therefore a direct dependency."
+    "D2 RESOLVED: exact rbx- prefix is a list/prune prefilter, never sufficient destructive authority. Reap eligibility additionally requires P2-5 `_repobox_identity` verification plus age > TTL immediately before delete; unstamped/mismatched branches are read-only. P2-5 is therefore a direct dependency.",
+    "P2-7 FENCE UNBLOCK (2026-08-14): `app.rs` is permitted only after P2-5 in the `Command::Stack` remote list/prune wiring. It may load ProjectContext/paths/CredentialStore, reuse the existing private config-driven `provider(config, store)` factory, and inject a narrow `RemoteStackDependencies` bundle into stack dispatch. It must not duplicate or widen the factory, and local stack commands must not construct/authenticate a provider or load remote credentials. This does not grant ownership of cli.rs grammar or other app.rs surfaces.",
+    "P2-7 FENCE UNBLOCK (2026-08-14): after P2-5, `stamp.rs`/its managed asyncpg runner may add a typed inspect/read operation because `verify_stamp(expected_request)` cannot safely validate arbitrary provider-enumerated branches. The operation returns validated non-secret identity fields only: project id, environment, provider, organization, database name, branch, namespace, and source/base branch. P2-7 must compare every returned field with the current project/provider/organization/database/branch, recompute the expected rbx- namespace and branch name from the returned environment, and treat missing, mismatch, malformed output, runner/read failure, or recomputation failure as an explicit read-only rejection, never a deletion candidate.",
+    "P2-7 destructive sequence is binding: accept only an exact `rbx-` prefilter and strict age `> TTL`; exclude configured base, preprod, main, and prod; fail closed on provider list, timestamp, clock, or identity-read uncertainty. Before each delete, re-fetch the provider branch by id, verify its id, name, and timestamp still match the listed target, re-read and re-verify its identity stamp, recompute the returned-environment namespace/name, and then delete only that exact provider branch id. `--no-input` without `--yes` must fail before any provider call; `--dry-run` may list/read/verify but must prove exactly zero delete calls. Persist durable `EnvironmentPrune` checkpoints per target and honor cancellation only between those targets. Every listed/rejected/selected target carries a machine-readable reason; name-only matches are never destructive authority.",
+    "The removed `/tmp/repobox-research/.../branch_smoke.sh` context was an ephemeral checkout, not an implementation dependency. The binding corrections in this entry now contain the complete reap-selection doctrine; P2-7 must not discover, execute, or rely on an ambient sibling checkout."
    ]
   },
   {
