@@ -3146,15 +3146,28 @@ pub(crate) async fn await_stack_launch_authorization(path: &Path, binding: &str)
     }
 }
 
+pub(crate) struct NativeWorkloadRecord {
+    pub(crate) workload_pid: u32,
+    pub(crate) endpoint_name: String,
+    pub(crate) socket_device: u64,
+    pub(crate) socket_inode: u64,
+    pub(crate) group_guard_pid: u32,
+    pub(crate) inject_write_failure: bool,
+}
+
 pub(crate) fn record_stack_workload(
     path: &Path,
     binding: &str,
-    workload_pid: u32,
-    endpoint_name: String,
-    socket_device: u64,
-    socket_inode: u64,
-    group_guard_pid: u32,
+    record: NativeWorkloadRecord,
 ) -> Result<()> {
+    let NativeWorkloadRecord {
+        workload_pid,
+        endpoint_name,
+        socket_device,
+        socket_inode,
+        group_guard_pid,
+        inject_write_failure,
+    } = record;
     with_stack_lock(path, || {
         let mut state = read_stack_state(path)?;
         let process = state
@@ -3188,6 +3201,11 @@ pub(crate) fn record_stack_workload(
             terminal_at_unix_ms: None,
             retention: repobox_process::NativeRetentionCounters::default(),
         });
+        if cfg!(debug_assertions) && inject_write_failure {
+            return Err(invalid_stack_state(
+                "injected Native workload record write failure",
+            ));
+        }
         write_stack_state(path, &state)
     })
 }
