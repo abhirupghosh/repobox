@@ -9,12 +9,15 @@ use std::time::Duration;
 
 use repobox_core::redaction::SecretRedactor;
 use repobox_core::stack_errors::StackErrorCode;
+use repobox_core::workspace::BackendSecretPath;
 use repobox_core::{RepoboxError, Result};
 use serde::Serialize;
 use serde::de::{Error as _, MapAccess, Visitor};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
+
+use crate::environment::OperationCancellation;
 
 const INFISICAL_SOURCE: &str = "Infisical";
 const RAILWAY_SOURCE: &str = "Railway";
@@ -108,6 +111,100 @@ pub async fn materialize_bundle<S: SecretBundleSource>(
         redactor.add(value);
     }
     Ok((variables, redactor))
+}
+
+/// Materialize ordered, path-scoped Infisical backend bundles.  The helper is
+/// intentionally generic over the existing bounded source seam so tests and
+/// production share the same cancellation and redaction behavior.
+pub async fn materialize_ordered_infisical<S: SecretBundleSource>(
+    source: &S,
+    environment: &str,
+    descriptors: &[BackendSecretPath],
+    cancellation: &OperationCancellation,
+) -> Result<(
+    BTreeMap<String, String>,
+    BTreeMap<String, String>,
+    SecretRedactor,
+)> {
+    let mut merged = BTreeMap::new();
+    let mut provenance = BTreeMap::new();
+    let mut redactor = SecretRedactor::default();
+
+    for descriptor in descriptors {
+        cancellation.check()?;
+        let variables =
+            fetch_with_cancellation(source, environment, &descriptor.path, cancellation).await?;
+
+        // Register every returned value before validation or a merge conflict
+        // can return an error.  Errors remain names-only, but this preserves
+        // the invariant for future callers that add contextual diagnostics.
+        for value in variables.values() {
+            redactor.add(value);
+        }
+        for key in &descriptor.required_keys {
+            if !variables.get(key).is_some_and(|value| !value.is_empty()) {
+                return Err(StackErrorCode::SecretBundleFailed.error(format!(
+                    "Infisical path `{}` did not provide required variable `{key}`",
+                    descriptor.path
+                )));
+            }
+        }
+        for (name, value) in variables {
+            if merged.contains_key(&name)
+                && !descriptor.allow_overrides.iter().any(|key| key == &name)
+            {
+                return Err(StackErrorCode::SecretBundleFailed.error(format!(
+                    "Infisical path `{}` conflicts on variable `{name}` without an allow-list entry",
+                    descriptor.path
+                )));
+            }
+            provenance.insert(name.clone(), format!("infisical:{}", descriptor.path));
+            merged.insert(name, value);
+        }
+    }
+    if merged.is_empty() {
+        return Err(StackErrorCode::SecretBundleFailed
+            .error("The configured secret source returned an empty bundle"));
+    }
+    Ok((merged, provenance, redactor))
+}
+
+/// The generic counterpart of [`materialize_bundle`] for a one-shot source
+/// fetch.  Selecting on the shared operation cancellation drops an in-flight
+/// Infisical future; its managed child then kills and reaps its process group.
+pub async fn materialize_bundle_cancellable<S: SecretBundleSource>(
+    source: &S,
+    environment: &str,
+    path: &str,
+    cancellation: &OperationCancellation,
+) -> Result<(BTreeMap<String, String>, SecretRedactor)> {
+    cancellation.check()?;
+    let variables = fetch_with_cancellation(source, environment, path, cancellation).await?;
+    if variables.is_empty() {
+        return Err(StackErrorCode::SecretBundleFailed
+            .error("The configured secret source returned an empty bundle"));
+    }
+    let mut redactor = SecretRedactor::default();
+    for value in variables.values() {
+        redactor.add(value);
+    }
+    Ok((variables, redactor))
+}
+
+async fn fetch_with_cancellation<S: SecretBundleSource>(
+    source: &S,
+    environment: &str,
+    path: &str,
+    cancellation: &OperationCancellation,
+) -> Result<BTreeMap<String, String>> {
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => {
+            cancellation.check()?;
+            unreachable!("a cancellation waiter only resolves after cancellation");
+        }
+        result = source.fetch(environment, path) => result,
+    }
 }
 
 pub fn dry_run_summary(variables: &BTreeMap<String, String>) -> SecretBundleSummary {
@@ -638,12 +735,118 @@ fn bundle_failed(source: &str, message: &str) -> RepoboxError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use std::ffi::OsString;
 
     use super::*;
 
     struct FakeSource {
         variables: BTreeMap<String, String>,
+    }
+
+    struct OrderedFakeSource {
+        bundles: BTreeMap<String, BTreeMap<String, String>>,
+        calls: Mutex<Vec<String>>,
+        cancel_after_first: Option<OperationCancellation>,
+    }
+
+    impl SecretBundleSource for OrderedFakeSource {
+        async fn fetch(&self, _environment: &str, path: &str) -> Result<BTreeMap<String, String>> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(path.to_owned());
+            if calls.len() == 1 {
+                if let Some(cancellation) = &self.cancel_after_first {
+                    cancellation.cancel();
+                }
+            }
+            Ok(self.bundles.get(path).cloned().unwrap_or_default())
+        }
+    }
+
+    fn descriptor(
+        path: &str,
+        required_keys: &[&str],
+        allow_overrides: &[&str],
+    ) -> BackendSecretPath {
+        BackendSecretPath {
+            path: path.to_owned(),
+            required_keys: required_keys.iter().map(|key| (*key).to_owned()).collect(),
+            allow_overrides: allow_overrides
+                .iter()
+                .map(|key| (*key).to_owned())
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn ordered_infisical_merges_in_declaration_order_with_provenance() {
+        let source = OrderedFakeSource {
+            bundles: BTreeMap::from([
+                (
+                    "/shared".to_owned(),
+                    BTreeMap::from([
+                        ("SHARED_REQUIRED".to_owned(), "shared-secret".to_owned()),
+                        ("OVERRIDE".to_owned(), "old-secret".to_owned()),
+                    ]),
+                ),
+                (
+                    "/api".to_owned(),
+                    BTreeMap::from([
+                        ("OVERRIDE".to_owned(), "api-secret".to_owned()),
+                        ("API_REQUIRED".to_owned(), "api-required".to_owned()),
+                    ]),
+                ),
+            ]),
+            calls: Mutex::new(Vec::new()),
+            cancel_after_first: None,
+        };
+        let (bundle, provenance, redactor) = materialize_ordered_infisical(
+            &source,
+            "preprod",
+            &[
+                descriptor("/shared", &["SHARED_REQUIRED"], &[]),
+                descriptor("/api", &["API_REQUIRED"], &["OVERRIDE"]),
+            ],
+            &OperationCancellation::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(source.calls.lock().unwrap().as_slice(), ["/shared", "/api"]);
+        assert_eq!(bundle["OVERRIDE"], "api-secret");
+        assert_eq!(provenance["OVERRIDE"], "infisical:/api");
+        assert_eq!(provenance["SHARED_REQUIRED"], "infisical:/shared");
+        assert_eq!(
+            redactor.redact("shared-secret api-secret"),
+            "[REDACTED] [REDACTED]"
+        );
+    }
+
+    #[tokio::test]
+    async fn ordered_infisical_cancellation_stops_before_later_fetches() {
+        let cancellation = OperationCancellation::default();
+        let source = OrderedFakeSource {
+            bundles: BTreeMap::from([(
+                "/shared".to_owned(),
+                BTreeMap::from([("SHARED_REQUIRED".to_owned(), "shared-secret".to_owned())]),
+            )]),
+            calls: Mutex::new(Vec::new()),
+            cancel_after_first: Some(cancellation.clone()),
+        };
+        let error = materialize_ordered_infisical(
+            &source,
+            "preprod",
+            &[
+                descriptor("/shared", &["SHARED_REQUIRED"], &[]),
+                descriptor("/api", &["API_REQUIRED"], &[]),
+            ],
+            &cancellation,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "operation_interrupted");
+        assert_eq!(source.calls.lock().unwrap().as_slice(), ["/shared"]);
+        assert!(!error.message.contains("shared-secret"));
     }
 
     impl SecretBundleSource for FakeSource {
