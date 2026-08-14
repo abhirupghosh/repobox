@@ -52,7 +52,7 @@ pub struct Branch {
 /// Destructive TTL decisions must never depend on the caller's wall clock. A
 /// provider which cannot supply this value deliberately retains the default
 /// unsupported implementation below.
-#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+#[derive(Clone, Debug)]
 pub struct ObservedBranch {
     pub branch: Branch,
     pub observed_at: DateTime<Utc>,
