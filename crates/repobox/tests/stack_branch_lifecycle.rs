@@ -263,6 +263,14 @@ fn install_live_shims(repository: &Path, marker: &Path) {
 #[test]
 fn stack_branch_refusal_and_dry_run_have_zero_external_activity() {
     let repository = repository();
+    let manifest_path = repository.path().join("repobox.workspace.yml");
+    let manifest_contents = fs::read_to_string(&manifest_path).expect("read workspace manifest");
+    let manifest_contents = manifest_contents.replacen(
+        "      health: /health\n    publishes:\n",
+        "      health: /health\n    consumes: [postgres]\n    publishes:\n",
+        1,
+    );
+    fs::write(&manifest_path, manifest_contents).expect("write workspace manifest");
     let marker = repository.path().join("external-activity");
     let refused = command(repository.path(), &marker)
         .args([
@@ -294,6 +302,8 @@ fn stack_branch_refusal_and_dry_run_have_zero_external_activity() {
             "up",
             "--environment",
             "preprod",
+            "--local",
+            "api",
             "--branch",
             "postgres",
             "--yes",
@@ -345,6 +355,20 @@ fn stack_branch_refusal_and_dry_run_have_zero_external_activity() {
 #[test]
 fn stack_branch_up_and_exec_rerun_gates_before_each_handoff() {
     let repository = repository();
+    let manifest_path = repository.path().join("repobox.workspace.yml");
+    let manifest_contents = fs::read_to_string(&manifest_path).expect("read workspace manifest");
+    let manifest_contents = manifest_contents
+        .replacen(
+            "      health: /health\n    publishes:\n",
+            "      health: /health\n    consumes: [postgres]\n    publishes:\n",
+            1,
+        )
+        .replacen(
+            "    role: queue_consumer                      # drives the temporal guard\n    local:",
+            "    role: queue_consumer                      # drives the temporal guard\n    consumes: [temporal]\n    local:",
+            1,
+        );
+    fs::write(&manifest_path, manifest_contents).expect("write workspace manifest");
     let isolated = tempfile::tempdir().unwrap();
     let isolated_root = isolated.path().canonicalize().unwrap();
     let marker = repository.path().join("lifecycle-order");
@@ -394,6 +418,7 @@ fn stack_branch_up_and_exec_rerun_gates_before_each_handoff() {
     let exec = command(repository.path(), &repository.path().join("unexpected"))
         .env("REPOBOX_XATA_API_URL", xata.url())
         .env("REPOBOX_BRANCH", "postgres")
+        .env("REPOBOX_LOCAL", "api,worker")
         .env("HOME", isolated_root.join("home"))
         .env("XDG_CONFIG_HOME", isolated_root.join("config"))
         .env("XDG_STATE_HOME", isolated_root.join("state"))
