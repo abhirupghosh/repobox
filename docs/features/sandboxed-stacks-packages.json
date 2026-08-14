@@ -6494,7 +6494,7 @@
    "acceptance": [
     {
      "check": "legacy scalar v1 input normalizes exactly once and canonical serialization emits the strict descriptor list",
-     "command": "bash -o pipefail -c 'cargo test -p repobox-core --locked workspace::tests::legacy_scalar_backend_normalizes_and_vector_is_canonical -- --list | grep -qx \"workspace::tests::legacy_scalar_backend_normalizes_and_vector_is_canonical: test\"' && cargo test -p repobox-core --locked workspace::tests::legacy_scalar_backend_normalizes_and_vector_is_canonical -- --exact"
+     "command": "bash -o pipefail -c 'cargo test -p repobox-core --lib --locked workspace::tests::legacy_scalar_backend_normalizes_and_vector_is_canonical -- --list | grep -qx \"workspace::tests::legacy_scalar_backend_normalizes_and_vector_is_canonical: test\"' && cargo test -p repobox-core --lib --locked workspace::tests::legacy_scalar_backend_normalizes_and_vector_is_canonical -- --exact"
     },
     {
      "check": "ordered composition requires declared keys, accepts only explicitly allow-listed later overrides, and retains secret-free provenance",
