@@ -104,6 +104,8 @@
   "crates/repobox/tests/fixtures/neura-workspace/": "Serialized current fixture ownership P1A-3 -> P2-9 -> P1B-12. P1A-3 creates the sole fixture; P2-9 edits only its postgres branch descriptor; P1B-12 owns only the explicit topology/container-field transition. Any later editor must register a package and depend on P1B-12; all other consumers reference it without copying.",
   "crates/repobox/tests/golden.rs + crates/repobox/tests/golden/stack_plan_branched_backend.json": "AX-6 creates the golden system. P2-9 is the only serialized post-AX-6 editor and may change only the branched-backend test/fixture to record the exact secret-free existing PlannedCall object sequence while proving zero execution; it may not edit public wire types.",
   "crates/repobox/src/secrets.rs": "Serialized secret-materialization chain P1B-4 -> P1B-10 -> P1B-11; P1B-11 adds ordered backend composition only and preserves all existing source behavior.",
+  "Neura scripts/repobox-stack.sh backend-descriptor parsing + focused governance coverage": "Serialized P0-7F -> P1B-11M -> P1-EXIT. P0-7F owns the provider-portable runtime-role and initial /shared + scalar-service composition. P1B-11M alone adapts the throwaway launcher to the shipped strict /shared then /api descriptor contract and its hermetic regression; P1-EXIT deletes the spike only after certification. No other package edits this script or test surface.",
+  "Neura .github/workflows/tests.yml test-governance collection": "P1B-11M sole owner for collecting the focused offline runtime-role and workspace-manifest governance tests through the existing locked-environment test-governance job. It must not add a matrix, a second full gate, or any secret-bearing environment; P1-EXIT does not edit the workflow.",
   "crates/repobox-process/src/lib.rs runtime extensions": "Serialized P3-3 -> P3-4 -> P3-4F -> P3-4G -> P3-4A. P3-4A adds only the process-owned object-safe cleanup extension plus secret-free identity/report types; core remains free of process and cancellation APIs.",
   "crates/repobox-runtime-compose destructive cleanup": "Serialized P3-1 -> P3-2 -> P3-4 -> P3-4A -> P3-6. P3-4A owns exact-label injection/inspection and destructive Compose cleanup in the transient resolved model; P3-6 only persists/consumes the identity and report, while P3-7's pure generator remains unchanged."
  },
@@ -6441,10 +6443,11 @@
    "title": "Phase-1 exit gate: delete the P0 spike and hand over",
    "repo": "platform",
    "depends_on": [
-    "AX-6",
-    "AX-7",
-    "E2E-CERT",
-    "P1B-9"
+   "AX-6",
+   "AX-7",
+   "E2E-CERT",
+    "P1B-11M",
+   "P1B-9"
    ],
    "goal": "The design says the runbooks and spike die when Phase 1 lands. Delete scripts/repobox-stack.sh, point SETUP.md and the (already-corrected) runbooks at repobox stack, and record the Phase-1 completion note in the P0-3 ADR.",
    "context": [
@@ -6703,6 +6706,7 @@
    "repo": "platform",
    "depends_on": [
     "P0-8",
+    "P0-7F",
     "P1B-11"
    ],
    "size": "S",
@@ -6717,6 +6721,18 @@
      "why": "the authoritative service composition: api and worker consume `/shared` then `/api`"
     },
     {
+     "path": "scripts/repobox-stack.sh",
+     "why": "P0-7F's throwaway launcher currently assumes backend is a scalar and must consume the shipped strict descriptor shape before local backend launch"
+    },
+    {
+     "path": "tests/governance/test_xata_runtime_role.py",
+     "why": "the existing hermetic P0-7F governance suite already owns launcher injection, scrubbing, and no-network regressions"
+    },
+    {
+     "path": ".github/workflows/tests.yml",
+     "why": "the existing locked test-governance job is the smallest CI seam that can collect both focused root governance tests"
+    },
+    {
      "path": "https://github.com/abhirupghosh/repobox/issues/146",
      "why": "the tracking issue's coding-agent prompt; the package binding and corrections override it"
     }
@@ -6729,8 +6745,23 @@
     },
     {
      "file": "tests/governance/test_repobox_workspace_manifest.py",
-     "action": "create",
+     "action": "edit",
      "detail": "Offline PyYAML governance test proving backend descriptors occur exactly as `/shared`, `/api` in order; `/shared` has exactly the three canonical required keys; `/api` has an empty required list; both have explicit empty allow-lists; frontend/tooling remain exactly `/frontend` and `/repobox`; and no legacy scalar backend or unrecognized descriptor key is present. It must never invoke Infisical, Railway, network, or the application."
+    },
+    {
+     "file": "scripts/repobox-stack.sh",
+     "action": "edit",
+     "detail": "Before any provider, secret, process, or child-launch activity, strictly validate secrets.paths.backend as exactly two descriptor maps in order: `/shared` with the exact canonical required_keys and empty allow_overrides, then `/api` with empty required_keys and allow_overrides. Reject scalar, serialized-array, extra/missing/unknown fields, duplicate/wrong/empty paths, wrong required lists, or nonempty override lists with names-only diagnostics before launch. Materialize two shell path arguments without word splitting and invoke Infisical exactly once per API/worker launch as `--path=/shared --path=/api --secret-overriding=false`; never pass JSON or an array serialization as a path. Preserve P0-7F runtime-role, scrub/redaction, cleanup, bounded-spike, and runtime-role behavior."
+    },
+    {
+     "file": "tests/governance/test_xata_runtime_role.py",
+     "action": "edit",
+     "detail": "Extend the existing hermetic launcher governance suite with temporary manifest/fake-command scenarios that execute both API and worker paths. Assert strict descriptor rejection happens before fake Infisical/provider/network/child activity; valid descriptors produce exactly one Infisical argv sequence per backend child with `/shared` then `/api` as distinct arguments and never JSON; both children retain P0-7F required-key validation and tooling/Infisical-auth scrubbing. Include malformed/mutated descriptor cases and ensure every fake call uses sentinels only, records no secret value, and makes no real network, Infisical, Xata, Railway, Docker, or application call."
+    },
+    {
+     "file": ".github/workflows/tests.yml",
+     "action": "edit",
+     "detail": "Amend only the existing test-governance job: use its existing setup-locked-env composite action and collect exactly tests/governance/test_xata_runtime_role.py plus tests/governance/test_repobox_workspace_manifest.py with `uv run --no-sync pytest ... -q`, alongside the existing shell governance hooks. Do not add a job, matrix, coverage pass, environment secrets, duplicate full test suite, or a workflow path-filter exception."
     }
    ],
    "acceptance": [
@@ -6743,20 +6774,34 @@
      "command": "uv run pytest tests/governance/test_repobox_workspace_manifest.py -q"
     },
     {
-     "check": "no secret or infrastructure file crossed the manifest-only fence",
-     "command": "git diff --check && bash -c 'set -euo pipefail; expected=$(printf \"%s\\n\" repobox.workspace.yml tests/governance/test_repobox_workspace_manifest.py | LC_ALL=C sort); actual=$(git diff --name-only origin/main...HEAD | LC_ALL=C sort); test \"$actual\" = \"$expected\"; with_extra=$(printf \"%s\\n%s\\n\" \"$actual\" apps/api/out-of-scope.py | LC_ALL=C sort -u); ! test \"$with_extra\" = \"$expected\"'"
+     "check": "the launcher parses strict descriptors before launch and sends exact non-JSON Infisical argv for both API and worker without live calls",
+     "command": "uv run pytest tests/governance/test_xata_runtime_role.py -q -k 'repobox_stack_backend_descriptors'"
+    },
+    {
+     "check": "the locked governance CI job collects both focused Python governance tests without a new matrix or secret-bearing environment",
+     "command": "uv run python -c 'from pathlib import Path; import yaml; job=yaml.safe_load(Path(\".github/workflows/tests.yml\").read_text())[\"jobs\"][\"test-governance\"]; steps=job[\"steps\"]; assert any(step.get(\"uses\") == \"./.github/actions/setup-locked-env\" for step in steps); run=next(step[\"run\"] for step in steps if step.get(\"name\") == \"Run governance hook tests\"); assert \"uv run --no-sync pytest tests/governance/test_xata_runtime_role.py tests/governance/test_repobox_workspace_manifest.py -q\" in run; assert \"matrix\" not in job and \"environment\" not in job'"
+    },
+    {
+     "check": "the five-file corrective fence is exact and a synthetic sixth path fails it",
+     "command": "git diff --check && bash -c 'set -euo pipefail; expected=$(printf \"%s\\n\" .github/workflows/tests.yml repobox.workspace.yml scripts/repobox-stack.sh tests/governance/test_repobox_workspace_manifest.py tests/governance/test_xata_runtime_role.py | LC_ALL=C sort); actual=$(git diff --name-only origin/main...HEAD | LC_ALL=C sort); test \"$actual\" = \"$expected\"; with_extra=$(printf \"%s\\n%s\\n\" \"$actual\" apps/api/out-of-scope.py | LC_ALL=C sort -u); ! test \"$with_extra\" = \"$expected\"'"
     }
    ],
    "out_of_scope": [
     "Any repobox Rust source, schemas, or package ledger files",
     "Infisical/Railway values, secret reads/writes, environment sync records, and all application/frontend code",
-    "Changing frontend/tooling paths, generated_stable, overrides, provider configuration, or deployment configuration"
+    "Changing frontend/tooling paths, generated_stable, overrides, provider configuration, or deployment configuration",
+    "Any script behavior beyond strict backend descriptor validation/argv expansion, P0-7F's existing runtime-role/redaction/scrub invariants, and the focused API/worker hermetic regression",
+    "Any workflow other than the existing test-governance job in .github/workflows/tests.yml, a new matrix/job/full test suite, coverage, environment secrets, or workflow filter changes",
+    "Deleting scripts/repobox-stack.sh before P1-EXIT"
    ],
-   "agent_brief": "Implement the cross-repository manifest adoption only after P1B-11 lands. Convert Neura's backend path to exact ordered descriptors `/shared` then `/api`; declare the three canonical shared application keys as `/shared` required_keys, declare no `/api` required keys, and use empty explicit allow-lists unless a real collision is documented. Keep the manifest secret-free and everything non-backend untouched. Use offline validation only and prove the complete changed-path set equals the two-file fence, including a negative extra-path simulation. This Neura PR references `Closes abhirupghosh/repobox#146`; a human must manually close that tracking issue after merging.",
+   "agent_brief": "Implement the cross-repository manifest adoption and its one registered P0-7F follow-up only after P1B-11 lands. Convert Neura's backend path to exact ordered descriptors `/shared` then `/api`, and make the throwaway launcher validate and expand those maps into two literal Infisical path arguments before either backend child can start. Reuse the existing hermetic runtime-role governance suite to prove API and worker behavior plus fail-closed mutations, and collect both focused Python governance tests through the existing locked test-governance job. Keep all tests offline and secret-free; do not add a CI matrix or expand the spike. This Neura PR references `Closes abhirupghosh/repobox#146`; a human must manually close that tracking issue after merging.",
    "corrections": [
     "CROSS-REPOSITORY OVERRIDE: P1B-11M is a normal one-package/one-branch/one-PR Neura package but its tracking issue remains in repobox. Its PR body uses `Closes abhirupghosh/repobox#146`, and the issue is closed manually after merge.",
     "ORDER/REQUIRED/OVERRIDE OVERRIDE: backend is exactly two P1B-11 descriptor maps in declared order `/shared`, then `/api`. `/shared` required_keys is exactly SESSION_COOKIE_PASSWORD, WORKOS_API_KEY, WORKOS_CLIENT_ID; `/api` required_keys is empty. Each records allow_overrides: [] unless a concrete duplicate key is verified independently and named in the manifest header. Do not guess, broaden the lists, or let `/api` mask a missing shared key.",
-    "FENCE OVERRIDE: this package never contacts Infisical or Railway and never changes values. It updates only the real Neura manifest/header and an offline governance test; the Rust parser/loader, generated schemas, and test fixture are P1B-11/P1A-3 surfaces."
+    "FENCE/OWNERSHIP OVERRIDE: P0-7F -> P1B-11M -> P1-EXIT serializes scripts/repobox-stack.sh and its focused governance coverage. This corrective support does not create another implementation package: P1B-11M's existing Neura PR owns the manifest, launcher, focused tests, and the existing test-governance CI collection; P1-EXIT deletes the script only after certification. The Rust parser/loader, generated schemas, and test fixture remain P1B-11/P1A-3 surfaces.",
+    "STRICT LAUNCHER OVERRIDE: P1B-11M must independently reject every scalar/serialized/malformed backend value before starting a provider, source, process, or child. It accepts only exactly two strict maps `/shared`, then `/api`, and passes them as two literal ordered --path argv elements; a JSON representation, shell-expanded list, or a nested Infisical run is forbidden. Preserve every P0-7F runtime-role, names-only, redaction, cleanup, and scrubbing invariant.",
+    "HERMETIC TEST OVERRIDE: extend tests/governance/test_xata_runtime_role.py rather than adding a test harness. Temporary manifest and fake executable scenarios must prove both API and worker launch paths, exact argv order/distinctness, malformed descriptor zero-launch refusal, and scrub/required-key continuity. They make no real network, Infisical, Xata, Railway, Docker, or application call and must never record a secret value.",
+    "CI OVERRIDE: .github/workflows/tests.yml is authorized only at existing test-governance. Add setup-locked-env and one exact uv run --no-sync pytest invocation for the two focused root tests; preserve the three shell hook calls. No new job, matrix, coverage, secret-bearing environment, broad test directory, or path-filter change is allowed."
    ]
   },
   {
