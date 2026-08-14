@@ -18,7 +18,7 @@ pub(crate) struct ComposeService {
     pub image: Option<String>,
     #[serde(default)]
     pub environment: ComposeEnvironment,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub depends_on: Value,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
