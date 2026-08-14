@@ -5600,7 +5600,11 @@ mod tests {
     use std::future::Future;
     use std::path::{Path, PathBuf};
     use std::pin::Pin;
+    #[cfg(unix)]
+    use std::process::{Child, Command};
     use std::sync::{Arc, Mutex};
+    #[cfg(unix)]
+    use std::time::{Duration, Instant};
 
     use async_trait::async_trait;
     use repobox_core::config::RepoboxConfig;
@@ -5627,6 +5631,149 @@ mod tests {
     use crate::environment::OperationCancellation;
     use crate::output::Output;
     use crate::stamp::{StampIdentity, StampRequest, StampRunner};
+
+    #[cfg(unix)]
+    const PROCESS_GROUP_TEST_DEADLINE: Duration = Duration::from_secs(5);
+
+    #[cfg(unix)]
+    struct TestProcessGroup {
+        leader: Option<Child>,
+        id: i32,
+    }
+
+    #[cfg(unix)]
+    impl TestProcessGroup {
+        fn spawn(descendant_marker: &Path, ready_marker: &Path) -> Self {
+            use std::os::unix::process::CommandExt;
+
+            let script = format!(
+                "(trap '' TERM; : > {}; while :; do sleep 1; done) & echo $! > {}; trap 'exit 0' TERM; wait",
+                shell_quote(ready_marker),
+                shell_quote(descendant_marker),
+            );
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(script).process_group(0);
+            let leader = command.spawn().expect("spawn isolated process group");
+            let id = i32::try_from(leader.id()).expect("leader pid fits i32");
+            Self {
+                leader: Some(leader),
+                id,
+            }
+        }
+
+        fn wait_until_ready(ready_marker: &Path) {
+            let deadline = Instant::now() + PROCESS_GROUP_TEST_DEADLINE;
+            loop {
+                if ready_marker.exists() {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "descendant did not install its signal disposition"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn signal_group(&self, signal: nix::sys::signal::Signal) {
+            nix::sys::signal::killpg(nix::unistd::Pid::from_raw(self.id), signal)
+                .expect("signal exact isolated process group");
+        }
+
+        fn signal_leader(&self, signal: nix::sys::signal::Signal) {
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(self.id), signal)
+                .expect("signal exact process-group leader");
+        }
+
+        fn wait_for_leader(&mut self) -> std::process::ExitStatus {
+            let deadline = Instant::now() + PROCESS_GROUP_TEST_DEADLINE;
+            let leader = self.leader.as_mut().expect("leader has not been reaped");
+            loop {
+                if let Some(status) = leader.try_wait().expect("inspect process-group leader") {
+                    return status;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "process-group leader did not exit before deadline"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn assert_group_is_alive(&self) {
+            assert!(
+                super::process_group_is_alive(self.id).expect("inspect isolated process group"),
+                "missing leader was mistaken for an empty process group"
+            );
+        }
+
+        fn cleanup(&mut self) {
+            match nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(self.id),
+                nix::sys::signal::Signal::SIGKILL,
+            ) {
+                Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+                Err(error) => panic!("clean isolated process group: {error}"),
+            }
+
+            let deadline = Instant::now() + PROCESS_GROUP_TEST_DEADLINE;
+            loop {
+                match nix::sys::signal::kill(nix::unistd::Pid::from_raw(-self.id), None) {
+                    Err(nix::errno::Errno::ESRCH) => break,
+                    Ok(()) => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "isolated process group survived SIGKILL"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("inspect isolated process group during cleanup: {error}"),
+                }
+            }
+
+            if self.leader.is_some() {
+                let _ = self.wait_for_leader();
+                self.leader = None;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestProcessGroup {
+        fn drop(&mut self) {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(self.id),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+
+            let deadline = Instant::now() + PROCESS_GROUP_TEST_DEADLINE;
+            while Instant::now() < deadline {
+                if matches!(
+                    nix::sys::signal::kill(nix::unistd::Pid::from_raw(-self.id), None),
+                    Err(nix::errno::Errno::ESRCH)
+                ) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            if let Some(leader) = self.leader.as_mut() {
+                let deadline = Instant::now() + PROCESS_GROUP_TEST_DEADLINE;
+                while Instant::now() < deadline {
+                    match leader.try_wait() {
+                        Ok(Some(_)) | Err(_) => break,
+                        Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn shell_quote(path: &Path) -> String {
+        let path = path.to_string_lossy();
+        format!("'{}'", path.replace('\'', "'\\\"'\\\"'"))
+    }
 
     #[derive(Default)]
     struct FakeProviderState {
@@ -7551,94 +7698,59 @@ services:
     #[cfg(unix)]
     #[test]
     fn leader_exit_does_not_hide_surviving_process_group_members() {
-        use std::os::unix::process::CommandExt;
-
         let directory = tempdir().expect("create descendant marker directory");
-        let marker = directory.path().join("descendant.pid");
-        let script = format!(
-            "(trap '' TERM; while :; do sleep 1; done) & echo $! > {}; trap 'exit 0' TERM; wait",
-            marker.display()
-        );
-        let mut child = std::process::Command::new("sh");
-        child.arg("-c").arg(script).process_group(0);
-        let child = child.spawn().expect("spawn isolated process group");
-        let leader_pid = i32::try_from(child.id()).expect("leader pid fits i32");
-        for _ in 0..100 {
-            if marker.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(marker.exists(), "descendant did not start");
-        super::signal_process_group(leader_pid, nix::sys::signal::Signal::SIGTERM)
-            .expect("signal process group");
-        let waiter = std::thread::spawn(move || {
-            let mut child = child;
-            child.wait().expect("reap process-group leader")
-        });
-        let _leader_status = waiter.join().expect("join leader waiter");
-        assert!(
-            super::process_group_is_alive(leader_pid).expect("inspect surviving group"),
-            "missing leader was mistaken for an empty process group"
-        );
-        super::signal_process_group(leader_pid, nix::sys::signal::Signal::SIGKILL)
-            .expect("clean surviving descendant");
+        let descendant = directory.path().join("descendant.pid");
+        let ready = directory.path().join("descendant.ready");
+        let mut group = TestProcessGroup::spawn(&descendant, &ready);
+        TestProcessGroup::wait_until_ready(&ready);
+        assert!(descendant.exists(), "descendant did not start");
+
+        group.signal_group(nix::sys::signal::Signal::SIGTERM);
+        assert!(group.wait_for_leader().success());
+        group.assert_group_is_alive();
+        group.cleanup();
     }
 
     #[cfg(unix)]
     #[test]
     fn missing_leader_never_authorizes_signalling_surviving_descendants() {
-        use std::os::unix::process::CommandExt;
-
         let directory = tempdir().expect("create descendant marker directory");
-        let marker = directory.path().join("descendant.pid");
-        let script = format!(
-            "(trap '' TERM; while :; do sleep 1; done) & echo $! > {}; trap 'exit 0' TERM; wait",
-            marker.display()
-        );
-        let mut child = std::process::Command::new("sh");
-        child.arg("-c").arg(script).process_group(0);
-        let mut child = child.spawn().expect("spawn isolated process group");
-        let leader_pid = i32::try_from(child.id()).expect("leader pid fits i32");
+        let descendant = directory.path().join("descendant.pid");
+        let ready = directory.path().join("descendant.ready");
+        let mut group = TestProcessGroup::spawn(&descendant, &ready);
+        TestProcessGroup::wait_until_ready(&ready);
+        assert!(descendant.exists(), "descendant did not start");
+        let leader_pid = group.id;
         let recorded = super::PersistedProcessState {
             binding: "api".to_owned(),
             launch_token_sha256: "0".repeat(64),
             phase: super::PersistedProcessPhase::Running,
-            supervisor_pid: Some(child.id()),
+            supervisor_pid: Some(u32::try_from(leader_pid).expect("positive leader pid")),
             process_group_id: Some(leader_pid),
             supervisor_start_identity: Some(
-                super::process_start_identity(child.id()).expect("record leader identity"),
+                super::process_start_identity(
+                    u32::try_from(leader_pid).expect("positive leader pid"),
+                )
+                .expect("record leader identity"),
             ),
-            workload_pid: Some(child.id()),
+            workload_pid: Some(u32::try_from(leader_pid).expect("positive leader pid")),
             workload_start_identity: Some(
-                super::process_start_identity(child.id()).expect("record workload identity"),
+                super::process_start_identity(
+                    u32::try_from(leader_pid).expect("positive leader pid"),
+                )
+                .expect("record workload identity"),
             ),
             started_at_unix_ms: Some(1),
         };
-        for _ in 0..100 {
-            if marker.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(marker.exists(), "descendant did not start");
-        nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(leader_pid),
-            nix::sys::signal::Signal::SIGTERM,
-        )
-        .expect("stop leader only");
-        let status = child.wait().expect("reap process-group leader");
-        assert!(status.success());
+
+        group.signal_leader(nix::sys::signal::Signal::SIGTERM);
+        assert!(group.wait_for_leader().success());
 
         let error = super::verify_persisted_process_owner(&recorded)
             .expect_err("missing recorded leader must fail closed");
         assert_eq!(error.code, "stack_state_invalid");
-        assert!(
-            super::process_group_is_alive(leader_pid).expect("inspect surviving group"),
-            "ownership failure unexpectedly signalled the descendant"
-        );
-        super::signal_process_group(leader_pid, nix::sys::signal::Signal::SIGKILL)
-            .expect("clean surviving descendant");
+        group.assert_group_is_alive();
+        group.cleanup();
     }
 
     #[test]
