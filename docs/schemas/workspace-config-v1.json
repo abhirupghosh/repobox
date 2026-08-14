@@ -381,24 +381,46 @@
       "description": "The branch-mode configuration for a stateful dependency.",
       "properties": {
         "base_branch": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
-        "database": {
-          "type": [
-            "string",
-            "null"
-          ]
+        "instance_type": {
+          "type": "string"
+        },
+        "organization": {
+          "type": "string"
+        },
+        "postgres_version": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
         },
         "provider": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
+        },
+        "region": {
+          "type": "string"
+        },
+        "replicas": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "runtime_role": {
+          "type": "string"
         }
       },
+      "required": [
+        "provider",
+        "organization",
+        "project",
+        "base_branch",
+        "region",
+        "instance_type",
+        "postgres_version",
+        "replicas",
+        "runtime_role"
+      ],
       "type": "object"
     },
     "StateEnvBinding": {
