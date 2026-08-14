@@ -67,7 +67,7 @@ The reviewers' biggest structural finding: three tracks drafted independently ha
 | `crates/repobox/src/secrets.rs` | Serialized materialization chain **P1B-4 → P1B-10 → P1B-11**; P1B-11 adds ordered backend composition only and preserves existing source behavior |
 | `agent_context()` workspace block | **AX-5** |
 | `generate-schemas.sh` loop + `contract_schemas()` | **AX-3** extends once; additions append behind it |
-| Golden files | **AX-6** creates the single system; **P2-9** is the registered narrow successor for only `golden.rs` and `stack_plan_branched_backend.json` provider calls |
+| Golden files | **AX-6** creates the single system; **P2-9** is the registered narrow successor for only `golden.rs` and `stack_plan_branched_backend.json` provider calls; **P1B-12**, serialized after both AX-6 and P2-9, owns only the binding-authorized reachability fallout in `crates/repobox-core/tests/workspace.rs`, `crates/repobox/tests/golden.rs`, `crates/repobox/tests/stack_branch_lifecycle.rs`, `crates/repobox/tests/stack_write.rs`, and exactly `stack_plan_frontend_only.json`, `stack_plan_full_stack.json`, `stack_plan_branched_backend.json`, and `error_migration_refused.json` |
 | Committed workspace-manifest fixture | **P1A-3 → P2-9 → P1B-12** (one copy; P2-9 performs the Xata descriptor transition, then P1B-12 performs only the explicit topology/container-field transition; other consumers are read-only) |
 | `repobox help stack` | **AX-4** creates the topic and not-found wiring; **P1A-7** only appends workspace/configuration guidance after AX-4 |
 | `agent-contract.md` error-code table | Append-only; **AX-4** owns format + drift test |
