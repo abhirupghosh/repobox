@@ -1617,6 +1617,14 @@ impl<'a> EnvironmentManager<'a> {
                 })
                 .await?;
             if xata {
+                if created.id.is_empty() || created.name != provider_branch {
+                    return Err(RepoboxError::new(
+                        ErrorKind::Conflict,
+                        "xata_branch_identity_mismatch",
+                        "Xata returned a created branch whose provider identity does not match the requested logical branch",
+                    )
+                    .with_suggestion("Do not stamp or hand off credentials. Inspect the Xata create response and reconcile the unexpected branch manually."));
+                }
                 let provider_id = created.id.clone();
                 xata_branch = Some(created);
                 // Persist ownership immediately after the provider confirms
@@ -4046,6 +4054,11 @@ fn environment_deletion_targets(
             };
             let resource = &step.resource;
             let binding = record.databases.get(service_name);
+            if binding.is_some_and(|binding| binding.provider == "xata") {
+                // A completed Xata binding contains the authoritative provider
+                // ID. Never add a planned logical branch name alongside it.
+                continue;
+            }
             let organization = resource
                 .get("organization")
                 .and_then(serde_json::Value::as_str)
@@ -4077,42 +4090,42 @@ fn environment_deletion_targets(
                 })
                 .flatten();
             let mut checkpoint_target = false;
-            let xata_marker = (!pull && binding.is_none())
-                .then(|| {
-                    lineage.steps.iter().find(|candidate| {
-                        candidate.name == format!("identity_stamp:{service_name}")
-                    })
-                })
-                .flatten();
-            if let (Some(marker), Some(organization), Some(database), Some(canonical)) =
-                (xata_marker, organization, database, canonical)
-            {
+            let xata_marker = lineage
+                .steps
+                .iter()
+                .find(|candidate| candidate.name == format!("identity_stamp:{service_name}"));
+            if let Some(marker) = xata_marker {
                 let owned_branch = marker
                     .resource
                     .get("branch")
                     .and_then(serde_json::Value::as_str);
-                let exact = marker
-                    .resource
-                    .get("created_by_job")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-                    && marker
+                let exact_coordinates = organization.zip(database).zip(canonical).map(
+                    |((organization, database), canonical)| (organization, database, canonical),
+                );
+                let exact = exact_coordinates.is_some_and(|(organization, database, canonical)| {
+                    marker
                         .resource
-                        .get("organization")
-                        .and_then(serde_json::Value::as_str)
-                        == Some(organization)
-                    && marker
-                        .resource
-                        .get("database")
-                        .and_then(serde_json::Value::as_str)
-                        == Some(database)
-                    && marker
-                        .resource
-                        .get("logical_branch")
-                        .and_then(serde_json::Value::as_str)
-                        == Some(canonical)
-                    && owned_branch.is_some_and(|branch| !branch.is_empty());
-                if exact {
+                        .get("created_by_job")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                        && marker
+                            .resource
+                            .get("organization")
+                            .and_then(serde_json::Value::as_str)
+                            == Some(organization)
+                        && marker
+                            .resource
+                            .get("database")
+                            .and_then(serde_json::Value::as_str)
+                            == Some(database)
+                        && marker
+                            .resource
+                            .get("logical_branch")
+                            .and_then(serde_json::Value::as_str)
+                            == Some(canonical)
+                        && owned_branch.is_some_and(|branch| !branch.is_empty())
+                });
+                if exact && let Some((organization, database, _)) = exact_coordinates {
                     insert_deletion_target(
                         &mut targets,
                         service_name,
@@ -4630,6 +4643,7 @@ mod tests {
         create_database_calls: usize,
         create_branch_calls: usize,
         create_branch_requests: Vec<CreateBranchRequest>,
+        create_branch_response: Option<Branch>,
         create_role_names: Vec<String>,
         rename_branch_calls: Vec<(String, String)>,
         delete_branch_calls: Vec<(String, String)>,
@@ -4794,7 +4808,10 @@ mod tests {
             let mut state = self.state.lock().unwrap();
             state.create_branch_calls += 1;
             state.create_branch_requests.push(request.clone());
-            let branch = test_branch(&request.name, false);
+            let branch = state
+                .create_branch_response
+                .take()
+                .unwrap_or_else(|| test_branch(&request.name, false));
             state.branches.push(branch.clone());
             Ok(branch)
         }
@@ -5209,6 +5226,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn xata_completed_binding_is_the_only_delete_target_with_unresolved_lineage() {
+        let config = test_config();
+        let canonical = provider_branch_name(config.project.id, "feature").unwrap();
+        let mut record = EnvironmentRecord::new("feature", &canonical);
+        record.databases.insert(
+            "db".to_owned(),
+            DatabaseBinding {
+                service: "db".to_owned(),
+                provider: "xata".to_owned(),
+                organization: "test-org".to_owned(),
+                database: "prj_test".to_owned(),
+                branch: "br_authoritative".to_owned(),
+                role_id: XATA_RUNTIME_ROLE.to_owned(),
+                role_name: XATA_RUNTIME_ROLE.to_owned(),
+                ready: true,
+                updated_at: Utc::now(),
+            },
+        );
+        let mut job = JobRecord::new(
+            JobKind::EnvironmentCreate,
+            config.project.id,
+            "feature",
+            ["provision:db", "identity_stamp:db"],
+        );
+        set_step_resource(
+            &mut job,
+            "provision:db",
+            serde_json::json!({
+                "organization": "test-org",
+                "database": "prj_test",
+                "canonical": canonical,
+            }),
+        )
+        .unwrap();
+
+        let targets = environment_deletion_targets(&record, &[job]).unwrap();
+        let branches = targets["db"]
+            .keys()
+            .map(|target| target.branch.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(branches, ["br_authoritative"]);
+    }
+
     #[tokio::test]
     async fn identity_stamp_consumes_provider_direct_url_before_handoff() {
         let mut config = test_config();
@@ -5419,6 +5480,64 @@ mod tests {
         assert_eq!(state.create_branch_requests.len(), 1);
         assert_eq!(state.create_branch_requests[0].name, canonical);
         assert_eq!(state.create_branch_requests[0].parent_branch, "br_parent");
+    }
+
+    #[tokio::test]
+    async fn xata_create_refuses_mismatched_returned_identity_before_handoff() {
+        let mut config = test_config();
+        set_remote_xata(&mut config.services.get_mut("db").unwrap().remote);
+        set_remote_identity(
+            &mut config.services.get_mut("db").unwrap().remote,
+            None,
+            None,
+            Some("preprod"),
+        );
+        let canonical = provider_branch_name(config.project.id, "feature").unwrap();
+        let provider = FakeProvider::xata();
+        {
+            let mut state = provider.state.lock().unwrap();
+            state.databases.push(test_database("prj_test", true));
+            let mut parent = test_branch("preprod", true);
+            parent.id = "br_parent".to_owned();
+            state.branches.push(parent);
+            let mut wrong = test_branch("preprod", true);
+            wrong.id = "br_preprod".to_owned();
+            state.create_branch_response = Some(wrong);
+        }
+        let runner = FakeStampRunner::default();
+        let temp = tempfile::tempdir().unwrap();
+        let credentials = CredentialStore::new(temp.path().join("credentials.json"));
+        let key = CredentialStore::database_key(config.project.id, &canonical, "db");
+        let output = Output::new(false, ColorChoice::Never);
+        let mut manager = EnvironmentManager::new(
+            &config,
+            temp.path(),
+            &provider,
+            &credentials,
+            StateStore::new(temp.path().join("state.json")),
+            JobStore::new(temp.path().join("jobs.jsonl")),
+            &output,
+        )
+        .with_stamp_runner(&runner);
+
+        let error = manager
+            .provision_service(
+                &canonical,
+                "db",
+                config.services.get("db").unwrap(),
+                &ProvisionOptions::default(),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code, "xata_branch_identity_mismatch");
+        assert_eq!(
+            provider.state.lock().unwrap().direct_connection_url_calls,
+            0
+        );
+        assert!(runner.calls.lock().unwrap().is_empty());
+        assert!(runner.roles.lock().unwrap().is_empty());
+        assert!(credentials.database_urls(&key).is_err());
     }
 
     #[tokio::test]
