@@ -109,6 +109,44 @@ async fn stack_command(
     command: StackCommand,
     cancellation: &OperationCancellation,
 ) -> Result<()> {
+    stack_command_with_factory(
+        cli,
+        output,
+        repository,
+        command,
+        cancellation,
+        &ProductionRemoteStackFactory,
+    )
+    .await
+}
+
+trait RemoteStackFactory: Send + Sync {
+    fn provider(&self, context: &ProjectContext) -> Result<Box<dyn DatabaseProvider>>;
+
+    fn stamp_runner(&self) -> &dyn crate::stamp::StampRunner;
+}
+
+struct ProductionRemoteStackFactory;
+
+impl RemoteStackFactory for ProductionRemoteStackFactory {
+    fn provider(&self, context: &ProjectContext) -> Result<Box<dyn DatabaseProvider>> {
+        let store = credential_store(&context.paths);
+        provider(&context.config, &store)
+    }
+
+    fn stamp_runner(&self) -> &dyn crate::stamp::StampRunner {
+        &crate::stamp::MANAGED_STAMP_RUNNER
+    }
+}
+
+async fn stack_command_with_factory(
+    cli: &Cli,
+    output: &Output,
+    repository: &Path,
+    command: StackCommand,
+    cancellation: &OperationCancellation,
+    factory: &dyn RemoteStackFactory,
+) -> Result<()> {
     let remote_registry = matches!(&command, StackCommand::List(args) if args.remote)
         || matches!(&command, StackCommand::Prune(_));
     if !remote_registry {
@@ -129,8 +167,7 @@ async fn stack_command(
     // a secret or authenticate just because a user asked for registry help.
     let context = ProjectContext::load(repository)?;
     let targets = crate::stack::remote_xata_targets(&context.config)?;
-    let store = credential_store(&context.paths);
-    let provider = provider(&context.config, &store)?;
+    let provider = factory.provider(&context)?;
     crate::stack::dispatch_remote(
         cli,
         output,
@@ -141,7 +178,7 @@ async fn stack_command(
             repository: &context.repository,
             paths: &context.paths,
             provider: provider.as_ref(),
-            stamp_runner: &crate::stamp::MANAGED_STAMP_RUNNER,
+            stamp_runner: factory.stamp_runner(),
             targets,
         },
     )
@@ -3220,17 +3257,39 @@ fn read_telemetry(path: &Path) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use repobox_core::config::{NativeConfig, RepoboxConfig, RuntimeConfig};
+    use repobox_core::provider::DatabaseProvider;
     use repobox_core::{ErrorKind, RepoboxError};
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
     use super::{
-        AuthPending, OperationCancellation, agent_runtime_guidance, compose_runtime_variables,
-        confirm, database_connection_guidance, finish_compose_shutdown, planning_provider,
-        stack_process_needs_runtime_environment,
+        AuthPending, OperationCancellation, RemoteStackFactory, agent_runtime_guidance,
+        compose_runtime_variables, database_connection_guidance, finish_compose_shutdown,
+        planning_provider, stack_command_with_factory, stack_process_needs_runtime_environment,
     };
-    use crate::cli::{Cli, ColorChoice};
+    use crate::cli::{Cli, ColorChoice, StackCommand, StackPruneArgs};
+    use crate::output::Output;
+
+    struct CountingRemoteFactory {
+        provider_calls: AtomicUsize,
+    }
+
+    impl RemoteStackFactory for CountingRemoteFactory {
+        fn provider(
+            &self,
+            _context: &crate::context::ProjectContext,
+        ) -> repobox_core::Result<Box<dyn DatabaseProvider>> {
+            self.provider_calls.fetch_add(1, Ordering::SeqCst);
+            unreachable!("approval must precede provider construction")
+        }
+
+        fn stamp_runner(&self) -> &dyn crate::stamp::StampRunner {
+            &crate::stamp::MANAGED_STAMP_RUNNER
+        }
+    }
 
     #[test]
     fn stack_process_environment_allowlist_excludes_parent_credentials() {
@@ -3394,7 +3453,7 @@ services:
     kind: postgres
     primary: true
     local: {}
-    remote: { provider: xata, organization: acme, project: prj_demo, base_branch: preprod }
+    remote: { provider: xata, organization: acme, project: prj_demo, base_branch: release }
     env: { pooled: DATABASE_URL, direct: DIRECT_DATABASE_URL }
   replica:
     kind: postgres
@@ -3409,6 +3468,7 @@ services:
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].organization, "acme");
         assert_eq!(targets[0].database, "prj_demo");
+        assert_eq!(targets[0].base_branches, ["preprod", "release"]);
 
         let repobox_core::config::RemoteServiceConfig::Xata { project, .. } =
             &mut config.services.get_mut("replica").unwrap().remote
@@ -3432,8 +3492,8 @@ services:
         ));
     }
 
-    #[test]
-    fn prune_approval_precedes_remote_dependency_activity() {
+    #[tokio::test]
+    async fn prune_approval_precedes_remote_dependency_activity() {
         let cli = Cli {
             dry_run: false,
             json: false,
@@ -3443,16 +3503,23 @@ services:
             color: ColorChoice::Never,
             command: None,
         };
-        let dependency_activity = std::cell::Cell::new(0_u8);
-        let result = confirm(
+        let factory = CountingRemoteFactory {
+            provider_calls: AtomicUsize::new(0),
+        };
+        let repository = tempfile::tempdir().unwrap();
+        let result = stack_command_with_factory(
             &cli,
-            "Prune identity-verified expired Xata sandbox branches?",
-        );
-        if result.is_ok() {
-            dependency_activity.set(dependency_activity.get() + 1);
-        }
+            &Output::new(false, ColorChoice::Never),
+            repository.path(),
+            StackCommand::Prune(StackPruneArgs {
+                older_than: Some("72h".to_owned()),
+            }),
+            &OperationCancellation::default(),
+            &factory,
+        )
+        .await;
         assert_eq!(result.unwrap_err().code, "confirmation_required");
-        assert_eq!(dependency_activity.get(), 0);
+        assert_eq!(factory.provider_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
