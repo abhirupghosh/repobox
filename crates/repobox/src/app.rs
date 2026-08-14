@@ -3314,7 +3314,9 @@ fn validate_native_program(payload: &StackSupervisorPayload) -> Result<()> {
 
 fn attach_native_drainers(
     child: &mut tokio::process::Child,
-    state: &NativeSupervisorState,
+    variables: &BTreeMap<String, String>,
+    ring: &Arc<Mutex<NativeLogRing>>,
+    notify: &Arc<Notify>,
 ) -> Result<tokio::sync::oneshot::Receiver<Result<()>>> {
     let stdout = child.stdout.take().ok_or_else(|| {
         native_control_state_invalid("Native workload stdout capture is unavailable")
@@ -3322,19 +3324,19 @@ fn attach_native_drainers(
     let stderr = child.stderr.take().ok_or_else(|| {
         native_control_state_invalid("Native workload stderr capture is unavailable")
     })?;
-    let redactor = native_redactor(&state.payload.variables);
+    let redactor = native_redactor(variables);
     tokio::spawn(drain_native_output(
         stdout,
         NativeLogStream::Stdout,
-        Arc::clone(&state.ring),
-        Arc::clone(&state.notify),
+        Arc::clone(ring),
+        Arc::clone(notify),
         redactor.clone(),
     ));
     let (handoff, receiver) = tokio::sync::oneshot::channel();
     tokio::spawn(drain_gate_handoff_stderr(
         stderr,
-        Arc::clone(&state.ring),
-        Arc::clone(&state.notify),
+        Arc::clone(ring),
+        Arc::clone(notify),
         redactor,
         handoff,
     ));
@@ -3376,6 +3378,95 @@ fn remove_exact_native_endpoint(endpoint: &Path, device: u64, inode: u64) -> Res
     }
     fs::remove_file(endpoint)
         .map_err(|_| native_control_state_invalid("Native endpoint removal failed"))
+}
+
+struct InitialNativeLaunch {
+    child: Option<tokio::process::Child>,
+    group_guard: Option<tokio::process::Child>,
+    group_guard_identity: Option<String>,
+    process_group: Option<i32>,
+}
+
+impl InitialNativeLaunch {
+    async fn cleanup(&mut self) -> Result<()> {
+        if let (Some(process_group), Some(guard), Some(identity)) = (
+            self.process_group,
+            self.group_guard.as_ref(),
+            self.group_guard_identity.as_deref(),
+        ) {
+            let guard_pid = guard.id().ok_or_else(|| {
+                native_control_state_invalid("Initial Native group guard pid is absent")
+            })?;
+            #[cfg(unix)]
+            stop_retained_native_process_group(
+                process_group,
+                guard_pid,
+                identity,
+                NativeGroupGrace::PendingReplacement,
+            )
+            .await?;
+        } else {
+            // Before the guard identity is available, only the freshly
+            // spawned, still-gated child handles authorize cleanup.
+            if let Some(child) = self.child.as_mut() {
+                stop_exact_native_child(child).await?;
+            }
+            if let Some(guard) = self.group_guard.as_mut() {
+                reap_native_group_guard(guard).await?;
+            }
+        }
+        self.child = None;
+        self.group_guard = None;
+        self.group_guard_identity = None;
+        self.process_group = None;
+        Ok(())
+    }
+}
+
+async fn cleanup_failed_initial_native_launch(
+    state_path: &Path,
+    binding: &str,
+    endpoint: &Path,
+    endpoint_device: u64,
+    endpoint_inode: u64,
+    launch: &mut InitialNativeLaunch,
+) -> Result<()> {
+    launch.cleanup().await?;
+    remove_exact_native_endpoint(endpoint, endpoint_device, endpoint_inode)?;
+    crate::stack::unregister_stack_supervisor(state_path, binding)
+}
+
+fn injected_initial_native_setup_error(stage: &str) -> RepoboxError {
+    RepoboxError::new(
+        ErrorKind::Runtime,
+        "native_runtime_failed",
+        format!("injected initial Native setup failure at {stage}"),
+    )
+}
+
+async fn await_initial_native_setup_test_barrier(
+    payload: &StackSupervisorPayload,
+    stage: &str,
+) -> Result<bool> {
+    if !cfg!(debug_assertions) || payload.crash_stage.as_deref() != Some(stage) {
+        return Ok(false);
+    }
+    let ready = payload.working_directory.join(format!(".{stage}.ready"));
+    let release = payload.working_directory.join(format!(".{stage}.release"));
+    fs::write(&ready, b"ready")
+        .map_err(|_| native_control_state_invalid("Native setup test barrier could not start"))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !release.exists() {
+        if Instant::now() >= deadline {
+            return Err(native_control_state_invalid(
+                "Native setup test barrier timed out",
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = fs::remove_file(ready);
+    let _ = fs::remove_file(release);
+    Ok(true)
 }
 
 async fn stop_exact_native_child(child: &mut tokio::process::Child) -> Result<()> {
@@ -3870,7 +3961,12 @@ async fn restart_native_supervisor(
                 return Err(error);
             }
         };
-    let gate_handoff = match attach_native_drainers(&mut replacement, state) {
+    let gate_handoff = match attach_native_drainers(
+        &mut replacement,
+        &state.payload.variables,
+        &state.ring,
+        &state.notify,
+    ) {
         Ok(handoff) => handoff,
         Err(error) => {
             let _ = stop_exact_native_child(&mut replacement).await;
@@ -4385,97 +4481,192 @@ pub(crate) async fn run_private_stack_supervisor(state_path: &Path, binding: &st
     std::env::set_current_dir(parent).map_err(|_| {
         native_control_state_invalid("Native supervisor could not enter its state directory")
     })?;
-    let listener = UnixListener::bind(&endpoint_name).map_err(|error| {
-        native_control_state_invalid(format!(
-            "private Native endpoint could not be bound: {error}"
-        ))
-    });
-    std::env::set_current_dir(original)
-        .map_err(|_| native_control_state_invalid("Native supervisor directory restore failed"))?;
-    let listener = listener?;
-    fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).map_err(|_| {
-        native_control_state_invalid("Native endpoint permissions could not be secured")
-    })?;
-    let metadata = fs::symlink_metadata(&endpoint).map_err(|_| {
-        native_control_state_invalid("Native endpoint identity could not be inspected")
-    })?;
-    let owner_uid = fs::symlink_metadata(parent)
-        .map_err(|_| native_control_state_invalid("Native state owner could not be inspected"))?
-        .uid();
-    if cfg!(debug_assertions) && payload.crash_stage.as_deref() == Some("workload_spawn_failure") {
-        let _ = fs::remove_file(&endpoint);
+    let listener = match UnixListener::bind(&endpoint_name) {
+        Ok(listener) => listener,
+        Err(error) => {
+            let _ = std::env::set_current_dir(&original);
+            crate::stack::unregister_stack_supervisor(state_path, binding)?;
+            return Err(native_control_state_invalid(format!(
+                "private Native endpoint could not be bound: {error}"
+            )));
+        }
+    };
+    // Capture the filesystem identity while the short-path cwd is still in
+    // force. The freshly-bound listener, the private 0700 directory, and the
+    // pre-bind absence check make this exact ownership authority even if a
+    // later cwd restoration step fails.
+    let Ok(metadata) = fs::symlink_metadata(&endpoint_name) else {
+        let _ = fs::remove_file(&endpoint_name);
+        let _ = std::env::set_current_dir(&original);
         crate::stack::unregister_stack_supervisor(state_path, binding)?;
-        return Err(RepoboxError::new(
-            ErrorKind::Runtime,
-            "native_runtime_failed",
-            "injected private supervisor workload spawn failure",
+        return Err(native_control_state_invalid(
+            "Native endpoint identity could not be inspected",
+        ));
+    };
+    if std::env::set_current_dir(&original).is_err() {
+        remove_exact_native_endpoint(Path::new(&endpoint_name), metadata.dev(), metadata.ino())?;
+        crate::stack::unregister_stack_supervisor(state_path, binding)?;
+        return Err(native_control_state_invalid(
+            "Native supervisor directory restore failed",
         ));
     }
-    // Resolve the executable before creating the gated child. This preserves
-    // the all-bindings launch barrier without letting a successful shell gate
-    // hide an absent or non-executable workload program.
-    if let Err(error) = validate_native_program(&payload) {
-        let _ = fs::remove_file(&endpoint);
-        crate::stack::unregister_stack_supervisor(state_path, binding)?;
-        return Err(error);
+    let ring = Arc::new(Mutex::new(NativeLogRing::default()));
+    let notify = Arc::new(Notify::new());
+    let mut launch = InitialNativeLaunch {
+        child: None,
+        group_guard: None,
+        group_guard_identity: None,
+        process_group: None,
+    };
+    let setup = async {
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).map_err(|_| {
+            native_control_state_invalid("Native endpoint permissions could not be secured")
+        })?;
+        let owner_uid = fs::symlink_metadata(parent)
+            .map_err(|_| native_control_state_invalid("Native state owner could not be inspected"))?
+            .uid();
+        if cfg!(debug_assertions)
+            && payload.crash_stage.as_deref() == Some("workload_spawn_failure")
+        {
+            return Err(RepoboxError::new(
+                ErrorKind::Runtime,
+                "native_runtime_failed",
+                "injected private supervisor workload spawn failure",
+            ));
+        }
+        // Resolve the executable before creating the gated child. This
+        // preserves the all-bindings launch barrier without letting a
+        // successful shell gate hide an absent executable.
+        validate_native_program(&payload)?;
+        let (child, initial_gate) = spawn_native_command(&payload, true)?;
+        launch.child = Some(child);
+        let workload_pid = launch
+            .child
+            .as_ref()
+            .expect("stored initial Native child")
+            .id()
+            .ok_or_else(|| native_control_state_invalid("workload pid unavailable"))?;
+        let workload_group = i32::try_from(workload_pid)
+            .map_err(|_| native_control_state_invalid("Native pid exceeds platform range"))?;
+        launch.process_group = Some(workload_group);
+        if await_initial_native_setup_test_barrier(&payload, "initial_group_guard_spawn_failure")
+            .await?
+        {
+            return Err(injected_initial_native_setup_error(
+                "initial_group_guard_spawn_failure",
+            ));
+        }
+
+        launch.group_guard = Some(spawn_native_group_guard(&payload, workload_group)?);
+        let group_guard_pid = launch
+            .group_guard
+            .as_ref()
+            .expect("stored initial Native group guard")
+            .id()
+            .ok_or_else(|| native_control_state_invalid("Native group guard pid unavailable"))?;
+        if await_initial_native_setup_test_barrier(&payload, "initial_group_guard_identity_failure")
+            .await?
+        {
+            return Err(injected_initial_native_setup_error(
+                "initial_group_guard_identity_failure",
+            ));
+        }
+
+        let group_guard_identity = crate::stack::native_process_start_identity(group_guard_pid)?;
+        launch.group_guard_identity = Some(group_guard_identity);
+        if await_initial_native_setup_test_barrier(&payload, "initial_drainer_attach_failure")
+            .await?
+        {
+            return Err(injected_initial_native_setup_error(
+                "initial_drainer_attach_failure",
+            ));
+        }
+        let initial_gate_handoff = attach_native_drainers(
+            launch.child.as_mut().expect("stored initial Native child"),
+            &payload.variables,
+            &ring,
+            &notify,
+        )?;
+        if cfg!(debug_assertions)
+            && payload.crash_stage.as_deref() == Some("workload_spawn_before_record")
+        {
+            return Err(RepoboxError::new(
+                ErrorKind::Runtime,
+                "native_runtime_failed",
+                "injected private supervisor crash before workload record",
+            ));
+        }
+        let inject_record_write_failure =
+            await_initial_native_setup_test_barrier(&payload, "initial_record_write_failure")
+                .await?;
+        crate::stack::record_stack_workload(
+            state_path,
+            binding,
+            crate::stack::NativeWorkloadRecord {
+                workload_pid,
+                endpoint_name: endpoint_name.clone(),
+                socket_device: metadata.dev(),
+                socket_inode: metadata.ino(),
+                group_guard_pid,
+                inject_write_failure: inject_record_write_failure,
+            },
+        )?;
+        Ok::<_, RepoboxError>((
+            owner_uid,
+            workload_pid,
+            workload_group,
+            group_guard_pid,
+            initial_gate,
+            initial_gate_handoff,
+        ))
     }
-    let (mut child, mut initial_gate) = match spawn_native_command(&payload, true) {
-        Ok(spawned) => spawned,
+    .await;
+    let (
+        owner_uid,
+        _workload_pid,
+        workload_group,
+        _group_guard_pid,
+        mut initial_gate,
+        initial_gate_handoff,
+    ) = match setup {
+        Ok(setup) => setup,
         Err(error) => {
-            let _ = fs::remove_file(&endpoint);
-            crate::stack::unregister_stack_supervisor(state_path, binding)?;
+            cleanup_failed_initial_native_launch(
+                state_path,
+                binding,
+                &endpoint,
+                metadata.dev(),
+                metadata.ino(),
+                &mut launch,
+            )
+            .await?;
             return Err(error);
         }
     };
-    let workload_pid = child
-        .id()
-        .ok_or_else(|| native_control_state_invalid("workload pid unavailable"))?;
-    let workload_group = i32::try_from(workload_pid)
-        .map_err(|_| native_control_state_invalid("Native pid exceeds platform range"))?;
-    let group_guard = spawn_native_group_guard(&payload, workload_group)?;
-    let group_guard_pid = group_guard
-        .id()
-        .ok_or_else(|| native_control_state_invalid("Native group guard pid unavailable"))?;
-    let group_guard_identity = crate::stack::native_process_start_identity(group_guard_pid)?;
     let mut supervisor = NativeSupervisorState {
-        child: None,
-        group_guard: Some(group_guard),
-        group_guard_identity: Some(group_guard_identity),
+        child: Some(launch.child.take().expect("recorded initial Native child")),
+        group_guard: Some(
+            launch
+                .group_guard
+                .take()
+                .expect("recorded initial Native group guard"),
+        ),
+        group_guard_identity: Some(
+            launch
+                .group_guard_identity
+                .take()
+                .expect("recorded initial Native group guard identity"),
+        ),
         workload_process_group: Some(workload_group),
         pending_restart: None,
         restart_origin_exited: false,
         payload,
-        ring: Arc::new(Mutex::new(NativeLogRing::default())),
-        notify: Arc::new(Notify::new()),
+        ring,
+        notify,
         state_path: state_path.to_path_buf(),
         binding: binding.to_owned(),
     };
-    let mut initial_gate_handoff = Some(attach_native_drainers(&mut child, &supervisor)?);
-    if cfg!(debug_assertions)
-        && supervisor.payload.crash_stage.as_deref() == Some("workload_spawn_before_record")
-    {
-        stop_exact_native_child(&mut child).await?;
-        if let Some(guard) = supervisor.group_guard.as_mut() {
-            reap_native_group_guard(guard).await?;
-        }
-        let _ = fs::remove_file(&endpoint);
-        crate::stack::unregister_stack_supervisor(state_path, binding)?;
-        return Err(RepoboxError::new(
-            ErrorKind::Runtime,
-            "native_runtime_failed",
-            "injected private supervisor crash before workload record",
-        ));
-    }
-    crate::stack::record_stack_workload(
-        state_path,
-        binding,
-        workload_pid,
-        endpoint_name,
-        metadata.dev(),
-        metadata.ino(),
-        group_guard_pid,
-    )?;
-    supervisor.child = Some(child);
+    let mut initial_gate_handoff = Some(initial_gate_handoff);
     let launch_handoff = async {
         let initial_gate = initial_gate.as_mut().ok_or_else(|| {
             native_control_state_invalid("initial Native workload gate is unavailable")
