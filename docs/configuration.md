@@ -158,6 +158,119 @@ branch. Changing the field does not resize an existing PlanetScale database.
 Resize an existing target with PlanetScale first, wait for that operation to
 finish, and then resume the Repobox job.
 
+## Workspace manifest
+
+`repobox.workspace.yml` is a separate strict, `deny_unknown_fields` workspace
+manifest. Repobox discovers it by walking upward from the working directory,
+just as it discovers `.repobox.yml`. The project configuration is unchanged:
+there is no migration from `.repobox.yml`.
+
+The shipped Neura-shaped workspace looks like this (secret values are never
+part of the manifest):
+
+```yaml
+version: 1
+workspace:
+  id: 0a6d2cb9-23ea-4b7f-a74f-70855a32e680
+  name: platform
+members:
+  - { name: backend, repo: abhirupghosh/platform, path: ., git: { base_branch: pre-prod } }
+  - { name: frontend, repo: abhirupghosh/neura-frontend, path: ../neura-frontend, git: { base_branch: main } }
+data:
+  base_environment: preprod
+bindings:
+  api:
+    member: backend
+    role: http
+    shared: { url: https://api.preprod.abhirupghosh.com, health: /health }
+    local: { exec: [uv, run, uvicorn, "app.main:app", --port, "8000", --app-dir, apps/api/src], url: http://127.0.0.1:8000, health: /health }
+    publishes: { PEPPER_API_URL: "{url}", NEURA_API_BASE_URL: "{url}" }
+  worker:
+    member: backend
+    role: queue_consumer
+    local: { exec: [uv, run, neura-temporal-worker] }
+  web:
+    member: frontend
+    role: http
+    shared: { url: https://app.preprod.abhirupghosh.com, health: /api/health }
+    local: { exec: [bun, run, serve, --backend, "{api.url}", --dev-login], url: http://127.0.0.1:3517, health: /api/health }
+    consumes: [api]
+    publishes: { NEURA_APP_BASE_URL: "{url}" }
+    env:
+      NEXT_PUBLIC_WORKOS_REDIRECT_URI: { value: "{url}/auth/workos/callback", build_arg: true }
+      NEXT_PUBLIC_GMAIL_WRITEBACK_ENABLED: { build_arg: true }
+      NEXT_SERVER_ACTIONS_ENCRYPTION_KEY: { generated: { stable_per_environment: true, bytes: 32 }, build_arg: true }
+      NODE_ENV: { value: development }
+state:
+  postgres:
+    default_mode: shared
+    shared: { provider: xata, database: platform, branch: preprod, role: readonly }
+    branch: { provider: xata, organization: 4pki1d, project: prj_oqn12ctbsl58t7ovdg9l5ajomk, base_branch: preprod, region: us-west-2, instance_type: xata.small, postgres_version: "18", replicas: 1, runtime_role: pepper_app }
+    local: { image: "pgvector/pgvector:pg18", port: 16432 }
+    env: { DATABASE_URL: pooled, ALEMBIC_DATABASE_URL: { direct: true, refuse_when_shared: true }, NEURA_DB_URL: direct }
+    preflight: [python, scripts/db_preflight.py, --mode, quick]
+  redis:
+    default_mode: local
+    local: { image: "redis:8-alpine", port: 16379, args: [--maxmemory-policy, allkeys-lru] }
+    env: { REDIS_URL: url }
+    namespace_env: REDIS_KEY_PREFIX
+  blob:
+    default_mode: "off"
+    "off": { tier_override: { storage: platform } }
+    shared: {}
+    local: { image: "cgr.dev/chainguard/minio:latest", port: 16900 }
+    env: { S3_ENDPOINT_URL: endpoint, KB_STORAGE_PRESIGN_ENDPOINT: endpoint }
+    namespace_env: S3_KEY_PREFIX
+  temporal:
+    default_mode: shared
+    local: { image: "temporalio/temporal:latest", port: 17233 }
+    env: { NEURA_TEMPORAL_HOST: hostport, NEURA_TEMPORAL_API_KEY: clear_when_local }
+    namespace_env: NEURA_TEMPORAL_NAMESPACE
+  nats:
+    default_mode: "off"
+    local: { image: "nats:2.12-alpine", port: 16222 }
+    env: { NEURA_NATS_URL: url }
+secrets:
+  source: infisical
+  paths: { backend: /api, frontend: /frontend, tooling: /repobox }
+  generated_stable: [BILLING_DEK_MASTER_KEY, SESSION_COOKIE_PASSWORD, NEXT_SERVER_ACTIONS_ENCRYPTION_KEY, DEV_LOGIN_SECRET]
+  overrides: { BILLING_PROVIDER: "null", NOTIFICATIONS_PROVIDER: console, LANGFUSE_TRACING_ENVIRONMENT: "{namespace}" }
+```
+
+`workspace` supplies the stable UUID and human name. `members` identify each
+repository and base branch. `data.base_environment` is the attach-not-branch
+source environment: it describes the shared source, never the derived sandbox
+target.
+
+`bindings` describe code services. A binding has a `role`, can select shared,
+local, hosted, or off execution, and uses `publishes`/`consumes` to wire
+endpoints. `env` supports literal `value` or deterministic `generated` values;
+`build_arg: true` marks values that must be present during a build.
+
+`state` describes dependencies. `default_mode` selects its manifest fallback;
+the per-mode blocks define shared, branch, local, or off behavior. `env` maps
+connection values, `namespace_env` carries an isolated namespace, and
+`preflight` runs the declared check before branch credentials are handed off.
+`secrets` chooses the source and member `paths`, lists `generated_stable` values,
+and supplies non-secret `overrides`.
+
+### Stack resolution
+
+Stack mode precedence is `flag > environment > guard > manifest`. Explicit
+repeatable stack flags win over `REPOBOX_LOCAL` and `REPOBOX_BRANCH`; a guard
+can force a safe result and is reported as `mode_source: guard`, rather than
+silently changing the requested mode.
+
+### Generated workspace artifacts
+
+Use `repobox config schema --workspace --json` to fetch the versioned workspace
+schema. Runtime artifacts live only below
+`$XDG_STATE_HOME/repobox/workspaces/<workspace-uuid>/<sanitized-environment>-<32hex-discriminator>/`
+(normally `~/.local/state/repobox/workspaces/...` on Linux): generated
+`neura.config.yaml`, durable `stack/state.json` plus lock files, and the
+generated Compose file when applicable. The discriminator prevents lossy
+environment slugs from colliding. Nothing is ever written inside a repository.
+
 ## Bootstrap modes
 
 - `attach` — require an existing PlanetScale database; create only the environment branch and role.

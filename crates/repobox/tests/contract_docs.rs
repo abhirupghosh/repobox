@@ -210,6 +210,88 @@ fn agent_contract() -> String {
     fs::read_to_string(repository.join("docs/agent-contract.md")).unwrap()
 }
 
+fn documented_command_paths(contract: &str) -> Result<BTreeSet<String>, String> {
+    let grammar = contract
+        .split_once("## Command grammar\n\n```text\n")
+        .and_then(|(_, remainder)| remainder.split_once("\n```"))
+        .map(|(grammar, _)| grammar)
+        .ok_or_else(|| "agent contract must contain a fenced text command grammar".to_owned())?;
+
+    let mut paths = BTreeSet::new();
+    let mut current_top_level = None;
+    for line in grammar.lines().skip(1) {
+        let top_level = line
+            .strip_prefix("├── ")
+            .or_else(|| line.strip_prefix("└── "));
+        if let Some(entry) = top_level {
+            let name = entry.split_whitespace().next().unwrap_or_default();
+            if name.is_empty() {
+                return Err(format!("empty top-level grammar entry: {line}"));
+            }
+            current_top_level = Some(name.to_owned());
+            paths.insert(name.to_owned());
+            continue;
+        }
+
+        let child = line
+            .strip_prefix("│   ├── ")
+            .or_else(|| line.strip_prefix("│   └── "));
+        if let Some(entry) = child {
+            let name = entry.split_whitespace().next().unwrap_or_default();
+            let top_level = current_top_level
+                .as_deref()
+                .ok_or_else(|| format!("nested grammar entry has no parent: {line}"))?;
+            if name.is_empty() {
+                return Err(format!("empty nested grammar entry: {line}"));
+            }
+            paths.insert(format!("{top_level} {name}"));
+        }
+    }
+    Ok(paths)
+}
+
+fn binary_command_paths() -> BTreeSet<String> {
+    fn collect(command: &serde_json::Value, prefix: &str, paths: &mut BTreeSet<String>) {
+        let Some(subcommands) = command["subcommands"].as_array() else {
+            return;
+        };
+        for subcommand in subcommands {
+            let name = subcommand["name"].as_str().expect("command has a name");
+            let path = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix} {name}")
+            };
+            paths.insert(path.clone());
+            if prefix.is_empty() {
+                collect(subcommand, &path, paths);
+            }
+        }
+    }
+
+    let output = Command::cargo_bin("repobox")
+        .unwrap()
+        .args(["agent-context", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let context: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut paths = BTreeSet::new();
+    collect(&context["data"]["commands"], "", &mut paths);
+    paths
+}
+
+#[test]
+fn documented_command_grammar_matches_the_binary() {
+    let documented = documented_command_paths(&agent_contract()).unwrap();
+    let binary = binary_command_paths();
+
+    assert_eq!(
+        documented, binary,
+        "the fenced command grammar must exactly match the binary through its second level"
+    );
+}
+
 #[test]
 fn stack_error_codes_are_documented() {
     validate_stack_error_table(&agent_contract()).unwrap();
