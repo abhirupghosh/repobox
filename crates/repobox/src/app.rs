@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use clap::CommandFactory;
@@ -12,8 +12,9 @@ use repobox_core::jobs::{JobKind, JobStatus};
 use repobox_core::paths::RepoboxPaths;
 use repobox_core::provider::DatabaseProvider;
 use repobox_core::runtime::RuntimeDriver;
+use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::state::EnvironmentStatus;
-use repobox_core::workspace::WorkspaceConfig;
+use repobox_core::workspace::{StateBranchConfig, WorkspaceConfig};
 use repobox_core::{ErrorKind, RepoboxError, Result};
 #[cfg(unix)]
 use repobox_process::configure_native_process_group;
@@ -165,7 +166,69 @@ async fn stack_command_with_factory(
     let remote_registry = matches!(&command, StackCommand::List(args) if args.remote)
         || matches!(&command, StackCommand::Prune(_));
     if !remote_registry {
-        return crate::stack::dispatch(cli, output, repository, command, cancellation).await;
+        let workspace = crate::stack::WorkspaceContext::load(repository)?;
+        if !crate::stack::command_requests_workspace_branch(&workspace.config, &command) {
+            return crate::stack::dispatch(cli, output, repository, command, cancellation).await;
+        }
+        confirm_workspace_branch(cli)?;
+        if cli.dry_run {
+            return crate::stack::dispatch(cli, output, repository, command, cancellation).await;
+        }
+        let descriptor = workspace
+            .config
+            .state
+            .get("postgres")
+            .and_then(|state| state.branch.as_ref())
+            .ok_or_else(|| {
+                StackErrorCode::WorkspaceBranchXataInvalid
+                    .error("postgres branch mode requires a strict Xata descriptor")
+            })?;
+        let requested_environment = match &command {
+            StackCommand::Up(args) => args.environment.environment.as_deref(),
+            StackCommand::Exec(args) => args.environment.environment.as_deref(),
+            _ => None,
+        };
+        let selected_environment =
+            crate::stack::selected_environment(repository, requested_environment, false).await?;
+        descriptor.validate_target(&selected_environment)?;
+        let api_key =
+            crate::stack::materialize_workspace_xata_api_key(&workspace.config, cancellation)
+                .await?;
+        let materialized_at = Instant::now();
+        let remote = descriptor.xata_remote()?;
+        let provider = workspace_xata_client(
+            descriptor,
+            &remote,
+            FreshWorkspaceXataCredential {
+                api_key: &api_key,
+                materialized_at,
+            },
+            Instant::now(),
+        )?;
+        let parents = provider
+            .list_branches(&descriptor.organization, &descriptor.project)
+            .await?
+            .into_iter()
+            .filter(|branch| branch.name == descriptor.base_branch)
+            .collect::<Vec<_>>();
+        let [parent] = parents.as_slice() else {
+            return Err(StackErrorCode::WorkspaceBranchIdentityUnverified.error(
+                "the configured Xata base branch did not resolve to exactly one immutable ID",
+            ));
+        };
+        return crate::stack::dispatch_with_workspace_branch(
+            cli,
+            output,
+            repository,
+            command,
+            cancellation,
+            Some(crate::stack::WorkspaceBranchDependencies {
+                provider: provider.as_ref(),
+                stamp_runner: factory.stamp_runner(),
+                parent_id: parent.id.clone(),
+            }),
+        )
+        .await;
     }
     if matches!(&command, StackCommand::Prune(_)) {
         // Resolve every refusal/approval before configuration-derived remote
@@ -196,6 +259,20 @@ async fn stack_command_with_factory(
         },
     )
     .await
+}
+
+fn confirm_workspace_branch(cli: &Cli) -> Result<()> {
+    confirm(cli, "Create or resume the isolated Xata workspace branch?").map_err(|error| {
+        if matches!(
+            error.code.as_str(),
+            "confirmation_required" | "operation_canceled"
+        ) {
+            StackErrorCode::WorkspaceBranchConfirmationRequired
+                .error("workspace branch creation was not approved")
+        } else {
+            error
+        }
+    })
 }
 
 async fn maybe_update_notice(cli: &Cli, output: &Output) {
@@ -3126,14 +3203,50 @@ fn xata_defaults(remote: &RemoteServiceConfig) -> Result<XataDefaults> {
     ))
 }
 
+fn construct_xata_client(
+    remote: &RemoteServiceConfig,
+    credentials: XataCredentials,
+) -> Result<Box<dyn DatabaseProvider>> {
+    let RemoteServiceConfig::Xata { .. } = remote else {
+        return Err(StackErrorCode::WorkspaceBranchXataInvalid
+            .error("workspace branch provider must be Xata"));
+    };
+    Ok(Box::new(XataClient::new(
+        credentials,
+        xata_defaults(remote)?,
+    )?))
+}
+
+struct FreshWorkspaceXataCredential<'a> {
+    api_key: &'a str,
+    materialized_at: Instant,
+}
+
+fn workspace_xata_client(
+    descriptor: &StateBranchConfig,
+    configured: &RemoteServiceConfig,
+    credential: FreshWorkspaceXataCredential<'_>,
+    now: Instant,
+) -> Result<Box<dyn DatabaseProvider>> {
+    descriptor.validate_xata()?;
+    let expected = descriptor.xata_remote()?;
+    if &expected != configured
+        || credential.api_key.is_empty()
+        || credential.api_key.trim() != credential.api_key
+        || now.saturating_duration_since(credential.materialized_at) > Duration::from_secs(30)
+    {
+        return Err(StackErrorCode::WorkspaceBranchXataInvalid.error(
+            "workspace Xata descriptor and freshly materialized credential did not pass the construction boundary",
+        ));
+    }
+    construct_xata_client(configured, XataCredentials::new(credential.api_key))
+}
+
 fn provider(config: &RepoboxConfig, store: &CredentialStore) -> Result<Box<dyn DatabaseProvider>> {
     match provider_remote(config)? {
         Some(remote @ RemoteServiceConfig::Xata { .. }) => {
             let (credentials, _) = store.xata_credentials()?;
-            Ok(Box::new(XataClient::new(
-                credentials,
-                xata_defaults(remote)?,
-            )?))
+            construct_xata_client(remote, credentials)
         }
         Some(RemoteServiceConfig::Planetscale { .. }) | None => {
             let (credentials, _) = store.provider_credentials()?;
@@ -3144,10 +3257,9 @@ fn provider(config: &RepoboxConfig, store: &CredentialStore) -> Result<Box<dyn D
 
 fn planning_provider(config: &RepoboxConfig) -> Result<Box<dyn DatabaseProvider>> {
     match provider_remote(config)? {
-        Some(remote @ RemoteServiceConfig::Xata { .. }) => Ok(Box::new(XataClient::new(
-            XataCredentials::new("planning-only"),
-            xata_defaults(remote)?,
-        )?)),
+        Some(remote @ RemoteServiceConfig::Xata { .. }) => {
+            construct_xata_client(remote, XataCredentials::new("planning-only"))
+        }
         Some(RemoteServiceConfig::Planetscale { .. }) | None => Ok(Box::new(
             PlanetScaleClient::new(PlanetScaleCredentials::service_token("", ""))?,
         )),
@@ -3287,26 +3399,114 @@ mod tests {
     use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     use async_trait::async_trait;
-    use repobox_core::config::{NativeConfig, RepoboxConfig, RuntimeConfig};
+    use repobox_core::config::{NativeConfig, RemoteServiceConfig, RepoboxConfig, RuntimeConfig};
     use repobox_core::identity::{namespace_prefix, provider_branch_name};
     use repobox_core::paths::RepoboxPaths;
     use repobox_core::provider::{
         Branch, CreateBranchRequest, Database, DatabaseProvider, ObservedBranch,
         ObservedBranchListing, ProviderCapabilities,
     };
+    use repobox_core::workspace::StateBranchConfig;
     use repobox_core::{ErrorKind, RepoboxError};
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::PathBuf;
 
     use super::{
-        AuthPending, OperationCancellation, RemoteStackFactory, agent_runtime_guidance,
-        compose_runtime_variables, confirm_with, database_connection_guidance,
-        finish_compose_shutdown, planning_provider, stack_command_with_factory,
-        stack_process_needs_runtime_environment,
+        AuthPending, FreshWorkspaceXataCredential, OperationCancellation, RemoteStackFactory,
+        agent_runtime_guidance, compose_runtime_variables, confirm_with,
+        database_connection_guidance, finish_compose_shutdown, planning_provider,
+        stack_command_with_factory, stack_process_needs_runtime_environment, workspace_xata_client,
     };
+
+    #[test]
+    fn workspace_xata_factory_adapter_rejects_empty_planetscale_mismatch_and_stale_credential_before_construction()
+     {
+        let descriptor = StateBranchConfig {
+            provider: "xata".to_owned(),
+            organization: "org".to_owned(),
+            project: "project".to_owned(),
+            base_branch: "preprod".to_owned(),
+            region: "us-west-2".to_owned(),
+            instance_type: "xata.small".to_owned(),
+            postgres_version: "18".to_owned(),
+            replicas: 1,
+            runtime_role: "pepper_app".to_owned(),
+        };
+        let remote = descriptor.xata_remote().unwrap();
+        let now = Instant::now();
+        assert_eq!(
+            workspace_xata_client(
+                &descriptor,
+                &remote,
+                FreshWorkspaceXataCredential {
+                    api_key: "",
+                    materialized_at: now
+                },
+                now
+            )
+            .err()
+            .unwrap()
+            .code,
+            "workspace_branch_xata_invalid"
+        );
+        let planetscale = RemoteServiceConfig::planetscale("org", "db", "main", "PS-10");
+        assert!(
+            workspace_xata_client(
+                &descriptor,
+                &planetscale,
+                FreshWorkspaceXataCredential {
+                    api_key: "key",
+                    materialized_at: now
+                },
+                now
+            )
+            .is_err()
+        );
+        let mut mismatch = descriptor.clone();
+        mismatch.project = "other".to_owned();
+        assert!(
+            workspace_xata_client(
+                &mismatch,
+                &remote,
+                FreshWorkspaceXataCredential {
+                    api_key: "key",
+                    materialized_at: now
+                },
+                now
+            )
+            .is_err()
+        );
+        assert!(
+            workspace_xata_client(
+                &descriptor,
+                &remote,
+                FreshWorkspaceXataCredential {
+                    api_key: "key",
+                    materialized_at: now.checked_sub(Duration::from_secs(31)).unwrap()
+                },
+                now
+            )
+            .is_err()
+        );
+        assert_eq!(
+            workspace_xata_client(
+                &descriptor,
+                &remote,
+                FreshWorkspaceXataCredential {
+                    api_key: "key",
+                    materialized_at: now
+                },
+                now
+            )
+            .unwrap()
+            .name(),
+            "xata"
+        );
+    }
     use crate::cli::{
         Cli, ColorChoice, EnvironmentSelector, StackCommand, StackListArgs, StackPruneArgs,
     };

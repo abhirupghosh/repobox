@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use repobox_core::identity::{namespace_prefix, provider_branch_name, validate_environment_name};
 use repobox_core::jobs::{JobKind, JobRecord, JobStatus, JobStore, StepStatus};
+use repobox_core::output::PlannedCall;
 use repobox_core::paths::RepoboxPaths;
 use repobox_core::provider::{DatabaseProvider, ObservedBranch};
 use repobox_core::redaction::SecretRedactor;
@@ -132,6 +133,85 @@ const STACK_STATE_VERSION: u32 = 2;
 const STACK_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const STACK_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const STACK_LOCK_BACKOFF: Duration = Duration::from_millis(25);
+const WORKSPACE_BRANCH_DATABASE_URL: &str = "REPOBOX_INTERNAL_WORKSPACE_BRANCH_DATABASE_URL";
+
+pub(crate) struct WorkspaceBranchDependencies<'a> {
+    pub provider: &'a dyn DatabaseProvider,
+    pub stamp_runner: &'a dyn StampRunner,
+    pub parent_id: String,
+}
+
+pub(crate) fn command_requests_workspace_branch(
+    manifest: &WorkspaceConfig,
+    command: &StackCommand,
+) -> bool {
+    let default_branch = manifest
+        .state
+        .get("postgres")
+        .is_some_and(|state| state.default_mode == repobox_core::workspace::BindingMode::Branch);
+    let env_branch = env::var_os("REPOBOX_BRANCH").is_some_and(|value| {
+        value
+            .to_string_lossy()
+            .split(',')
+            .any(|name| name == "postgres")
+    });
+    let env_other = ["REPOBOX_LOCAL", "REPOBOX_SHARED", "REPOBOX_OFF"]
+        .iter()
+        .any(|name| {
+            env::var_os(name).is_some_and(|value| {
+                value
+                    .to_string_lossy()
+                    .split(',')
+                    .any(|entry| entry == "postgres")
+            })
+        });
+    match command {
+        StackCommand::Up(args) => {
+            if args.branch.iter().any(|name| name == "postgres") {
+                return true;
+            }
+            if args
+                .local
+                .iter()
+                .chain(&args.shared)
+                .chain(&args.off)
+                .any(|name| name == "postgres")
+            {
+                return false;
+            }
+            env_branch || (!env_other && default_branch)
+        }
+        StackCommand::Exec(_) => env_branch || (!env_other && default_branch),
+        _ => false,
+    }
+}
+
+pub(crate) async fn materialize_workspace_xata_api_key(
+    manifest: &WorkspaceConfig,
+    cancellation: &OperationCancellation,
+) -> Result<String> {
+    if !matches!(manifest.secrets.source, SecretSource::Infisical) {
+        return Err(StackErrorCode::SecretBundleFailed
+            .error("workspace Xata branch credentials require the Infisical tooling bundle"));
+    }
+    let bundle = materialize_bundle_cancellable(
+        &InfisicalSource,
+        "preprod",
+        crate::secrets::TOOLING_BUNDLE_PATH,
+        cancellation,
+    )
+    .await?
+    .0;
+    bundle
+        .get("XATA_ORG_API_KEY")
+        .filter(|value| !value.is_empty())
+        .cloned()
+        .ok_or_else(|| {
+            StackErrorCode::SecretBundleFailed.error(
+            "the approved workspace branch operation requires XATA_ORG_API_KEY in preprod:/repobox",
+        )
+        })
+}
 
 fn crash_stack_coordinator_at(stage: &str) {
     if cfg!(debug_assertions) && env::var("REPOBOX_TEST_STACK_CRASH_STAGE").as_deref() == Ok(stage)
@@ -1091,6 +1171,9 @@ fn resolve_stack_environment(
     app_role_bundle: Option<&BTreeMap<String, String>>,
     cached_master_key: Option<&str>,
 ) -> Result<StackEnvironment> {
+    let workspace_branch_database_url = tooling_bundle
+        .get(WORKSPACE_BRANCH_DATABASE_URL)
+        .filter(|value| !value.is_empty());
     let shared_postgres = table
         .bindings
         .iter()
@@ -1182,6 +1265,7 @@ fn resolve_stack_environment(
         &mut variables,
         &mut layers,
         shared_postgres,
+        workspace_branch_database_url.map(String::as_str),
     )?;
 
     for (name, value) in attachments.values.iter().chain(&attachments.templates) {
@@ -1462,6 +1546,7 @@ fn apply_state_attachment_values(
     variables: &mut BTreeMap<String, String>,
     layers: &mut BTreeMap<String, &'static str>,
     shared_postgres: bool,
+    workspace_branch_database_url: Option<&str>,
 ) -> Result<()> {
     for resolved in table
         .bindings
@@ -1502,10 +1587,13 @@ fn apply_state_attachment_values(
                     layers.remove(name);
                 }
                 BindingMode::Branch => {
-                    return Err(StackErrorCode::ProviderOperationUnsupported.error(format!(
-                        "branch credentials for state binding `{}` have not been materialized",
-                        resolved.wire.name
-                    )));
+                    let url = workspace_branch_database_url.ok_or_else(|| {
+                        StackErrorCode::ProviderOperationUnsupported.error(format!(
+                            "branch credentials for state binding `{}` have not been materialized",
+                            resolved.wire.name
+                        ))
+                    })?;
+                    insert_environment_value(variables, layers, name, url, LAYER_ATTACHMENT);
                 }
                 BindingMode::Hosted => unreachable!("hosted mode is illegal for state bindings"),
             }
@@ -2336,6 +2424,27 @@ fn stack_plan(
             suggestion: None,
         })
         .collect();
+    let provider_calls = if table.bindings.iter().any(|binding| {
+        binding.wire.kind == repobox_core::stack::BindingKind::State
+            && binding.wire.mode == BindingMode::Branch
+    }) {
+        [
+            ("xata", "create_branch"),
+            ("repobox", "stamp_identity"),
+            ("repobox", "ensure_runtime_role"),
+            ("repobox", "run_preflight"),
+            ("repobox", "handoff_credentials"),
+        ]
+        .into_iter()
+        .map(|(provider, action)| PlannedCall {
+            provider: provider.to_owned(),
+            action: action.to_owned(),
+            resource: "postgres".to_owned(),
+        })
+        .collect()
+    } else {
+        Vec::new()
+    };
     StackPlan {
         operation: operation.to_owned(),
         workspace: table.workspace.clone(),
@@ -2349,7 +2458,7 @@ fn stack_plan(
         isolation: table.isolation.clone(),
         environment_variables,
         warnings,
-        provider_calls: Vec::new(),
+        provider_calls,
         generated_artifacts: generated_config
             .into_iter()
             .map(|plan| plan.target_path.display().to_string())
@@ -3548,7 +3657,7 @@ fn offline_current_environment(repository: &Path) -> Result<String> {
     .with_suggestion("Pass `--environment NAME` for an offline dry-run."))
 }
 
-async fn selected_environment(
+pub(crate) async fn selected_environment(
     repository: &Path,
     explicit: Option<&str>,
     offline: bool,
@@ -4511,6 +4620,88 @@ fn revalidate_observed_target(
     Ok(())
 }
 
+fn workspace_branch_request(
+    context: &WorkspaceContext,
+    table: &BindingTable,
+    parent_id: &str,
+) -> Result<Option<crate::environment::WorkspaceBranchRequest>> {
+    let branched = table
+        .bindings
+        .iter()
+        .any(|binding| binding.wire.name == "postgres" && binding.wire.mode == BindingMode::Branch);
+    if !branched {
+        return Ok(None);
+    }
+    let branch = context
+        .config
+        .state
+        .get("postgres")
+        .and_then(|state| state.branch.as_ref())
+        .ok_or_else(|| {
+            StackErrorCode::WorkspaceManifestInvalid
+                .error("postgres branch mode requires a strict Xata descriptor")
+        })?;
+    branch.validate_xata()?;
+    branch.validate_target(&table.environment)?;
+    let canonical_name = provider_branch_name(context.config.workspace.id, &table.environment)?;
+    Ok(Some(crate::environment::WorkspaceBranchRequest {
+        organization: branch.organization.clone(),
+        project: branch.project.clone(),
+        base_branch: branch.base_branch.clone(),
+        parent_id: parent_id.to_owned(),
+        canonical_name,
+        region: branch.region.clone(),
+        instance_type: branch.instance_type.clone(),
+        postgres_version: branch.postgres_version.clone(),
+        replicas: u8::try_from(branch.replicas).map_err(|_| {
+            StackErrorCode::WorkspaceManifestInvalid.error("Xata replicas exceed 255")
+        })?,
+        runtime_role: branch.runtime_role.clone(),
+    }))
+}
+
+async fn workspace_branch_handoff(
+    context: &WorkspaceContext,
+    table: &BindingTable,
+    dependencies: &WorkspaceBranchDependencies<'_>,
+    cancellation: &OperationCancellation,
+) -> Result<(crate::environment::WorkspaceBranchRequest, url::Url)> {
+    let request =
+        workspace_branch_request(context, table, &dependencies.parent_id)?.ok_or_else(|| {
+            StackErrorCode::WorkspaceManifestInvalid
+                .error("workspace branch dependencies were supplied for a non-branch stack")
+        })?;
+    let journal = context
+        .paths
+        .workspace_state(context.config.workspace.id, &table.environment)
+        .join("stack")
+        .join("branch-lifecycle.json");
+    let runtime = crate::environment::EnvironmentManager::workspace_branch_handoff(
+        dependencies.provider,
+        dependencies.stamp_runner,
+        &context.workspace_root,
+        context.config.workspace.id,
+        &table.environment,
+        journal,
+        &request,
+        cancellation,
+    )
+    .await?;
+    Ok((request, runtime))
+}
+
+fn apply_workspace_branch_url(
+    manifest: &WorkspaceConfig,
+    variables: &mut BTreeMap<String, String>,
+    url: &url::Url,
+) {
+    if let Some(postgres) = manifest.state.get("postgres") {
+        for name in postgres.env.keys() {
+            variables.insert(name.clone(), url.as_str().to_owned());
+        }
+    }
+}
+
 /// Dispatch a `repobox stack` subcommand.
 pub async fn dispatch(
     cli: &Cli,
@@ -4518,6 +4709,17 @@ pub async fn dispatch(
     repository: &Path,
     command: StackCommand,
     cancellation: &OperationCancellation,
+) -> Result<()> {
+    dispatch_with_workspace_branch(cli, output, repository, command, cancellation, None).await
+}
+
+pub(crate) async fn dispatch_with_workspace_branch(
+    cli: &Cli,
+    output: &Output,
+    repository: &Path,
+    command: StackCommand,
+    cancellation: &OperationCancellation,
+    workspace_branch: Option<WorkspaceBranchDependencies<'_>>,
 ) -> Result<()> {
     let context = WorkspaceContext::load(repository)?;
     match command {
@@ -4571,8 +4773,28 @@ pub async fn dispatch(
             let _launch_reservation = StackLaunchReservation::acquire(&state_path)?;
             let mut state_reservation = StackStateReservation::acquire(&state_path)?;
             ensure_stack_state_absent(&state_path)?;
-            let (base_bundle, backend_provenance, tooling_bundle, app_role_bundle) =
+            let (base_bundle, backend_provenance, mut tooling_bundle, app_role_bundle) =
                 materialize_stack_bundles(&context.config, args.write, cancellation).await?;
+            if workspace_branch_request(
+                &context,
+                &table,
+                workspace_branch
+                    .as_ref()
+                    .map_or("", |deps| deps.parent_id.as_str()),
+            )?
+            .is_some()
+            {
+                let dependencies = workspace_branch.as_ref().ok_or_else(|| {
+                    StackErrorCode::WorkspaceBranchConfirmationRequired
+                        .error("workspace branch execution requires an approved provider boundary")
+                })?;
+                let (_, runtime) =
+                    workspace_branch_handoff(&context, &table, dependencies, cancellation).await?;
+                tooling_bundle.insert(
+                    WORKSPACE_BRANCH_DATABASE_URL.to_owned(),
+                    runtime.as_str().to_owned(),
+                );
+            }
             let cached_master =
                 cached_workspace_master_key(&context, &tooling_bundle, cli.no_input)?;
             let environment = resolve_stack_environment(
@@ -4642,8 +4864,18 @@ pub async fn dispatch(
             for (binding, working_directory, argv, launch_token) in launches {
                 let recorded_binding = binding.clone();
                 let process_output = output.clone();
-                let variables = environment.variables.clone();
-                let redactor = environment.redactor.clone();
+                let mut variables = environment.variables.clone();
+                let mut redactor = environment.redactor.clone();
+                if let Some(dependencies) = workspace_branch.as_ref()
+                    && workspace_branch_request(&context, &table, &dependencies.parent_id)?
+                        .is_some()
+                {
+                    let (_, runtime) =
+                        workspace_branch_handoff(&context, &table, dependencies, cancellation)
+                            .await?;
+                    apply_workspace_branch_url(&context.config, &mut variables, &runtime);
+                    redactor.add(runtime.as_str());
+                }
                 let process_cancellation = cancellation.clone();
                 let process_output_lock = output_lock.clone();
                 let detach = args.detach;
@@ -4888,8 +5120,28 @@ pub async fn dispatch(
                     Some("stop any processes started for this stack".to_owned()),
                 );
             }
-            let (base_bundle, backend_provenance, tooling_bundle, _) =
+            let (base_bundle, backend_provenance, mut tooling_bundle, _) =
                 materialize_stack_bundles(&context.config, false, cancellation).await?;
+            if workspace_branch_request(
+                &context,
+                &table,
+                workspace_branch
+                    .as_ref()
+                    .map_or("", |deps| deps.parent_id.as_str()),
+            )?
+            .is_some()
+            {
+                let dependencies = workspace_branch.as_ref().ok_or_else(|| {
+                    StackErrorCode::WorkspaceBranchConfirmationRequired
+                        .error("workspace branch execution requires an approved provider boundary")
+                })?;
+                let (_, runtime) =
+                    workspace_branch_handoff(&context, &table, dependencies, cancellation).await?;
+                tooling_bundle.insert(
+                    WORKSPACE_BRANCH_DATABASE_URL.to_owned(),
+                    runtime.as_str().to_owned(),
+                );
+            }
             let cached_master =
                 cached_workspace_master_key(&context, &tooling_bundle, cli.no_input)?;
             let environment = resolve_stack_environment(
@@ -4917,12 +5169,22 @@ pub async fn dispatch(
                 generated_config.as_ref(),
             );
             output.stream("plan", &plan)?;
+            let mut variables = environment.variables;
+            let mut redactor = environment.redactor;
+            if let Some(dependencies) = workspace_branch.as_ref()
+                && workspace_branch_request(&context, &table, &dependencies.parent_id)?.is_some()
+            {
+                let (_, runtime) =
+                    workspace_branch_handoff(&context, &table, dependencies, cancellation).await?;
+                apply_workspace_branch_url(&context.config, &mut variables, &runtime);
+                redactor.add(runtime.as_str());
+            }
             crate::app::run_stack_process(
                 output,
                 repository,
                 &args.command,
-                &environment.variables,
-                environment.redactor,
+                &variables,
+                redactor,
                 cancellation,
                 crate::app::StackProcessOptions {
                     inherit_stdin: !cli.no_input,
