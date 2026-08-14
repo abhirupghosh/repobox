@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
@@ -259,6 +259,59 @@ fn process_exists(pid: u64) -> bool {
     )
 }
 
+fn wait_for_native_phase(fixture: &Fixture, expected: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = fixture.state();
+        if state["processes"][0]["native_control"]["phase"] == expected {
+            return state;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for Native phase {expected}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn wait_for_process_absence(pid: u64) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while process_exists(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for process {pid} to exit"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn wait_for_logs_containing(fixture: &Fixture, expected: &str) -> Output {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let logs = fixture.run(&[
+            "stack",
+            "logs",
+            "app",
+            "--environment",
+            ENVIRONMENT,
+            "--tail",
+            "20",
+            "--json",
+            "--no-input",
+        ]);
+        if logs.status.success() && String::from_utf8_lossy(&logs.stdout).contains(expected) {
+            return logs;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for Native logs containing {expected}: stdout={} stderr={}",
+            String::from_utf8_lossy(&logs.stdout),
+            String::from_utf8_lossy(&logs.stderr)
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn raw_endpoint(fixture: &Fixture) -> StdUnixStream {
     static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = CWD_LOCK.lock().unwrap();
@@ -311,18 +364,7 @@ fn native_reconnect_uses_distinct_built_repobox_processes() {
         "--no-input",
     ]);
     assert_success(&status, "fresh stack status");
-    let logs = fixture.run(&[
-        "stack",
-        "logs",
-        "app",
-        "--environment",
-        ENVIRONMENT,
-        "--tail",
-        "20",
-        "--json",
-        "--no-input",
-    ]);
-    assert_success(&logs, "fresh stack logs");
+    let logs = wait_for_logs_containing(&fixture, "[REDACTED]");
     let text = String::from_utf8_lossy(&logs.stdout);
     assert!(text.contains("[REDACTED]"));
     assert!(!text.contains(SECRET));
@@ -339,10 +381,21 @@ fn native_reconnect_uses_distinct_built_repobox_processes() {
             "--json",
             "--no-input",
         ])
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut follower = follower.spawn().expect("spawn distinct follow client");
-    thread::sleep(Duration::from_millis(100));
+    let follower_stdout = follower.stdout.take().expect("capture follow output");
+    let (follow_registered, registration) = std::sync::mpsc::sync_channel(1);
+    let reader = thread::spawn(move || {
+        let mut line = String::new();
+        let result = std::io::BufReader::new(follower_stdout).read_line(&mut line);
+        let _ = follow_registered.send((result, line));
+    });
+    let (read, first_record) = registration
+        .recv_timeout(Duration::from_secs(5))
+        .expect("timed out waiting for follow registration");
+    assert!(read.expect("read first follow record") > 0);
+    assert!(first_record.contains("native_log"));
     let duplicate = fixture.run(&[
         "stack",
         "logs",
@@ -357,6 +410,7 @@ fn native_reconnect_uses_distinct_built_repobox_processes() {
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("stack_state_invalid"));
     follower.kill().expect("stop follow client");
     follower.wait().expect("reap follow client");
+    reader.join().expect("join follow registration reader");
 
     let restarted = fixture.run(&[
         "stack",
@@ -369,18 +423,34 @@ fn native_reconnect_uses_distinct_built_repobox_processes() {
         "--no-input",
     ]);
     assert_success(&restarted, "fresh stack restart");
-    let replacement = fixture.state()["processes"][0]["workload_pid"]
+    let restarted_state = fixture.state();
+    let replacement = restarted_state["processes"][0]["workload_pid"]
         .as_u64()
         .expect("replacement workload pid");
+    let endpoint = fixture.state_path().parent().unwrap().join(
+        restarted_state["processes"][0]["native_control"]["endpoint_name"]
+            .as_str()
+            .expect("Native endpoint name"),
+    );
     assert_ne!(replacement, workload_pid);
     assert!(!process_exists(workload_pid));
+    let shutdown_started = Instant::now();
     fixture.down();
+    assert!(
+        shutdown_started.elapsed() >= Duration::from_millis(4_500),
+        "active Native shutdown skipped the full five-second graceful interval"
+    );
     assert!(!process_exists(replacement));
     assert!(!process_exists(supervisor_pid));
+    assert!(
+        !endpoint.exists(),
+        "stack down retained its Native endpoint"
+    );
 }
 
 #[test]
-fn native_restart_is_crash_atomic_at_every_fsync_gate_boundary() {
+fn native_restart_is_transaction_atomic_at_every_fsync_gate_boundary() {
+    let mut cleanup = Vec::new();
     for stage in [
         "before_intent_fsync",
         "after_intent_fsync",
@@ -394,8 +464,8 @@ fn native_restart_is_crash_atomic_at_every_fsync_gate_boundary() {
         "after_old_child_stop",
         "before_gate_release",
         "after_gate_release",
-        "before_exec_acknowledgement",
-        "after_exec_acknowledgement",
+        "before_gate_handoff",
+        "after_gate_handoff",
     ] {
         let fixture = Fixture::new_with_stage("while :; do sleep 1; done", Some(stage));
         let state = fixture.start();
@@ -412,7 +482,7 @@ fn native_restart_is_crash_atomic_at_every_fsync_gate_boundary() {
         ]);
         assert!(
             !restarted.status.success(),
-            "stage {stage} did not inject a crash"
+            "stage {stage} did not abandon the transaction"
         );
         assert!(
             String::from_utf8_lossy(&restarted.stderr).contains("stack_state_invalid"),
@@ -461,12 +531,22 @@ fn native_restart_is_crash_atomic_at_every_fsync_gate_boundary() {
                 "stage {stage} left the old workload alive"
             );
         }
-        fixture.down();
-        assert!(
-            !process_exists(current_pid),
-            "stage {stage} left a survivor after down"
-        );
+        cleanup.push((fixture, current_pid, stage));
     }
+
+    // Every fixture is isolated, so exercise the same verified full-grace
+    // teardown concurrently instead of serializing five seconds per boundary.
+    thread::scope(|scope| {
+        for (fixture, current_pid, stage) in cleanup {
+            scope.spawn(move || {
+                fixture.down();
+                assert!(
+                    !process_exists(current_pid),
+                    "stage {stage} left a survivor after down"
+                );
+            });
+        }
+    });
 
     let terminal_race = Fixture::new_with_stage(
         "sleep 0.5; exit 0",
@@ -507,7 +587,7 @@ fn native_natural_exit_is_terminal_and_reconnectable() {
     let fixture = Fixture::new("printf 'terminal-line\\n'; exit 17");
     let state = fixture.start();
     let supervisor_pid = state["processes"][0]["supervisor_pid"].as_u64().unwrap();
-    thread::sleep(Duration::from_millis(250));
+    wait_for_native_phase(&fixture, "exited");
     let status = fixture.run(&[
         "stack",
         "status",
@@ -546,7 +626,7 @@ fn native_natural_exit_is_terminal_and_reconnectable() {
         "--no-input",
     ]);
     assert_success(&restarted, "terminal fresh restart");
-    let restarted_state = fixture.state();
+    let restarted_state = wait_for_native_phase(&fixture, "exited");
     assert_eq!(
         restarted_state["processes"][0]["native_control"]["phase"],
         "exited"
@@ -561,8 +641,59 @@ fn native_natural_exit_is_terminal_and_reconnectable() {
 
     let terminal_down = Fixture::new("printf 'down-terminal\\n'; exit 0");
     terminal_down.start();
-    thread::sleep(Duration::from_millis(150));
+    wait_for_native_phase(&terminal_down, "exited");
     terminal_down.down();
+
+    let persistence_retry = Fixture::new("sleep 0.25; printf 'retry-terminal\\n'; exit 0");
+    let running = persistence_retry.start();
+    let workload_pid = running["processes"][0]["workload_pid"].as_u64().unwrap();
+    let state_path = persistence_retry.state_path();
+    let state_directory = state_path.parent().unwrap();
+    fs::set_permissions(state_directory, fs::Permissions::from_mode(0o500))
+        .expect("make terminal journal temporarily unwritable");
+    wait_for_process_absence(workload_pid);
+    let blocked_state: Value =
+        serde_json::from_slice(&fs::read(&state_path).expect("read blocked terminal state"))
+            .expect("parse blocked terminal state");
+    fs::set_permissions(state_directory, fs::Permissions::from_mode(0o700))
+        .expect("restore terminal journal permissions");
+    assert_eq!(
+        blocked_state["processes"][0]["native_control"]["phase"], "running",
+        "terminal state changed despite the injected journal write failure"
+    );
+    assert!(
+        !process_exists(workload_pid),
+        "natural-exit fixture remained live during persistence failure"
+    );
+    let retry_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let retried_state: Value =
+            serde_json::from_slice(&fs::read(&state_path).expect("read retried terminal state"))
+                .expect("parse retried terminal state");
+        if retried_state["processes"][0]["native_control"]["phase"] == "exited" {
+            break;
+        }
+        assert!(
+            Instant::now() < retry_deadline,
+            "cached terminal status was not retried after permissions recovered"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    let retried = persistence_retry.run(&[
+        "stack",
+        "status",
+        "--environment",
+        ENVIRONMENT,
+        "--json",
+        "--no-input",
+    ]);
+    assert_success(&retried, "terminal persistence retry");
+    assert_eq!(
+        persistence_retry.state()["processes"][0]["native_control"]["phase"],
+        "exited",
+        "cached terminal status was not persisted after permissions recovered"
+    );
+    persistence_retry.down();
 }
 
 #[test]
@@ -570,7 +701,30 @@ fn native_stream_limits_drain_over_pipe_capacity_and_redact_split_secrets() {
     let command = "i=0; while [ $i -lt 20000 ]; do printf x; i=$((i+1)); done; printf '\\n'; printf 'native-reconnect-'; sleep 0.05; printf 'secret-sentinel\\n'; j=0; while [ $j -lt 10 ]; do i=0; while [ $i -lt 8000 ]; do printf y; i=$((i+1)); done; printf '\\n'; j=$((j+1)); done; sleep 2";
     let fixture = Fixture::new(command);
     fixture.start();
-    thread::sleep(Duration::from_millis(250));
+    let retention_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = fixture.run(&[
+            "stack",
+            "status",
+            "--environment",
+            ENVIRONMENT,
+            "--json",
+            "--no-input",
+        ]);
+        assert_success(&status, "bounded retention status");
+        let state = fixture.state();
+        if state["processes"][0]["native_control"]["retention"]["truncated_records"]
+            .as_u64()
+            .is_some_and(|count| count > 0)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < retention_deadline,
+            "timed out waiting for bounded log retention"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
     let logs = fixture.run(&[
         "stack",
         "logs",

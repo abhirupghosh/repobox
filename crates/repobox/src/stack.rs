@@ -160,6 +160,11 @@ impl Default for BindingObservation {
 // independently.
 const STACK_STATE_VERSION: u32 = 2;
 const STACK_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+// Native supervisors apply STACK_SHUTDOWN_GRACE to their separate workload
+// group before bounded exact-group reaping and endpoint removal. An outer
+// failed-launch cleanup must not kill that supervisor halfway through its
+// strictly longer internal cleanup transaction.
+const NATIVE_SUPERVISOR_SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 const STACK_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const STACK_LOCK_BACKOFF: Duration = Duration::from_millis(25);
 const WORKSPACE_BRANCH_DATABASE_URL: &str = "REPOBOX_INTERNAL_WORKSPACE_BRANCH_DATABASE_URL";
@@ -4083,7 +4088,16 @@ async fn stop_persisted_processes(state: &PersistedStackState) -> Result<()> {
                 ))
             })?;
         }
-        let graceful_deadline = tokio::time::Instant::now() + STACK_SHUTDOWN_GRACE;
+        let supervisor_grace = if state
+            .processes
+            .iter()
+            .any(|process| process.native_control.is_some())
+        {
+            NATIVE_SUPERVISOR_SHUTDOWN_GRACE
+        } else {
+            STACK_SHUTDOWN_GRACE
+        };
+        let graceful_deadline = tokio::time::Instant::now() + supervisor_grace;
         loop {
             let mut any_verified_alive = false;
             for process in &state.processes {
