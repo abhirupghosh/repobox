@@ -9,6 +9,7 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
 
+use repobox_core::identity::validate_environment_name;
 use repobox_core::redaction::SecretRedactor;
 use repobox_core::{ErrorKind, RepoboxError, Result};
 use serde::{Deserialize, Serialize};
@@ -244,7 +245,7 @@ async def main():
                 result = {'status': 'identity', 'identity': {
                     'project_id': row['project_id'], 'environment': row['environment'],
                     'provider': row['provider'], 'organization': row['organization'],
-                    'database': row['database_name'], 'branch': row['branch'],
+                    'database_name': row['database_name'], 'branch': row['branch'],
                     'namespace': row['namespace'], 'source_branch': row['source_branch'],
                 }}
         else:
@@ -271,12 +272,13 @@ pub struct StampRequest {
 
 /// Non-secret data read from exactly one `_repobox_identity` row.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct StampIdentity {
     pub project_id: Uuid,
     pub environment: String,
     pub provider: String,
     pub organization: String,
-    pub database: String,
+    pub database_name: String,
     pub branch: String,
     pub namespace: String,
     pub source_branch: String,
@@ -423,7 +425,10 @@ pub async fn inspect_stamp(
     ))
     .await?;
     match response.status.as_str() {
-        "identity" => response.identity.ok_or_else(runner_protocol_error),
+        "identity" => response
+            .identity
+            .ok_or_else(runner_protocol_error)
+            .and_then(validate_inspected_identity),
         "missing" => Err(stamp_error(
             "identity_stamp_missing",
             "the database branch has no single _repobox_identity stamp",
@@ -431,6 +436,27 @@ pub async fn inspect_stamp(
         )),
         _ => Err(runner_protocol_error()),
     }
+}
+
+fn validate_inspected_identity(identity: StampIdentity) -> Result<StampIdentity> {
+    const MAX_IDENTITY_FIELD_BYTES: usize = 255;
+    if identity.project_id.is_nil() {
+        return Err(runner_protocol_error());
+    }
+    validate_environment_name(&identity.environment).map_err(|_| runner_protocol_error())?;
+    for value in [
+        &identity.provider,
+        &identity.organization,
+        &identity.database_name,
+        &identity.branch,
+        &identity.namespace,
+        &identity.source_branch,
+    ] {
+        if value.is_empty() || value.len() > MAX_IDENTITY_FIELD_BYTES || value.contains('\0') {
+            return Err(runner_protocol_error());
+        }
+    }
+    Ok(identity)
 }
 
 fn validate_request(request: &StampRequest) -> Result<()> {
@@ -1032,6 +1058,40 @@ mod tests {
         assert!(program.contains("refused_base_environment"));
         assert!(!program.contains("psql"));
         assert!(!program.contains("psycopg"));
+    }
+
+    #[test]
+    fn inspect_identity_returns_validated_non_secret_fields() {
+        let value = serde_json::json!({
+            "project_id": "018f2c9a-1234-7123-8123-123456789abc",
+            "environment": "feature/identity",
+            "provider": "xata",
+            "organization": "repobox-sandbox",
+            "database_name": "prj_demo",
+            "branch": "rbx-example",
+            "namespace": "rbx-example",
+            "source_branch": "feature/identity"
+        });
+        let identity: StampIdentity = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(
+            validate_inspected_identity(identity.clone()).unwrap(),
+            identity
+        );
+        let serialized = serde_json::to_value(&identity).unwrap();
+        assert_eq!(serialized.as_object().unwrap().len(), 8);
+        assert!(!serialized.to_string().contains("password"));
+        assert!(!serialized.to_string().contains("url"));
+
+        let mut unknown = value;
+        unknown["connection_string"] = serde_json::json!("secret");
+        assert!(serde_json::from_value::<StampIdentity>(unknown).is_err());
+
+        let mut invalid = identity;
+        invalid.project_id = Uuid::nil();
+        assert_eq!(
+            validate_inspected_identity(invalid).unwrap_err().code,
+            "identity_stamp_runner_protocol_invalid"
+        );
     }
 
     #[cfg(unix)]

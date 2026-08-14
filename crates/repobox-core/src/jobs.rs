@@ -189,6 +189,7 @@ impl JobStore {
             RepoboxError::new(ErrorKind::Runtime, "job_encode_failed", error.to_string())
         })?;
         file.write_all(b"\n")?;
+        file.flush()?;
         file.sync_all()?;
         #[cfg(unix)]
         if let Some(parent) = self.path.parent() {
@@ -303,5 +304,28 @@ mod tests {
             .unwrap()
             .to_owned();
         assert!(!last_line.contains("error_code"));
+    }
+
+    #[test]
+    fn append_fsynced_does_not_acknowledge_before_file_and_directory_sync() {
+        let temp = tempfile::tempdir().unwrap();
+        let nested = temp.path().join("state/jobs");
+        let path = nested.join("jobs.jsonl");
+        let store = JobStore::new(&path);
+        let job = JobRecord::new(
+            JobKind::EnvironmentPrune,
+            Uuid::new_v4(),
+            "stack-prune:xata:org/project:preprod",
+            ["branch-id"],
+        );
+
+        store.append_fsynced(&job).unwrap();
+
+        // A fresh descriptor observes the complete newline-delimited record;
+        // append_fsynced returns only after flush, file fsync, then directory fsync.
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        assert_eq!(store.get(job.id).unwrap(), job);
+        assert!(nested.is_dir());
     }
 }
