@@ -4025,14 +4025,14 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        AttachmentConfig, BindingObservation, BindingTable, GuardOutcome, GuardSeverity,
-        ModeSelections, ResolvedBinding, SERVICE_CONFIG_ENV, SERVICE_CONFIG_OUTPUT_FILE,
-        SERVICE_CONFIG_SOURCE_FILE, WorkspaceContext, affirmative_response,
-        environment_mode_selections, expand_templates, explicit_mode_selections,
-        generate_service_config, plan_service_config, planned_stack_environment,
-        prepare_service_config, reject_shared_migration, resolve_modes, resolve_stack_environment,
-        resolved_environment_assignments, stack_plan, stack_status_from_table,
-        validate_explicit_mode_flags, validate_write_escalation_mode,
+        AttachmentConfig, BaseBundleRef, BindingObservation, BindingTable, GuardOutcome,
+        GuardSeverity, ModeSelections, ResolvedBinding, SERVICE_CONFIG_ENV,
+        SERVICE_CONFIG_OUTPUT_FILE, SERVICE_CONFIG_SOURCE_FILE, WorkspaceContext,
+        affirmative_response, environment_mode_selections, expand_templates,
+        explicit_mode_selections, generate_service_config, plan_service_config,
+        planned_stack_environment, prepare_service_config, reject_shared_migration, resolve_modes,
+        resolve_stack_environment, resolved_environment_assignments, stack_plan,
+        stack_status_from_table, validate_explicit_mode_flags, validate_write_escalation_mode,
     };
     use crate::cli::{EnvironmentSelector, StackUpArgs};
 

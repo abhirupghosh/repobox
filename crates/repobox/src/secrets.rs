@@ -143,7 +143,7 @@ pub async fn materialize_ordered_infisical<S: SecretBundleSource>(
             redactor.add(value);
         }
         for key in &descriptor.required_keys {
-            if variables.get(key).is_none_or(|value| value.is_empty()) {
+            if variables.get(key).is_none_or(String::is_empty) {
                 return Err(StackErrorCode::SecretBundleFailed.error(format!(
                     "Infisical path `{}` did not provide required variable `{key}`",
                     descriptor.path
