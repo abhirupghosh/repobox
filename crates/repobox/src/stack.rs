@@ -6810,13 +6810,14 @@ services:
 
     use super::{
         AttachmentConfig, BaseBundleRef, BindingObservation, BindingTable, GuardOutcome,
-        GuardSeverity, ModeSelections, ResolvedBinding, SERVICE_CONFIG_ENV,
-        SERVICE_CONFIG_OUTPUT_FILE, SERVICE_CONFIG_SOURCE_FILE, StateReachability,
-        WorkspaceContext, affirmative_response, environment_mode_selections, expand_templates,
-        explicit_mode_selections, generate_service_config, plan_service_config,
+        GuardSeverity, ModeSelections, ResolutionActivityCounters, ResolvedBinding,
+        SERVICE_CONFIG_ENV, SERVICE_CONFIG_OUTPUT_FILE, SERVICE_CONFIG_SOURCE_FILE,
+        StateReachability, WorkspaceContext, affirmative_response, environment_mode_selections,
+        expand_templates, explicit_mode_selections, generate_service_config, plan_service_config,
         planned_stack_environment, prepare_service_config, reject_shared_migration, resolve_modes,
-        resolve_stack_environment, resolved_environment_assignments, stack_plan,
-        stack_status_from_table, validate_explicit_mode_flags, validate_write_escalation_mode,
+        resolve_modes_with_activity_counters, resolve_stack_environment,
+        resolved_environment_assignments, stack_plan, stack_status_from_table,
+        validate_explicit_mode_flags, validate_write_escalation_mode,
     };
     use crate::cli::{EnvironmentSelector, StackUpArgs};
 
@@ -6858,13 +6859,6 @@ services:
 
     fn workspace_config() -> WorkspaceConfig {
         WorkspaceConfig::from_yaml(WORKSPACE_FIXTURE).expect("parse workspace fixture")
-    }
-
-    #[derive(Default)]
-    struct DownstreamActivityCounters {
-        guards: usize,
-        secrets: usize,
-        runtime: usize,
     }
 
     #[test]
@@ -6925,14 +6919,15 @@ services:
         selections
             .flags
             .insert("api".to_owned(), BindingMode::Local);
-        let mut activity = DownstreamActivityCounters::default();
+        let mut activity = ResolutionActivityCounters::default();
 
-        let result = resolve_modes(&config, "feature/incomplete", &selections, false);
-        if result.is_ok() {
-            activity.guards += 1;
-            activity.secrets += 1;
-            activity.runtime += 1;
-        }
+        let result = resolve_modes_with_activity_counters(
+            &config,
+            "feature/incomplete",
+            &selections,
+            false,
+            &mut activity,
+        );
 
         let error = result.expect_err("incomplete reachable recipe must fail");
         assert_eq!(error.kind, ErrorKind::Usage);
@@ -6959,15 +6954,35 @@ services:
         selections
             .flags
             .insert("api".to_owned(), BindingMode::Local);
-        let unknown_error = resolve_modes(&unknown, "feature/unknown", &selections, false)
-            .expect_err("unknown target must fail");
+        let mut unknown_activity = ResolutionActivityCounters::default();
+        let unknown_error = resolve_modes_with_activity_counters(
+            &unknown,
+            "feature/unknown",
+            &selections,
+            false,
+            &mut unknown_activity,
+        )
+        .expect_err("unknown target must fail");
         assert_eq!(unknown_error.code, "workspace_manifest_invalid");
+        assert_eq!(unknown_activity.guards, 0);
+        assert_eq!(unknown_activity.secrets, 0);
+        assert_eq!(unknown_activity.runtime, 0);
 
         let mut cycle = workspace_config();
         cycle.bindings.get_mut("api").expect("api fixture").consumes = vec!["web".to_owned()];
-        let cycle_error = resolve_modes(&cycle, "feature/cycle", &selections, false)
-            .expect_err("cycle must fail");
+        let mut cycle_activity = ResolutionActivityCounters::default();
+        let cycle_error = resolve_modes_with_activity_counters(
+            &cycle,
+            "feature/cycle",
+            &selections,
+            false,
+            &mut cycle_activity,
+        )
+        .expect_err("cycle must fail");
         assert_eq!(cycle_error.code, "binding_cycle_detected");
+        assert_eq!(cycle_activity.guards, 0);
+        assert_eq!(cycle_activity.secrets, 0);
+        assert_eq!(cycle_activity.runtime, 0);
     }
 
     #[test]

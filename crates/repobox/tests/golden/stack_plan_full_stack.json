@@ -116,13 +116,6 @@
       },
       {
         "build_arg": false,
-        "layer": "base",
-        "name": "DATABASE_URL",
-        "secret": true,
-        "source": "preprod:/repobox:XATA_PREPROD_RO_URL"
-      },
-      {
-        "build_arg": false,
         "layer": "attachment",
         "name": "DEV_LOGIN_SECRET",
         "secret": true,
@@ -172,27 +165,6 @@
       },
       {
         "build_arg": false,
-        "layer": "isolation",
-        "name": "REDIS_KEY_PREFIX",
-        "secret": false,
-        "source": "namespace_env"
-      },
-      {
-        "build_arg": false,
-        "layer": "attachment",
-        "name": "REDIS_URL",
-        "secret": false,
-        "source": "state:redis"
-      },
-      {
-        "build_arg": false,
-        "layer": "isolation",
-        "name": "S3_KEY_PREFIX",
-        "secret": false,
-        "source": "namespace_env"
-      },
-      {
-        "build_arg": false,
         "layer": "attachment",
         "name": "NEURA_API_BASE_URL",
         "secret": false,
@@ -208,27 +180,6 @@
       {
         "build_arg": false,
         "layer": "attachment",
-        "name": "NEURA_TEMPORAL_API_KEY",
-        "secret": true,
-        "source": "state:temporal"
-      },
-      {
-        "build_arg": false,
-        "layer": "attachment",
-        "name": "NEURA_TEMPORAL_HOST",
-        "secret": true,
-        "source": "state:temporal"
-      },
-      {
-        "build_arg": false,
-        "layer": "isolation",
-        "name": "NEURA_TEMPORAL_NAMESPACE",
-        "secret": false,
-        "source": "namespace_env"
-      },
-      {
-        "build_arg": false,
-        "layer": "attachment",
         "name": "SESSION_COOKIE_PASSWORD",
         "secret": true,
         "source": "generated_stable"
@@ -237,11 +188,7 @@
     "generated_artifacts": [],
     "isolation": {
       "namespace": "rbx-0a6d2cb9-golden-test-4105d69a",
-      "namespace_env": {
-        "REDIS_KEY_PREFIX": "<namespace>",
-        "S3_KEY_PREFIX": "<namespace>",
-        "NEURA_TEMPORAL_NAMESPACE": "rbx-0a6d2cb9-golden-test-4105d69a"
-      }
+      "namespace_env": {}
     },
     "operation": "up",
     "provider_calls": [],
