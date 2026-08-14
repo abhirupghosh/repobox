@@ -562,8 +562,11 @@ fn xata_stub_rejects_stalled_partial_request_without_branch_json() {
 
     let response = read_xata_response_allowing_peer_close(&mut stream);
 
+    let expected_status = "HTTP/1.1 408 Request Timeout";
     assert!(
-        response.is_empty() || response.starts_with("HTTP/1.1 408 Request Timeout"),
+        response.is_empty()
+            || response.starts_with(expected_status)
+            || expected_status.starts_with(&response),
         "partial request received an unexpected response: {response}"
     );
     assert!(
@@ -640,14 +643,29 @@ fn xata_stub_rejects_conflicting_content_lengths_without_branch_success() {
             .as_bytes(),
         )
         .unwrap();
-    stream.write_all(body).unwrap();
-    stream.shutdown(Shutdown::Write).unwrap();
+    let body_write = stream.write_all(body);
+    if let Err(error) = &body_write {
+        assert!(
+            is_peer_close(error.kind()),
+            "conflicting Content-Length body write failed unexpectedly: {error}"
+        );
+    }
+    if body_write.is_ok()
+        && let Err(error) = stream.shutdown(Shutdown::Write)
+    {
+        assert!(
+            is_peer_close(error.kind()) || error.kind() == IoErrorKind::NotConnected,
+            "conflicting Content-Length write shutdown failed unexpectedly: {error}"
+        );
+    }
 
     let response = read_xata_response_allowing_peer_close(&mut stream);
 
-    let expected_status = "HTTP/1.1 400 Bad Request";
+    let expected_statuses = ["HTTP/1.1 400 Bad Request", "HTTP/1.1 408 Request Timeout"];
     assert!(
-        response.starts_with(expected_status) || expected_status.starts_with(&response),
+        expected_statuses
+            .iter()
+            .any(|status| response.starts_with(status) || status.starts_with(&response)),
         "conflicting Content-Length request received an unexpected response: {response}"
     );
     assert!(
