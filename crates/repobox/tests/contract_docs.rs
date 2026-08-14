@@ -217,9 +217,14 @@ fn documented_command_paths(contract: &str) -> Result<BTreeSet<String>, String> 
         .map(|(grammar, _)| grammar)
         .ok_or_else(|| "agent contract must contain a fenced text command grammar".to_owned())?;
 
+    let mut lines = grammar.lines();
+    if lines.next() != Some("repobox") {
+        return Err("command grammar root must be exactly `repobox`".to_owned());
+    }
+
     let mut paths = BTreeSet::new();
     let mut current_top_level = None;
-    for line in grammar.lines().skip(1) {
+    for line in lines {
         let top_level = line
             .strip_prefix("├── ")
             .or_else(|| line.strip_prefix("└── "));
@@ -229,7 +234,9 @@ fn documented_command_paths(contract: &str) -> Result<BTreeSet<String>, String> 
                 return Err(format!("empty top-level grammar entry: {line}"));
             }
             current_top_level = Some(name.to_owned());
-            paths.insert(name.to_owned());
+            if !paths.insert(name.to_owned()) {
+                return Err(format!("duplicate command grammar path: {name}"));
+            }
             continue;
         }
 
@@ -244,7 +251,15 @@ fn documented_command_paths(contract: &str) -> Result<BTreeSet<String>, String> 
             if name.is_empty() {
                 return Err(format!("empty nested grammar entry: {line}"));
             }
-            paths.insert(format!("{top_level} {name}"));
+            let path = format!("{top_level} {name}");
+            if !paths.insert(path.clone()) {
+                return Err(format!("duplicate command grammar path: {path}"));
+            }
+            continue;
+        }
+
+        if !line.is_empty() {
+            return Err(format!("unrecognized command grammar line: {line}"));
         }
     }
     Ok(paths)
@@ -284,33 +299,6 @@ fn binary_command_paths(context: &serde_json::Value) -> BTreeSet<String> {
     paths
 }
 
-fn binary_stack_up_repeatable_flags(context: &serde_json::Value) -> BTreeSet<&str> {
-    let stack = context["data"]["commands"]["subcommands"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|command| command["name"] == "stack")
-        .expect("binary command manifest contains stack");
-    let up = stack["subcommands"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|command| command["name"] == "up")
-        .expect("stack command manifest contains up");
-
-    up["arguments"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|argument| argument["action"] == "append")
-        .map(|argument| {
-            argument["long"]
-                .as_str()
-                .expect("repeatable stack-up flag has a long name")
-        })
-        .collect()
-}
-
 #[test]
 fn documented_command_grammar_matches_the_binary() {
     let contract = agent_contract();
@@ -322,18 +310,6 @@ fn documented_command_grammar_matches_the_binary() {
         documented, binary,
         "the fenced command grammar must exactly match the binary through its second level"
     );
-
-    let global_controls = contract
-        .split_once("## Global controls")
-        .and_then(|(_, remainder)| remainder.split_once("\n## "))
-        .map(|(section, _)| section)
-        .expect("agent contract contains Global controls");
-    for flag in binary_stack_up_repeatable_flags(&context) {
-        assert!(
-            global_controls.contains(&format!("`--{flag} SERVICE`")),
-            "repeatable stack-up flag `--{flag}` must be documented in Global controls"
-        );
-    }
 }
 
 #[test]

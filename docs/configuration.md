@@ -243,7 +243,7 @@ source environment: it describes the shared source, never the derived sandbox
 target.
 
 `bindings` describe code services. A binding has a `role`, can select shared,
-local, hosted, image-backed, or off execution, and uses `publishes`/`consumes` to wire
+local, hosted, or off execution, and uses `publishes`/`consumes` to wire
 endpoints. `env` supports literal `value` or deterministic `generated` values;
 `build_arg: true` marks values that must be present during a build.
 
@@ -267,9 +267,10 @@ Use `repobox config schema --workspace --json` to fetch the versioned workspace
 schema. Runtime artifacts live only below
 `$XDG_STATE_HOME/repobox/workspaces/<workspace-uuid>/<sanitized-environment>-<32hex-discriminator>/`
 (normally `~/.local/state/repobox/workspaces/...` on Linux): generated
-`neura.config.yaml`, durable `stack/state.json` plus lock files, and the
-generated Compose file when applicable. The discriminator prevents lossy
-environment slugs from colliding. Nothing is ever written inside a repository.
+`generated-config/neura.config.yaml`, durable `stack/state.json` plus lock
+files, and the generated Compose file when applicable. The discriminator
+prevents lossy environment slugs from colliding. Generated runtime artifacts
+are never written inside a repository.
 
 ## Bootstrap modes
 
