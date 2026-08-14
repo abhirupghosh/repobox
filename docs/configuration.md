@@ -264,13 +264,15 @@ silently changing the requested mode.
 ### Generated workspace artifacts
 
 Use `repobox config schema --workspace --json` to fetch the versioned workspace
-schema. Runtime artifacts live only below
+schema. Repobox obtains each environment directory from
+`RepoboxPaths::workspace_state(workspace_id, environment)`; consumers must not
+reconstruct it from manifest strings. On Linux, runtime artifacts live below
 `$XDG_STATE_HOME/repobox/workspaces/<workspace-uuid>/<sanitized-environment>-<32hex-discriminator>/`
-(normally `~/.local/state/repobox/workspaces/...` on Linux): generated
-`generated-config/neura.config.yaml`, durable `stack/state.json` plus lock
-files, and the generated Compose file when applicable. The discriminator
-prevents lossy environment slugs from colliding. Generated runtime artifacts
-are never written inside a repository.
+(normally `~/.local/state/repobox/workspaces/...` when `XDG_STATE_HOME` is
+unset). The directory contains `generated-config/neura.config.yaml`, durable
+`stack/state.json` with its adjacent persistent lock files, and the Phase-3
+`compose.generated.yml`. The discriminator prevents lossy environment slugs
+from colliding. Generated runtime artifacts are never written inside a repository.
 
 ## Bootstrap modes
 

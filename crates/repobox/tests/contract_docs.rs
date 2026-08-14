@@ -313,6 +313,50 @@ fn documented_command_grammar_matches_the_binary() {
 }
 
 #[test]
+fn command_grammar_parser_rejects_structural_drift() {
+    let contract = agent_contract();
+    let grammar = contract
+        .split_once("## Command grammar\n\n```text\n")
+        .and_then(|(_, remainder)| remainder.split_once("\n```"))
+        .map(|(grammar, _)| grammar)
+        .expect("agent contract contains a fenced text command grammar");
+    let malformed = [
+        ("wrong root", grammar.replacen("repobox", "not-repobox", 1)),
+        (
+            "missing root",
+            grammar
+                .strip_prefix("repobox\n")
+                .expect("fixture starts with the command root")
+                .to_owned(),
+        ),
+        (
+            "duplicate path",
+            grammar.replacen("├── init\n", "├── init\n├── init\n", 1),
+        ),
+        (
+            "unrecognized line",
+            grammar.replacen("├── init\n", "├── init\nhelper\n", 1),
+        ),
+        (
+            "child without parent",
+            grammar.replacen("├── init\n", "│   ├── orphan\n├── init\n", 1),
+        ),
+        (
+            "extra child below the second level",
+            grammar.replacen("│   ├── up\n", "│   ├── up\n│   │   └── helper\n", 1),
+        ),
+    ];
+
+    for (case, malformed_grammar) in malformed {
+        let fixture = contract.replacen(grammar, &malformed_grammar, 1);
+        assert!(
+            documented_command_paths(&fixture).is_err(),
+            "grammar parser accepted {case}"
+        );
+    }
+}
+
+#[test]
 fn stack_error_codes_are_documented() {
     validate_stack_error_table(&agent_contract()).unwrap();
 }
