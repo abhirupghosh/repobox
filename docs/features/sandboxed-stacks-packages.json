@@ -3068,7 +3068,7 @@
     {
      "file": "crates/repobox/src/preflight.rs",
      "action": "create",
-     "detail": "`run_preflight(argv, database_url, backend_root)` resolves the Neura backend member from the explicit active repository/workspace context, then spawns the configured hook with `--json` appended, `DATABASE_URL` passed via env only, and a bounded timeout. The resolved root is the only child cwd and must contain `scripts/db_preflight.py`, `pyproject.toml`, and `uv.lock`; invoke through that root's locked `uv run --locked` project environment, never an ambient Python environment."
+     "detail": "`run_preflight(argv, database_url, backend_root)` resolves the Neura backend member from the explicit active repository/workspace context, then validates and constructs the child command before spawning. The resolved root is the only child cwd and must contain `scripts/db_preflight.py`, `pyproject.toml`, and `uv.lock`; the only legal script target is that exact canonical `<backend_root>/scripts/db_preflight.py`. Reject absolute, escaping, alternate-member, sibling-checkout, and any other configured script target before child creation. Invoke only the validated target through exactly `uv run --locked --project <backend_root> python scripts/db_preflight.py --mode quick --json` (with the configured non-script arguments in place), pass `DATABASE_URL` via env only, and apply a bounded timeout; never use an ambient Python environment."
     },
     {
      "file": "crates/repobox/src/preflight.rs",
@@ -3093,7 +3093,7 @@
     {
      "file": "crates/repobox/src/preflight.rs",
      "action": "edit",
-     "detail": "Tests use an isolated fake workspace/backend root containing a fixture script plus `pyproject.toml` and `uv.lock`; the fake locked runner records its cwd and argv. Cover passing, failing, malformed, and empty-nonzero documents; prove `--repo PATH`/the explicit repository selects that fixture backend even when cwd and a sibling alternate checkout contain another script; and prove each missing script/project/lock file fails `database_preflight_missing` before child creation."
+     "detail": "Tests use an isolated fake workspace/backend root containing a fixture script plus `pyproject.toml` and `uv.lock`; the fake locked runner records its cwd and argv. `preflight::tests::uses_explicit_workspace_backend_root_not_cwd` must assert the exact `uv run --locked --project <backend_root> python scripts/db_preflight.py --mode quick --json` argv and child cwd, not merely record them. `preflight::tests::behavior_matrix_is_fail_closed` must name and cover a passing document, a refusal/nonzero document, malformed zero-exit output, and an empty nonzero body. Prove `--repo PATH`/the explicit repository selects that fixture backend even when cwd and a sibling alternate checkout contain another script; `preflight::tests::rejects_decoy_configured_script_before_child_creation` must use an absolute or sibling configured script decoy and prove it is rejected before a child starts; `preflight::tests::requires_backend_script_and_locked_project_metadata` must prove each missing script/project/lock file fails `database_preflight_missing` before child creation."
     },
     {
      "file": "crates/repobox/src/main.rs",
@@ -3112,12 +3112,20 @@
      "command": "cargo test -p repobox --locked -- preflight"
     },
     {
-     "check": "the preflight runner uses the explicit workspace backend root rather than cwd or another checkout",
-     "command": "cargo test -p repobox --locked -- preflight::tests::uses_explicit_workspace_backend_root_not_cwd"
+     "check": "the exact explicit-backend-root test exists and passes without filter false positives",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'preflight::tests::uses_explicit_workspace_backend_root_not_cwd: test' && cargo test -p repobox --locked preflight::tests::uses_explicit_workspace_backend_root_not_cwd -- --exact"
     },
     {
-     "check": "the backend script and locked project metadata are required before child creation",
-     "command": "cargo test -p repobox --locked -- preflight::tests::requires_backend_script_and_locked_project_metadata"
+     "check": "the exact backend-metadata test exists and passes without filter false positives",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'preflight::tests::requires_backend_script_and_locked_project_metadata: test' && cargo test -p repobox --locked preflight::tests::requires_backend_script_and_locked_project_metadata -- --exact"
+    },
+    {
+     "check": "the named preflight behavior matrix exists and fails closed for every required result shape",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'preflight::tests::behavior_matrix_is_fail_closed: test' && cargo test -p repobox --locked preflight::tests::behavior_matrix_is_fail_closed -- --exact"
+    },
+    {
+     "check": "a decoy configured script is rejected before child creation",
+     "command": "cargo test -p repobox --locked -- --list | grep -qx 'preflight::tests::rejects_decoy_configured_script_before_child_creation: test' && cargo test -p repobox --locked preflight::tests::rejects_decoy_configured_script_before_child_creation -- --exact"
     },
     {
      "check": "P2-6 no longer names the vanished research checkout",
@@ -3147,7 +3155,7 @@
    "corrections": [
     "Add 'mod preflight;' to main.rs. Acceptance runs inside a fixture repository (repo root has no .repobox.yml \u2014 bare cargo run exits 3 before any JSON) or as a cargo test case.",
     "XATA CONNECTIVITY FINDING (verified 2026-08-10 on a dev laptop): psql/libpq HANGS on Xata pgwire's TLS handshake (TCP+SSLRequest succeed, handshake stalls; PGGSSENCMODE=disable does not help). asyncpg with ssl=True connects instantly. Every acceptance check and tooling path that shells to `psql` must instead use the app's asyncpg engine or a python asyncpg probe. Xata control plane over HTTPS 443 (`xata` CLI, org API key) works fine.",
-    "SUPERSEDING BACKEND-ROOT CONTRACT (2026-08-14): This overrides the drafted prompt's vanished research-checkout first-read path and any implication that a sibling checkout, cwd, parent search, PATH-discovered script, or environment override is acceptable. The active repository passed by the P2-5 boundary is authoritative: load that repository's workspace manifest, resolve exactly its declared `backend` member under the workspace root, canonicalize and containment-check it, and require that exact root to contain `scripts/db_preflight.py`, `pyproject.toml`, and `uv.lock`. Run only there through `uv run --locked`; fail closed as `database_preflight_missing` before spawning when the manifest/member/root/script/project/lock/runner is unavailable or escapes the workspace. Use no arbitrary alternate checkout. The P2-6 tests must build isolated fake workspace/backend roots and prove the selected root/cwd/argv derives from the explicit repository even when cwd and a sibling contain decoy scripts; they must prove every required artifact is checked before child creation."
+    "SUPERSEDING BACKEND-ROOT CONTRACT (2026-08-14): This overrides the drafted prompt's vanished research-checkout first-read path and any implication that a sibling checkout, cwd, parent search, PATH-discovered script, or environment override is acceptable. The active repository passed by the P2-5 boundary is authoritative: load that repository's workspace manifest, resolve exactly its declared `backend` member under the workspace root, canonicalize and containment-check it, and require that exact root to contain `scripts/db_preflight.py`, `pyproject.toml`, and `uv.lock`. Bind construction and validation to that exact canonical script: reject any absolute, escaping, sibling, alternate-member, or other configured script target before child creation. Run only the validated target through exactly `uv run --locked --project <backend_root> python scripts/db_preflight.py --mode quick --json`; fail closed as `database_preflight_missing` before spawning when the manifest/member/root/script/project/lock/runner is unavailable or escapes the workspace. Use no arbitrary alternate checkout. The P2-6 tests must build isolated fake workspace/backend roots and prove the selected root/cwd/complete uv argv derives from the explicit repository even when cwd and a sibling contain decoy scripts; they must assert the exact `uv run --locked` prefix plus `--project <backend_root>` and the configured script arguments, not merely record them. They must prove a decoy configured script is refused before a child starts, provide the named fail-closed behavior matrix covering pass, refusal/nonzero, malformed zero-exit output, and empty nonzero output, and prove every required artifact is checked before child creation."
    ]
   },
   {
