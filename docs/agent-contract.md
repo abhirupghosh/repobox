@@ -26,8 +26,8 @@ repobox
 │   ├── status
 │   ├── url
 │   ├── exec
-│   ├── list
-│   ├── prune
+│   ├── list [--remote]
+│   ├── prune --older-than DURATION [--yes]
 │   ├── logs
 │   └── restart
 ├── auth

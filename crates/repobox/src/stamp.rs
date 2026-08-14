@@ -9,6 +9,7 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
 
+use repobox_core::identity::validate_environment_name;
 use repobox_core::redaction::SecretRedactor;
 use repobox_core::{ErrorKind, RepoboxError, Result};
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,27 @@ pub trait StampRunner: Send + Sync {
         password: &'a str,
         cancellation: &'a OperationCancellation,
     ) -> Pin<Box<dyn Future<Output = Result<Url>> + Send + 'a>>;
+
+    /// Read the one non-secret identity row used to decide whether an
+    /// enumerated branch is eligible for pruning. Implementations which do
+    /// not support inspection fail closed by default.
+    fn inspect<'a>(
+        &'a self,
+        _repository: &'a Path,
+        _direct_url: &'a Url,
+        _cancellation: &'a OperationCancellation,
+    ) -> Pin<Box<dyn Future<Output = Result<StampIdentity>> + Send + 'a>> {
+        Box::pin(async {
+            Err(RepoboxError::new(
+                ErrorKind::Runtime,
+                "identity_stamp_inspection_unavailable",
+                "the identity-stamp runner cannot inspect this branch",
+            )
+            .with_suggestion(
+                "Do not prune the branch automatically; inspect its identity manually.",
+            ))
+        })
+    }
 }
 
 pub struct ManagedStampRunner;
@@ -93,6 +115,15 @@ impl StampRunner for ManagedStampRunner {
             password,
             cancellation,
         ))
+    }
+
+    fn inspect<'a>(
+        &'a self,
+        repository: &'a Path,
+        direct_url: &'a Url,
+        cancellation: &'a OperationCancellation,
+    ) -> Pin<Box<dyn Future<Output = Result<StampIdentity>> + Send + 'a>> {
+        Box::pin(inspect_stamp(repository, direct_url, cancellation))
     }
 }
 
@@ -198,6 +229,25 @@ async def main():
             result = await verify(connection, request)
             if result['status'] == 'matching':
                 result = await runtime_role(connection, os.environ['REPOBOX_STAMP_ROLE'], os.environ['REPOBOX_STAMP_PASSWORD'])
+        elif operation == 'inspect':
+            try:
+                rows = await connection.fetch('''
+                    SELECT project_id, environment, provider, organization, database_name,
+                           branch, namespace, source_branch
+                    FROM public._repobox_identity ORDER BY created_at DESC LIMIT 2
+                ''')
+            except asyncpg.UndefinedTableError:
+                rows = []
+            if len(rows) != 1:
+                result = {'status': 'missing'}
+            else:
+                row = rows[0]
+                result = {'status': 'identity', 'identity': {
+                    'project_id': row['project_id'], 'environment': row['environment'],
+                    'provider': row['provider'], 'organization': row['organization'],
+                    'database_name': row['database_name'], 'branch': row['branch'],
+                    'namespace': row['namespace'], 'source_branch': row['source_branch'],
+                }}
         else:
             raise RuntimeError('unknown identity stamp operation')
     finally:
@@ -220,6 +270,20 @@ pub struct StampRequest {
     pub base_branch: String,
 }
 
+/// Non-secret data read from exactly one `_repobox_identity` row.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StampIdentity {
+    pub project_id: Uuid,
+    pub environment: String,
+    pub provider: String,
+    pub organization: String,
+    pub database_name: String,
+    pub branch: String,
+    pub namespace: String,
+    pub source_branch: String,
+}
+
 impl StampRequest {
     #[must_use]
     pub fn json(&self) -> String {
@@ -232,6 +296,7 @@ enum Operation {
     Write,
     Verify,
     RuntimeRole,
+    Inspect,
 }
 
 impl Operation {
@@ -240,6 +305,7 @@ impl Operation {
             Self::Write => "write",
             Self::Verify => "verify",
             Self::RuntimeRole => "runtime_role",
+            Self::Inspect => "inspect",
         }
     }
 }
@@ -247,6 +313,8 @@ impl Operation {
 #[derive(Debug, Deserialize)]
 struct RunnerResponse {
     status: String,
+    #[serde(default)]
+    identity: Option<StampIdentity>,
 }
 
 pub async fn write_stamp(
@@ -329,6 +397,66 @@ pub async fn provision_runtime_role(
     .await?;
     interpret_identity(result)?;
     runtime_url(direct_url, role, password)
+}
+
+pub async fn inspect_stamp(
+    repository: &Path,
+    direct_url: &Url,
+    cancellation: &OperationCancellation,
+) -> Result<StampIdentity> {
+    let request = StampRequest {
+        project_id: Uuid::nil(),
+        environment: "inspection".to_owned(),
+        provider: "inspection".to_owned(),
+        organization: "inspection".to_owned(),
+        database: "inspection".to_owned(),
+        branch: "inspection".to_owned(),
+        namespace: "inspection".to_owned(),
+        source_branch: "inspection".to_owned(),
+        base_branch: "inspection-base".to_owned(),
+    };
+    let response = Box::pin(run(
+        repository,
+        direct_url,
+        &request,
+        Operation::Inspect,
+        None,
+        cancellation,
+    ))
+    .await?;
+    match response.status.as_str() {
+        "identity" => response
+            .identity
+            .ok_or_else(runner_protocol_error)
+            .and_then(validate_inspected_identity),
+        "missing" => Err(stamp_error(
+            "identity_stamp_missing",
+            "the database branch has no single _repobox_identity stamp",
+            "Do not prune the branch automatically.",
+        )),
+        _ => Err(runner_protocol_error()),
+    }
+}
+
+fn validate_inspected_identity(identity: StampIdentity) -> Result<StampIdentity> {
+    const MAX_IDENTITY_FIELD_BYTES: usize = 255;
+    if identity.project_id.is_nil() {
+        return Err(runner_protocol_error());
+    }
+    validate_environment_name(&identity.environment).map_err(|_| runner_protocol_error())?;
+    for value in [
+        &identity.provider,
+        &identity.organization,
+        &identity.database_name,
+        &identity.branch,
+        &identity.namespace,
+        &identity.source_branch,
+    ] {
+        if value.is_empty() || value.len() > MAX_IDENTITY_FIELD_BYTES || value.contains('\0') {
+            return Err(runner_protocol_error());
+        }
+    }
+    Ok(identity)
 }
 
 fn validate_request(request: &StampRequest) -> Result<()> {
@@ -932,6 +1060,40 @@ mod tests {
         assert!(!program.contains("psycopg"));
     }
 
+    #[test]
+    fn inspect_identity_returns_validated_non_secret_fields() {
+        let value = serde_json::json!({
+            "project_id": "018f2c9a-1234-7123-8123-123456789abc",
+            "environment": "feature/identity",
+            "provider": "xata",
+            "organization": "repobox-sandbox",
+            "database_name": "prj_demo",
+            "branch": "rbx-example",
+            "namespace": "rbx-example",
+            "source_branch": "feature/identity"
+        });
+        let identity: StampIdentity = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(
+            validate_inspected_identity(identity.clone()).unwrap(),
+            identity
+        );
+        let serialized = serde_json::to_value(&identity).unwrap();
+        assert_eq!(serialized.as_object().unwrap().len(), 8);
+        assert!(!serialized.to_string().contains("password"));
+        assert!(!serialized.to_string().contains("url"));
+
+        let mut unknown = value;
+        unknown["connection_string"] = serde_json::json!("secret");
+        assert!(serde_json::from_value::<StampIdentity>(unknown).is_err());
+
+        let mut invalid = identity;
+        invalid.project_id = Uuid::nil();
+        assert_eq!(
+            validate_inspected_identity(invalid).unwrap_err().code,
+            "identity_stamp_runner_protocol_invalid"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn sentinel_preserves_group_identity_after_workload_exit_until_cleanup() {
@@ -1119,7 +1281,10 @@ esac
         let mode_path = temp.join(mode);
         let path = std::env::join_paths([bin, Path::new("/bin")]).unwrap();
         RunnerSettings {
-            timeout: Duration::from_secs(2),
+            // macOS hosted runners can take several seconds to start the
+            // shell/Python fixture under load. This test-only budget avoids
+            // racing process startup; timeout-specific tests override it.
+            timeout: Duration::from_secs(15),
             output_limit: 1024,
             cleanup_timeout: Duration::from_secs(1),
             environment: vec![
@@ -1413,6 +1578,7 @@ esac
         assert!(
             interpret_identity(RunnerResponse {
                 status: "matching".to_owned(),
+                identity: None,
             })
             .is_ok()
         );
@@ -1427,6 +1593,7 @@ esac
             assert_eq!(
                 interpret_identity(RunnerResponse {
                     status: status.to_owned(),
+                    identity: None,
                 })
                 .unwrap_err()
                 .code,
