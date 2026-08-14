@@ -274,10 +274,14 @@ struct PersistedNativeControl {
     socket_inode: u64,
     phase: PersistedNativePhase,
     restart_generation: u64,
+    group_guard_pid: u32,
+    group_guard_start_identity: String,
     old_pid: Option<u32>,
     old_start_identity: Option<String>,
     replacement_pid: Option<u32>,
     replacement_start_identity: Option<String>,
+    replacement_group_guard_pid: Option<u32>,
+    replacement_group_guard_start_identity: Option<String>,
     gate_released: bool,
     exit_classification: Option<String>,
     terminal_at_unix_ms: Option<u64>,
@@ -2858,15 +2862,18 @@ fn validate_persisted_state(state: &PersistedStackState) -> Result<()> {
                 && endpoint.file_name().is_some()
                 && !native.endpoint_name.contains("..")
                 && native.socket_inode > 0;
-            let bounded_retention = native.retention.retained_records
-                <= repobox_process::NATIVE_LOG_MAX_RECORDS
-                && native.retention.retained_bytes <= repobox_process::NATIVE_LOG_MAX_BYTES;
+            let bounded_retention =
+                native.retention.retained_records <= repobox_process::NATIVE_LOG_MAX_RECORDS;
+            let valid_group_guard =
+                native.group_guard_pid > 0 && !native.group_guard_start_identity.is_empty();
             let consistent = match native.phase {
                 PersistedNativePhase::Running => {
                     native.old_pid.is_none()
                         && native.old_start_identity.is_none()
                         && native.replacement_pid.is_none()
                         && native.replacement_start_identity.is_none()
+                        && native.replacement_group_guard_pid.is_none()
+                        && native.replacement_group_guard_start_identity.is_none()
                         && !native.gate_released
                         && native.exit_classification.is_none()
                         && native.terminal_at_unix_ms.is_none()
@@ -2880,6 +2887,8 @@ fn validate_persisted_state(state: &PersistedStackState) -> Result<()> {
                             .is_some_and(|value| !value.is_empty())
                         && native.replacement_pid.is_none()
                         && native.replacement_start_identity.is_none()
+                        && native.replacement_group_guard_pid.is_none()
+                        && native.replacement_group_guard_start_identity.is_none()
                         && !native.gate_released
                         && native.exit_classification.is_none()
                         && native.terminal_at_unix_ms.is_none()
@@ -2896,6 +2905,13 @@ fn validate_persisted_state(state: &PersistedStackState) -> Result<()> {
                             .replacement_start_identity
                             .as_deref()
                             .is_some_and(|value| !value.is_empty())
+                        && native
+                            .replacement_group_guard_pid
+                            .is_some_and(|pid| pid > 0)
+                        && native
+                            .replacement_group_guard_start_identity
+                            .as_deref()
+                            .is_some_and(|value| !value.is_empty())
                         && native.exit_classification.is_none()
                         && native.terminal_at_unix_ms.is_none()
                 }
@@ -2904,6 +2920,8 @@ fn validate_persisted_state(state: &PersistedStackState) -> Result<()> {
                         && native.old_start_identity.is_none()
                         && native.replacement_pid.is_none()
                         && native.replacement_start_identity.is_none()
+                        && native.replacement_group_guard_pid.is_none()
+                        && native.replacement_group_guard_start_identity.is_none()
                         && !native.gate_released
                         && native
                             .exit_classification
@@ -2912,7 +2930,7 @@ fn validate_persisted_state(state: &PersistedStackState) -> Result<()> {
                         && native.terminal_at_unix_ms.is_some()
                 }
             };
-            simple_endpoint && bounded_retention && consistent
+            simple_endpoint && bounded_retention && valid_group_guard && consistent
         });
         if process.binding.is_empty()
             || !valid_digest
@@ -3130,6 +3148,7 @@ pub(crate) fn record_stack_workload(
     endpoint_name: String,
     socket_device: u64,
     socket_inode: u64,
+    group_guard_pid: u32,
 ) -> Result<()> {
     with_stack_lock(path, || {
         let mut state = read_stack_state(path)?;
@@ -3151,10 +3170,14 @@ pub(crate) fn record_stack_workload(
             socket_inode,
             phase: PersistedNativePhase::Running,
             restart_generation: 0,
+            group_guard_pid,
+            group_guard_start_identity: process_start_identity(group_guard_pid)?,
             old_pid: None,
             old_start_identity: None,
             replacement_pid: None,
             replacement_start_identity: None,
+            replacement_group_guard_pid: None,
+            replacement_group_guard_start_identity: None,
             gate_released: false,
             exit_classification: None,
             terminal_at_unix_ms: None,
@@ -3195,7 +3218,7 @@ fn verified_native_view(path: &Path, binding: &str) -> Result<NativeJournalView>
                 "could not inspect private Native state directory: {error}"
             ))
         })?;
-        if parent_metadata.file_type().is_symlink() || parent_metadata.mode() & 0o077 != 0 {
+        if parent_metadata.file_type().is_symlink() || parent_metadata.mode() & 0o777 != 0o700 {
             return Err(invalid_stack_state(
                 "Native state directory is not an exact private 0700 directory",
             ));
@@ -3207,7 +3230,7 @@ fn verified_native_view(path: &Path, binding: &str) -> Result<NativeJournalView>
         })?;
         if !endpoint_metadata.file_type().is_socket()
             || endpoint_metadata.file_type().is_symlink()
-            || endpoint_metadata.mode() & 0o077 != 0
+            || endpoint_metadata.mode() & 0o777 != 0o600
             || endpoint_metadata.dev() != native.socket_device
             || endpoint_metadata.ino() != native.socket_inode
             || endpoint_metadata.uid() != parent_metadata.uid()
@@ -3222,13 +3245,54 @@ fn verified_native_view(path: &Path, binding: &str) -> Result<NativeJournalView>
         "durable Native endpoints require Linux or macOS",
     ));
 
-    let workload_pid = process
-        .workload_pid
-        .ok_or_else(|| invalid_stack_state("Native workload pid is absent"))?;
-    let workload_identity = process
-        .workload_start_identity
-        .as_deref()
-        .ok_or_else(|| invalid_stack_state("Native workload start identity is absent"))?;
+    let (guard_pid, guard_identity) = if native.phase == PersistedNativePhase::RestartGated {
+        (
+            native.replacement_group_guard_pid.ok_or_else(|| {
+                invalid_stack_state("Native replacement group guard pid is absent")
+            })?,
+            native
+                .replacement_group_guard_start_identity
+                .as_deref()
+                .ok_or_else(|| {
+                    invalid_stack_state("Native replacement group guard identity is absent")
+                })?,
+        )
+    } else {
+        (
+            native.group_guard_pid,
+            native.group_guard_start_identity.as_str(),
+        )
+    };
+    match observed_process_start_identity(guard_pid)? {
+        Some(observed) if observed == guard_identity => {}
+        _ => {
+            return Err(invalid_stack_state(
+                "Native workload group guard identity is stale or reused",
+            ));
+        }
+    }
+
+    let (workload_pid, workload_identity) = if native.phase == PersistedNativePhase::RestartGated {
+        (
+            native
+                .replacement_pid
+                .ok_or_else(|| invalid_stack_state("Native replacement pid is absent"))?,
+            native
+                .replacement_start_identity
+                .as_deref()
+                .ok_or_else(|| invalid_stack_state("Native replacement identity is absent"))?,
+        )
+    } else {
+        (
+            process
+                .workload_pid
+                .ok_or_else(|| invalid_stack_state("Native workload pid is absent"))?,
+            process
+                .workload_start_identity
+                .as_deref()
+                .ok_or_else(|| invalid_stack_state("Native workload start identity is absent"))?,
+        )
+    };
     if native.phase != PersistedNativePhase::Exited {
         match observed_process_start_identity(workload_pid)? {
             Some(observed) if observed == workload_identity => {}
@@ -3263,6 +3327,40 @@ fn verified_native_view(path: &Path, binding: &str) -> Result<NativeJournalView>
     })
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct NativeRestartJournalView {
+    pub(crate) phase: &'static str,
+    pub(crate) generation: u64,
+}
+
+pub(crate) fn native_restart_journal_view(
+    path: &Path,
+    binding: &str,
+) -> Result<NativeRestartJournalView> {
+    with_stack_lock(path, || {
+        let state = read_stack_state(path)?;
+        let native = state
+            .processes
+            .iter()
+            .find(|process| process.binding == binding)
+            .and_then(|process| process.native_control.as_ref())
+            .ok_or_else(|| invalid_stack_state("Native restart state is absent"))?;
+        Ok(NativeRestartJournalView {
+            phase: match native.phase {
+                PersistedNativePhase::Running => "running",
+                PersistedNativePhase::RestartIntent => "restart_intent",
+                PersistedNativePhase::RestartGated => "restart_gated",
+                PersistedNativePhase::Exited => "exited",
+            },
+            generation: native.restart_generation,
+        })
+    })
+}
+
+pub(crate) fn native_process_start_identity(pid: u32) -> Result<String> {
+    process_start_identity(pid)
+}
+
 pub(crate) fn native_journal_view(path: &Path, binding: &str) -> Result<NativeJournalView> {
     with_stack_lock(path, || verified_native_view(path, binding))
 }
@@ -3281,6 +3379,25 @@ pub(crate) fn update_native_retention(
             .and_then(|process| process.native_control.as_mut())
             .ok_or_else(|| invalid_stack_state("Native endpoint state is absent"))?;
         native.retention = retention;
+        write_stack_state(path, &state)
+    })
+}
+
+pub(crate) fn replace_native_group_guard(
+    path: &Path,
+    binding: &str,
+    group_guard_pid: u32,
+) -> Result<()> {
+    with_stack_lock(path, || {
+        let mut state = read_stack_state(path)?;
+        let native = state
+            .processes
+            .iter_mut()
+            .find(|process| process.binding == binding)
+            .and_then(|process| process.native_control.as_mut())
+            .ok_or_else(|| invalid_stack_state("Native endpoint state is absent"))?;
+        native.group_guard_pid = group_guard_pid;
+        native.group_guard_start_identity = process_start_identity(group_guard_pid)?;
         write_stack_state(path, &state)
     })
 }
@@ -3307,6 +3424,8 @@ pub(crate) fn record_native_exit(
         native.old_start_identity = None;
         native.replacement_pid = None;
         native.replacement_start_identity = None;
+        native.replacement_group_guard_pid = None;
+        native.replacement_group_guard_start_identity = None;
         native.gate_released = false;
         native.exit_classification = Some(classification.to_owned());
         native.terminal_at_unix_ms = Some(unix_time_ms()?);
@@ -3346,6 +3465,8 @@ pub(crate) fn begin_native_restart(path: &Path, binding: &str) -> Result<u64> {
         native.old_start_identity = Some(old_identity);
         native.replacement_pid = None;
         native.replacement_start_identity = None;
+        native.replacement_group_guard_pid = None;
+        native.replacement_group_guard_start_identity = None;
         native.gate_released = false;
         native.exit_classification = None;
         native.terminal_at_unix_ms = None;
@@ -3360,6 +3481,7 @@ pub(crate) fn record_native_restart_gated(
     binding: &str,
     generation: u64,
     replacement_pid: u32,
+    replacement_group_guard_pid: u32,
 ) -> Result<String> {
     with_stack_lock(path, || {
         let mut state = read_stack_state(path)?;
@@ -3378,8 +3500,36 @@ pub(crate) fn record_native_restart_gated(
         native.phase = PersistedNativePhase::RestartGated;
         native.replacement_pid = Some(replacement_pid);
         native.replacement_start_identity = Some(identity.clone());
+        native.replacement_group_guard_pid = Some(replacement_group_guard_pid);
+        native.replacement_group_guard_start_identity =
+            Some(process_start_identity(replacement_group_guard_pid)?);
         write_stack_state(path, &state)?;
         Ok(identity)
+    })
+}
+
+pub(crate) fn mark_native_restart_gate_released(
+    path: &Path,
+    binding: &str,
+    generation: u64,
+) -> Result<()> {
+    with_stack_lock(path, || {
+        let mut state = read_stack_state(path)?;
+        let native = state
+            .processes
+            .iter_mut()
+            .find(|process| process.binding == binding)
+            .and_then(|process| process.native_control.as_mut())
+            .ok_or_else(|| invalid_stack_state("Native restart state is absent"))?;
+        if native.phase != PersistedNativePhase::RestartGated
+            || native.restart_generation != generation
+        {
+            return Err(invalid_stack_state(
+                "Native restart gate generation changed",
+            ));
+        }
+        native.gate_released = true;
+        write_stack_state(path, &state)
     })
 }
 
@@ -3427,6 +3577,8 @@ pub(crate) fn abort_native_restart(path: &Path, binding: &str, generation: u64) 
         native.old_start_identity = None;
         native.replacement_pid = None;
         native.replacement_start_identity = None;
+        native.replacement_group_guard_pid = None;
+        native.replacement_group_guard_start_identity = None;
         native.gate_released = false;
         native.exit_classification = None;
         native.terminal_at_unix_ms = None;
@@ -3434,7 +3586,51 @@ pub(crate) fn abort_native_restart(path: &Path, binding: &str, generation: u64) 
     })
 }
 
-pub(crate) fn commit_native_restart(path: &Path, binding: &str, generation: u64) -> Result<()> {
+pub(crate) fn abort_native_restart_to_exit(
+    path: &Path,
+    binding: &str,
+    generation: u64,
+    retention: repobox_process::NativeRetentionCounters,
+) -> Result<()> {
+    with_stack_lock(path, || {
+        let mut state = read_stack_state(path)?;
+        let native = state
+            .processes
+            .iter_mut()
+            .find(|process| process.binding == binding)
+            .and_then(|process| process.native_control.as_mut())
+            .ok_or_else(|| invalid_stack_state("Native restart state is absent"))?;
+        if native.restart_generation != generation
+            || !matches!(
+                native.phase,
+                PersistedNativePhase::RestartIntent | PersistedNativePhase::RestartGated
+            )
+        {
+            return Err(invalid_stack_state(
+                "Native terminal restart rollback generation changed",
+            ));
+        }
+        native.phase = PersistedNativePhase::Exited;
+        native.old_pid = None;
+        native.old_start_identity = None;
+        native.replacement_pid = None;
+        native.replacement_start_identity = None;
+        native.replacement_group_guard_pid = None;
+        native.replacement_group_guard_start_identity = None;
+        native.gate_released = false;
+        native.exit_classification = Some("failure".to_owned());
+        native.terminal_at_unix_ms = Some(unix_time_ms()?);
+        native.retention = retention;
+        write_stack_state(path, &state)
+    })
+}
+
+fn commit_native_restart_inner(
+    path: &Path,
+    binding: &str,
+    generation: u64,
+    require_live_identity: bool,
+) -> Result<()> {
     with_stack_lock(path, || {
         let mut state = read_stack_state(path)?;
         let process = state
@@ -3458,26 +3654,61 @@ pub(crate) fn commit_native_restart(path: &Path, binding: &str, generation: u64)
             .replacement_start_identity
             .clone()
             .ok_or_else(|| invalid_stack_state("Native replacement identity is absent"))?;
-        match observed_process_start_identity(replacement_pid)? {
-            Some(observed) if observed == replacement_identity => {}
+        let replacement_guard_pid = native
+            .replacement_group_guard_pid
+            .ok_or_else(|| invalid_stack_state("Native replacement group guard pid is absent"))?;
+        let replacement_guard_identity = native
+            .replacement_group_guard_start_identity
+            .clone()
+            .ok_or_else(|| {
+                invalid_stack_state("Native replacement group guard identity is absent")
+            })?;
+        if require_live_identity {
+            match observed_process_start_identity(replacement_pid)? {
+                Some(observed) if observed == replacement_identity => {}
+                _ => {
+                    return Err(invalid_stack_state(
+                        "Native gated replacement identity changed",
+                    ));
+                }
+            }
+        }
+        match observed_process_start_identity(replacement_guard_pid)? {
+            Some(observed) if observed == replacement_guard_identity => {}
             _ => {
                 return Err(invalid_stack_state(
-                    "Native gated replacement identity changed",
+                    "Native replacement group guard identity changed",
                 ));
             }
         }
         process.workload_pid = Some(replacement_pid);
         process.workload_start_identity = Some(replacement_identity);
         process.started_at_unix_ms = Some(unix_time_ms()?);
+        native.group_guard_pid = replacement_guard_pid;
+        native.group_guard_start_identity = replacement_guard_identity;
         native.phase = PersistedNativePhase::Running;
         native.old_pid = None;
         native.old_start_identity = None;
         native.replacement_pid = None;
         native.replacement_start_identity = None;
+        native.replacement_group_guard_pid = None;
+        native.replacement_group_guard_start_identity = None;
         native.gate_released = false;
         write_stack_state(path, &state)?;
         Ok(())
     })
+}
+
+pub(crate) fn commit_native_restart(path: &Path, binding: &str, generation: u64) -> Result<()> {
+    commit_native_restart_inner(path, binding, generation, true)
+}
+
+pub(crate) fn commit_owned_exited_native_restart(
+    path: &Path,
+    binding: &str,
+    generation: u64,
+) -> Result<()> {
+    commit_native_restart_inner(path, binding, generation, false)
 }
 
 fn remove_stack_state(path: &Path) -> Result<()> {
