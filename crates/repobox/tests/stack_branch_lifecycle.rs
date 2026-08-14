@@ -340,6 +340,7 @@ fn stack_branch_refusal_and_dry_run_have_zero_external_activity() {
 fn stack_branch_up_and_exec_rerun_gates_before_each_handoff() {
     let repository = repository();
     let isolated = tempfile::tempdir().unwrap();
+    let isolated_root = isolated.path().canonicalize().unwrap();
     let marker = repository.path().join("lifecycle-order");
     install_live_shims(repository.path(), &marker);
     let shim_smoke = std::process::Command::new(repository.path().join("bin/uv"))
@@ -355,9 +356,9 @@ fn stack_branch_up_and_exec_rerun_gates_before_each_handoff() {
     let xata = XataStub::start();
     let up = command(repository.path(), &repository.path().join("unexpected"))
         .env("REPOBOX_XATA_API_URL", xata.url())
-        .env("XDG_CONFIG_HOME", isolated.path().join("config"))
-        .env("XDG_STATE_HOME", isolated.path().join("state"))
-        .env("XDG_CACHE_HOME", isolated.path().join("cache"))
+        .env("XDG_CONFIG_HOME", isolated_root.join("config"))
+        .env("XDG_STATE_HOME", isolated_root.join("state"))
+        .env("XDG_CACHE_HOME", isolated_root.join("cache"))
         .args([
             "stack",
             "up",
@@ -384,9 +385,9 @@ fn stack_branch_up_and_exec_rerun_gates_before_each_handoff() {
     let exec = command(repository.path(), &repository.path().join("unexpected"))
         .env("REPOBOX_XATA_API_URL", xata.url())
         .env("REPOBOX_BRANCH", "postgres")
-        .env("XDG_CONFIG_HOME", isolated.path().join("config"))
-        .env("XDG_STATE_HOME", isolated.path().join("state"))
-        .env("XDG_CACHE_HOME", isolated.path().join("cache"))
+        .env("XDG_CONFIG_HOME", isolated_root.join("config"))
+        .env("XDG_STATE_HOME", isolated_root.join("state"))
+        .env("XDG_CACHE_HOME", isolated_root.join("cache"))
         .args([
             "stack",
             "exec",
@@ -427,9 +428,9 @@ fn stack_branch_up_and_exec_rerun_gates_before_each_handoff() {
     );
 
     let down = command(repository.path(), &repository.path().join("unexpected"))
-        .env("XDG_CONFIG_HOME", isolated.path().join("config"))
-        .env("XDG_STATE_HOME", isolated.path().join("state"))
-        .env("XDG_CACHE_HOME", isolated.path().join("cache"))
+        .env("XDG_CONFIG_HOME", isolated_root.join("config"))
+        .env("XDG_STATE_HOME", isolated_root.join("state"))
+        .env("XDG_CACHE_HOME", isolated_root.join("cache"))
         .args([
             "stack",
             "down",
