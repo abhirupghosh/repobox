@@ -4,7 +4,7 @@ Repobox declares tier **T3: platform CLI**. It has authentication, remote provid
 
 - Name: `repobox`
 - Audience: developers, shell automation, and LLM agents
-- Nouns: auth, environments, services, jobs, config, telemetry
+- Nouns: auth, environments, services, jobs, stacks, config, telemetry
 - Long-running operations: environment create/pull/resume, runtime, and logs
 - Auth: OAuth device-code browser login for humans and agents coordinating approval; environment service tokens for unattended CI
 
@@ -26,7 +26,7 @@ $ target/debug/repobox agent-context --schemas --json |
     jq '.data | {schema_version, command_groups: (.commands.subcommands | length), exit_codes: .contract.exit_codes}'
 {
   "schema_version": 1,
-  "command_groups": 17,
+  "command_groups": 18,
   "exit_codes": {
     "1": "runtime",
     "2": "usage",
@@ -38,7 +38,8 @@ $ target/debug/repobox agent-context --schemas --json |
 }
 
 $ cargo test --workspace --all-targets --locked
-47 tests passed
+test result: ok. 266 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+Additional crate and integration suites also passed.
 ```
 
 The exact test count is expected to grow; CI treats any failure as blocking.
@@ -47,15 +48,15 @@ The exact test count is expected to grow; CI treats any failure as blocking.
 
 | Pattern | Status | Evidence |
 |---|---|---|
-| Command grammar | yes | `cli.rs` uses top-level workflow utilities and noun/verb groups with at most one subject positional. |
+| Command grammar | yes | `cli.rs` exposes the documented `stack` subtree and its noun/verb groups, with at most one subject positional. |
 | Help and disclosure | yes | No args prints full help; every recursive page has examples; help topics and a recursive `agent-context` manifest ship. |
-| Output modes | yes | Immediate JSON, device-auth and long-operation JSONL, committed schemas, and schema-drift tests. |
+| Output modes | yes | Immediate JSON, device-auth and long-operation JSONL, plus committed `stack_plan`/`stack_status` schemas and schema-drift tests. |
 | Stdout and stderr | yes | Data uses stdout; diagnostics/errors/update notices use stderr; JSON Compose operations suppress child chatter. |
 | Exit codes | yes | One `ErrorKind` mapping defines stable exits 1–6 and the help topic documents them. |
 | Auth | yes | OAuth device login for humans, JSONL URL/code handoff for agents, environment service tokens for CI, revocation on logout, and unauthenticated status exit 4. |
 | TTY and interactivity | yes | Prompt gates use `IsTerminal`; `--no-input`, `--yes`, and `NO_COLOR` are global. |
-| Errors as UI | yes | Errors include kind, stable code, summary, suggestion, optional request ID/doc URL; mutations include undo metadata. |
-| Config cascade | yes | Flag > env > project > user > default; structured input is flag > pipe > prompt. |
+| Errors as UI | yes | Errors include kind, stable code, summary, suggestion, optional request ID/doc URL; stack guards use the catalogued code and mutations include undo metadata. |
+| Config cascade | yes | Project config is flag > env > project > user > default; stack modes are flag > env > guard > manifest; structured input is flag > pipe > prompt. |
 | Local dev loop | yes | Run/stop/status/logs, service filters, durable jobs, `latest --exit-status`, exact-ID mutation, and interrupt checkpoints. |
 | Extensibility | n/a | v0.1 exposes internal traits but no third-party extension ecosystem. A later ecosystem is constrained to executable-on-PATH. |
 | Versioning | yes | Plain and JSON version output; throttled/suppressible stderr update notices; no deprecated flags yet. |
