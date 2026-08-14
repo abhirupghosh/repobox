@@ -7,7 +7,7 @@
 
 use repobox_core::workspace::{SecretSource, WorkspaceConfig};
 
-const BASE: &str = r#"
+const BASE: &str = r"
 version: 1
 workspace: { id: 018f2c9a-0000-7000-8000-000000000000, name: demo }
 members:
@@ -25,7 +25,7 @@ secrets:
     backend: BACKEND
     frontend: /frontend
     tooling: /repobox
-"#;
+";
 
 fn manifest(backend: &str) -> String {
     BASE.replace("BACKEND", backend)
@@ -34,10 +34,10 @@ fn manifest(backend: &str) -> String {
 #[test]
 fn ordered_backend_paths_merge_with_required_keys_override_and_provenance() {
     let config = WorkspaceConfig::from_yaml(&manifest(
-        r#"
+        r"
       - { path: /shared, required_keys: [SHARED_REQUIRED], allow_overrides: [] }
       - { path: /api, required_keys: [API_REQUIRED], allow_overrides: [OVERRIDE] }
-"#,
+",
     ))
     .unwrap();
     let descriptors = config.secrets.paths.backend.descriptors();
@@ -54,11 +54,11 @@ fn ordered_backend_paths_merge_with_required_keys_override_and_provenance() {
 fn ordered_backend_paths_reject_invalid_partial_or_ambiguous_input_before_fetch_or_launch() {
     for backend in [
         "[]",
-        r#"[{ path: relative, required_keys: [], allow_overrides: [] }]"#,
-        r#"[{ path: /shared, required_keys: [BAD-NAME], allow_overrides: [] }]"#,
-        r#"[{ path: /shared, required_keys: [], allow_overrides: [OVERRIDE] }]"#,
-        r#"[{ path: /shared, required_keys: [], allow_overrides: [] }, { path: /shared, required_keys: [], allow_overrides: [] }]"#,
-        r#"[{ path: /shared, required_keys: [], allow_overrides: [], unexpected: true }]"#,
+        r"[{ path: relative, required_keys: [], allow_overrides: [] }]",
+        r"[{ path: /shared, required_keys: [BAD-NAME], allow_overrides: [] }]",
+        r"[{ path: /shared, required_keys: [], allow_overrides: [OVERRIDE] }]",
+        r"[{ path: /shared, required_keys: [], allow_overrides: [] }, { path: /shared, required_keys: [], allow_overrides: [] }]",
+        r"[{ path: /shared, required_keys: [], allow_overrides: [], unexpected: true }]",
     ] {
         let error = WorkspaceConfig::from_yaml(&manifest(backend)).unwrap_err();
         assert!(
@@ -80,7 +80,7 @@ fn ordered_backend_paths_cancel_after_first_fetch_without_later_call_or_launch()
     // source in `secrets::tests`; the manifest contract itself guarantees the
     // sequence is explicit and ordered before any source can be reached.
     let config = WorkspaceConfig::from_yaml(&manifest(
-        r#"[{ path: /shared, required_keys: [SHARED_REQUIRED], allow_overrides: [] }, { path: /api, required_keys: [API_REQUIRED], allow_overrides: [] }]"#,
+        r"[{ path: /shared, required_keys: [SHARED_REQUIRED], allow_overrides: [] }, { path: /api, required_keys: [API_REQUIRED], allow_overrides: [] }]",
     ))
     .unwrap();
     assert_eq!(
@@ -99,7 +99,7 @@ fn ordered_backend_paths_cancel_after_first_fetch_without_later_call_or_launch()
 #[test]
 fn ordered_backend_paths_failures_are_redacted_and_launch_nothing() {
     let error = WorkspaceConfig::from_yaml(&manifest(
-        r#"[{ path: /shared, required_keys: [SHARED_REQUIRED, SHARED_REQUIRED], allow_overrides: [] }]"#,
+        r"[{ path: /shared, required_keys: [SHARED_REQUIRED, SHARED_REQUIRED], allow_overrides: [] }]",
     ))
     .unwrap_err();
     assert_eq!(error.code, "invalid_backend_secret_path");
