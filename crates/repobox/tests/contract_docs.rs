@@ -210,6 +210,152 @@ fn agent_contract() -> String {
     fs::read_to_string(repository.join("docs/agent-contract.md")).unwrap()
 }
 
+fn documented_command_paths(contract: &str) -> Result<BTreeSet<String>, String> {
+    let grammar = contract
+        .split_once("## Command grammar\n\n```text\n")
+        .and_then(|(_, remainder)| remainder.split_once("\n```"))
+        .map(|(grammar, _)| grammar)
+        .ok_or_else(|| "agent contract must contain a fenced text command grammar".to_owned())?;
+
+    let mut lines = grammar.lines();
+    if lines.next() != Some("repobox") {
+        return Err("command grammar root must be exactly `repobox`".to_owned());
+    }
+
+    let mut paths = BTreeSet::new();
+    let mut current_top_level = None;
+    for line in lines {
+        let top_level = line
+            .strip_prefix("├── ")
+            .or_else(|| line.strip_prefix("└── "));
+        if let Some(entry) = top_level {
+            let name = entry.split_whitespace().next().unwrap_or_default();
+            if name.is_empty() {
+                return Err(format!("empty top-level grammar entry: {line}"));
+            }
+            current_top_level = Some(name.to_owned());
+            if !paths.insert(name.to_owned()) {
+                return Err(format!("duplicate command grammar path: {name}"));
+            }
+            continue;
+        }
+
+        let child = line
+            .strip_prefix("│   ├── ")
+            .or_else(|| line.strip_prefix("│   └── "));
+        if let Some(entry) = child {
+            let name = entry.split_whitespace().next().unwrap_or_default();
+            let top_level = current_top_level
+                .as_deref()
+                .ok_or_else(|| format!("nested grammar entry has no parent: {line}"))?;
+            if name.is_empty() {
+                return Err(format!("empty nested grammar entry: {line}"));
+            }
+            let path = format!("{top_level} {name}");
+            if !paths.insert(path.clone()) {
+                return Err(format!("duplicate command grammar path: {path}"));
+            }
+            continue;
+        }
+
+        if !line.is_empty() {
+            return Err(format!("unrecognized command grammar line: {line}"));
+        }
+    }
+    Ok(paths)
+}
+
+fn binary_agent_context() -> serde_json::Value {
+    let output = Command::cargo_bin("repobox")
+        .unwrap()
+        .args(["agent-context", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn binary_command_paths(context: &serde_json::Value) -> BTreeSet<String> {
+    fn collect(command: &serde_json::Value, prefix: &str, paths: &mut BTreeSet<String>) {
+        let Some(subcommands) = command["subcommands"].as_array() else {
+            return;
+        };
+        for subcommand in subcommands {
+            let name = subcommand["name"].as_str().expect("command has a name");
+            let path = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix} {name}")
+            };
+            paths.insert(path.clone());
+            if prefix.is_empty() {
+                collect(subcommand, &path, paths);
+            }
+        }
+    }
+
+    let mut paths = BTreeSet::new();
+    collect(&context["data"]["commands"], "", &mut paths);
+    paths
+}
+
+#[test]
+fn documented_command_grammar_matches_the_binary() {
+    let contract = agent_contract();
+    let context = binary_agent_context();
+    let documented = documented_command_paths(&contract).unwrap();
+    let binary = binary_command_paths(&context);
+
+    assert_eq!(
+        documented, binary,
+        "the fenced command grammar must exactly match the binary through its second level"
+    );
+}
+
+#[test]
+fn command_grammar_parser_rejects_structural_drift() {
+    let contract = agent_contract();
+    let grammar = contract
+        .split_once("## Command grammar\n\n```text\n")
+        .and_then(|(_, remainder)| remainder.split_once("\n```"))
+        .map(|(grammar, _)| grammar)
+        .expect("agent contract contains a fenced text command grammar");
+    let malformed = [
+        ("wrong root", grammar.replacen("repobox", "not-repobox", 1)),
+        (
+            "missing root",
+            grammar
+                .strip_prefix("repobox\n")
+                .expect("fixture starts with the command root")
+                .to_owned(),
+        ),
+        (
+            "duplicate path",
+            grammar.replacen("├── init\n", "├── init\n├── init\n", 1),
+        ),
+        (
+            "unrecognized line",
+            grammar.replacen("├── init\n", "├── init\nhelper\n", 1),
+        ),
+        (
+            "child without parent",
+            grammar.replacen("├── init\n", "│   ├── orphan\n├── init\n", 1),
+        ),
+        (
+            "extra child below the second level",
+            grammar.replacen("│   ├── up\n", "│   ├── up\n│   │   └── helper\n", 1),
+        ),
+    ];
+
+    for (case, malformed_grammar) in malformed {
+        let fixture = contract.replacen(grammar, &malformed_grammar, 1);
+        assert!(
+            documented_command_paths(&fixture).is_err(),
+            "grammar parser accepted {case}"
+        );
+    }
+}
+
 #[test]
 fn stack_error_codes_are_documented() {
     validate_stack_error_table(&agent_contract()).unwrap();
