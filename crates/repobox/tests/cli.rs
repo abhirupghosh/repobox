@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
@@ -1198,6 +1198,14 @@ fn stack_state_is_atomic_private_and_secret_free() {
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
     );
+    assert_eq!(
+        fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
     for lock in ["state.lock", "state.launch.lock"] {
         assert_eq!(
             fs::metadata(path.parent().unwrap().join(lock))
@@ -1213,9 +1221,18 @@ fn stack_state_is_atomic_private_and_secret_free() {
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect::<std::collections::BTreeSet<_>>();
+    let endpoint_name = state["processes"][0]["native_control"]["endpoint_name"]
+        .as_str()
+        .unwrap();
+    assert_eq!(endpoint_name, "native-api.sock");
+    let endpoint = path.parent().unwrap().join(endpoint_name);
+    let endpoint_metadata = fs::symlink_metadata(&endpoint).unwrap();
+    assert!(endpoint_metadata.file_type().is_socket());
+    assert_eq!(endpoint_metadata.permissions().mode() & 0o777, 0o600);
     assert_eq!(
         artifacts,
         std::collections::BTreeSet::from([
+            endpoint_name.into(),
             "state.json".into(),
             "state.launch.lock".into(),
             "state.lock".into(),
