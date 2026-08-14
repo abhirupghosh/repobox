@@ -3,7 +3,7 @@
 **Status:** ready for dispatch, pending the decisions in §4
 **Date:** 2026-08-09
 **Design:** [`sandboxed-stacks.md`](sandboxed-stacks.md) (adversarially verified)
-**Binding package definitions:** [`sandboxed-stacks-packages.json`](sandboxed-stacks-packages.json) — 58 work packages; each package's `corrections[]` entries **override** its drafted text.
+**Binding package definitions:** [`sandboxed-stacks-packages.json`](sandboxed-stacks-packages.json) — 61 work packages; each package's `corrections[]` entries **override** its drafted text.
 
 This plan was produced by 7 planning agents (one per track) and then adversarially reviewed by 3 independent verifiers (codebase grounding, agent-executability, scope/sizing) against the live checkouts. The reviewers' 29 blocker and 46 major findings are folded in: every dependency edge now resolves, every contested file has exactly one owner, sizes are honest, and acceptance commands were repaired where they could never pass (inverted `grep -qv .` idioms, `cargo run` outside a fixture workspace, line-wrapped grep targets).
 
