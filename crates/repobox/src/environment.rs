@@ -1748,6 +1748,7 @@ impl<'a> EnvironmentManager<'a> {
                         &preflight.argv,
                         &runtime,
                         &preflight.backend_root,
+                        &self.cancellation,
                     )
                     .await
                 })
