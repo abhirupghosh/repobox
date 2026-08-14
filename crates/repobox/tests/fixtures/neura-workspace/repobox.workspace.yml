@@ -80,7 +80,8 @@
 #                                     Infisical's preprod payload carries NODE_ENV=production)
 #
 # state.postgres
-#   images/ports (pgvector/pgvector:pg18, :16432)  — platform/docker/CLAUDE.md:17,29
+#   image/ports/command (pgvector/pgvector:pg18, 16432:5432, postgres)
+#     — platform/docker/CLAUDE.md:17,29; apps/cli-admin/src/cli_admin/commands/setup.py:23-31
 #   env vars (DATABASE_URL, ALEMBIC_DATABASE_URL, NEURA_DB_URL)
 #                                                   — platform/neura.config.deploy.yaml:19 provider block
 #   preflight                                      — *** CORRECTION vs design draft ***
@@ -93,15 +94,17 @@
 #     Real invocation: `python scripts/db_preflight.py --mode quick`.
 #
 # state.redis
-#   image/port/args (redis:8-alpine, :16379, --maxmemory-policy allkeys-lru)
-#                                        — platform/docker/CLAUDE.md:18,30
+#   image/ports/command (redis:8-alpine, 16379:6379,
+#     redis-server --maxmemory-policy allkeys-lru)
+#     — platform/docker/CLAUDE.md:18,30; docs/features/sandboxed-stacks.md:166
 #   the app rejects `noeviction` at boot — platform/apps/api/src/app/core/rate_limit.py:77-78,286-386
 #     (`validate_maxmemory_policy` raises on an unsafe policy; comment at
 #     line 77-78: "`noeviction` is unsafe — under memory pressure the cache
 #     stops accepting [writes]")
 #
 # state.blob
-#   image/port (cgr.dev/chainguard/minio:latest, :16900) — platform/docker/CLAUDE.md:19,31
+#   image/ports/command (cgr.dev/chainguard/minio:latest, 16900:9000, server /data)
+#     — platform/docker/CLAUDE.md:19,31; apps/cli-admin/src/cli_admin/commands/setup.py:41-52
 #   off.tier_override.storage = platform                 — platform/packages/neura-config/src/neura_config/schema.py:11
 #     (`class Tier(str, Enum)`: customer | docker | platform)
 #   S3_KEY_PREFIX default                                — platform/neura.config.deploy.yaml:87
@@ -122,12 +125,15 @@
 #       'off' in yaml.safe_load(...)['state']['blob']                  (was False key)
 #
 # state.temporal
-#   image/port (temporalio/temporal:latest, :17233)   — platform/docker/CLAUDE.md:20,32
+#   image/ports/command (temporalio/temporal:latest, 17233:7233,
+#     server start-dev --ip 0.0.0.0 --namespace default)
+#     — platform/docker/CLAUDE.md:20,32; apps/cli-admin/src/cli_admin/commands/setup.py:62-76
 #   env vars (NEURA_TEMPORAL_HOST/_NAMESPACE/_API_KEY)
 #                                                      — platform/neura.config.deploy.yaml:106-108
 #
 # state.nats
-#   image/port (nats:2.12-alpine, :16222)  — platform/docker/CLAUDE.md:21,33
+#   image/ports/command (nats:2.12-alpine, 16222:4222, --jetstream)
+#     — platform/docker/CLAUDE.md:21,33; apps/cli-admin/src/cli_admin/commands/setup.py:78-84
 #   NEURA_NATS_URL                      — platform/neura.config.deploy.yaml:116
 #
 # secrets
@@ -213,7 +219,7 @@ state:
       postgres_version: "18"
       replicas: 1
       runtime_role: pepper_app
-    local:  { image: "pgvector/pgvector:pg18", port: 16432 }
+    local: { image: "pgvector/pgvector:pg18", host_port: 16432, container_port: 5432, command: [postgres] }
     env:
       DATABASE_URL:         pooled
       ALEMBIC_DATABASE_URL: { direct: true, refuse_when_shared: true }
@@ -222,7 +228,7 @@ state:
 
   redis:
     default_mode: local
-    local: { image: "redis:8-alpine", port: 16379, args: [--maxmemory-policy, allkeys-lru] }
+    local: { image: "redis:8-alpine", host_port: 16379, container_port: 6379, command: [redis-server, --maxmemory-policy, allkeys-lru] }
     env: { REDIS_URL: url }
     namespace_env: REDIS_KEY_PREFIX
 
@@ -230,19 +236,19 @@ state:
     default_mode: "off"                                  # quoted — see header note; YAML 1.1 (PyYAML) coerces bare off→False
     "off":  { tier_override: { storage: platform } }      # skips S3 validation at boot
     shared: { }                                            # preprod bucket, prefixed writes
-    local:  { image: "cgr.dev/chainguard/minio:latest", port: 16900 }
+    local: { image: "cgr.dev/chainguard/minio:latest", host_port: 16900, container_port: 9000, command: [server, /data] }
     env: { S3_ENDPOINT_URL: endpoint, KB_STORAGE_PRESIGN_ENDPOINT: endpoint }
     namespace_env: S3_KEY_PREFIX
 
   temporal:
     default_mode: shared
-    local: { image: "temporalio/temporal:latest", port: 17233 }
+    local: { image: "temporalio/temporal:latest", host_port: 17233, container_port: 7233, command: [server, start-dev, --ip, 0.0.0.0, --namespace, default] }
     env: { NEURA_TEMPORAL_HOST: hostport, NEURA_TEMPORAL_API_KEY: clear_when_local }
     namespace_env: NEURA_TEMPORAL_NAMESPACE
 
   nats:
     default_mode: "off"                                  # quoted — see header note; YAML 1.1 (PyYAML) coerces bare off→False
-    local: { image: "nats:2.12-alpine", port: 16222 }
+    local: { image: "nats:2.12-alpine", host_port: 16222, container_port: 4222, command: [--jetstream] }
     env: { NEURA_NATS_URL: url }
 
 secrets:
