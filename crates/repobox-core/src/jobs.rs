@@ -140,6 +140,44 @@ pub struct JobStore {
     path: PathBuf,
 }
 
+trait DurableFile: Write {
+    fn sync_all_durable(&self) -> std::io::Result<()>;
+}
+
+impl DurableFile for fs::File {
+    fn sync_all_durable(&self) -> std::io::Result<()> {
+        self.sync_all()
+    }
+}
+
+trait DurableAppend {
+    fn create_parent(&self, parent: &Path) -> std::io::Result<()>;
+    fn open(&self, path: &Path) -> std::io::Result<Box<dyn DurableFile>>;
+    fn sync_parent(&self, parent: &Path) -> std::io::Result<()>;
+}
+
+struct FilesystemDurableAppend;
+
+impl DurableAppend for FilesystemDurableAppend {
+    fn create_parent(&self, parent: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(parent)
+    }
+
+    fn open(&self, path: &Path) -> std::io::Result<Box<dyn DurableFile>> {
+        Ok(Box::new(
+            OpenOptions::new().create(true).append(true).open(path)?,
+        ))
+    }
+
+    fn sync_parent(&self, parent: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        fs::File::open(parent)?.sync_all()?;
+        #[cfg(not(unix))]
+        let _ = parent;
+        Ok(())
+    }
+}
+
 impl JobStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
@@ -178,22 +216,23 @@ impl JobStore {
     /// Append a destructive-operation checkpoint and make both the record and
     /// its containing directory durable before the next provider side effect.
     pub fn append_fsynced(&self, job: &JobRecord) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
+        self.append_fsynced_with(job, &FilesystemDurableAppend)
+    }
+
+    fn append_fsynced_with(&self, job: &JobRecord, durable: &dyn DurableAppend) -> Result<()> {
+        let parent = self.path.parent();
+        if let Some(parent) = parent {
+            durable.create_parent(parent)?;
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
+        let mut file = durable.open(&self.path)?;
         serde_json::to_writer(&mut file, job).map_err(|error| {
             RepoboxError::new(ErrorKind::Runtime, "job_encode_failed", error.to_string())
         })?;
         file.write_all(b"\n")?;
         file.flush()?;
-        file.sync_all()?;
-        #[cfg(unix)]
-        if let Some(parent) = self.path.parent() {
-            fs::File::open(parent)?.sync_all()?;
+        file.sync_all_durable()?;
+        if let Some(parent) = parent {
+            durable.sync_parent(parent)?;
         }
         Ok(())
     }
@@ -253,7 +292,92 @@ impl JobStore {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum FailAt {
+        Write,
+        Flush,
+        FileSync,
+        DirectorySync,
+    }
+
+    struct FaultState {
+        fail_at: Option<FailAt>,
+        events: Vec<&'static str>,
+        bytes: Vec<u8>,
+    }
+
+    struct FaultFile(Arc<Mutex<FaultState>>);
+
+    impl Write for FaultFile {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            let mut state = self.0.lock().unwrap();
+            if !state.events.contains(&"write") {
+                state.events.push("write");
+            }
+            if state.fail_at == Some(FailAt::Write) {
+                return Err(std::io::Error::other("injected write failure"));
+            }
+            state.bytes.extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            let mut state = self.0.lock().unwrap();
+            state.events.push("flush");
+            if state.fail_at == Some(FailAt::Flush) {
+                return Err(std::io::Error::other("injected flush failure"));
+            }
+            Ok(())
+        }
+    }
+
+    impl DurableFile for FaultFile {
+        fn sync_all_durable(&self) -> std::io::Result<()> {
+            let mut state = self.0.lock().unwrap();
+            state.events.push("file_sync");
+            if state.fail_at == Some(FailAt::FileSync) {
+                return Err(std::io::Error::other("injected file sync failure"));
+            }
+            Ok(())
+        }
+    }
+
+    struct FaultDurability(Arc<Mutex<FaultState>>);
+
+    impl FaultDurability {
+        fn new(fail_at: Option<FailAt>) -> Self {
+            Self(Arc::new(Mutex::new(FaultState {
+                fail_at,
+                events: Vec::new(),
+                bytes: Vec::new(),
+            })))
+        }
+    }
+
+    impl DurableAppend for FaultDurability {
+        fn create_parent(&self, _parent: &Path) -> std::io::Result<()> {
+            self.0.lock().unwrap().events.push("create_parent");
+            Ok(())
+        }
+
+        fn open(&self, _path: &Path) -> std::io::Result<Box<dyn DurableFile>> {
+            self.0.lock().unwrap().events.push("open");
+            Ok(Box::new(FaultFile(Arc::clone(&self.0))))
+        }
+
+        fn sync_parent(&self, _parent: &Path) -> std::io::Result<()> {
+            let mut state = self.0.lock().unwrap();
+            state.events.push("directory_sync");
+            if state.fail_at == Some(FailAt::DirectorySync) {
+                return Err(std::io::Error::other("injected directory sync failure"));
+            }
+            Ok(())
+        }
+    }
 
     #[test]
     fn ledger_returns_latest_snapshot_per_job() {
@@ -318,6 +442,45 @@ mod tests {
             "stack-prune:xata:org/project:preprod",
             ["branch-id"],
         );
+
+        let successful = FaultDurability::new(None);
+        store.append_fsynced_with(&job, &successful).unwrap();
+        let successful = successful.0.lock().unwrap();
+        assert_eq!(
+            successful.events,
+            [
+                "create_parent",
+                "open",
+                "write",
+                "flush",
+                "file_sync",
+                "directory_sync"
+            ]
+        );
+        assert_eq!(successful.bytes.last(), Some(&b'\n'));
+        drop(successful);
+
+        for fail_at in [
+            FailAt::Write,
+            FailAt::Flush,
+            FailAt::FileSync,
+            FailAt::DirectorySync,
+        ] {
+            let injected = FaultDurability::new(Some(fail_at));
+            assert!(store.append_fsynced_with(&job, &injected).is_err());
+            let events = &injected.0.lock().unwrap().events;
+            let failed = match fail_at {
+                FailAt::Write => "write",
+                FailAt::Flush => "flush",
+                FailAt::FileSync => "file_sync",
+                FailAt::DirectorySync => "directory_sync",
+            };
+            assert_eq!(
+                events.last(),
+                Some(&failed),
+                "no later stage runs after {fail_at:?}"
+            );
+        }
 
         store.append_fsynced(&job).unwrap();
 

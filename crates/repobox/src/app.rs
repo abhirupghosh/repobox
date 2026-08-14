@@ -3142,10 +3142,23 @@ fn planning_provider(config: &RepoboxConfig) -> Result<Box<dyn DatabaseProvider>
 }
 
 fn confirm(cli: &Cli, message: &str) -> Result<()> {
+    confirm_with(cli, message, io::stdin().is_terminal(), || {
+        let mut response = String::new();
+        io::stdin().read_line(&mut response)?;
+        Ok(response)
+    })
+}
+
+fn confirm_with(
+    cli: &Cli,
+    message: &str,
+    interactive: bool,
+    mut read_response: impl FnMut() -> Result<String>,
+) -> Result<()> {
     if cli.dry_run || cli.yes {
         return Ok(());
     }
-    if cli.no_input || !io::stdin().is_terminal() {
+    if cli.no_input || !interactive {
         return Err(
             RepoboxError::new(ErrorKind::Usage, "confirmation_required", message)
                 .with_suggestion("Review with `--dry-run --json`, then rerun with `--yes`."),
@@ -3153,8 +3166,7 @@ fn confirm(cli: &Cli, message: &str) -> Result<()> {
     }
     eprint!("{message} [y/N] ");
     io::stderr().flush()?;
-    let mut response = String::new();
-    io::stdin().read_line(&mut response)?;
+    let response = read_response()?;
     if matches!(response.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
         Ok(())
     } else {
@@ -3263,18 +3275,25 @@ mod tests {
     use repobox_core::provider::DatabaseProvider;
     use repobox_core::{ErrorKind, RepoboxError};
     use std::collections::BTreeMap;
+    use std::fs;
     use std::path::PathBuf;
 
     use super::{
         AuthPending, OperationCancellation, RemoteStackFactory, agent_runtime_guidance,
-        compose_runtime_variables, database_connection_guidance, finish_compose_shutdown,
-        planning_provider, stack_command_with_factory, stack_process_needs_runtime_environment,
+        compose_runtime_variables, confirm_with, database_connection_guidance,
+        finish_compose_shutdown, planning_provider, stack_command_with_factory,
+        stack_process_needs_runtime_environment,
     };
-    use crate::cli::{Cli, ColorChoice, StackCommand, StackPruneArgs};
+    use crate::cli::{
+        Cli, ColorChoice, EnvironmentSelector, StackCommand, StackListArgs, StackPruneArgs,
+    };
     use crate::output::Output;
 
     struct CountingRemoteFactory {
+        credential_loads: AtomicUsize,
         provider_calls: AtomicUsize,
+        network_reads: AtomicUsize,
+        deletes: AtomicUsize,
     }
 
     impl RemoteStackFactory for CountingRemoteFactory {
@@ -3282,8 +3301,13 @@ mod tests {
             &self,
             _context: &crate::context::ProjectContext,
         ) -> repobox_core::Result<Box<dyn DatabaseProvider>> {
+            self.credential_loads.fetch_add(1, Ordering::SeqCst);
             self.provider_calls.fetch_add(1, Ordering::SeqCst);
-            unreachable!("approval must precede provider construction")
+            Err(RepoboxError::new(
+                ErrorKind::Runtime,
+                "injected_provider_construction",
+                "provider construction reached",
+            ))
         }
 
         fn stamp_runner(&self) -> &dyn crate::stamp::StampRunner {
@@ -3437,8 +3461,8 @@ services:
         assert_eq!(guidance["tls_mode"], "verify-full");
     }
 
-    #[test]
-    fn stack_remote_dependencies_are_xata_only_and_local_paths_are_provider_free() {
+    #[tokio::test]
+    async fn stack_remote_dependencies_are_xata_only_and_local_paths_are_provider_free() {
         let mut config = RepoboxConfig::from_yaml(
             r#"
 version: 1
@@ -3481,15 +3505,140 @@ services:
         assert_eq!(targets[0].database, "prj_demo");
         assert_eq!(targets[1].database, "prj_other");
 
-        // Provider construction is confined to stack_command's remote registry
-        // branch; ordinary local stack dispatch does not call this target gate.
-        assert!(!matches!(
-            crate::cli::StackCommand::List(crate::cli::StackListArgs {
-                environment: crate::cli::EnvironmentSelector::default(),
+        let factory = CountingRemoteFactory {
+            credential_loads: AtomicUsize::new(0),
+            provider_calls: AtomicUsize::new(0),
+            network_reads: AtomicUsize::new(0),
+            deletes: AtomicUsize::new(0),
+        };
+        let repository = tempfile::tempdir().unwrap();
+        let local = stack_command_with_factory(
+            &Cli {
+                dry_run: false,
+                json: false,
+                yes: false,
+                no_input: true,
+                repo: None,
+                color: ColorChoice::Never,
+                command: None,
+            },
+            &Output::new(false, ColorChoice::Never),
+            repository.path(),
+            StackCommand::List(StackListArgs {
+                environment: EnvironmentSelector::default(),
                 remote: false,
             }),
-            crate::cli::StackCommand::Prune(_)
-        ));
+            &OperationCancellation::default(),
+            &factory,
+        )
+        .await;
+        assert_eq!(local.unwrap_err().code, "workspace_manifest_not_found");
+        assert_eq!(factory.credential_loads.load(Ordering::SeqCst), 0);
+        assert_eq!(factory.provider_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(factory.network_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(factory.deletes.load(Ordering::SeqCst), 0);
+
+        for (label, dry_run, yes, no_input, interactive, response, expected) in [
+            ("yes", false, true, true, false, "", Ok(())),
+            ("dry_run", true, false, true, false, "", Ok(())),
+            (
+                "no_input",
+                false,
+                false,
+                true,
+                true,
+                "yes",
+                Err("confirmation_required"),
+            ),
+            (
+                "non_tty",
+                false,
+                false,
+                false,
+                false,
+                "yes",
+                Err("confirmation_required"),
+            ),
+            ("interactive_yes", false, false, false, true, "yes", Ok(())),
+            (
+                "interactive_decline",
+                false,
+                false,
+                false,
+                true,
+                "no",
+                Err("operation_canceled"),
+            ),
+        ] {
+            let decision_cli = Cli {
+                dry_run,
+                json: false,
+                yes,
+                no_input,
+                repo: None,
+                color: ColorChoice::Never,
+                command: None,
+            };
+            let result = confirm_with(&decision_cli, "confirm?", interactive, || {
+                Ok(response.to_owned())
+            });
+            match expected {
+                Ok(()) => assert!(result.is_ok(), "approval row {label}"),
+                Err(code) => assert_eq!(result.unwrap_err().code, code, "approval row {label}"),
+            }
+        }
+
+        fs::write(
+            repository
+                .path()
+                .join(repobox_core::config::CONFIG_FILE_NAME),
+            r#"
+version: 1
+project: { id: 018f2c9a-1234-7123-8123-123456789abc, name: demo }
+runtime: { driver: native, native: { command: ["true"] } }
+services:
+  db:
+    kind: postgres
+    primary: true
+    local: {}
+    remote: { provider: xata, organization: acme, project: prj_demo, base_branch: preprod }
+    env: { pooled: DATABASE_URL, direct: DIRECT_DATABASE_URL }
+"#,
+        )
+        .unwrap();
+
+        for (dry_run, yes) in [(false, true), (true, false)] {
+            let allowed = CountingRemoteFactory {
+                credential_loads: AtomicUsize::new(0),
+                provider_calls: AtomicUsize::new(0),
+                network_reads: AtomicUsize::new(0),
+                deletes: AtomicUsize::new(0),
+            };
+            let result = stack_command_with_factory(
+                &Cli {
+                    dry_run,
+                    json: false,
+                    yes,
+                    no_input: true,
+                    repo: None,
+                    color: ColorChoice::Never,
+                    command: None,
+                },
+                &Output::new(false, ColorChoice::Never),
+                repository.path(),
+                StackCommand::Prune(StackPruneArgs {
+                    older_than: Some("72h".to_owned()),
+                }),
+                &OperationCancellation::default(),
+                &allowed,
+            )
+            .await;
+            assert_eq!(result.unwrap_err().code, "injected_provider_construction");
+            assert_eq!(allowed.credential_loads.load(Ordering::SeqCst), 1);
+            assert_eq!(allowed.provider_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(allowed.network_reads.load(Ordering::SeqCst), 0);
+            assert_eq!(allowed.deletes.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]
@@ -3504,7 +3653,10 @@ services:
             command: None,
         };
         let factory = CountingRemoteFactory {
+            credential_loads: AtomicUsize::new(0),
             provider_calls: AtomicUsize::new(0),
+            network_reads: AtomicUsize::new(0),
+            deletes: AtomicUsize::new(0),
         };
         let repository = tempfile::tempdir().unwrap();
         let result = stack_command_with_factory(
@@ -3519,7 +3671,51 @@ services:
         )
         .await;
         assert_eq!(result.unwrap_err().code, "confirmation_required");
+        assert_eq!(factory.credential_loads.load(Ordering::SeqCst), 0);
         assert_eq!(factory.provider_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(factory.network_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(factory.deletes.load(Ordering::SeqCst), 0);
+
+        for (dry_run, yes, no_input, interactive, response, expected_code) in [
+            (false, true, true, false, "", None),
+            (true, false, true, false, "", None),
+            (
+                false,
+                false,
+                true,
+                true,
+                "yes",
+                Some("confirmation_required"),
+            ),
+            (
+                false,
+                false,
+                false,
+                false,
+                "yes",
+                Some("confirmation_required"),
+            ),
+            (false, false, false, true, "yes", None),
+            (false, false, false, true, "no", Some("operation_canceled")),
+        ] {
+            let decision_cli = Cli {
+                dry_run,
+                json: false,
+                yes,
+                no_input,
+                repo: None,
+                color: ColorChoice::Never,
+                command: None,
+            };
+            let decision = confirm_with(&decision_cli, "confirm?", interactive, || {
+                Ok(response.to_owned())
+            });
+            if let Some(code) = expected_code {
+                assert_eq!(decision.unwrap_err().code, code);
+            } else {
+                assert!(decision.is_ok());
+            }
+        }
     }
 
     #[test]
