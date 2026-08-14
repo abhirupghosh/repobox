@@ -231,7 +231,7 @@ fn install_live_shims(repository: &Path, marker: &Path) {
     fs::write(
         &uv,
         format!(
-            "#!/bin/sh\nif [ -n \"${{REPOBOX_STAMP_OPERATION:-}}\" ]; then\n  printf 'stamp:%s\\n' \"$REPOBOX_STAMP_OPERATION\" >> '{}'\n  if [ \"$REPOBOX_STAMP_OPERATION\" = runtime_role ]; then\n    if [ -f '{}' ] && [ \"$(sed -n '1p' '{}')\" != \"$REPOBOX_STAMP_PASSWORD\" ]; then\n      exit 92\n    fi\n    umask 077\n    printf '%s\\n' \"$REPOBOX_STAMP_PASSWORD\" > '{}'\n  fi\n  printf '{{\"status\":\"matching\"}}\\n'\nelse\n  case \"$*\" in\n    *db_preflight.py*)\n      printf 'preflight\\n' >> '{}'\n      printf '{{\"ok\":true,\"checks\":[{}]}}\\n'\n      ;;\n    *)\n      printf 'process\\n' >> '{}'\n      trap 'exit 0' TERM INT\n      sleep 30 &\n      wait\n      ;;\n  esac\nfi\n",
+            "#!/bin/sh\nif [ -n \"${{REPOBOX_STAMP_OPERATION:-}}\" ]; then\n  cat >/dev/null\n  printf 'stamp:%s\\n' \"$REPOBOX_STAMP_OPERATION\" >> '{}'\n  if [ \"$REPOBOX_STAMP_OPERATION\" = runtime_role ]; then\n    if [ -f '{}' ] && [ \"$(sed -n '1p' '{}')\" != \"$REPOBOX_STAMP_PASSWORD\" ]; then\n      exit 92\n    fi\n    umask 077\n    printf '%s\\n' \"$REPOBOX_STAMP_PASSWORD\" > '{}'\n  fi\n  printf '{{\"status\":\"matching\"}}\\n'\nelse\n  case \"$*\" in\n    *db_preflight.py*)\n      printf 'preflight\\n' >> '{}'\n      printf '{{\"ok\":true,\"checks\":[{}]}}\\n'\n      ;;\n    *)\n      printf 'process\\n' >> '{}'\n      trap 'exit 0' TERM INT\n      sleep 30 &\n      wait\n      ;;\n  esac\nfi\n",
             marker.display(),
             repository.join("runtime-password").display(),
             repository.join("runtime-password").display(),
