@@ -53,7 +53,7 @@ code PR targets (see **Branch and PR rules** for the cross-repo closing rule).
 |---|---|---|
 | P0 — spike + prerequisites | [#11](https://github.com/abhirupghosh/repobox/issues/11) | P0-1 … P0-8, incl. P0-7F |
 | P1A — config + CLI | [#12](https://github.com/abhirupghosh/repobox/issues/12) | P1A-1 … P1A-7 |
-| P1B — resolver + secrets | [#13](https://github.com/abhirupghosh/repobox/issues/13) | P1B-1 … P1B-10 |
+| P1B — resolver + secrets | [#13](https://github.com/abhirupghosh/repobox/issues/13) | P1B-1 … P1B-11, incl. cross-repo P1B-11M |
 | P2 — branchable data | [#14](https://github.com/abhirupghosh/repobox/issues/14) | P2-1 … P2-8 |
 | P3 — containers | [#15](https://github.com/abhirupghosh/repobox/issues/15) | P3-1 … P3-8 |
 | P4 — hosted + images | [#16](https://github.com/abhirupghosh/repobox/issues/16) | P4-1 … P4-8 |
@@ -190,7 +190,10 @@ is binding, and `depends_on` serializes edits to a shared file so they never rac
 | `crates/repobox-provider-xata/src/client.rs` | Xata observed list/get using validated same-response control-plane `Date` only | P2-7 after P2-2 → P2-5; no other client behavior or provider edit |
 | `crates/repobox-core/src/jobs.rs` | additive `append_fsynced` for EnvironmentPrune file+directory durable checkpoints | P2-7; existing schema/kinds/append/callers unchanged |
 | `crates/repobox-core/src/config.rs` | detection fix: optional `compose_service` under `Native` | P1A-1 (`WorkspaceConfig` lives in `workspace.rs`, **not** here) |
+| `crates/repobox-core/src/workspace.rs` | strict backend-secret schema extension | P1A-3 creates; P1B-11 extends compatibly; P4-4/P4-8 append after P1B-11 |
 | `crates/repobox-core/src/stack.rs` | wire types (`BindingMode`, `ModeSource`, `GuardCode`, `StackPlan`, `StackStatus`) | AX-3 — everyone else imports |
+| `crates/repobox/src/secrets.rs` | secret materialization | serialized P1B-4 → P1B-10 → P1B-11; preserve unrelated source behavior |
+| `crates/repobox/src/stack.rs` | resolver and runtime composition | serialized P1A-5 → P1A-6 → P1B-1 → P1B-2 → P1B-3 → P1B-7 → P1B-8 → P1B-9 → P1B-10 → P1B-11 → P2-7 |
 | `crates/repobox/tests/cli.rs` | stack CLI assertions | AX-3 — other test packages add their own `*.rs` (`contract_docs.rs`, `agent_context.rs`, `golden.rs`) |
 | `docs/agent-contract.md` | error-code table format + drift test | AX-4 (append-only); P2-7 appends only its `stack list`/`stack prune` grammar rows, then AX-7 performs the final command-grammar/connection refresh after P2-7 |
 | `scripts/generate-schemas.sh` loop + `contract_schemas()` | extend once; additions append behind it | AX-3 |
