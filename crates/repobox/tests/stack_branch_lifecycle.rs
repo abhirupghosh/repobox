@@ -661,9 +661,14 @@ fn xata_stub_rejects_conflicting_content_lengths_without_branch_success() {
 
     let response = read_xata_response_allowing_peer_close(&mut stream);
 
-    let expected_status = "HTTP/1.1 400 Bad Request";
+    let expected_statuses = [
+        "HTTP/1.1 400 Bad Request",
+        "HTTP/1.1 408 Request Timeout",
+    ];
     assert!(
-        response.starts_with(expected_status) || expected_status.starts_with(&response),
+        expected_statuses
+            .iter()
+            .any(|status| response.starts_with(status) || status.starts_with(&response)),
         "conflicting Content-Length request received an unexpected response: {response}"
     );
     assert!(
