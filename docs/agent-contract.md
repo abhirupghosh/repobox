@@ -83,6 +83,14 @@ All help pages include concrete examples. Long prose is available through `repob
 - `--environment NAME` selects a data environment on relevant commands. It
   takes precedence over `REPOBOX_ENV`, which takes precedence over the current
   Git branch.
+- `stack up` accepts repeatable `--local SERVICE`, `--shared SERVICE`,
+  `--branch SERVICE`, `--hosted SERVICE`, and `--off SERVICE` mode selections.
+  `--write` grants the separately confirmed, one-invocation shared-Postgres
+  app-role escalation; it is not a persistent setting.
+- Stack resolution is `flag > environment > guard > manifest`. `REPOBOX_LOCAL`
+  and `REPOBOX_BRANCH` provide the corresponding environment selections. A
+  guard override is always represented in structured output; it is never
+  applied silently.
 
 For non-interactive approved mutation, use all applicable controls:
 
@@ -168,6 +176,15 @@ Diagnostics, progress, warnings, update notices, and errors use stderr. JSON err
 ```
 
 No ANSI reaches a non-TTY stream. JSON mode never emits ANSI.
+
+### Stack payloads
+
+`stack up --dry-run --json` emits a `stack_plan` and exits without mutating
+providers or local state. `stack status --json` emits a `stack_status`. Their
+committed schemas are [stack-plan-v1.json](schemas/stack-plan-v1.json) and
+[stack-status-v1.json](schemas/stack-status-v1.json). Every resolved binding
+carries `mode` and `mode_source` (`flag`, `env`, `guard`, or `manifest`), and
+may carry a `guard` object whose `code` is one of the stable stack error codes.
 
 ## Database connection profile
 
@@ -344,4 +361,6 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 - Additive fields and commands are allowed in v0.x; consumers must ignore unknown response fields.
 - Field removal, semantic reuse, or exit-code reassignment requires a major version.
 - Committed schemas under `docs/schemas/` are regenerated and diffed in CI.
+- Stack payloads use the same additive-only `schema_version: 1` boundary and
+  the same committed-schema CI diff.
 - Update checks are at most daily, go to stderr, skip JSON/CI, and can be disabled with `REPOBOX_NO_UPDATE_CHECK=1`.
