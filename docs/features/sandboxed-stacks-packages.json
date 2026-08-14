@@ -6104,11 +6104,11 @@
    "acceptance": [
     {
      "check": "The command-grammar drift test passes in both directions.",
-     "command": "cargo test -p repobox --test contract_docs documented_command_grammar_matches_the_binary"
+     "command": "cargo test -p repobox --test contract_docs --locked -- --list | grep -qx 'documented_command_grammar_matches_the_binary: test' && cargo test -p repobox --test contract_docs --locked documented_command_grammar_matches_the_binary -- --exact"
     },
     {
      "check": "The command-path grammar parser fails closed on malformed roots, duplicate paths, unrecognized lines, and extra children.",
-     "command": "cargo test -p repobox --test contract_docs command_grammar_parser_rejects_structural_drift -- --exact"
+     "command": "cargo test -p repobox --test contract_docs --locked -- --list | grep -qx 'command_grammar_parser_rejects_structural_drift: test' && cargo test -p repobox --test contract_docs --locked command_grammar_parser_rejects_structural_drift -- --exact"
     },
     {
      "check": "The workspace documentation pins the collision-resistant RepoboxPaths state layout, exact artifact names, and narrowly qualified repository-write invariant.",
@@ -6161,7 +6161,8 @@
     "AX-1 PROTOCOL CORRECTION (2026-08-14): AX-1's D1 correction dropped `docs/features/sandboxed-stacks-tasks.md`; it does not exist. AX-7 must link `/docs/features/sandboxed-stacks-protocol.md` in `docs/llms.txt`, assert that retained link and the absence of the dropped ledger link, and treat the protocol content as AX-1-owned and out of scope.",
     "STATE-PATH ACCEPTANCE CORRECTION (2026-08-14): AX-7 acceptance must require the literal `RepoboxPaths::workspace_state`, `/workspaces/`, the `32hex-discriminator`, exact artifact names `generated-config/neura.config.yaml` and `compose.generated.yml`, and the narrowly qualified sentence `Generated runtime artifacts are never written inside a repository.` Generic filenames or an unqualified claim that Repobox never writes inside repositories do not satisfy the binding.",
     "COMMAND-PATH PARSER CORRECTION (2026-08-14): the grammar drift contract compares top-level and second-level command paths only, not inline flags or arguments. The parser must require one literal `repobox` root and fail closed on a wrong or missing root, duplicate paths, every unrecognized nonempty tree line, children without parents, and extra children below the second level; no malformed or deeper line may be silently skipped.",
-    "PARSED-IMAGE CORRECTION (2026-08-14): issue #170 proves `stack up --image` is parsed but ignored by mode resolution. Preserve AX-7's functional controls list as `--local`, `--shared`, `--branch`, `--hosted`, `--off`, and `--write`; do not document `--image` as functional unless its owning implementation issue lands with runtime consumption and provenance tests."
+    "PARSED-IMAGE CORRECTION (2026-08-14): issue #170 proves `stack up --image` is parsed but ignored by mode resolution. Preserve AX-7's functional controls list as `--local`, `--shared`, `--branch`, `--hosted`, `--off`, and `--write`; do not document `--image` as functional unless its owning implementation issue lands with runtime consumption and provenance tests.",
+    "FILTERED-TEST EXISTENCE CORRECTION (2026-08-14): a filtered Cargo test command can exit zero after running zero tests when a required test is absent or renamed. Each named grammar-test acceptance must first run the locked contract-docs test binary with `-- --list` and require an exact `<name>: test` line before running that same locked test name with `-- --exact`; support validation must prove a missing or renamed name makes the acceptance fail."
    ]
   },
   {
