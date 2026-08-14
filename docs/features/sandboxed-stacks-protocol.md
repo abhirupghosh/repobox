@@ -183,11 +183,16 @@ is binding, and `depends_on` serializes edits to a shared file so they never rac
 | `crates/repobox/src/app.rs` | `agent_context()` workspace block | AX-5 |
 | `crates/repobox/src/app.rs` | generated `neura.config.yaml` + `NEURA_CONFIG_PATH` | P1A-6 |
 | `crates/repobox/src/app.rs` | reusable process extraction, Compose log-seam consumption, native-arm delegation | serialized P3-3 → P3-4 → P3-5; P3-3 must not move P1B-9's private stack supervisor |
+| `crates/repobox/src/app.rs` | `Command::Stack` remote list/prune route only; Xata-only + approval gates before credentials/provider activity | P2-7 after P3-3 → P3-4 → P3-5 → P2-5; every other stack/app surface excluded |
 | `crates/repobox/src/cli.rs` | `stack` grammar (verbs + `--remote/--older-than/--hosted/--image`, `logs`, `restart`) | P1A-5 — later packages edit help text only |
+| `crates/repobox/src/stamp.rs` | typed non-secret inspection of exactly one enumerated identity row | P2-7 after P2-5; P2-5 retains write/verify/runtime-role + runner-hardening ownership |
+| `crates/repobox-core/src/provider.rs` | additive default-unsupported observed branch list/get types and methods only | P2-7 after P2-1 → P2-2 → P2-5; existing methods/external implementers unchanged |
+| `crates/repobox-provider-xata/src/client.rs` | Xata observed list/get using validated same-response control-plane `Date` only | P2-7 after P2-2 → P2-5; no other client behavior or provider edit |
+| `crates/repobox-core/src/jobs.rs` | additive `append_fsynced` for EnvironmentPrune file+directory durable checkpoints | P2-7; existing schema/kinds/append/callers unchanged |
 | `crates/repobox-core/src/config.rs` | detection fix: optional `compose_service` under `Native` | P1A-1 (`WorkspaceConfig` lives in `workspace.rs`, **not** here) |
 | `crates/repobox-core/src/stack.rs` | wire types (`BindingMode`, `ModeSource`, `GuardCode`, `StackPlan`, `StackStatus`) | AX-3 — everyone else imports |
 | `crates/repobox/tests/cli.rs` | stack CLI assertions | AX-3 — other test packages add their own `*.rs` (`contract_docs.rs`, `agent_context.rs`, `golden.rs`) |
-| `docs/agent-contract.md` | error-code table format + drift test | AX-4 (append-only); command-grammar/connection refresh is AX-7, serialized by `depends_on` |
+| `docs/agent-contract.md` | error-code table format + drift test | AX-4 (append-only); P2-7 appends only its `stack list`/`stack prune` grammar rows, then AX-7 performs the final command-grammar/connection refresh after P2-7 |
 | `scripts/generate-schemas.sh` loop + `contract_schemas()` | extend once; additions append behind it | AX-3 |
 | Golden files (`crates/repobox/tests/golden/`) | single system | AX-6 |
 | Committed workspace-manifest fixture | one copy; consumers reference it | P1A-3 |
