@@ -115,6 +115,18 @@ impl FakeDocker {
     fn reset_phase(&self) {
         let _ = fs::remove_file(self.state.join("post_phase"));
     }
+
+    fn enable(&self, flag: &str) {
+        fs::write(self.state.join(flag), "").unwrap();
+    }
+
+    fn active_pid(&self) -> u32 {
+        fs::read_to_string(self.state.join("active_pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
 }
 
 const FAKE_DOCKER: &str = r#"#!/bin/sh
@@ -132,6 +144,14 @@ fi
 kind=$1
 verb=$2
 shift 2
+if [ -f "$state/hang_$verb" ]; then
+  printf '%s\n' "$$" > "$state/active_pid"
+  while :; do :; done
+fi
+if [ -f "$state/oversize_$verb" ]; then
+  printf '%s\n' "$$" > "$state/active_pid"
+  while :; do printf '%01024d\n' 0; done
+fi
 if [ "$verb" = ls ]; then
   phase=pre
   [ ! -f "$state/post_phase" ] || phase=post
@@ -260,7 +280,20 @@ fn container_with_attachments(
 }
 
 fn network(id: &str, name: &str, labels: BTreeMap<String, String>) -> Value {
-    json!({"Id": id, "Name": name, "Labels": labels})
+    network_with_containers(id, name, labels, &[])
+}
+
+fn network_with_containers(
+    id: &str,
+    name: &str,
+    labels: BTreeMap<String, String>,
+    container_ids: &[&str],
+) -> Value {
+    let containers = container_ids
+        .iter()
+        .map(|id| ((*id).to_owned(), json!({})))
+        .collect::<serde_json::Map<_, _>>();
+    json!({"Id": id, "Name": name, "Labels": labels, "Containers": containers})
 }
 
 fn volume(name: &str, labels: BTreeMap<String, String>) -> Value {
@@ -304,6 +337,15 @@ fn assert_no_broad_mutation(commands: &[String]) {
             .iter()
             .all(|command| !command.contains("volume rm"))
     );
+}
+
+fn assert_process_reaped(pid: u32) {
+    let status = std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success(), "fake Docker process {pid} survived");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -420,6 +462,101 @@ async fn foreign_same_project_orphan_blocks_start_without_pruning() {
             .any(|command| command.contains(" up --detach"))
     );
     assert_no_broad_mutation(&commands);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn foreign_container_attached_to_owned_network_blocks_start_without_mutation() {
+    let fake = FakeDocker::new(base_project());
+    let (runtime, identity) = durable_runtime(&fake).await;
+    fake.set_ids("pre", "container", &[]);
+    fake.set_ids("pre", "network", &["network-id"]);
+    fake.set_ids("pre", "volume", &[]);
+    fake.set_inspect(
+        "pre",
+        "network",
+        "network-id",
+        network_with_containers(
+            "network-id",
+            "rbx-test_default",
+            labels(&identity),
+            &["foreign-id"],
+        ),
+    );
+    fake.set_inspect(
+        "pre",
+        "container",
+        "foreign-id",
+        container("foreign-id", "foreign-container", BTreeMap::new()),
+    );
+    fake.clear_commands();
+
+    let error = runtime.start(&BTreeMap::new(), true).await.unwrap_err();
+
+    assert_eq!(error.code, "compose_cleanup_identity_ambiguous");
+    let commands = fake.commands();
+    assert!(commands.iter().all(|command| !command.contains(" up")));
+    assert!(commands.iter().all(|command| !command.contains(" rm ")));
+    assert_no_broad_mutation(&commands);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn hanging_docker_inspection_times_out_and_reaps_before_start() {
+    let fake = FakeDocker::new(base_project());
+    let (runtime, _) = durable_runtime(&fake).await;
+    fake.clear_commands();
+    fake.enable("hang_ls");
+
+    let started = std::time::Instant::now();
+    let error = runtime.start(&BTreeMap::new(), true).await.unwrap_err();
+
+    assert_eq!(error.code, "compose_cleanup_identity_ambiguous");
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_process_reaped(fake.active_pid());
+    let commands = fake.commands();
+    assert!(commands.iter().all(|command| !command.contains(" up")));
+    assert!(commands.iter().all(|command| !command.contains(" rm ")));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_docker_inspection_reaps_without_cleanup_mutation() {
+    let fake = FakeDocker::new(base_project());
+    let (runtime, identity) = durable_runtime(&fake).await;
+    fake.clear_commands();
+    fake.enable("hang_ls");
+    let cancellation = OperationCancellation::default();
+    let cancelling = cancellation.clone();
+    let trigger = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cancelling.cancel();
+    });
+
+    let failure = runtime.cleanup(&identity, &cancellation).await.unwrap_err();
+    trigger.await.unwrap();
+
+    assert_eq!(failure.error.code, "operation_interrupted");
+    assert_process_reaped(fake.active_pid());
+    let commands = fake.commands();
+    assert!(commands.iter().all(|command| !command.contains(" rm ")));
+    assert!(commands.iter().all(|command| !command.contains(" up")));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn oversized_docker_inspection_is_bounded_and_reaped_before_start() {
+    let fake = FakeDocker::new(base_project());
+    let (runtime, _) = durable_runtime(&fake).await;
+    fake.clear_commands();
+    fake.enable("oversize_ls");
+
+    let error = runtime.start(&BTreeMap::new(), true).await.unwrap_err();
+
+    assert_eq!(error.code, "compose_cleanup_identity_ambiguous");
+    assert!(error.message.len() < 256);
+    assert!(error.message.contains("diagnostics were redacted"));
+    assert!(error.suggestion.is_some());
+    assert_process_reaped(fake.active_pid());
+    let commands = fake.commands();
+    assert!(commands.iter().all(|command| !command.contains(" up")));
+    assert!(commands.iter().all(|command| !command.contains(" rm ")));
 }
 
 #[tokio::test(flavor = "current_thread")]
