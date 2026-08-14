@@ -3615,10 +3615,10 @@ pub(crate) struct RemoteStackDependencies<'a> {
     pub paths: &'a RepoboxPaths,
     pub provider: &'a dyn DatabaseProvider,
     pub stamp_runner: &'a dyn StampRunner,
-    pub target: RemoteStackTarget,
+    pub targets: Vec<RemoteStackTarget>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub(crate) struct RemoteStackTarget {
     pub organization: String,
     pub database: String,
@@ -3627,6 +3627,8 @@ pub(crate) struct RemoteStackTarget {
 
 #[derive(Clone, Debug, Serialize)]
 struct RemoteBranchRow {
+    organization: String,
+    database: String,
     name: String,
     branch_id: String,
     created_at: chrono::DateTime<chrono::Utc>,
@@ -3676,98 +3678,119 @@ pub(crate) async fn dispatch_remote(
     cancellation: &OperationCancellation,
     dependencies: RemoteStackDependencies<'_>,
 ) -> Result<()> {
-    let organization = dependencies.target.organization.clone();
-    let database = dependencies.target.database.clone();
-    let base_branch = dependencies.target.base_branch.clone();
     match command {
         StackCommand::List(args) if args.remote => {
-            let rows = inspect_remote_branches(
-                &dependencies,
-                &organization,
-                &database,
-                &base_branch,
-                None,
-                cancellation,
-            )
-            .await?;
+            let mut rows = Vec::new();
+            for target in &dependencies.targets {
+                rows.extend(
+                    inspect_remote_branches(
+                        &dependencies,
+                        &target.organization,
+                        &target.database,
+                        &target.base_branch,
+                        None,
+                        cancellation,
+                    )
+                    .await?,
+                );
+            }
             output.data(
                 "stack list",
                 &serde_json::json!({
                     "branches": rows,
                     "namespace": "rbx-",
                     "provider": "xata",
+                    "targets": dependencies.targets,
                 }),
             )
         }
         StackCommand::Prune(args) => {
             let ttl = parse_prune_ttl(args.older_than.as_deref())?;
-            if !cli.dry_run {
-                let store = JobStore::new(dependencies.paths.jobs(dependencies.config.project.id));
-                let scope = prune_scope(&organization, &database, &base_branch);
-                if resumable_prune_job(&store, dependencies.config.project.id, &scope)?.is_some() {
-                    // Resume from the durable immutable-ID checkpoints before
-                    // requiring the deleted target to remain listable.
-                    return prune_candidates(
-                        output,
+            let mut selections = Vec::new();
+            for target in &dependencies.targets {
+                if !cli.dry_run {
+                    let store =
+                        JobStore::new(dependencies.paths.jobs(dependencies.config.project.id));
+                    let scope =
+                        prune_scope(&target.organization, &target.database, &target.base_branch);
+                    if resumable_prune_job(&store, dependencies.config.project.id, &scope)?
+                        .is_some()
+                    {
+                        selections.push((
+                            target.clone(),
+                            PruneSelection {
+                                rows: Vec::new(),
+                                candidates: Vec::new(),
+                            },
+                        ));
+                        continue;
+                    }
+                }
+                selections.push((
+                    target.clone(),
+                    select_prune_candidates(
                         &dependencies,
-                        &organization,
-                        &database,
-                        &base_branch,
+                        &target.organization,
+                        &target.database,
+                        &target.base_branch,
                         ttl,
-                        Vec::new(),
                         cancellation,
                     )
-                    .await;
-                }
+                    .await?,
+                ));
             }
-            let selection = select_prune_candidates(
-                &dependencies,
-                &organization,
-                &database,
-                &base_branch,
-                ttl,
-                cancellation,
-            )
-            .await?;
             if cli.dry_run {
+                let rows = selections
+                    .into_iter()
+                    .flat_map(|(_, selection)| selection.rows)
+                    .collect::<Vec<_>>();
                 return output.data(
                     "stack prune",
                     &serde_json::json!({
                         "dry_run": true,
                         "provider": "xata",
-                        "organization": &organization,
-                        "database": &database,
-                        "branches": selection.rows,
+                        "targets": dependencies.targets,
+                        "branches": rows,
                         "delete_calls": 0,
                     }),
                 );
             }
-            for row in &selection.rows {
-                if !row.selected {
-                    output.stream("prune_rejected", row)?;
+            let mut deleted = 0_usize;
+            for (target, selection) in selections {
+                for row in &selection.rows {
+                    if !row.selected {
+                        output.stream("prune_rejected", row)?;
+                    }
                 }
+                deleted += prune_candidates(
+                    output,
+                    &dependencies,
+                    &target.organization,
+                    &target.database,
+                    &target.base_branch,
+                    ttl,
+                    selection.candidates,
+                    cancellation,
+                )
+                .await?;
             }
-            prune_candidates(
-                output,
-                &dependencies,
-                &organization,
-                &database,
-                &base_branch,
-                ttl,
-                selection.candidates,
-                cancellation,
+            output.mutation(
+                "stack prune",
+                &serde_json::json!({"provider": "xata", "deleted": deleted, "targets": dependencies.targets}),
+                "expired, identity-verified Xata sandbox branches were pruned",
+                Some("No automatic restore is available for deleted provider branches.".to_owned()),
+                Some("Prune is irreversible; recreate an environment from its source branch if needed.".to_owned()),
             )
-            .await
         }
         _ => Err(StackErrorCode::ProviderOperationUnsupported
             .error("remote registry dispatch received an unsupported stack command")),
     }
 }
 
-pub(crate) fn remote_xata_target(
+pub(crate) fn remote_xata_targets(
     config: &repobox_core::config::RepoboxConfig,
-) -> Result<RemoteStackTarget> {
-    let mut target = None;
+) -> Result<Vec<RemoteStackTarget>> {
+    let mut targets = Vec::new();
     for service in config.services.values() {
         let repobox_core::config::RemoteServiceConfig::Xata {
             organization,
@@ -3785,19 +3808,22 @@ pub(crate) fn remote_xata_target(
             database: project.clone(),
             base_branch: base_branch.clone(),
         };
-        if let Some(expected) = &target
-            && expected != &current
-        {
-            return Err(StackErrorCode::ProviderOperationUnsupported.error(
-                "stack remote listing and pruning require one unambiguous Xata organization, project, and base branch",
-            ));
+        if !targets.contains(&current) {
+            targets.push(current);
         }
-        target = Some(current);
     }
-    target.ok_or_else(|| {
-        StackErrorCode::ProviderOperationUnsupported
-            .error("stack remote listing and pruning require an Xata remote service")
-    })
+    if targets.is_empty() {
+        return Err(StackErrorCode::ProviderOperationUnsupported
+            .error("stack remote listing and pruning require an Xata remote service"));
+    }
+    targets.sort_by(|left, right| {
+        (&left.organization, &left.database, &left.base_branch).cmp(&(
+            &right.organization,
+            &right.database,
+            &right.base_branch,
+        ))
+    });
+    Ok(targets)
 }
 
 fn parse_prune_ttl(value: Option<&str>) -> Result<chrono::Duration> {
@@ -3853,6 +3879,8 @@ async fn inspect_remote_branches(
         cancellation.check()?;
         let (age_seconds, eligible_age) = observed_age(&observed, ttl)?;
         let mut row = RemoteBranchRow {
+            organization: organization.to_owned(),
+            database: database.to_owned(),
             name: observed.branch.name.clone(),
             branch_id: observed.branch.id.clone(),
             created_at: observed.branch.created_at,
@@ -3933,6 +3961,8 @@ async fn select_prune_candidates(
         cancellation.check()?;
         let (age_seconds, eligible_age) = observed_age(&observed, Some(ttl))?;
         let mut row = RemoteBranchRow {
+            organization: organization.to_owned(),
+            database: database.to_owned(),
             name: observed.branch.name.clone(),
             branch_id: observed.branch.id.clone(),
             created_at: observed.branch.created_at,
@@ -4063,7 +4093,7 @@ async fn prune_candidates(
     ttl: chrono::Duration,
     candidates: Vec<PruneCandidate>,
     cancellation: &OperationCancellation,
-) -> Result<()> {
+) -> Result<usize> {
     let store = JobStore::new(dependencies.paths.jobs(dependencies.config.project.id));
     let scope = prune_scope(organization, database, base_branch);
     let mut job = if let Some(mut job) =
@@ -4138,13 +4168,11 @@ async fn prune_candidates(
     job.sequence += 1;
     job.updated_at = chrono::Utc::now();
     store.append_fsynced(&job)?;
-    output.mutation(
-        "stack prune",
-        &serde_json::json!({"provider": "xata", "deleted": job.steps.iter().filter(|step| step.status == StepStatus::Succeeded).count()}),
-        "expired, identity-verified Xata sandbox branches were pruned",
-        Some("No automatic restore is available for deleted provider branches.".to_owned()),
-        Some("Prune is irreversible; recreate an environment from its source branch if needed.".to_owned()),
-    )
+    Ok(job
+        .steps
+        .iter()
+        .filter(|step| step.status == StepStatus::Succeeded)
+        .count())
 }
 
 fn prune_scope(organization: &str, database: &str, base_branch: &str) -> String {
@@ -4162,6 +4190,9 @@ fn resumable_prune_job(
             || job.project_id != project_id
             || job.environment != scope
         {
+            continue;
+        }
+        if job.status == JobStatus::Canceled {
             continue;
         }
         let mut unfinished = false;
@@ -5110,6 +5141,36 @@ mod tests {
             super::resumable_prune_job(&store, project_id, &scope)
                 .unwrap()
                 .is_none()
+        );
+
+        let canceled_scope = super::prune_scope("acme", "canceled", "preprod");
+        let mut canceled = repobox_core::jobs::JobRecord::new(
+            repobox_core::jobs::JobKind::EnvironmentPrune,
+            project_id,
+            &canceled_scope,
+            [branch.branch.id.clone()],
+        );
+        canceled.status = repobox_core::jobs::JobStatus::Canceled;
+        canceled.steps[0].resource =
+            serde_json::to_value(prune_checkpoint(&branch, super::PrunePhase::Selected)).unwrap();
+        store.append_fsynced(&canceled).unwrap();
+        assert!(
+            super::resumable_prune_job(&store, project_id, &canceled_scope)
+                .unwrap()
+                .is_none(),
+            "explicit cancellation is terminal and never authorizes later deletion"
+        );
+
+        canceled.status = repobox_core::jobs::JobStatus::Failed;
+        canceled.environment = super::prune_scope("acme", "failed", "preprod");
+        store.append_fsynced(&canceled).unwrap();
+        assert_eq!(
+            super::resumable_prune_job(&store, project_id, &canceled.environment)
+                .unwrap()
+                .unwrap()
+                .id,
+            canceled.id,
+            "failed/crashed work remains explicitly resumable"
         );
     }
 
