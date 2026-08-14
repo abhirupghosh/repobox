@@ -126,7 +126,9 @@ impl StackErrorCode {
             | Self::UnknownTemplateReference
             | Self::BindingCycleDetected
             | Self::ProviderOperationUnsupported
-            | Self::WriteEscalationInvalidMode => ErrorKind::Usage,
+            | Self::WriteEscalationInvalidMode
+            | Self::WorkspaceBranchXataInvalid
+            | Self::WorkspaceBranchConfirmationRequired => ErrorKind::Usage,
             Self::SharedTemporalRefused
             | Self::MigrationAgainstSharedDataRefused
             | Self::RedisNeverShared
@@ -135,17 +137,14 @@ impl StackErrorCode {
             | Self::LocalPortUnavailable
             | Self::BaseEnvironmentAttachOnly
             | Self::StackStateInvalid
-            | Self::SharedDatabaseCredentialUnproven => ErrorKind::Conflict,
+            | Self::SharedDatabaseCredentialUnproven
+            | Self::WorkspaceBranchIdentityUnverified
+            | Self::WorkspaceBranchPreflightRequired
+            | Self::WorkspaceBranchCleanupIncomplete => ErrorKind::Conflict,
             Self::SecretsBundleUnavailable
             | Self::ProviderBranchListingUnavailable
             | Self::SecretBundleFailed => ErrorKind::Runtime,
             Self::SecretSourceUnauthorized => ErrorKind::Authentication,
-            Self::WorkspaceBranchXataInvalid | Self::WorkspaceBranchConfirmationRequired => {
-                ErrorKind::Usage
-            }
-            Self::WorkspaceBranchIdentityUnverified
-            | Self::WorkspaceBranchPreflightRequired
-            | Self::WorkspaceBranchCleanupIncomplete => ErrorKind::Conflict,
         }
     }
 
