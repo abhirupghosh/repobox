@@ -7111,7 +7111,8 @@
    "depends_on": [
     "P1B-3",
     "P1B-11",
-    "P2-9"
+    "P2-9",
+    "AX-6"
    ],
    "size": "M",
    "goal": "Make state startup a deterministic consequence of declared, resolved topology: a local code root traverses only explicit `consumes` edges, stops at non-local nodes, and starts only the reachable local state recipes whose complete container contracts have been validated before any secret or runtime activity. This is the sole topology contract consumed by P3-6; it preserves AX-3's public wire types.",
@@ -7158,6 +7159,46 @@
      "detail": "Create black-box CLI integration tests only for behavior observable without private injection: a temporary manifest where web is local and consumes shared api reports zero state workloads, with no inferred Redis/NATS/Temporal; and a reachable incomplete local-state recipe returns the stable usage failure before any secret/runtime-shaped failure. Invoke the compiled repobox binary through the existing integration-test conventions. Do not add counters/fakes for private stack.rs functions here, expose production test hooks, set a hidden environment bypass, or touch AX-3's cli.rs/golden ownership."
     },
     {
+     "file": "crates/repobox-core/tests/workspace.rs",
+     "action": "edit",
+     "detail": "Test-only successor after AX-6 and P2-9: make only the exact reachability-contract fixture/test substitutions enumerated in corrections. Preserve all helpers and every non-enumerated test byte."
+    },
+    {
+     "file": "crates/repobox/tests/golden.rs",
+     "action": "edit",
+     "detail": "Test-only successor after AX-6 and P2-9: edit only the three named reachability scenarios enumerated in corrections; retain every harness/helper and all other scenarios byte-for-byte."
+    },
+    {
+     "file": "crates/repobox/tests/stack_branch_lifecycle.rs",
+     "action": "edit",
+     "detail": "Test-only successor after P2-9: edit only its two existing scenarios with the explicit topology/root substitutions enumerated in corrections; preserve all shims, helpers, and assertions."
+    },
+    {
+     "file": "crates/repobox/tests/stack_write.rs",
+     "action": "edit",
+     "detail": "Test-only successor after P2-9: edit only its four existing scenarios with the explicit api-to-postgres topology and --local api substitutions enumerated in corrections; preserve all helpers and assertions."
+    },
+    {
+     "file": "crates/repobox/tests/golden/stack_plan_frontend_only.json",
+     "action": "edit",
+     "detail": "AX-6/P1B-12 successor exception: generated only by its existing canonical golden scenario; never hand-edit."
+    },
+    {
+     "file": "crates/repobox/tests/golden/stack_plan_full_stack.json",
+     "action": "edit",
+     "detail": "AX-6/P1B-12 successor exception: generated only by its existing canonical golden scenario; never hand-edit."
+    },
+    {
+     "file": "crates/repobox/tests/golden/stack_plan_branched_backend.json",
+     "action": "edit",
+     "detail": "AX-6/P1B-12 successor exception: generated only by its existing canonical golden scenario; never hand-edit."
+    },
+    {
+     "file": "crates/repobox/tests/golden/error_migration_refused.json",
+     "action": "edit",
+     "detail": "AX-6/P1B-12 successor exception: generated only by its existing canonical golden scenario; never hand-edit."
+    },
+    {
      "file": "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml",
      "action": "edit",
      "detail": "P1B-12 is the sole serialized fixture editor after P2-9. Express every intended code/state dependency with explicit consumes edges, migrate each declared local state to verified `host_port`, `container_port`, and non-empty command values, and retain web -> api as the fixture proof that web-local with api-shared reaches no state. Do not infer, add, or copy a Temporal/Redis/NATS edge merely because a role or service name suggests one; retain only dependencies verified from the existing fixture/application commands. No secrets, URLs, provider credentials, or unrelated fixture changes."
@@ -7166,6 +7207,11 @@
      "file": "docs/schemas/workspace-config-v1.json",
      "action": "edit",
      "detail": "Commit only the output of scripts/generate-schemas.sh for explicit state consumes and optional-at-parse local container fields; never hand-edit the generated schema."
+    },
+    {
+     "file": "docs/features/sandboxed-stacks-implementation.md",
+     "action": "edit",
+     "detail": "Amend only the Golden files hot-file row to register P1B-12 after AX-6 and P2-9 for the exact binding-authorized four scenario files and four generated snapshots; do not broaden any ownership chain."
     }
    ],
    "acceptance": [
@@ -7198,8 +7244,12 @@
      "command": "cargo test -p repobox-core --test workspace --locked && cargo test -p repobox --test golden --locked && cargo test -p repobox --test stack_branch_lifecycle --locked && cargo test -p repobox --test stack_write --locked"
     },
     {
+     "check": "the four approved reachability test files are exact merge-base reconstructions outside their named anchors/scenarios, and synthetic helper/sibling/edge bypasses are rejected",
+     "command": "set -euo pipefail\nbase=$(git merge-base HEAD origin/main)\npython3 - \"$base\" <<'PY'\nimport re,subprocess,sys\nbase=sys.argv[1]\nrules={'crates/repobox-core/tests/workspace.rs':['rejects_missing_local_recipe'],'crates/repobox/tests/golden.rs':['golden_stack_plan_branched_backend','golden_error_migration_refused','stack_up_dry_run_makes_zero_provider_calls'],'crates/repobox/tests/stack_branch_lifecycle.rs':['stack_branch_refusal_and_dry_run_have_zero_external_activity','stack_branch_up_and_exec_rerun_gates_before_each_handoff'],'crates/repobox/tests/stack_write.rs':['stack_write_refuses_invalid_mode_and_unapproved_noninteractive_use','stack_write_dry_run_is_secret_free_and_offline','stack_write_confirmation_is_one_invocation_only','stack_write_never_injects_alembic_or_leaks_credentials']}\nshow=lambda p:subprocess.check_output(['git','show',base+':'+p],text=True)\nread=lambda p:open(p).read()\nmask=lambda t,n:re.sub(r'(?ms)^fn ('+'|'.join(map(re.escape,n))+r')\\b.*?^}','<APPROVED>',t)\nold={p:show(p) for p in rules}\nnow={p:read(p) for p in rules}\nlegacy='local: { image: img, port: 5432 }'\nstrict='local: { image: img, host_port: 5432, container_port: 5432, command: [postgres] }'\nassert old['crates/repobox-core/tests/workspace.rs'].count(legacy)==5\nold['crates/repobox-core/tests/workspace.rs']=old['crates/repobox-core/tests/workspace.rs'].replace(legacy,strict,5)\nassert all(mask(old[p],rules[p])==mask(now[p],rules[p]) for p in rules)\nassert now['crates/repobox-core/tests/workspace.rs'].count(legacy)==0 and 'validate().is_ok()' in now['crates/repobox-core/tests/workspace.rs']\nassert now['crates/repobox/tests/golden.rs'].count('consumes: [postgres]')>=2 and 'consumes: [temporal]' in now['crates/repobox/tests/golden.rs']\nassert now['crates/repobox/tests/stack_branch_lifecycle.rs'].count('consumes: [postgres]')>=2 and 'consumes: [temporal]' in now['crates/repobox/tests/stack_branch_lifecycle.rs']\nassert now['crates/repobox/tests/stack_write.rs'].count('consumes: [postgres]')>=4 and now['crates/repobox/tests/stack_write.rs'].count('--local')>=4\nassert all('consumes: [postgres, temporal]' not in t for t in now.values())\nassert mask(now['crates/repobox/tests/stack_write.rs']+'\\nfn added_helper() {}\\n',rules['crates/repobox/tests/stack_write.rs'])!=mask(now['crates/repobox/tests/stack_write.rs'],rules['crates/repobox/tests/stack_write.rs'])\nassert mask(now['crates/repobox/tests/stack_write.rs'].replace('fn stack_write_dry_run_is_secret_free_and_offline','fn stack_write_dry_run_is_secret_free_and_offline_changed',1),rules['crates/repobox/tests/stack_write.rs'])!=mask(now['crates/repobox/tests/stack_write.rs'],rules['crates/repobox/tests/stack_write.rs'])\nprobe=now['crates/repobox/tests/golden.rs'].replace('consumes: [postgres]','consumes: [postgres, temporal]',1)\nassert 'consumes: [postgres, temporal]' in probe and 'consumes: [postgres, temporal]' not in now['crates/repobox/tests/golden.rs']\nprint('exact reachability test fence verified')\nPY"
+    },
+    {
      "check": "the four permitted AX-6 snapshots are regenerated by their canonical existing golden scenarios and no other golden snapshot is rewritten",
-     "command": "bash -o pipefail -c 'before=$(sha256sum crates/repobox/tests/golden/stack_plan_frontend_only.json crates/repobox/tests/golden/stack_plan_full_stack.json crates/repobox/tests/golden/stack_plan_branched_backend.json crates/repobox/tests/golden/error_migration_refused.json); REPOBOX_UPDATE_GOLDEN=1 cargo test -p repobox --test golden --locked golden_stack_plan_frontend_only -- --exact && REPOBOX_UPDATE_GOLDEN=1 cargo test -p repobox --test golden --locked golden_stack_plan_full_stack -- --exact && REPOBOX_UPDATE_GOLDEN=1 cargo test -p repobox --test golden --locked golden_stack_plan_branched_backend -- --exact && REPOBOX_UPDATE_GOLDEN=1 cargo test -p repobox --test golden --locked golden_error_migration_refused -- --exact; after=$(sha256sum crates/repobox/tests/golden/stack_plan_frontend_only.json crates/repobox/tests/golden/stack_plan_full_stack.json crates/repobox/tests/golden/stack_plan_branched_backend.json crates/repobox/tests/golden/error_migration_refused.json); test \"$before\" = \"$after\"; unexpected=$(git status --porcelain --untracked-files=all -- crates/repobox/tests/golden | sed -E \"s/^...//\" | grep -Fvx -e crates/repobox/tests/golden/stack_plan_frontend_only.json -e crates/repobox/tests/golden/stack_plan_full_stack.json -e crates/repobox/tests/golden/stack_plan_branched_backend.json -e crates/repobox/tests/golden/error_migration_refused.json || true); test -z \"$unexpected\"'"
+     "command": "bash -o pipefail -c 'set -euo pipefail; before=$(sha256sum crates/repobox/tests/golden/stack_plan_frontend_only.json crates/repobox/tests/golden/stack_plan_full_stack.json crates/repobox/tests/golden/stack_plan_branched_backend.json crates/repobox/tests/golden/error_migration_refused.json); REPOBOX_UPDATE_GOLDEN=1 cargo test -p repobox --test golden --locked golden_stack_plan_frontend_only -- --exact; REPOBOX_UPDATE_GOLDEN=1 cargo test -p repobox --test golden --locked golden_stack_plan_full_stack -- --exact; REPOBOX_UPDATE_GOLDEN=1 cargo test -p repobox --test golden --locked golden_stack_plan_branched_backend -- --exact; REPOBOX_UPDATE_GOLDEN=1 cargo test -p repobox --test golden --locked golden_error_migration_refused -- --exact; after=$(sha256sum crates/repobox/tests/golden/stack_plan_frontend_only.json crates/repobox/tests/golden/stack_plan_full_stack.json crates/repobox/tests/golden/stack_plan_branched_backend.json crates/repobox/tests/golden/error_migration_refused.json); test \"$before\" = \"$after\"; unexpected=$(git status --porcelain --untracked-files=all -- crates/repobox/tests/golden | sed -E \"s/^...//\" | grep -Fvx -e crates/repobox/tests/golden/stack_plan_frontend_only.json -e crates/repobox/tests/golden/stack_plan_full_stack.json -e crates/repobox/tests/golden/stack_plan_branched_backend.json -e crates/repobox/tests/golden/error_migration_refused.json || true); test -z \"$unexpected\"'"
     },
     {
      "check": "format, lint, locked workspace tests, and the bundled package gate pass",
@@ -7210,7 +7260,7 @@
     "crates/repobox-core/src/stack.rs and every public stack wire type/schema other than generated workspace-config-v1.json (AX-3 owns the wire shapes)",
     "crates/repobox/src/cli.rs, app.rs, main.rs, environment.rs, stamp.rs, preflight.rs, secrets.rs, provider factories, jobs, and every CLI or lifecycle surface",
     "crates/repobox/src/supervisor.rs, RuntimeDriver implementations, Compose generation, generated compose files, and all P3 runtime behavior (P3-6/P3-7 own them)",
-    "docs/agent-contract.md, cli-audit files, JSON goldens, and agent-context (AX packages own those surfaces)",
+    "docs/agent-contract.md, cli-audit files, agent-context, and every JSON golden except exactly `crates/repobox/tests/golden/stack_plan_frontend_only.json`, `stack_plan_full_stack.json`, `stack_plan_branched_backend.json`, and `error_migration_refused.json` (AX packages own those surfaces)",
     "Neura application code, external manifests, Infisical/Railway/Xata configuration, secret values, and provider credentials",
     "P4 and every package not named in this binding"
    ],
