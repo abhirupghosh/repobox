@@ -55,7 +55,7 @@ code PR targets (see **Branch and PR rules** for the cross-repo closing rule).
 | P1A — config + CLI | [#12](https://github.com/abhirupghosh/repobox/issues/12) | P1A-1 … P1A-7 |
 | P1B — resolver + secrets | [#13](https://github.com/abhirupghosh/repobox/issues/13) | P1B-1 … P1B-12, incl. cross-repo P1B-11M |
 | P2 — branchable data | [#14](https://github.com/abhirupghosh/repobox/issues/14) | P2-1 … P2-9 |
-| P3 — containers | [#15](https://github.com/abhirupghosh/repobox/issues/15) | P3-1 … P3-8 |
+| P3 — containers | [#15](https://github.com/abhirupghosh/repobox/issues/15) | P3-1 … P3-8, incl. P3-4A [#157](https://github.com/abhirupghosh/repobox/issues/157) |
 | P4 — hosted + images | [#16](https://github.com/abhirupghosh/repobox/issues/16) | P4-1 … P4-8 |
 | AX — agent experience + protocol | [#17](https://github.com/abhirupghosh/repobox/issues/17) | AX-1 [#18](https://github.com/abhirupghosh/repobox/issues/18) · AX-2 [#27](https://github.com/abhirupghosh/repobox/issues/27) · AX-3 [#28](https://github.com/abhirupghosh/repobox/issues/28) · AX-4 [#38](https://github.com/abhirupghosh/repobox/issues/38) · AX-5 [#55](https://github.com/abhirupghosh/repobox/issues/55) · AX-6 [#66](https://github.com/abhirupghosh/repobox/issues/66) · AX-7 [#68](https://github.com/abhirupghosh/repobox/issues/68) |
 
@@ -183,6 +183,8 @@ is binding, and `depends_on` serializes edits to a shared file so they never rac
 | `crates/repobox/src/app.rs` | `agent_context()` workspace block | AX-5 |
 | `crates/repobox/src/app.rs` | generated `neura.config.yaml` + `NEURA_CONFIG_PATH` | P1A-6 |
 | `crates/repobox/src/app.rs` | reusable process extraction, Compose log-seam consumption, native-arm delegation | serialized P3-3 → P3-4 → P3-5; P3-3 must not move P1B-9's private stack supervisor |
+| `crates/repobox-process/src/lib.rs` | object-safe destructive-cleanup extension plus secret-free identity/report types | serialized P3-3 → P3-4 → P3-4F → P3-4G → P3-4A; P3-4A keeps cancellation/live cleanup out of core |
+| `crates/repobox-runtime-compose/src/driver.rs` | transient exact-invocation ownership labels, inspect-before-delete, destructive cleanup, typed residual report | serialized P3-1 → P3-2 → P3-4 → P3-4A → P3-6; P3-7's pure generator is unchanged, and name/project-label-only or external-resource deletion is forbidden |
 | `crates/repobox/src/app.rs` | `Command::Stack` remote list/prune route only; Xata-only + approval gates before credentials/provider activity | P2-7 after P3-3 → P3-4 → P3-5 → P2-5; every other stack/app surface excluded |
 | `crates/repobox/src/app.rs` | workspace `--branch postgres` route only; resolve approval before all credential/provider/tooling/network/job activity, then use a narrow descriptor-plus-fresh-credential adapter behind the one shared typed Xata constructor | P2-9 after P2-7; a duplicate factory and all other app/process/runtime surfaces are excluded |
 | `crates/repobox/src/cli.rs` | `stack` grammar (verbs + `--remote/--older-than/--hosted/--image`, `logs`, `restart`) | P1A-5 — later packages edit help text only |
@@ -205,7 +207,7 @@ is binding, and `depends_on` serializes edits to a shared file so they never rac
 | Golden files (`crates/repobox/tests/golden/`) | single system | AX-6 creates; P2-9 is the narrow registered successor for only `golden.rs` and `stack_plan_branched_backend.json` provider calls |
 | Committed workspace-manifest fixture | one copy; consumers reference it | serialized P1A-3 → P2-9 → P1B-12; P1B-12 owns only the explicit topology/container-field transition |
 | `Cargo.toml` members + `release.yml` crate arrays | serialized | P2-2 → P3-3 → P3-5 → P4-2 |
-| `docs/architecture.md` process/runtime crate rows and seams | serialized | P3-3 → P3-4 → P3-5 |
+| `docs/architecture.md` process/runtime crate rows and seams | serialized | P3-3 → P3-4 → P3-5 → P3-4A |
 
 ## Acceptance verification
 
