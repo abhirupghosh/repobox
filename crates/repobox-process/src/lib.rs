@@ -181,7 +181,6 @@ pub enum NativeLogStream {
 #[serde(deny_unknown_fields)]
 pub struct NativeRetentionCounters {
     pub retained_records: usize,
-    pub retained_bytes: usize,
     pub dropped_records: u64,
     pub truncated_records: u64,
 }
@@ -204,18 +203,18 @@ impl NativeLogRing {
         redactor: &repobox_core::redaction::SecretRedactor,
         truncated: bool,
     ) {
-        let bounded = if bytes.len() > NATIVE_LOG_MAX_LINE_BYTES {
+        let mut line = if truncated || bytes.len() > NATIVE_LOG_MAX_LINE_BYTES {
             self.truncated_records = self.truncated_records.saturating_add(1);
-            &bytes[..NATIVE_LOG_MAX_LINE_BYTES]
+            "[TRUNCATED]".to_owned()
         } else {
-            if truncated {
-                self.truncated_records = self.truncated_records.saturating_add(1);
-            }
-            bytes
+            redactor.redact(&String::from_utf8_lossy(bytes))
         };
-        let mut line = redactor.redact(&String::from_utf8_lossy(bounded));
         if line.len() > NATIVE_LOG_MAX_LINE_BYTES {
-            line.truncate(NATIVE_LOG_MAX_LINE_BYTES);
+            let mut boundary = NATIVE_LOG_MAX_LINE_BYTES;
+            while !line.is_char_boundary(boundary) {
+                boundary -= 1;
+            }
+            line.truncate(boundary);
             self.truncated_records = self.truncated_records.saturating_add(1);
         }
         let record_bytes = line.len();
@@ -262,7 +261,6 @@ impl NativeLogRing {
     pub fn counters(&self) -> NativeRetentionCounters {
         NativeRetentionCounters {
             retained_records: self.records.len(),
-            retained_bytes: self.retained_bytes,
             dropped_records: self.dropped_records,
             truncated_records: self.truncated_records,
         }
@@ -293,6 +291,10 @@ impl NativeLogAssembler {
             } else if self.pending.len() < NATIVE_LOG_MAX_LINE_BYTES {
                 self.pending.push(byte);
             } else {
+                // Once a logical line is overlong, discard its retained raw
+                // prefix as well. Emitting a fixed marker at newline/EOF keeps
+                // memory bounded and cannot reveal a secret spanning the cap.
+                self.pending.clear();
                 self.discarding_overlong = true;
             }
         }
@@ -1158,17 +1160,49 @@ mod tests {
     #[cfg(unix)]
     use super::stop_interrupted_runtime;
     use super::{
-        InterruptDelivery, ManagedRuntimeChild, NativeControlDriver, NativeControlIdentity,
-        NativeControlRequest, NativeControlResponse, NativeRetentionCounters,
-        OperationCancellation, RuntimeChildControl, RuntimeCleanupDriver, RuntimeCleanupFailure,
-        RuntimeCleanupIdentity, RuntimeCleanupReport, RuntimeLogDriver, RuntimeLogOptions,
-        RuntimeLogStream, native_child_control, native_inherits_stdin,
-        native_runtime_cleanup_io_error,
+        InterruptDelivery, ManagedRuntimeChild, NATIVE_LOG_MAX_LINE_BYTES, NativeControlDriver,
+        NativeControlIdentity, NativeControlRequest, NativeControlResponse, NativeLogAssembler,
+        NativeLogRing, NativeLogStream, NativeRetentionCounters, OperationCancellation,
+        RuntimeChildControl, RuntimeCleanupDriver, RuntimeCleanupFailure, RuntimeCleanupIdentity,
+        RuntimeCleanupReport, RuntimeLogDriver, RuntimeLogOptions, RuntimeLogStream,
+        native_child_control, native_inherits_stdin, native_runtime_cleanup_io_error,
     };
     #[cfg(target_os = "linux")]
     use super::{configure_native_process_group, wait_native_runtime_child};
     use repobox_core::runtime::{RuntimeDetection, RuntimeDriver, RuntimeStatus};
     use repobox_core::{ErrorKind, RepoboxError, Result};
+
+    #[test]
+    fn overlong_native_lines_discard_raw_prefix_before_redaction() {
+        let mut redactor = repobox_core::redaction::SecretRedactor::default();
+        redactor.add("split-secret-value");
+        let mut assembler = NativeLogAssembler::default();
+        let mut ring = NativeLogRing::default();
+        let mut line = vec![b'x'; NATIVE_LOG_MAX_LINE_BYTES - 6];
+        line.extend_from_slice(b"split-");
+        assembler.ingest(NativeLogStream::Stdout, &line, &redactor, &mut ring);
+        assembler.ingest(
+            NativeLogStream::Stdout,
+            b"secret-value\n",
+            &redactor,
+            &mut ring,
+        );
+        let retained = ring.tail(1);
+        assert_eq!(retained[0].line, "[TRUNCATED]");
+        assert_eq!(ring.counters().truncated_records, 1);
+    }
+
+    #[test]
+    fn redacted_native_line_truncation_uses_a_utf8_boundary() {
+        let mut redactor = repobox_core::redaction::SecretRedactor::default();
+        redactor.add("a");
+        let input = format!("{}{}💥", "a".repeat(1_600), "b".repeat(382));
+        let mut ring = NativeLogRing::default();
+        ring.push_redacted(NativeLogStream::Stdout, input.as_bytes(), &redactor, false);
+        let retained = ring.tail(1);
+        assert!(retained[0].line.len() <= NATIVE_LOG_MAX_LINE_BYTES);
+        assert!(retained[0].line.is_char_boundary(retained[0].line.len()));
+    }
 
     #[derive(Default)]
     struct FakeLogDriver;

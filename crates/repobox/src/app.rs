@@ -2954,12 +2954,26 @@ struct NativeWireError {
 
 struct NativeSupervisorState {
     child: Option<tokio::process::Child>,
+    group_guard: Option<tokio::process::Child>,
+    group_guard_identity: Option<String>,
     workload_process_group: Option<i32>,
+    pending_restart: Option<PendingNativeRestart>,
+    restart_origin_exited: bool,
     payload: StackSupervisorPayload,
     ring: Arc<Mutex<NativeLogRing>>,
     notify: Arc<Notify>,
     state_path: std::path::PathBuf,
     binding: String,
+}
+
+struct PendingNativeRestart {
+    child: tokio::process::Child,
+    group_guard: tokio::process::Child,
+    group_guard_identity: String,
+    gate: Option<tokio::process::ChildStdin>,
+    pid: u32,
+    identity: Option<String>,
+    gate_released: bool,
 }
 
 struct ResetNativeFollow(Arc<AtomicBool>);
@@ -2979,6 +2993,31 @@ fn native_wire_error(message: impl Into<String>) -> NativeWireReply {
             message: error.message,
             suggestion: error.suggestion.unwrap_or_default(),
         }),
+    }
+}
+
+fn bounded_native_logs_response(
+    mut records: Vec<repobox_process::NativeLogRecord>,
+    retention: repobox_process::NativeRetentionCounters,
+) -> NativeControlResponse {
+    loop {
+        let response = NativeControlResponse::Logs {
+            records: records.clone(),
+            retention: retention.clone(),
+        };
+        let reply = NativeWireReply {
+            response: Some(response.clone()),
+            error: None,
+        };
+        if serde_json::to_vec(&reply)
+            .is_ok_and(|frame| frame.len() < repobox_process::NATIVE_CONTROL_MAX_FRAME_BYTES)
+        {
+            return response;
+        }
+        if records.is_empty() {
+            return NativeControlResponse::Logs { records, retention };
+        }
+        records.remove(0);
     }
 }
 
@@ -3118,6 +3157,28 @@ fn spawn_native_command(
     Ok((child, gate))
 }
 
+fn spawn_native_group_guard(
+    payload: &StackSupervisorPayload,
+    process_group: i32,
+) -> Result<tokio::process::Child> {
+    let mut command = TokioCommand::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg("trap 'exit 0' TERM INT; while :; do sleep 3600; done")
+        .current_dir(&payload.working_directory)
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(name, _)| stack_process_needs_runtime_environment(name)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(false);
+    #[cfg(unix)]
+    command.process_group(process_group);
+    command.spawn().map_err(|_| {
+        native_control_state_invalid("Native workload group guard could not be started")
+    })
+}
+
 fn validate_native_program(payload: &StackSupervisorPayload) -> Result<()> {
     let Some(program) = payload.argv.first() else {
         return Err(RepoboxError::new(
@@ -3230,6 +3291,22 @@ async fn stop_exact_native_child(child: &mut tokio::process::Child) -> Result<()
     Ok(())
 }
 
+async fn reap_native_group_guard(guard: &mut tokio::process::Child) -> Result<()> {
+    if tokio::time::timeout(Duration::from_secs(2), guard.wait())
+        .await
+        .is_err()
+    {
+        guard
+            .start_kill()
+            .map_err(|_| native_control_state_invalid("Native group guard kill failed"))?;
+        tokio::time::timeout(Duration::from_secs(2), guard.wait())
+            .await
+            .map_err(|_| native_control_state_invalid("Native group guard remained alive"))?
+            .map_err(|_| native_control_state_invalid("Native group guard reap failed"))?;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 async fn stop_retained_native_process_group(process_group: i32) -> Result<()> {
     let group = nix::unistd::Pid::from_raw(process_group);
@@ -3318,31 +3395,249 @@ fn native_restart_fault(stage: &str, configured: Option<&str>) -> bool {
 
 fn injected_native_restart_error(stage: &str) -> RepoboxError {
     native_control_state_invalid(format!(
-        "injected Native restart crash at `{stage}` was recovered deterministically"
+        "injected Native restart crash at `{stage}` abandoned the transaction for deterministic recovery"
     ))
+}
+
+fn native_retention(state: &NativeSupervisorState) -> repobox_process::NativeRetentionCounters {
+    state
+        .ring
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .counters()
+}
+
+fn verify_native_group_guard(state: &NativeSupervisorState) -> Result<()> {
+    if state.workload_process_group.is_none() {
+        return Ok(());
+    }
+    let pid = state
+        .group_guard
+        .as_ref()
+        .and_then(tokio::process::Child::id)
+        .ok_or_else(|| native_control_state_invalid("Native group guard pid is absent"))?;
+    let expected = state
+        .group_guard_identity
+        .as_deref()
+        .ok_or_else(|| native_control_state_invalid("Native group guard identity is absent"))?;
+    let observed = crate::stack::native_process_start_identity(pid)?;
+    if observed == expected {
+        Ok(())
+    } else {
+        Err(native_control_state_invalid(
+            "Native group guard identity changed before process-group signal",
+        ))
+    }
+}
+
+async fn stop_pending_native_restart(state: &mut NativeSupervisorState) -> Result<()> {
+    if let Some(mut pending) = state.pending_restart.take() {
+        stop_exact_native_child(&mut pending.child).await?;
+        #[cfg(unix)]
+        stop_retained_native_process_group(
+            i32::try_from(pending.pid)
+                .map_err(|_| native_control_state_invalid("Native pid exceeds platform range"))?,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn rollback_native_restart(state: &NativeSupervisorState, generation: u64) -> Result<()> {
+    if state.restart_origin_exited || state.child.is_none() {
+        crate::stack::abort_native_restart_to_exit(
+            &state.state_path,
+            &state.binding,
+            generation,
+            native_retention(state),
+        )
+    } else {
+        crate::stack::abort_native_restart(&state.state_path, &state.binding, generation)
+    }
+}
+
+async fn release_pending_native_gate(state: &mut NativeSupervisorState) -> Result<()> {
+    let pending = state
+        .pending_restart
+        .as_mut()
+        .ok_or_else(|| native_control_state_invalid("Native gated replacement is absent"))?;
+    if pending.gate_released {
+        return Ok(());
+    }
+    let mut gate = pending
+        .gate
+        .take()
+        .ok_or_else(|| native_control_state_invalid("gated Native replacement stdin is absent"))?;
+    gate.write_all(b"G\n")
+        .await
+        .map_err(|_| native_control_state_invalid("Native restart gate release failed"))?;
+    gate.shutdown()
+        .await
+        .map_err(|_| native_control_state_invalid("Native restart gate close failed"))?;
+    pending.gate_released = true;
+    Ok(())
+}
+
+fn commit_pending_native_restart(state: &mut NativeSupervisorState, generation: u64) -> Result<()> {
+    let exited = state
+        .pending_restart
+        .as_mut()
+        .ok_or_else(|| native_control_state_invalid("Native gated replacement is absent"))?
+        .child
+        .try_wait()
+        .map_err(|_| native_control_state_invalid("Native replacement status failed"))?
+        .is_some();
+    if exited {
+        crate::stack::commit_owned_exited_native_restart(
+            &state.state_path,
+            &state.binding,
+            generation,
+        )
+    } else {
+        crate::stack::commit_native_restart(&state.state_path, &state.binding, generation)
+    }
+}
+
+async fn recover_native_restart(state: &mut NativeSupervisorState) -> Result<()> {
+    let journal = crate::stack::native_restart_journal_view(&state.state_path, &state.binding)?;
+    match journal.phase {
+        "running" | "exited" => {
+            if state.pending_restart.is_some() {
+                stop_pending_native_restart(state).await?;
+            }
+            Ok(())
+        }
+        "restart_intent" => {
+            stop_pending_native_restart(state).await?;
+            rollback_native_restart(state, journal.generation)
+        }
+        "restart_gated" => {
+            let old_exited = if let Some(old) = state.child.as_mut() {
+                old.try_wait()
+                    .map_err(|_| native_control_state_invalid("Native old child status failed"))?
+                    .is_some()
+            } else {
+                true
+            };
+            if !old_exited {
+                stop_pending_native_restart(state).await?;
+                return rollback_native_restart(state, journal.generation);
+            }
+            state.child = None;
+            if let Err(error) = release_pending_native_gate(state).await {
+                let _ = stop_pending_native_restart(state).await;
+                let _ = crate::stack::abort_native_restart_to_exit(
+                    &state.state_path,
+                    &state.binding,
+                    journal.generation,
+                    native_retention(state),
+                );
+                return Err(error);
+            }
+            crate::stack::mark_native_restart_gate_released(
+                &state.state_path,
+                &state.binding,
+                journal.generation,
+            )?;
+            commit_pending_native_restart(state, journal.generation)?;
+            let pending = state
+                .pending_restart
+                .take()
+                .ok_or_else(|| native_control_state_invalid("Native replacement was lost"))?;
+            state.workload_process_group =
+                Some(i32::try_from(pending.pid).map_err(|_| {
+                    native_control_state_invalid("Native pid exceeds platform range")
+                })?);
+            state.child = Some(pending.child);
+            state.group_guard = Some(pending.group_guard);
+            state.group_guard_identity = Some(pending.group_guard_identity);
+            state.restart_origin_exited = false;
+            refresh_native_terminal(state)
+        }
+        _ => Err(native_control_state_invalid(
+            "Native restart phase is invalid",
+        )),
+    }
+}
+
+async fn recover_native_restart_failure(
+    state: &mut NativeSupervisorState,
+    original: RepoboxError,
+) -> RepoboxError {
+    match recover_native_restart(state).await {
+        Ok(()) => original,
+        Err(recovery) => recovery,
+    }
 }
 
 async fn restart_native_supervisor(
     state: &mut NativeSupervisorState,
 ) -> Result<NativeControlResponse> {
+    recover_native_restart(state).await?;
     refresh_native_terminal(state)?;
     let configured = state.payload.crash_stage.clone();
     if native_restart_fault("before_intent_fsync", configured.as_deref()) {
         return Err(injected_native_restart_error("before_intent_fsync"));
     }
+    state.restart_origin_exited = state.child.is_none();
     let generation = crate::stack::begin_native_restart(&state.state_path, &state.binding)?;
     if native_restart_fault("after_intent_fsync", configured.as_deref()) {
-        crate::stack::abort_native_restart(&state.state_path, &state.binding, generation)?;
         return Err(injected_native_restart_error("after_intent_fsync"));
     }
     if native_restart_fault("before_gated_spawn", configured.as_deref()) {
-        crate::stack::abort_native_restart(&state.state_path, &state.binding, generation)?;
         return Err(injected_native_restart_error("before_gated_spawn"));
     }
-    let (mut replacement, mut gate) = spawn_native_command(&state.payload, true)?;
-    let replacement_pid = replacement
-        .id()
-        .ok_or_else(|| native_control_state_invalid("gated Native replacement pid is absent"))?;
+    let (mut replacement, gate) = match spawn_native_command(&state.payload, true) {
+        Ok(replacement) => replacement,
+        Err(error) => {
+            rollback_native_restart(state, generation)?;
+            return Err(error);
+        }
+    };
+    let Some(replacement_pid) = replacement.id() else {
+        let _ = stop_exact_native_child(&mut replacement).await;
+        rollback_native_restart(state, generation)?;
+        return Err(native_control_state_invalid(
+            "gated Native replacement pid is absent",
+        ));
+    };
+    let replacement_group = i32::try_from(replacement_pid)
+        .map_err(|_| native_control_state_invalid("Native pid exceeds platform range"))?;
+    let mut replacement_guard = match spawn_native_group_guard(&state.payload, replacement_group) {
+        Ok(guard) => guard,
+        Err(error) => {
+            let _ = stop_exact_native_child(&mut replacement).await;
+            rollback_native_restart(state, generation)?;
+            return Err(error);
+        }
+    };
+    let replacement_guard_pid = replacement_guard.id().ok_or_else(|| {
+        native_control_state_invalid("Native replacement group guard pid is absent")
+    })?;
+    let replacement_guard_identity =
+        match crate::stack::native_process_start_identity(replacement_guard_pid) {
+            Ok(identity) => identity,
+            Err(error) => {
+                let _ = stop_exact_native_child(&mut replacement).await;
+                let _ = reap_native_group_guard(&mut replacement_guard).await;
+                rollback_native_restart(state, generation)?;
+                return Err(error);
+            }
+        };
+    if let Err(error) = attach_native_drainers(&mut replacement, state) {
+        let _ = stop_exact_native_child(&mut replacement).await;
+        rollback_native_restart(state, generation)?;
+        return Err(error);
+    }
+    state.pending_restart = Some(PendingNativeRestart {
+        child: replacement,
+        group_guard: replacement_guard,
+        group_guard_identity: replacement_guard_identity,
+        gate,
+        pid: replacement_pid,
+        identity: None,
+        gate_released: false,
+    });
     if native_restart_fault("after_gated_spawn", configured.as_deref())
         || native_restart_fault("before_identity_verification", configured.as_deref())
     {
@@ -3351,67 +3646,132 @@ async fn restart_native_supervisor(
         } else {
             "before_identity_verification"
         };
-        stop_exact_native_child(&mut replacement).await?;
-        crate::stack::abort_native_restart(&state.state_path, &state.binding, generation)?;
         return Err(injected_native_restart_error(injection_point));
     }
-    let replacement_identity = crate::stack::record_native_restart_gated(
+    let replacement_identity = match crate::stack::native_process_start_identity(replacement_pid) {
+        Ok(identity) => identity,
+        Err(error) => return Err(recover_native_restart_failure(state, error).await),
+    };
+    state
+        .pending_restart
+        .as_mut()
+        .expect("stored Native replacement")
+        .identity = Some(replacement_identity.clone());
+    if native_restart_fault("after_identity_verification", configured.as_deref())
+        || native_restart_fault("before_identity_fsync", configured.as_deref())
+    {
+        return Err(injected_native_restart_error(
+            configured.as_deref().expect("matched crash stage"),
+        ));
+    }
+    let persisted_identity = match crate::stack::record_native_restart_gated(
         &state.state_path,
         &state.binding,
         generation,
         replacement_pid,
-    )?;
-    if [
-        "after_identity_verification",
-        "before_identity_fsync",
-        "after_identity_fsync",
-        "before_old_child_stop",
-    ]
-    .iter()
-    .any(|stage| native_restart_fault(stage, configured.as_deref()))
+        replacement_guard_pid,
+    ) {
+        Ok(identity) => identity,
+        Err(error) => return Err(recover_native_restart_failure(state, error).await),
+    };
+    if persisted_identity != replacement_identity {
+        let error =
+            native_control_state_invalid("Native replacement identity changed before persistence");
+        return Err(recover_native_restart_failure(state, error).await);
+    }
+    if ["after_identity_fsync", "before_old_child_stop"]
+        .iter()
+        .any(|stage| native_restart_fault(stage, configured.as_deref()))
     {
         let injection_point = configured
             .as_deref()
             .expect("matched configured crash stage");
-        stop_exact_native_child(&mut replacement).await?;
-        crate::stack::abort_native_restart(&state.state_path, &state.binding, generation)?;
         return Err(injected_native_restart_error(injection_point));
     }
-    if let Some(child) = state.child.as_mut() {
-        stop_exact_native_child(child).await?;
+    verify_native_group_guard(state)?;
+    if let Some(child) = state.child.as_mut()
+        && let Err(error) = stop_exact_native_child(child).await
+    {
+        recover_native_restart(state).await?;
+        return Err(error);
     }
     state.child = None;
-    let recovered_stage = [
-        "after_old_child_stop",
-        "before_gate_release",
-        "after_gate_release",
-        "before_exec_acknowledgement",
-        "after_exec_acknowledgement",
-    ]
-    .into_iter()
-    .find(|stage| native_restart_fault(stage, configured.as_deref()));
-    attach_native_drainers(&mut replacement, state)?;
-    let gate = gate
+    if let Some(process_group) = state.workload_process_group {
+        #[cfg(unix)]
+        stop_retained_native_process_group(process_group).await?;
+    }
+    state.group_guard = None;
+    state.group_guard_identity = None;
+    if native_restart_fault("after_old_child_stop", configured.as_deref())
+        || native_restart_fault("before_gate_release", configured.as_deref())
+    {
+        return Err(injected_native_restart_error(
+            configured.as_deref().expect("matched crash stage"),
+        ));
+    }
+    if let Err(error) = release_pending_native_gate(state).await {
+        recover_native_restart(state).await?;
+        return Err(error);
+    }
+    if let Err(error) = crate::stack::mark_native_restart_gate_released(
+        &state.state_path,
+        &state.binding,
+        generation,
+    ) {
+        return Err(recover_native_restart_failure(state, error).await);
+    }
+    if native_restart_fault("after_gate_release", configured.as_deref())
+        || native_restart_fault("before_exec_acknowledgement", configured.as_deref())
+    {
+        return Err(injected_native_restart_error(
+            configured.as_deref().expect("matched crash stage"),
+        ));
+    }
+    let replacement_exited = if let Ok(status) = state
+        .pending_restart
         .as_mut()
-        .ok_or_else(|| native_control_state_invalid("gated Native replacement stdin is absent"))?;
-    gate.write_all(b"G\n")
-        .await
-        .map_err(|_| native_control_state_invalid("Native restart gate release failed"))?;
-    gate.shutdown()
-        .await
-        .map_err(|_| native_control_state_invalid("Native restart gate close failed"))?;
-    state.child = Some(replacement);
+        .expect("stored Native replacement")
+        .child
+        .try_wait()
+    {
+        status.is_some()
+    } else {
+        let error = native_control_state_invalid("Native replacement status failed");
+        return Err(recover_native_restart_failure(state, error).await);
+    };
+    if !replacement_exited {
+        let observed = match crate::stack::native_process_start_identity(replacement_pid) {
+            Ok(identity) => identity,
+            Err(error) => return Err(recover_native_restart_failure(state, error).await),
+        };
+        if observed != replacement_identity {
+            recover_native_restart(state).await?;
+            return Err(native_control_state_invalid(
+                "Native replacement identity changed before exec acknowledgement",
+            ));
+        }
+    }
+    if native_restart_fault("after_exec_acknowledgement", configured.as_deref()) {
+        return Err(injected_native_restart_error("after_exec_acknowledgement"));
+    }
+    if let Err(error) = commit_pending_native_restart(state, generation) {
+        return Err(recover_native_restart_failure(state, error).await);
+    }
+    let pending = state
+        .pending_restart
+        .take()
+        .ok_or_else(|| native_control_state_invalid("Native replacement was lost"))?;
     state.workload_process_group = Some(
         i32::try_from(replacement_pid)
             .map_err(|_| native_control_state_invalid("Native pid exceeds platform range"))?,
     );
-    crate::stack::commit_native_restart(&state.state_path, &state.binding, generation)?;
+    state.child = Some(pending.child);
+    state.group_guard = Some(pending.group_guard);
+    state.group_guard_identity = Some(pending.group_guard_identity);
+    state.restart_origin_exited = false;
     tokio::time::sleep(Duration::from_millis(10)).await;
     refresh_native_terminal(state)?;
     let committed = crate::stack::native_journal_view(&state.state_path, &state.binding)?;
-    if let Some(stage) = recovered_stage {
-        return Err(injected_native_restart_error(stage));
-    }
     Ok(NativeControlResponse::Acknowledged {
         phase: committed.phase.to_owned(),
         pid: (committed.phase == "running").then_some(replacement_pid),
@@ -3424,6 +3784,7 @@ async fn handle_native_request(
     request: NativeControlRequest,
 ) -> Result<NativeControlResponse> {
     let mut state = state.lock().await;
+    recover_native_restart(&mut state).await?;
     refresh_native_terminal(&mut state)?;
     match request {
         NativeControlRequest::Status => {
@@ -3452,25 +3813,31 @@ async fn handle_native_request(
                 .ring
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let response = NativeControlResponse::Logs {
-                records: ring.tail(count),
-                retention: ring.counters(),
-            };
             let counters = ring.counters();
+            let response = bounded_native_logs_response(ring.tail(count), counters.clone());
             drop(ring);
             crate::stack::update_native_retention(&state.state_path, &state.binding, counters)?;
             Ok(response)
         }
         NativeControlRequest::Restart => restart_native_supervisor(&mut state).await,
         NativeControlRequest::Down | NativeControlRequest::Reconcile => {
+            verify_native_group_guard(&state)?;
             if let Some(child) = state.child.as_mut() {
                 stop_exact_native_child(child).await?;
-            } else if let Some(process_group) = state.workload_process_group {
+            }
+            if let Some(process_group) = state.workload_process_group {
                 #[cfg(unix)]
                 stop_retained_native_process_group(process_group).await?;
             }
             state.child = None;
+            state.group_guard = None;
+            state.group_guard_identity = None;
             state.workload_process_group = None;
+            crate::stack::replace_native_group_guard(
+                &state.state_path,
+                &state.binding,
+                std::process::id(),
+            )?;
             let retention = state
                 .ring
                 .lock()
@@ -3525,10 +3892,7 @@ async fn serve_native_follow(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .counters();
             let reply = NativeWireReply {
-                response: Some(NativeControlResponse::Logs {
-                    records: vec![record],
-                    retention,
-                }),
+                response: Some(bounded_native_logs_response(vec![record], retention)),
                 error: None,
             };
             if write_native_frame(&mut stream, &reply).await.is_err() {
@@ -3806,12 +4170,20 @@ pub(crate) async fn run_private_stack_supervisor(state_path: &Path, binding: &st
     let workload_pid = child
         .id()
         .ok_or_else(|| native_control_state_invalid("workload pid unavailable"))?;
+    let workload_group = i32::try_from(workload_pid)
+        .map_err(|_| native_control_state_invalid("Native pid exceeds platform range"))?;
+    let group_guard = spawn_native_group_guard(&payload, workload_group)?;
+    let group_guard_pid = group_guard
+        .id()
+        .ok_or_else(|| native_control_state_invalid("Native group guard pid unavailable"))?;
+    let group_guard_identity = crate::stack::native_process_start_identity(group_guard_pid)?;
     let mut supervisor = NativeSupervisorState {
         child: None,
-        workload_process_group: Some(
-            i32::try_from(workload_pid)
-                .map_err(|_| native_control_state_invalid("Native pid exceeds platform range"))?,
-        ),
+        group_guard: Some(group_guard),
+        group_guard_identity: Some(group_guard_identity),
+        workload_process_group: Some(workload_group),
+        pending_restart: None,
+        restart_origin_exited: false,
         payload,
         ring: Arc::new(Mutex::new(NativeLogRing::default())),
         notify: Arc::new(Notify::new()),
@@ -3823,6 +4195,9 @@ pub(crate) async fn run_private_stack_supervisor(state_path: &Path, binding: &st
         && supervisor.payload.crash_stage.as_deref() == Some("workload_spawn_before_record")
     {
         stop_exact_native_child(&mut child).await?;
+        if let Some(guard) = supervisor.group_guard.as_mut() {
+            reap_native_group_guard(guard).await?;
+        }
         let _ = fs::remove_file(&endpoint);
         crate::stack::unregister_stack_supervisor(state_path, binding)?;
         return Err(RepoboxError::new(
@@ -3838,6 +4213,7 @@ pub(crate) async fn run_private_stack_supervisor(state_path: &Path, binding: &st
         endpoint_name,
         metadata.dev(),
         metadata.ino(),
+        group_guard_pid,
     )?;
     supervisor.child = Some(child);
     let initial_gate = initial_gate.as_mut().ok_or_else(|| {
@@ -3892,6 +4268,9 @@ pub(crate) async fn run_private_stack_supervisor(state_path: &Path, binding: &st
         let mut state = supervisor.lock().await;
         if let Some(child) = state.child.as_mut() {
             let _ = stop_exact_native_child(child).await;
+        }
+        if let Some(guard) = state.group_guard.as_mut() {
+            let _ = reap_native_group_guard(guard).await;
         }
     }
     let current = fs::symlink_metadata(&endpoint).ok();

@@ -22,6 +22,18 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn state_search_root(&self) -> PathBuf {
+        #[cfg(target_os = "macos")]
+        {
+            return self
+                .root
+                .path()
+                .join("home/Library/Application Support/dev.abhirupghosh.repobox");
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.root.path().join("xdg/state")
+    }
+
     fn new(command: &str) -> Self {
         Self::new_with_stage(command, None)
     }
@@ -144,7 +156,7 @@ secrets:
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if let Some(path) = visit(&self.root.path().join("xdg/state")) {
+            if let Some(path) = visit(&self.state_search_root()) {
                 return path;
             }
             assert!(
@@ -224,7 +236,7 @@ impl Fixture {
             }
             None
         }
-        visit(&self.root.path().join("xdg/state"))
+        visit(&self.state_search_root())
     }
 }
 
@@ -406,6 +418,24 @@ fn native_restart_is_crash_atomic_at_every_fsync_gate_boundary() {
             String::from_utf8_lossy(&restarted.stderr).contains("stack_state_invalid"),
             "stage {stage} returned a non-catalog error"
         );
+        let abandoned_phase = fixture.state()["processes"][0]["native_control"]["phase"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let expected_phase = match stage {
+            "before_intent_fsync" => "running",
+            "after_intent_fsync"
+            | "before_gated_spawn"
+            | "after_gated_spawn"
+            | "before_identity_verification"
+            | "after_identity_verification"
+            | "before_identity_fsync" => "restart_intent",
+            _ => "restart_gated",
+        };
+        assert_eq!(
+            abandoned_phase, expected_phase,
+            "stage {stage} did not abandon at its durable boundary"
+        );
         let status = fixture.run(&[
             "stack",
             "status",
@@ -504,7 +534,7 @@ fn native_natural_exit_is_terminal_and_reconnectable() {
 
 #[test]
 fn native_stream_limits_drain_over_pipe_capacity_and_redact_split_secrets() {
-    let command = "i=0; while [ $i -lt 20000 ]; do printf x; i=$((i+1)); done; printf '\\n'; printf 'native-reconnect-'; sleep 0.05; printf 'secret-sentinel\\n'; sleep 2";
+    let command = "i=0; while [ $i -lt 20000 ]; do printf x; i=$((i+1)); done; printf '\\n'; printf 'native-reconnect-'; sleep 0.05; printf 'secret-sentinel\\n'; j=0; while [ $j -lt 10 ]; do i=0; while [ $i -lt 8000 ]; do printf y; i=$((i+1)); done; printf '\\n'; j=$((j+1)); done; sleep 2";
     let fixture = Fixture::new(command);
     fixture.start();
     thread::sleep(Duration::from_millis(250));
@@ -525,6 +555,7 @@ fn native_stream_limits_drain_over_pipe_capacity_and_redact_split_secrets() {
     let state_text = fs::read_to_string(fixture.state_path()).unwrap();
     assert!(!state_text.contains(SECRET));
     assert!(!state_text.contains("terminal-line"));
+    assert!(!state_text.contains("retained_bytes"));
     let state = fixture.state();
     assert!(
         state["processes"][0]["native_control"]["retention"]["truncated_records"]
