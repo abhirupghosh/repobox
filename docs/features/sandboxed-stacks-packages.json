@@ -4241,8 +4241,8 @@
    ],
    "acceptance": [
     {
-     "check": "the durable Native control API is object-safe, endpoint requests are bounded, and duplicate follow is refused",
-     "command": "bash -o pipefail -c 'cargo test -p repobox-process --lib --locked native_control_extension_is_object_safe -- --list | grep -qx \"tests::native_control_extension_is_object_safe: test\"' && cargo test -p repobox-process --lib --locked native_control_extension_is_object_safe -- --exact && bash -o pipefail -c 'cargo test -p repobox-runtime-native --lib --locked duplicate_native_follow_is_refused -- --list | grep -qx \"driver::tests::duplicate_native_follow_is_refused: test\"' && cargo test -p repobox-runtime-native --lib --locked driver::tests::duplicate_native_follow_is_refused -- --exact"
+     "check": "the durable Native control API is object-safe",
+     "command": "bash -o pipefail -c 'cargo test -p repobox-process --lib --locked native_control_extension_is_object_safe -- --list | grep -qx \"tests::native_control_extension_is_object_safe: test\"' && cargo test -p repobox-process --lib --locked native_control_extension_is_object_safe -- --exact"
     },
     {
      "check": "built repobox binaries prove fresh-CLI reattachment, exact permissions/identities, duplicate-follow refusal, and verified down",
