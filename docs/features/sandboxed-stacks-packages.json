@@ -3417,12 +3417,12 @@
     {
      "file": ".github/workflows/sandbox-reaper.yml",
      "action": "edit",
-     "detail": "Install the pinned repobox release binary, then run `repobox stack prune --older-than \"$OLDER_THAN\" --yes --json --no-input` from the repo root; `permissions: contents: read` only."
+     "detail": "SUPERSEDED INSTALL AUTHORITY: check out `abhirupghosh/repobox` at immutable green commit `6ed701ba8bb177b9f01aee25eba29545d3ed4443` with `actions/checkout` using only `token: ${{ secrets.REPOBOX_READ_TOKEN }}` and `persist-credentials: false`; the dedicated fine-grained token is selected only for this repository with Contents: read. Set Rust `1.97.1`, then always run `cargo build --release --locked --package repobox` in that checkout and execute only its resulting release binary to run `stack prune --older-than \"$OLDER_THAN\" --yes --json --no-input` from the Neura repository root; `permissions: contents: read` only. A cache may accelerate Cargo inputs only when its key includes the complete immutable commit SHA, and it must never supply the executable/install authority. Never use main, a floating ref/tag, a release artifact, `cargo install`, or a cached binary."
     },
     {
      "file": ".github/workflows/sandbox-reaper.yml",
      "action": "edit",
-     "detail": "Pass `REPOBOX_XATA_API_KEY` from repository secrets via `env:`, never in argv. Set `REPOBOX_NO_UPDATE_CHECK: \"1\"` as the repobox CI workflow does."
+     "detail": "Pass `REPOBOX_XATA_API_KEY` from repository secrets via `env:` only on the prune execution step, never in argv or checkout/build/cache steps. Set `REPOBOX_NO_UPDATE_CHECK: \"1\"` as the repobox CI workflow does. `REPOBOX_READ_TOKEN` is checkout-only and must not persist in Git configuration or be reused for Xata access."
     },
     {
      "file": ".github/workflows/sandbox-reaper.yml",
@@ -3432,12 +3432,17 @@
     {
      "file": ".github/workflows/sandbox-reaper.yml",
      "action": "edit",
-     "detail": "Upload the JSON result as an artifact and fail the job on any non-zero exit; a listing-unavailable exit must not be swallowed into a green run."
+     "detail": "Capture the JSON result, upload it even after a prune failure with an `always()` artifact step, and preserve the prune command's non-zero exit after capture; a listing-unavailable exit must not be swallowed into a green run."
     },
     {
      "file": "docs/runbooks/sandbox-reaper.md",
      "action": "create",
-     "detail": "Document the secret, the TTL default, how to read the JSON artifact, and the manual dry-run recovery path when the reaper reports leaked branches."
+     "detail": "Document the Xata secret, the checkout-only dedicated read token, the immutable source-build provenance, TTL default, JSON artifact, and manual dry-run recovery path when the reaper reports leaked branches."
+    },
+    {
+     "file": "docs/runbooks/sandbox-reaper.html",
+     "action": "create",
+     "detail": "Provide the required paired HTML runbook with the same operational source-build, artifact, and dry-run guidance."
     }
    ],
    "acceptance": [
@@ -3447,7 +3452,7 @@
     },
     {
      "check": "every action is pinned to a full commit SHA",
-     "command": "grep -Eq 'uses: [^@]+@[0-9a-f]{40}' .github/workflows/sandbox-reaper.yml"
+     "command": "awk '/^[[:space:]]*uses:/ { seen=1; if ($0 !~ /@[0-9a-f]{40}[[:space:]]*# .+$/) bad=1 } END { exit (!seen || bad) }' .github/workflows/sandbox-reaper.yml"
     },
     {
      "check": "actionlint reports no findings",
@@ -3458,8 +3463,28 @@
      "command": "! grep -n 'REPOBOX_XATA_API_KEY' .github/workflows/sandbox-reaper.yml | grep -q 'stack prune'"
     },
     {
-     "check": "the reaper runs non-interactively with a versioned envelope",
+     "check": "the reaper runs non-interactively with a JSON envelope",
      "command": "grep -q -- '--json --no-input' .github/workflows/sandbox-reaper.yml"
+    },
+    {
+     "check": "repobox source provenance and checkout credentials are immutable and non-persistent",
+     "command": "grep -Fq 'repository: abhirupghosh/repobox' .github/workflows/sandbox-reaper.yml && grep -Fq 'ref: 6ed701ba8bb177b9f01aee25eba29545d3ed4443' .github/workflows/sandbox-reaper.yml && grep -Fq 'token: ${{ secrets.REPOBOX_READ_TOKEN }}' .github/workflows/sandbox-reaper.yml && grep -Fq 'persist-credentials: false' .github/workflows/sandbox-reaper.yml && ! grep -Eq 'REPOBOX_READ_DEPLOY_KEY|ssh-key:|HARNESS|Harness' .github/workflows/sandbox-reaper.yml"
+    },
+    {
+     "check": "the action source build uses the required Rust toolchain and locked package build",
+     "command": "grep -Eq 'toolchain: ?1\\.97\\.1' .github/workflows/sandbox-reaper.yml && grep -Fq 'cargo build --release --locked --package repobox' .github/workflows/sandbox-reaper.yml"
+    },
+    {
+     "check": "no floating ref, release artifact, install command, or cached executable becomes repobox install authority",
+     "command": "! grep -Eq 'ref: ?(main|master|v[^[:space:]]*)|releases/download|download-artifact|cargo install|cached binary|target/release/repobox.*cache' .github/workflows/sandbox-reaper.yml"
+    },
+    {
+     "check": "any cache is commit-keyed and the Xata key is restricted to the prune step",
+     "command": "{ ! grep -q 'actions/cache' .github/workflows/sandbox-reaper.yml || grep -Fq '6ed701ba8bb177b9f01aee25eba29545d3ed4443' .github/workflows/sandbox-reaper.yml; } && test \"$(grep -c 'REPOBOX_XATA_API_KEY' .github/workflows/sandbox-reaper.yml)\" -eq 1"
+    },
+    {
+     "check": "the JSON artifact uploads on failure and the prune exit status propagates",
+     "command": "grep -Fq 'always()' .github/workflows/sandbox-reaper.yml && grep -Eq 'exit[[:space:]]+\"?\\$[A-Za-z_][A-Za-z0-9_]*\"?' .github/workflows/sandbox-reaper.yml"
     }
    ],
    "out_of_scope": [
@@ -3472,7 +3497,8 @@
    "agent_brief": "Add a nightly reaper workflow to the platform repo that satisfies the phase plan's D16 (\"reaper, phase-1-mandatory\") without introducing any registry service. It runs `repobox stack prune --older-than <ttl> --yes --json --no-input` from the repo root, where `repobox.workspace.yml` lives, using an org-level Xata API key supplied as a repository secret through `env:` \u2014 never argv. Manual `workflow_dispatch` runs default to dry-run so an operator can inspect targets first. Follow the repobox CI conventions: full 40-character SHA pins on every action, `permissions: contents: read`, `REPOBOX_NO_UPDATE_CHECK: \"1\"`. The job must fail loudly on any non-zero exit \u2014 a green run over a control-plane listing failure would report \"all clear\" while live paid branches leak, which is exactly the failure mode branch_smoke.sh was hardened against. Upload the JSON result as an artifact and write a short runbook.",
    "corrections": [
     "Pair the new platform runbook with its .html (docs-pair-check.yml enforces). STOP CONDITIONS: needs the org-level Xata key (P0-1) as a repo secret; if absent, stop and report.",
-    "INFISICAL IDENTITY (decided 2026-08-10, user): machine identity `repobox-agents` (Universal Auth) is READ+WRITE on preprod:/api,/frontend,/repobox (also reads /modal). Verified: login OK, reads OK, write allowed by design (reaper/provisioning need it). NOTE this is intentionally NOT read-only \u2014 the data seatbelt is the separate Postgres role repobox_preprod_ro, unaffected. Store the client secret as a CI/deploy secret, never in a repo."
+    "BINDING INSTALL CORRECTION (2026-08-14): this supersedes every prior instruction to install a pinned repobox release binary. `abhirupghosh/repobox` has no pinned release artifact. Check out exactly immutable green SHA `6ed701ba8bb177b9f01aee25eba29545d3ed4443` using the dedicated fine-grained `REPOBOX_READ_TOKEN` secret, selected only for `abhirupghosh/repobox` with Contents: read, through `actions/checkout` `token:` and `persist-credentials: false`; then build only with Rust `1.97.1` and `cargo build --release --locked --package repobox`. The token is checkout-only. Deploy keys are forbidden unless organization policy changes because the API rejected the requested read-only key while deploy keys are disabled; opaque Harness credentials are forbidden. No main, floating ref/tag, artifact, `cargo install`, or cached binary is executable authority. A cache can accelerate inputs only with the complete source SHA in its key. A long-term release-install switch requires a manifest commit and SHA256SUMS verification first.",
+    "P2-8 FENCE/OPERATIONS CORRECTION (2026-08-14): retain exactly this package's `.github/workflows/sandbox-reaper.yml` plus paired `docs/runbooks/sandbox-reaper.md` and `.html` scope, full 40-character action pins, actionlint, JSON artifact upload even on failure, non-zero prune-status propagation, and Xata secret-not-argv. `REPOBOX_XATA_API_KEY` appears only in the prune execution step. Before enabling a destructive schedule, an operator must successfully run manual `workflow_dispatch` with `dry_run=true` and verify the uploaded JSON artifact; this is an operational gate, not a substitute for the workflow's own fail-closed checks."
    ]
   },
   {
