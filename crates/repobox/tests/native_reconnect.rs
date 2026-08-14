@@ -1,0 +1,578 @@
+#![cfg(unix)]
+
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::net::UnixStream as StdUnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+const ENVIRONMENT: &str = "feature/native-reconnect";
+const WORKSPACE_ID: &str = "02f589ba-d96c-4d8f-a498-705bbd3f25c2";
+const SECRET: &str = "native-reconnect-secret-sentinel";
+
+struct Fixture {
+    root: tempfile::TempDir,
+    bin: PathBuf,
+    crash_stage: Option<String>,
+}
+
+impl Fixture {
+    fn new(command: &str) -> Self {
+        Self::new_with_stage(command, None)
+    }
+
+    fn new_with_stage(command: &str, crash_stage: Option<&str>) -> Self {
+        let root = tempfile::tempdir().expect("create Native reconnect fixture");
+        let bin = root.path().join("bin");
+        fs::create_dir_all(&bin).expect("create fixture bin directory");
+        let infisical = bin.join("infisical");
+        fs::write(
+            &infisical,
+            format!(
+                "#!/bin/sh\nprintf 'REPOBOX_WORKSPACE_MASTER_KEY=fixture-master\\0TEST_SECRET={SECRET}\\0'\n"
+            ),
+        )
+        .expect("write fake Infisical executable");
+        fs::set_permissions(&infisical, fs::Permissions::from_mode(0o700))
+            .expect("secure fake Infisical executable");
+        let manifest = format!(
+            r"version: 1
+workspace:
+  id: {WORKSPACE_ID}
+  name: native-reconnect
+members:
+  - name: app
+    repo: abhirupghosh/native-reconnect-fixture
+    path: .
+    git: {{ base_branch: main }}
+data:
+  base_environment: preprod
+bindings:
+  app:
+    member: app
+    role: queue_consumer
+    local:
+      exec: [sh, -c, {command:?}]
+state: {{}}
+secrets:
+  source: infisical
+  paths: {{ backend: /api, frontend: /frontend, tooling: /repobox }}
+  generated_stable: []
+  overrides: {{}}
+"
+        );
+        fs::write(root.path().join("repobox.workspace.yml"), manifest)
+            .expect("write fixture workspace manifest");
+        Self {
+            root,
+            bin,
+            crash_stage: crash_stage.map(str::to_owned),
+        }
+    }
+
+    fn command(&self) -> Command {
+        let path = format!(
+            "{}:{}",
+            self.bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut command = Command::new(env!("CARGO_BIN_EXE_repobox"));
+        command
+            .current_dir(self.root.path())
+            .env("HOME", self.root.path().join("home"))
+            .env("XDG_CONFIG_HOME", self.root.path().join("xdg/config"))
+            .env("XDG_STATE_HOME", self.root.path().join("xdg/state"))
+            .env("XDG_CACHE_HOME", self.root.path().join("xdg/cache"))
+            .env("PATH", path)
+            .env("REPOBOX_NO_UPDATE_CHECK", "1")
+            .env_remove("REPOBOX_LOCAL")
+            .env_remove("REPOBOX_BRANCH")
+            .env_remove("REPOBOX_ENV");
+        if let Some(stage) = &self.crash_stage {
+            command.env("REPOBOX_TEST_STACK_CRASH_STAGE", stage);
+        }
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command().args(args).output().expect("run repobox")
+    }
+
+    fn start(&self) -> Value {
+        let output = self.run(&[
+            "stack",
+            "up",
+            "--environment",
+            ENVIRONMENT,
+            "--local",
+            "app",
+            "--detach",
+            "--yes",
+            "--json",
+            "--no-input",
+        ]);
+        assert_success(&output, "stack up --detach");
+        self.state()
+    }
+
+    fn state_path(&self) -> PathBuf {
+        fn visit(path: &Path) -> Option<PathBuf> {
+            for entry in fs::read_dir(path).ok()? {
+                let entry = entry.ok()?;
+                let path = entry.path();
+                if path.file_name().and_then(|name| name.to_str()) == Some("state.json")
+                    && path
+                        .parent()
+                        .and_then(Path::file_name)
+                        .and_then(|name| name.to_str())
+                        == Some("stack")
+                {
+                    return Some(path);
+                }
+                if path.is_dir()
+                    && let Some(found) = visit(&path)
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(path) = visit(&self.root.path().join("xdg/state")) {
+                return path;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "durable Native state was not created"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn state(&self) -> Value {
+        let path = self.state_path();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let value: Value = serde_json::from_slice(&fs::read(&path).expect("read Native state"))
+                .expect("parse Native state");
+            if value["processes"][0]["native_control"].is_object() {
+                return value;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Native endpoint authority was not committed"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn down(&self) {
+        let output = self.run(&[
+            "stack",
+            "down",
+            "--environment",
+            ENVIRONMENT,
+            "--yes",
+            "--json",
+            "--no-input",
+        ]);
+        assert_success(&output, "stack down");
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if self.state_path_if_present().is_some() {
+            let _ = self.run(&[
+                "stack",
+                "down",
+                "--environment",
+                ENVIRONMENT,
+                "--yes",
+                "--json",
+                "--no-input",
+            ]);
+        }
+    }
+}
+
+impl Fixture {
+    fn state_path_if_present(&self) -> Option<PathBuf> {
+        fn visit(path: &Path) -> Option<PathBuf> {
+            for entry in fs::read_dir(path).ok()? {
+                let path = entry.ok()?.path();
+                if path.file_name().and_then(|name| name.to_str()) == Some("state.json")
+                    && path
+                        .parent()
+                        .and_then(Path::file_name)
+                        .and_then(|name| name.to_str())
+                        == Some("stack")
+                {
+                    return Some(path);
+                }
+                if path.is_dir()
+                    && let Some(found) = visit(&path)
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        visit(&self.root.path().join("xdg/state"))
+    }
+}
+
+fn assert_success(output: &Output, operation: &str) {
+    assert!(
+        output.status.success(),
+        "{operation} failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn process_exists(pid: u64) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    !matches!(
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+        Err(nix::errno::Errno::ESRCH)
+    )
+}
+
+fn raw_endpoint(fixture: &Fixture) -> StdUnixStream {
+    static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CWD_LOCK.lock().unwrap();
+    let state_path = fixture.state_path();
+    let state = fixture.state();
+    let endpoint_name = state["processes"][0]["native_control"]["endpoint_name"]
+        .as_str()
+        .unwrap();
+    let original = std::env::current_dir().unwrap();
+    std::env::set_current_dir(state_path.parent().unwrap()).unwrap();
+    let stream = StdUnixStream::connect(endpoint_name);
+    std::env::set_current_dir(original).unwrap();
+    stream.expect("connect raw private endpoint")
+}
+
+#[test]
+fn native_reconnect_uses_distinct_built_repobox_processes() {
+    let fixture = Fixture::new("printf 'boot:%s\\n' \"$TEST_SECRET\"; while :; do sleep 1; done");
+    let state = fixture.start();
+    let process = &state["processes"][0];
+    let supervisor_pid = process["supervisor_pid"].as_u64().expect("supervisor pid");
+    let workload_pid = process["workload_pid"].as_u64().expect("workload pid");
+    assert_ne!(supervisor_pid, workload_pid);
+    let endpoint = fixture
+        .state_path()
+        .parent()
+        .unwrap()
+        .join(process["native_control"]["endpoint_name"].as_str().unwrap());
+    let endpoint_metadata = fs::symlink_metadata(endpoint).expect("inspect endpoint");
+    assert_eq!(endpoint_metadata.permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::symlink_metadata(fixture.state_path().parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        endpoint_metadata.ino(),
+        process["native_control"]["socket_inode"]
+    );
+
+    let status = fixture.run(&[
+        "stack",
+        "status",
+        "--environment",
+        ENVIRONMENT,
+        "--json",
+        "--no-input",
+    ]);
+    assert_success(&status, "fresh stack status");
+    let logs = fixture.run(&[
+        "stack",
+        "logs",
+        "app",
+        "--environment",
+        ENVIRONMENT,
+        "--tail",
+        "20",
+        "--json",
+        "--no-input",
+    ]);
+    assert_success(&logs, "fresh stack logs");
+    let text = String::from_utf8_lossy(&logs.stdout);
+    assert!(text.contains("[REDACTED]"));
+    assert!(!text.contains(SECRET));
+
+    let mut follower = fixture.command();
+    follower
+        .args([
+            "stack",
+            "logs",
+            "app",
+            "--environment",
+            ENVIRONMENT,
+            "--follow",
+            "--json",
+            "--no-input",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut follower = follower.spawn().expect("spawn distinct follow client");
+    thread::sleep(Duration::from_millis(100));
+    let duplicate = fixture.run(&[
+        "stack",
+        "logs",
+        "app",
+        "--environment",
+        ENVIRONMENT,
+        "--follow",
+        "--json",
+        "--no-input",
+    ]);
+    assert_eq!(duplicate.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("stack_state_invalid"));
+    follower.kill().expect("stop follow client");
+    follower.wait().expect("reap follow client");
+
+    let restarted = fixture.run(&[
+        "stack",
+        "restart",
+        "app",
+        "--environment",
+        ENVIRONMENT,
+        "--yes",
+        "--json",
+        "--no-input",
+    ]);
+    assert_success(&restarted, "fresh stack restart");
+    let replacement = fixture.state()["processes"][0]["workload_pid"]
+        .as_u64()
+        .expect("replacement workload pid");
+    assert_ne!(replacement, workload_pid);
+    assert!(!process_exists(workload_pid));
+    fixture.down();
+    assert!(!process_exists(replacement));
+    assert!(!process_exists(supervisor_pid));
+}
+
+#[test]
+fn native_restart_is_crash_atomic_at_every_fsync_gate_boundary() {
+    for stage in [
+        "before_intent_fsync",
+        "after_intent_fsync",
+        "before_gated_spawn",
+        "after_gated_spawn",
+        "before_identity_verification",
+        "after_identity_verification",
+        "before_identity_fsync",
+        "after_identity_fsync",
+        "before_old_child_stop",
+        "after_old_child_stop",
+        "before_gate_release",
+        "after_gate_release",
+        "before_exec_acknowledgement",
+        "after_exec_acknowledgement",
+    ] {
+        let fixture = Fixture::new_with_stage("while :; do sleep 1; done", Some(stage));
+        let state = fixture.start();
+        let initial_pid = state["processes"][0]["workload_pid"].as_u64().unwrap();
+        let restarted = fixture.run(&[
+            "stack",
+            "restart",
+            "app",
+            "--environment",
+            ENVIRONMENT,
+            "--yes",
+            "--json",
+            "--no-input",
+        ]);
+        assert!(
+            !restarted.status.success(),
+            "stage {stage} did not inject a crash"
+        );
+        assert!(
+            String::from_utf8_lossy(&restarted.stderr).contains("stack_state_invalid"),
+            "stage {stage} returned a non-catalog error"
+        );
+        let status = fixture.run(&[
+            "stack",
+            "status",
+            "--environment",
+            ENVIRONMENT,
+            "--json",
+            "--no-input",
+        ]);
+        assert_success(&status, &format!("fresh recovery status after {stage}"));
+        let state = fixture.state();
+        assert_eq!(
+            state["processes"][0]["native_control"]["phase"], "running",
+            "stage {stage} was not recovered"
+        );
+        let current_pid = state["processes"][0]["workload_pid"].as_u64().unwrap();
+        assert!(
+            process_exists(current_pid),
+            "stage {stage} lost the owned workload"
+        );
+        if current_pid != initial_pid {
+            assert!(
+                !process_exists(initial_pid),
+                "stage {stage} left the old workload alive"
+            );
+        }
+        fixture.down();
+        assert!(
+            !process_exists(current_pid),
+            "stage {stage} left a survivor after down"
+        );
+    }
+}
+
+#[test]
+fn native_natural_exit_is_terminal_and_reconnectable() {
+    let fixture = Fixture::new("printf 'terminal-line\\n'; exit 17");
+    let state = fixture.start();
+    let supervisor_pid = state["processes"][0]["supervisor_pid"].as_u64().unwrap();
+    thread::sleep(Duration::from_millis(250));
+    let status = fixture.run(&[
+        "stack",
+        "status",
+        "--environment",
+        ENVIRONMENT,
+        "--json",
+        "--no-input",
+    ]);
+    assert_success(&status, "terminal fresh status");
+    assert_eq!(
+        fixture.state()["processes"][0]["native_control"]["phase"],
+        "exited"
+    );
+    let logs = fixture.run(&[
+        "stack",
+        "logs",
+        "app",
+        "--environment",
+        ENVIRONMENT,
+        "--tail",
+        "20",
+        "--json",
+        "--no-input",
+    ]);
+    assert_success(&logs, "terminal fresh tail");
+    assert!(String::from_utf8_lossy(&logs.stdout).contains("terminal-line"));
+    assert!(process_exists(supervisor_pid));
+    let restarted = fixture.run(&[
+        "stack",
+        "restart",
+        "app",
+        "--environment",
+        ENVIRONMENT,
+        "--yes",
+        "--json",
+        "--no-input",
+    ]);
+    assert_success(&restarted, "terminal fresh restart");
+    let restarted_state = fixture.state();
+    assert_eq!(
+        restarted_state["processes"][0]["native_control"]["phase"],
+        "exited"
+    );
+    assert!(
+        restarted_state["processes"][0]["native_control"]["restart_generation"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    fixture.down();
+
+    let terminal_down = Fixture::new("printf 'down-terminal\\n'; exit 0");
+    terminal_down.start();
+    thread::sleep(Duration::from_millis(150));
+    terminal_down.down();
+}
+
+#[test]
+fn native_stream_limits_drain_over_pipe_capacity_and_redact_split_secrets() {
+    let command = "i=0; while [ $i -lt 20000 ]; do printf x; i=$((i+1)); done; printf '\\n'; printf 'native-reconnect-'; sleep 0.05; printf 'secret-sentinel\\n'; sleep 2";
+    let fixture = Fixture::new(command);
+    fixture.start();
+    thread::sleep(Duration::from_millis(250));
+    let logs = fixture.run(&[
+        "stack",
+        "logs",
+        "app",
+        "--environment",
+        ENVIRONMENT,
+        "--tail",
+        "20",
+        "--json",
+        "--no-input",
+    ]);
+    assert_success(&logs, "bounded stream tail");
+    let text = String::from_utf8_lossy(&logs.stdout);
+    assert!(!text.contains(SECRET));
+    let state_text = fs::read_to_string(fixture.state_path()).unwrap();
+    assert!(!state_text.contains(SECRET));
+    assert!(!state_text.contains("terminal-line"));
+    let state = fixture.state();
+    assert!(
+        state["processes"][0]["native_control"]["retention"]["truncated_records"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+
+    let oversized_tail = fixture.run(&[
+        "stack",
+        "logs",
+        "app",
+        "--environment",
+        ENVIRONMENT,
+        "--tail",
+        "999999",
+        "--json",
+        "--no-input",
+    ]);
+    assert_eq!(oversized_tail.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&oversized_tail.stderr).contains("stack_state_invalid"));
+
+    let mut over_frame = raw_endpoint(&fixture);
+    over_frame
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    over_frame
+        .write_all(&vec![b'x'; 64 * 1024 + 1])
+        .expect("send over-frame request");
+    let mut byte = [0_u8; 1];
+    assert_eq!(over_frame.read(&mut byte).unwrap_or(0), 0);
+
+    let mut idle = raw_endpoint(&fixture);
+    idle.set_read_timeout(Some(Duration::from_secs(7))).unwrap();
+    assert_eq!(idle.read(&mut byte).unwrap_or(0), 0);
+
+    let mut stalled = Vec::new();
+    for _ in 0..8 {
+        stalled.push(raw_endpoint(&fixture));
+    }
+    thread::sleep(Duration::from_millis(50));
+    let mut refused = raw_endpoint(&fixture);
+    refused
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    assert_eq!(refused.read(&mut byte).unwrap_or(0), 0);
+    drop(refused);
+    drop(stalled);
+    thread::sleep(Duration::from_millis(50));
+    fixture.down();
+}

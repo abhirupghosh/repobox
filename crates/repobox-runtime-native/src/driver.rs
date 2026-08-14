@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
@@ -10,11 +11,13 @@ use repobox_core::{ErrorKind, RepoboxError, Result};
 #[cfg(unix)]
 use repobox_process::configure_native_process_group;
 use repobox_process::{
-    InterruptDelivery, ManagedRuntimeChild, OperationCancellation, RuntimeChildControl,
-    RuntimeCleanupDriver, RuntimeCleanupFailure, RuntimeCleanupIdentity, RuntimeCleanupReport,
-    RuntimeLogDriver, RuntimeLogOptions, RuntimeLogStream, cleanup_identity_ambiguous,
-    native_child_control, native_inherits_stdin, native_runtime_forced_cleanup_incomplete,
-    stop_interrupted_runtime, wait_native_managed_runtime_child,
+    InterruptDelivery, ManagedRuntimeChild, NativeControlDriver, NativeControlIdentity,
+    NativeControlRequest, NativeControlResponse, NativeRetentionCounters, OperationCancellation,
+    RuntimeChildControl, RuntimeCleanupDriver, RuntimeCleanupFailure, RuntimeCleanupIdentity,
+    RuntimeCleanupReport, RuntimeLogDriver, RuntimeLogOptions, RuntimeLogStream,
+    cleanup_identity_ambiguous, native_child_control, native_control_state_invalid,
+    native_inherits_stdin, native_runtime_forced_cleanup_incomplete, stop_interrupted_runtime,
+    wait_native_managed_runtime_child,
 };
 use tokio::process::Command;
 
@@ -30,6 +33,7 @@ pub struct NativeRuntime {
     structured_output: bool,
     child_control: RuntimeChildControl,
     shared: Arc<Mutex<SharedState>>,
+    active_follow: Arc<AtomicBool>,
 }
 
 struct SharedState {
@@ -179,6 +183,20 @@ impl NativeRuntime {
                     last_environment: None,
                 },
             })),
+            active_follow: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    fn claim_follow(&self) -> Result<NativeFollowGuard> {
+        self.active_follow
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| {
+                native_control_state_invalid(
+                    "the exact Native instance already has an active follow subscriber",
+                )
+            })?;
+        Ok(NativeFollowGuard {
+            active: Arc::clone(&self.active_follow),
         })
     }
 
@@ -286,6 +304,17 @@ impl NativeRuntime {
         } else {
             Ok(())
         }
+    }
+}
+
+#[derive(Debug)]
+struct NativeFollowGuard {
+    active: Arc<AtomicBool>,
+}
+
+impl Drop for NativeFollowGuard {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
     }
 }
 
@@ -439,6 +468,69 @@ impl RuntimeCleanupDriver for NativeRuntime {
     }
 }
 
+#[async_trait]
+impl NativeControlDriver for NativeRuntime {
+    async fn native_control(
+        &self,
+        identity: &NativeControlIdentity,
+        request: &NativeControlRequest,
+    ) -> Result<NativeControlResponse> {
+        if identity.instance != self.instance {
+            return Err(native_control_state_invalid(
+                "the Native endpoint identity does not match this runtime instance",
+            ));
+        }
+        match request {
+            NativeControlRequest::Status => {
+                let status = self.status().await?;
+                let service = status.services.first();
+                Ok(NativeControlResponse::Status {
+                    phase: service
+                        .map_or("exited", |service| service.state.as_str())
+                        .to_owned(),
+                    pid: None,
+                    process_start_identity: None,
+                    retention: NativeRetentionCounters::default(),
+                })
+            }
+            NativeControlRequest::Tail { count } => {
+                if *count > repobox_process::NATIVE_LOG_MAX_RECORDS {
+                    return Err(native_control_state_invalid(
+                        "the requested Native log tail exceeds the bounded retention limit",
+                    ));
+                }
+                Ok(NativeControlResponse::Logs {
+                    records: Vec::new(),
+                    retention: NativeRetentionCounters::default(),
+                })
+            }
+            NativeControlRequest::Follow => {
+                let _follow = self.claim_follow()?;
+                Ok(NativeControlResponse::Logs {
+                    records: Vec::new(),
+                    retention: NativeRetentionCounters::default(),
+                })
+            }
+            NativeControlRequest::Restart => {
+                self.restart(None).await?;
+                Ok(NativeControlResponse::Acknowledged {
+                    phase: "running".to_owned(),
+                    pid: None,
+                    process_start_identity: None,
+                })
+            }
+            NativeControlRequest::Down | NativeControlRequest::Reconcile => {
+                self.stop().await?;
+                Ok(NativeControlResponse::Acknowledged {
+                    phase: "down".to_owned(),
+                    pid: None,
+                    process_start_identity: None,
+                })
+            }
+        }
+    }
+}
+
 fn lock_state(shared: &Arc<Mutex<SharedState>>) -> Result<MutexGuard<'_, SharedState>> {
     shared.lock().map_err(|_| native_state_unavailable())
 }
@@ -516,6 +608,17 @@ mod tests {
             follow: true,
             tail: 200,
         }
+    }
+
+    #[test]
+    fn duplicate_native_follow_is_refused() {
+        let runtime = runtime(&["sh", "-c", "exit 0"], true);
+        let first = runtime.claim_follow().unwrap();
+        let duplicate = runtime.claim_follow().unwrap_err();
+        assert_eq!(duplicate.code, "stack_state_invalid");
+        assert!(duplicate.suggestion.is_some());
+        drop(first);
+        assert!(runtime.claim_follow().is_ok());
     }
 
     fn cleanup_identity() -> RuntimeCleanupIdentity {
