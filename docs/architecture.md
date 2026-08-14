@@ -102,6 +102,31 @@ Credentials do not appear in a temporary file or command-line argument.
 Only `depends_on` references are rewritten. A surviving service that reaches a removed service
 through `links`, `network_mode: "service:x"`, or `volumes_from` is a hard error.
 
+### Ownership-bounded Compose cleanup
+
+Compose `stop` remains reversible process control. Destructive cleanup is a separate,
+process-owned extension authorized only by one durable stack invocation UUID, runtime instance,
+driver, exact Compose project, and a schema-version-1 authority prepared from the transient
+resolved project before start. The authority contains only a normalized declared-external
+volume/network set and the hash of a secret-free ownership projection. Mutable Compose input may
+diagnose drift after start, but it cannot add or remove an exclusion.
+
+Cleanup-aware start rejects anonymous volumes, injects the complete reserved ownership-label
+tuple into surviving services and non-external named resources in memory, and never uses
+`--remove-orphans`. After the lifecycle owner has durably synced identity and authority, start
+inspects every pre-existing same-project container, volume, network, and attached Docker resource.
+Only exact declared externals or a complete current ownership tuple may proceed; foreign,
+unlabelled, mismatched, duplicate, or uninspectable resources survive and block all mutation.
+
+Destructive cleanup repeats that inspect-before-mutate gate, snapshots immutable IDs, and invokes
+only `docker container rm --force <id>` followed by `docker network rm <id>`. It never calls
+project-scoped Compose down and never deletes by name or prefix. External and foreign resources
+are preserved. Named non-external volumes are also preserved and reported as remaining because
+Docker has no immutable-ID compare-and-delete authority for volumes. Success, failure,
+cancellation, and lost responses are followed by reinspection; partial state remains typed,
+recoverable, and safe to retry with the same durable identity. Native cleanup stays bounded
+stop-and-reap only and does not gain Docker deletion behavior.
+
 ## Secret boundary
 
 Provider credentials resolve in this order:
