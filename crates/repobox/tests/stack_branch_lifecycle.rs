@@ -1,13 +1,14 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind as IoErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use assert_cmd::Command;
 
@@ -79,6 +80,10 @@ struct XataStub {
 
 impl XataStub {
     fn start() -> Self {
+        Self::start_with_read_timeout(Duration::from_secs(2))
+    }
+
+    fn start_with_read_timeout(read_timeout: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -88,9 +93,9 @@ impl XataStub {
         let thread = thread::spawn(move || {
             while !stop_thread.load(Ordering::SeqCst) {
                 match listener.accept() {
-                    Ok((stream, _)) => handle_xata(stream, &target_name),
+                    Ok((stream, _)) => handle_xata(stream, &target_name, read_timeout),
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(std::time::Duration::from_millis(5));
+                        thread::sleep(Duration::from_millis(5));
                     }
                     Err(error) => panic!("Xata stub failed: {error}"),
                 }
@@ -118,6 +123,110 @@ impl Drop for XataStub {
     }
 }
 
+const BRANCHES_PATH: &str =
+    "/organizations/4pki1d/projects/prj_oqn12ctbsl58t7ovdg9l5ajomk/branches";
+const TARGET_BRANCH_PATH: &str =
+    "/organizations/4pki1d/projects/prj_oqn12ctbsl58t7ovdg9l5ajomk/branches/br-target";
+
+struct XataRequest {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+}
+
+#[derive(Debug)]
+enum XataRequestError {
+    Eof,
+    TimedOut,
+    WouldBlock,
+    Io(std::io::Error),
+    Malformed(&'static str),
+}
+
+fn read_xata_request(stream: &mut TcpStream) -> Result<XataRequest, XataRequestError> {
+    let mut request = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => return Err(XataRequestError::Eof),
+            Ok(read) => request.extend_from_slice(&buffer[..read]),
+            Err(error) if error.kind() == IoErrorKind::TimedOut => {
+                return Err(XataRequestError::TimedOut);
+            }
+            Err(error) if error.kind() == IoErrorKind::WouldBlock => {
+                return Err(XataRequestError::WouldBlock);
+            }
+            Err(error) => return Err(XataRequestError::Io(error)),
+        }
+
+        let Some(headers_end) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
+            continue;
+        };
+        let headers = std::str::from_utf8(&request[..headers_end])
+            .map_err(|_| XataRequestError::Malformed("headers are not UTF-8"))?;
+        let request_line = headers.lines().next().unwrap_or_default();
+        let mut request_line = request_line.split_whitespace();
+        let (Some(method), Some(path), Some(version), None) = (
+            request_line.next(),
+            request_line.next(),
+            request_line.next(),
+            request_line.next(),
+        ) else {
+            return Err(XataRequestError::Malformed("request line is invalid"));
+        };
+        if version != "HTTP/1.1" {
+            return Err(XataRequestError::Malformed("HTTP version is unsupported"));
+        }
+        let content_length = headers
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+        let content_length = match content_length {
+            Some((_, value)) => value
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| XataRequestError::Malformed("Content-Length is invalid"))?,
+            None if method == "GET" => 0,
+            None => return Err(XataRequestError::Malformed("Content-Length is missing")),
+        };
+        let body_start = headers_end + 4;
+        let request_end = body_start
+            .checked_add(content_length)
+            .ok_or(XataRequestError::Malformed("Content-Length overflows"))?;
+        if request.len() < request_end {
+            continue;
+        }
+        if request.len() > request_end {
+            return Err(XataRequestError::Malformed("request has trailing bytes"));
+        }
+        return Ok(XataRequest {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            body: request[body_start..].to_vec(),
+        });
+    }
+}
+
+fn write_xata_response(stream: &mut TcpStream, status: &str, body: &serde_json::Value) {
+    let body = serde_json::to_vec(body).unwrap();
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .unwrap();
+    stream.write_all(&body).unwrap();
+}
+
+fn reject_xata_request(stream: &mut TcpStream, status: &str, message: impl Into<String>) {
+    write_xata_response(
+        stream,
+        status,
+        &serde_json::json!({"error": message.into()}),
+    );
+}
+
 fn branch(name: &str, id: &str, parent: Option<&str>) -> serde_json::Value {
     serde_json::json!({
         "id": id,
@@ -131,69 +240,87 @@ fn branch(name: &str, id: &str, parent: Option<&str>) -> serde_json::Value {
     })
 }
 
-fn handle_xata(mut stream: TcpStream, target_name: &Arc<Mutex<Option<String>>>) {
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-        .unwrap();
-    let mut request = Vec::new();
-    let mut buffer = [0_u8; 8192];
-    loop {
-        let read = stream.read(&mut buffer).unwrap_or(0);
-        if read == 0 {
-            break;
+fn handle_xata(
+    mut stream: TcpStream,
+    target_name: &Arc<Mutex<Option<String>>>,
+    read_timeout: Duration,
+) {
+    stream.set_read_timeout(Some(read_timeout)).unwrap();
+    let request = match read_xata_request(&mut stream) {
+        Ok(request) => request,
+        Err(XataRequestError::Eof) => {
+            reject_xata_request(
+                &mut stream,
+                "400 Bad Request",
+                "request ended before completion",
+            );
+            return;
         }
-        request.extend_from_slice(&buffer[..read]);
-        let Some(headers_end) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
-            continue;
-        };
-        let headers = String::from_utf8_lossy(&request[..headers_end]);
-        let content_length = headers
-            .lines()
-            .find_map(|line| {
-                line.to_ascii_lowercase()
-                    .strip_prefix("content-length: ")
-                    .and_then(|value| value.parse::<usize>().ok())
-            })
-            .unwrap_or(0);
-        if request.len() >= headers_end + 4 + content_length {
-            break;
+        Err(XataRequestError::TimedOut) => {
+            reject_xata_request(
+                &mut stream,
+                "408 Request Timeout",
+                "request timed out before completion",
+            );
+            return;
         }
-    }
-    let text = String::from_utf8_lossy(&request);
-    let request_line = text.lines().next().unwrap_or_default();
-    let method = request_line.split_whitespace().next().unwrap_or_default();
-    let path = request_line.split_whitespace().nth(1).unwrap_or_default();
-    let body = text.split("\r\n\r\n").nth(1).unwrap_or_default();
-    let response = if method == "POST" && path.ends_with("/branches") {
-        let name = serde_json::from_str::<serde_json::Value>(body).unwrap()["name"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        *target_name.lock().unwrap() = Some(name.clone());
-        branch(&name, "br-target", Some("br-preprod"))
-    } else if path.ends_with("/branches") {
-        let mut branches = vec![branch("preprod", "br-preprod", None)];
-        if let Some(name) = target_name.lock().unwrap().clone() {
-            branches.push(branch(&name, "br-target", Some("br-preprod")));
+        Err(XataRequestError::WouldBlock) => {
+            reject_xata_request(
+                &mut stream,
+                "408 Request Timeout",
+                "request would block before completion",
+            );
+            return;
         }
-        serde_json::json!({"branches": branches})
-    } else if path.ends_with("/branches/br-target") {
-        branch(
-            target_name.lock().unwrap().as_deref().unwrap(),
-            "br-target",
-            Some("br-preprod"),
-        )
-    } else {
-        branch("preprod", "br-preprod", None)
+        Err(XataRequestError::Io(error)) => {
+            reject_xata_request(
+                &mut stream,
+                "500 Internal Server Error",
+                format!("request read failed: {error}"),
+            );
+            return;
+        }
+        Err(XataRequestError::Malformed(message)) => {
+            reject_xata_request(&mut stream, "400 Bad Request", message);
+            return;
+        }
     };
-    let body = serde_json::to_vec(&response).unwrap();
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    )
-    .unwrap();
-    stream.write_all(&body).unwrap();
+    let response = match (request.method.as_str(), request.path.as_str()) {
+        ("POST", BRANCHES_PATH) => {
+            let Some(name) = serde_json::from_slice::<serde_json::Value>(&request.body)
+                .ok()
+                .and_then(|body| body["name"].as_str().map(str::to_owned))
+            else {
+                reject_xata_request(
+                    &mut stream,
+                    "400 Bad Request",
+                    "branch create body is invalid",
+                );
+                return;
+            };
+            *target_name.lock().unwrap() = Some(name.clone());
+            branch(&name, "br-target", Some("br-preprod"))
+        }
+        ("GET", BRANCHES_PATH) => {
+            let mut branches = vec![branch("preprod", "br-preprod", None)];
+            if let Some(name) = target_name.lock().unwrap().clone() {
+                branches.push(branch(&name, "br-target", Some("br-preprod")));
+            }
+            serde_json::json!({"branches": branches})
+        }
+        ("GET", TARGET_BRANCH_PATH) => {
+            let Some(name) = target_name.lock().unwrap().clone() else {
+                reject_xata_request(&mut stream, "404 Not Found", "target branch is not created");
+                return;
+            };
+            branch(&name, "br-target", Some("br-preprod"))
+        }
+        _ => {
+            reject_xata_request(&mut stream, "404 Not Found", "unknown Xata stub route");
+            return;
+        }
+    };
+    write_xata_response(&mut stream, "200 OK", &response);
 }
 
 fn install_live_shims(repository: &Path, marker: &Path) {
@@ -350,6 +477,40 @@ fn stack_branch_refusal_and_dry_run_have_zero_external_activity() {
         .expect("stack plan provider calls");
     assert_eq!(calls.as_array().unwrap().len(), 5);
     assert!(!marker.exists(), "dry-run crossed an external boundary");
+}
+
+#[test]
+fn xata_stub_rejects_stalled_partial_request_without_branch_json() {
+    let xata = XataStub::start_with_read_timeout(Duration::from_millis(25));
+    let mut stream = TcpStream::connect(xata.address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    stream
+        .write_all(
+            format!(
+                "POST {BRANCHES_PATH} HTTP/1.1\r\nHost: {}\r\nContent-Length: 24\r\n\r\n{{\"name\":\"truncated",
+                xata.address
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+
+    assert!(
+        response.starts_with("HTTP/1.1 408 Request Timeout"),
+        "partial request received an unexpected response: {response}"
+    );
+    assert!(
+        !response.starts_with("HTTP/1.1 200"),
+        "partial request must never receive a successful response: {response}"
+    );
+    assert!(
+        !response.contains("\"id\":\"br-preprod\""),
+        "partial request must never receive branch JSON: {response}"
+    );
 }
 
 #[test]
