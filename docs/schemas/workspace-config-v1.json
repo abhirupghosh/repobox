@@ -28,11 +28,18 @@
       "type": "object"
     },
     "BackendSecretPaths": {
-      "description": "Canonical ordered backend-secret-path configuration.\n\nThe custom deserializer accepts only the legacy scalar string or the\ncanonical vector.  In particular it never deserializes through an\narbitrary YAML value, which would let malformed map/scalar shapes evade\nthe descriptor's strict schema.",
-      "items": {
-        "$ref": "#/$defs/BackendSecretPath"
-      },
-      "type": "array"
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "$ref": "#/$defs/BackendSecretPath"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "Canonical ordered backend-secret-path configuration.\n\nThe custom deserializer accepts only the legacy scalar string or the\ncanonical vector.  In particular it never deserializes through an\narbitrary YAML value, which would let malformed map/scalar shapes evade\nthe descriptor's strict schema."
     },
     "BindingConfig": {
       "additionalProperties": false,

@@ -27,8 +27,8 @@ use crate::credentials::{CredentialStore, derive_stable_secret};
 use crate::environment::OperationCancellation;
 use crate::output::Output;
 use crate::secrets::{
-    InfisicalSource, RailwaySource, SharedAppRoleInfisicalSource, materialize_bundle_cancellable,
-    materialize_ordered_infisical,
+    INFISICAL_WRAPPER_PASSPHRASE, InfisicalSource, RailwaySource, SharedAppRoleInfisicalSource,
+    materialize_bundle_cancellable, materialize_ordered_infisical,
 };
 
 pub(crate) const SERVICE_CONFIG_SOURCE_FILE: &str = "neura.config.deploy.yaml";
@@ -1259,6 +1259,7 @@ fn resolve_stack_environment(
                 .map(|value| (name.clone(), value.clone()))
         })
         .collect();
+    reject_wrapper_control_before_launch(&variables)?;
     Ok(StackEnvironment {
         variables,
         build_args,
@@ -1266,6 +1267,15 @@ fn resolve_stack_environment(
         layers,
         base_sources: base_bundle.sources.cloned().unwrap_or_default(),
     })
+}
+
+fn reject_wrapper_control_before_launch(variables: &BTreeMap<String, String>) -> Result<()> {
+    if variables.contains_key(INFISICAL_WRAPPER_PASSPHRASE) {
+        return Err(StackErrorCode::SecretBundleFailed.error(
+            "a reserved secret-source control variable reached the pre-launch environment",
+        ));
+    }
+    Ok(())
 }
 
 fn insert_environment_value(
@@ -3238,25 +3248,29 @@ async fn materialize_stack_bundles(
             .0;
             (backend, provenance, frontend)
         }
-        SecretSource::Railway => (
-            materialize_bundle_cancellable(
+        SecretSource::Railway => {
+            let backend = materialize_bundle_cancellable(
                 &RailwaySource::new("api"),
                 base_environment,
                 "",
                 cancellation,
             )
             .await?
-            .0,
-            BTreeMap::new(),
-            materialize_bundle_cancellable(
+            .0;
+            let provenance = backend
+                .keys()
+                .map(|name| (name.clone(), "railway:api".to_owned()))
+                .collect();
+            let frontend = materialize_bundle_cancellable(
                 &RailwaySource::new("web"),
                 base_environment,
                 "",
                 cancellation,
             )
             .await?
-            .0,
-        ),
+            .0;
+            (backend, provenance, frontend)
+        }
     };
     let mut base_bundle = backend_bundle;
     for (name, value) in frontend_bundle {
@@ -3510,20 +3524,25 @@ fn offline_current_environment(repository: &Path) -> Result<String> {
         )
         .with_suggestion("Pass `--environment NAME` for an offline dry-run.")
     })?;
-    let branch = head
-        .trim()
+    let head = head.trim();
+    if let Some(branch) = head
         .strip_prefix("ref: refs/heads/")
         .filter(|branch| !branch.is_empty())
-        .ok_or_else(|| {
-            RepoboxError::new(
-                ErrorKind::Usage,
-                "detached_environment_requires_name",
-                "an offline dry-run cannot derive an environment from detached HEAD",
-            )
-            .with_suggestion("Pass `--environment NAME` for an offline dry-run.")
-        })?;
-    validate_environment_name(branch)?;
-    Ok(branch.to_owned())
+    {
+        validate_environment_name(branch)?;
+        return Ok(branch.to_owned());
+    }
+    if head.len() >= 12 && head.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let environment = format!("detached-{}", &head[..12]);
+        validate_environment_name(&environment)?;
+        return Ok(environment);
+    }
+    Err(RepoboxError::new(
+        ErrorKind::Usage,
+        "detached_environment_requires_name",
+        "an offline dry-run found malformed or unsupported detached HEAD metadata",
+    )
+    .with_suggestion("Pass `--environment NAME` for an offline dry-run."))
 }
 
 async fn selected_environment(
@@ -4132,6 +4151,63 @@ mod tests {
         StateEnvBinding, WorkspaceConfig,
     };
     use tempfile::tempdir;
+
+    #[test]
+    fn offline_environment_preserves_detached_short_commit_fallback() {
+        let repository = tempdir().expect("detached repository");
+        fs::create_dir(repository.path().join(".git")).unwrap();
+        fs::write(
+            repository.path().join(".git/HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            super::offline_current_environment(repository.path()).unwrap(),
+            "detached-0123456789ab"
+        );
+    }
+
+    #[test]
+    fn offline_environment_resolves_linked_worktree_gitdir() {
+        let repository = tempdir().expect("repository");
+        let linked = repository.path().join("linked/member");
+        let git_directory = repository.path().join("main.git/worktrees/linked");
+        fs::create_dir_all(&linked).unwrap();
+        fs::create_dir_all(&git_directory).unwrap();
+        fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", git_directory.display()),
+        )
+        .unwrap();
+        fs::write(
+            git_directory.join("HEAD"),
+            "ref: refs/heads/feature/linked-worktree\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            super::offline_current_environment(&linked).unwrap(),
+            "feature/linked-worktree"
+        );
+    }
+
+    #[test]
+    fn pre_launch_defense_rejects_wrapper_control_without_echoing_it() {
+        let sentinel = "wrapper-control-sentinel";
+        let variables = BTreeMap::from([(
+            crate::secrets::INFISICAL_WRAPPER_PASSPHRASE.to_owned(),
+            sentinel.to_owned(),
+        )]);
+        let error = super::reject_wrapper_control_before_launch(&variables).unwrap_err();
+        assert_eq!(error.code, "secret_bundle_failed");
+        assert!(!error.message.contains(sentinel));
+        assert!(
+            !error
+                .message
+                .contains(crate::secrets::INFISICAL_WRAPPER_PASSPHRASE)
+        );
+    }
 
     use super::{
         AttachmentConfig, BaseBundleRef, BindingObservation, BindingTable, GuardOutcome,

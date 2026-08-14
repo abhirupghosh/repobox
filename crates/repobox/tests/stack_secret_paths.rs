@@ -55,6 +55,10 @@ printf '%s\n' "$path" >> source-calls.log
 scenario=$(cat scenario)
 case "$scenario:$path" in
   success:/shared|cancel:/shared) printf 'SHARED_REQUIRED=shared-value\0OVERRIDE=old-value\0' ;;
+  cancel_after_shared:/shared)
+    printf 'SHARED_REQUIRED=shared-value\0OVERRIDE=old-value\0'
+    kill -INT "$PPID"
+    ;;
   success:/api) printf 'API_REQUIRED=api-value\0OVERRIDE=new-value\0' ;;
   success:/frontend) printf 'FRONTEND_UNCHANGED=frontend-value\0' ;;
   success:/repobox) printf 'TOOLING_UNCHANGED=tooling-value\0' ;;
@@ -309,7 +313,13 @@ fn ordered_backend_paths_reject_invalid_partial_or_ambiguous_input_before_fetch_
         "[]",
         "[{ path: relative, required_keys: [], allow_overrides: [] }]",
         "[{ path: /../escape, required_keys: [], allow_overrides: [] }]",
+        "[{ path: /api?token=value, required_keys: [], allow_overrides: [] }]",
+        "[{ path: /api#fragment, required_keys: [], allow_overrides: [] }]",
+        "[{ path: /user@host, required_keys: [], allow_overrides: [] }]",
+        "[{ path: \"/api\\u0001\", required_keys: [], allow_overrides: [] }]",
         "[{ path: /shared, required_keys: [BAD-NAME], allow_overrides: [] }]",
+        "[{ path: /shared, required_keys: [INFISICAL_VAULT_FILE_PASSPHRASE], allow_overrides: [] }]",
+        "[{ path: /shared, required_keys: [], allow_overrides: [] }, { path: /api, required_keys: [], allow_overrides: [INFISICAL_VAULT_FILE_PASSPHRASE] }]",
         "[{ path: /shared, required_keys: [], allow_overrides: [OVERRIDE] }]",
         "[{ path: /shared, required_keys: [], allow_overrides: [] }, { path: /shared, required_keys: [], allow_overrides: [] }]",
         "[{ path: /shared, required_keys: [], allow_overrides: [], unexpected: true }]",
@@ -322,7 +332,34 @@ fn ordered_backend_paths_reject_invalid_partial_or_ambiguous_input_before_fetch_
         );
         assert!(fixture.calls().is_empty(), "source reached for {backend}");
         assert!(!fixture.launched());
+        let text = rendered(&output);
+        for sensitive in [
+            "token=value",
+            "fragment",
+            "user@host",
+            "INFISICAL_VAULT_FILE_PASSPHRASE",
+        ] {
+            if backend.contains(sensitive) {
+                assert!(
+                    !text.contains(sensitive),
+                    "malformed descriptor detail leaked through diagnostics"
+                );
+            }
+        }
     }
+
+    let reserved_override = Fixture::new("infisical", "/api", "success");
+    let manifest_path = reserved_override.path().join("repobox.workspace.yml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap().replace(
+        "overrides: {}",
+        "overrides: { INFISICAL_VAULT_FILE_PASSPHRASE: forbidden }",
+    );
+    fs::write(&manifest_path, manifest).unwrap();
+    let output = run_up(&reserved_override);
+    assert!(!output.status.success());
+    assert!(reserved_override.calls().is_empty());
+    assert!(!reserved_override.launched());
+    assert!(!rendered(&output).contains("INFISICAL_VAULT_FILE_PASSPHRASE"));
 
     let partial = Fixture::new("infisical", two_path_backend(), "partial");
     let output = run_up(&partial);
@@ -343,6 +380,15 @@ fn ordered_backend_paths_reject_invalid_partial_or_ambiguous_input_before_fetch_
 
 #[test]
 fn ordered_backend_paths_cancel_after_first_fetch_without_later_call_or_launch() {
+    let fixture = Fixture::new("infisical", two_path_backend(), "cancel_after_shared");
+    let output = run_up(&fixture);
+    assert!(!output.status.success());
+    assert_eq!(fixture.calls(), ["/shared"]);
+    assert!(!fixture.launched());
+}
+
+#[test]
+fn ordered_backend_paths_in_flight_cancellation_kills_source_process_tree() {
     let fixture = Fixture::new("infisical", two_path_backend(), "cancel");
     let child = fixture
         .std_command()
@@ -450,6 +496,36 @@ fn ordered_backend_paths_dry_run_is_descriptor_only_and_offline() {
     assert!(!text.contains("shared-value"));
     assert!(!text.contains("api-value"));
     assert!(!fixture.path().join("xdg/state").exists());
+
+    fs::write(
+        fixture.path().join(".git/HEAD"),
+        "abcdef0123456789abcdef0123456789abcdef01\n",
+    )
+    .unwrap();
+    let detached = fixture
+        .command()
+        .args([
+            "stack",
+            "up",
+            "--local",
+            "api",
+            "--dry-run",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .expect("run detached offline dry-run");
+    assert!(detached.status.success(), "{}", rendered(&detached));
+    let detached_plan = json_events(&detached)
+        .into_iter()
+        .find(|event| event["event"] == "plan")
+        .expect("detached plan event");
+    assert_eq!(
+        detached_plan["data"]["environment"],
+        "detached-abcdef012345"
+    );
+    assert!(!fixture.path().join("git-calls.log").exists());
+    assert!(fixture.calls().is_empty());
 }
 
 #[test]
@@ -467,6 +543,18 @@ fn railway_backend_preserves_single_fetch_and_rejects_ordered_composition() {
         1
     );
     assert!(fixture.launched());
+    let events = json_events(&output);
+    let plan = events
+        .iter()
+        .find(|event| event["event"] == "plan")
+        .expect("Railway plan event");
+    let api = plan["data"]["environment_variables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|assignment| assignment["name"] == "API_REQUIRED")
+        .expect("Railway backend assignment");
+    assert_eq!(api["source"], "railway:api");
     stop_stack(&fixture);
 
     let ordered = Fixture::new("railway", two_path_backend(), "railway");
