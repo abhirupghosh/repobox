@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{ErrorKind as IoErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -143,6 +143,44 @@ enum XataRequestError {
     Malformed(&'static str),
 }
 
+fn parse_content_length(headers: &str, method: &str) -> Result<usize, XataRequestError> {
+    let mut content_length = None;
+    for line in headers.lines().skip(1) {
+        let (name, value) = line
+            .split_once(':')
+            .ok_or(XataRequestError::Malformed("header line is invalid"))?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+        {
+            return Err(XataRequestError::Malformed("header name is invalid"));
+        }
+        if !name.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        if content_length.is_some() {
+            return Err(XataRequestError::Malformed(
+                "Content-Length appears more than once",
+            ));
+        }
+        let value = value.trim();
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(XataRequestError::Malformed("Content-Length is invalid"));
+        }
+        content_length = Some(
+            value
+                .parse::<usize>()
+                .map_err(|_| XataRequestError::Malformed("Content-Length overflows"))?,
+        );
+    }
+    match content_length {
+        Some(content_length) => Ok(content_length),
+        None if method == "GET" => Ok(0),
+        None => Err(XataRequestError::Malformed("Content-Length is missing")),
+    }
+}
+
 fn read_xata_request(stream: &mut TcpStream) -> Result<XataRequest, XataRequestError> {
     let mut request = Vec::new();
     let mut buffer = [0_u8; 8192];
@@ -177,41 +215,7 @@ fn read_xata_request(stream: &mut TcpStream) -> Result<XataRequest, XataRequestE
         if version != "HTTP/1.1" {
             return Err(XataRequestError::Malformed("HTTP version is unsupported"));
         }
-        let mut content_length = None;
-        for line in headers.lines().skip(1) {
-            let (name, value) = line
-                .split_once(':')
-                .ok_or(XataRequestError::Malformed("header line is invalid"))?;
-            if name.is_empty()
-                || !name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
-            {
-                return Err(XataRequestError::Malformed("header name is invalid"));
-            }
-            if !name.eq_ignore_ascii_case("content-length") {
-                continue;
-            }
-            if content_length.is_some() {
-                return Err(XataRequestError::Malformed(
-                    "Content-Length appears more than once",
-                ));
-            }
-            let value = value.trim();
-            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(XataRequestError::Malformed("Content-Length is invalid"));
-            }
-            content_length = Some(
-                value
-                    .parse::<usize>()
-                    .map_err(|_| XataRequestError::Malformed("Content-Length overflows"))?,
-            );
-        }
-        let content_length = match content_length {
-            Some(content_length) => content_length,
-            None if method == "GET" => 0,
-            None => return Err(XataRequestError::Malformed("Content-Length is missing")),
-        };
+        let content_length = parse_content_length(headers, method)?;
         let body_start = headers_end + 4;
         let request_end = body_start
             .checked_add(content_length)
@@ -609,6 +613,16 @@ fn xata_stub_rejection_writes_tolerate_only_peer_close_errors() {
 
 #[test]
 fn xata_stub_rejects_conflicting_content_lengths_without_branch_success() {
+    let duplicate_error = parse_content_length(
+        "POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2",
+        "POST",
+    )
+    .unwrap_err();
+    assert!(matches!(
+        duplicate_error,
+        XataRequestError::Malformed("Content-Length appears more than once")
+    ));
+
     let xata = XataStub::start();
     let mut stream = TcpStream::connect(xata.address).unwrap();
     stream
@@ -627,11 +641,13 @@ fn xata_stub_rejects_conflicting_content_lengths_without_branch_success() {
         )
         .unwrap();
     stream.write_all(body).unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
 
     let response = read_xata_response_allowing_peer_close(&mut stream);
 
+    let expected_status = "HTTP/1.1 400 Bad Request";
     assert!(
-        response.is_empty() || response.starts_with("HTTP/1.1 400 Bad Request"),
+        response.starts_with(expected_status) || expected_status.starts_with(&response),
         "conflicting Content-Length request received an unexpected response: {response}"
     );
     assert!(
@@ -639,7 +655,7 @@ fn xata_stub_rejects_conflicting_content_lengths_without_branch_success() {
         "conflicting Content-Length request must never succeed: {response}"
     );
     assert!(
-        !response.contains("\"id\":\"br-target\""),
+        !response.contains("\"id\":"),
         "conflicting Content-Length request must never receive branch JSON: {response}"
     );
 }
