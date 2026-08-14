@@ -594,6 +594,7 @@ impl DatabaseProvider for XataClient {
             "branches",
         ])?;
         let created: BranchResponse = self.request(Method::POST, url, Some(&body)).await?;
+        verify_created_identity(&created, &request.name)?;
         let ready = self
             .wait_ready_response(
                 &request.organization,
@@ -602,6 +603,7 @@ impl DatabaseProvider for XataClient {
                 DEFAULT_READY_TIMEOUT,
             )
             .await?;
+        verify_created_identity(&ready, &request.name)?;
         self.verify_created_configuration(&ready)?;
         Ok(map_branch(ready))
     }
@@ -643,6 +645,15 @@ impl DatabaseProvider for XataClient {
         self.delete(url).await
     }
 
+    async fn direct_connection_url(
+        &self,
+        organization: &str,
+        database: &str,
+        branch: &str,
+    ) -> Result<Url> {
+        Self::direct_connection_url(self, organization, database, branch).await
+    }
+
     fn connection_urls(&self, role: &DatabaseRole) -> Result<ConnectionUrls> {
         let direct = parse_direct_connection_url(&role.access_host_url)?;
         // Xata's transaction pooler breaks advisory locks and session-scoped
@@ -652,6 +663,18 @@ impl DatabaseProvider for XataClient {
             direct,
         })
     }
+}
+
+fn verify_created_identity(response: &BranchResponse, requested_name: &str) -> Result<()> {
+    if response.id.is_empty() || response.name != requested_name {
+        return Err(RepoboxError::new(
+            ErrorKind::Conflict,
+            "xata_branch_identity_mismatch",
+            "Xata returned a branch identity that does not match the requested logical name",
+        )
+        .with_suggestion("Do not use or delete the returned branch automatically. Inspect the Xata create response and reconcile it manually."));
+    }
+    Ok(())
 }
 
 fn map_branch(response: BranchResponse) -> Branch {
@@ -1039,6 +1062,36 @@ mod tests {
         assert_eq!(branch.state, HEALTHY_STATUS);
     }
 
+    #[tokio::test]
+    async fn create_refuses_returned_branch_with_a_different_name() {
+        let server = MockServer::start().await;
+        let mut wrong = branch_summary();
+        wrong["id"] = serde_json::json!("br_preprod");
+        wrong["name"] = serde_json::json!("preprod");
+        Mock::given(method("POST"))
+            .and(path("/organizations/acme/projects/prj_123/branches"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(wrong))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = XataClient::with_base_url(credentials(), defaults(), server.uri()).unwrap();
+
+        let error = client
+            .create_branch(&CreateBranchRequest {
+                organization: "acme".to_owned(),
+                database: "prj_123".to_owned(),
+                name: "rbx-example".to_owned(),
+                parent_branch: "br_parent".to_owned(),
+                backup_id: None,
+                cluster_size: None,
+            })
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code, "xata_branch_identity_mismatch");
+        assert!(error.suggestion.is_some());
+    }
+
     #[test]
     fn created_branch_rejects_mismatched_instance_type() {
         let mut detail = branch_detail(HEALTHY_STATUS);
@@ -1086,6 +1139,21 @@ mod tests {
             .unwrap();
         assert_eq!(url.port(), Some(5432));
         assert!(!url.host_str().unwrap().contains("pool"));
+    }
+
+    #[tokio::test]
+    async fn database_provider_direct_connection_url_delegates() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/organizations/acme/projects/prj_123/branches/br_123"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(branch_detail(HEALTHY_STATUS)))
+            .mount(&server)
+            .await;
+        let client = XataClient::with_base_url(credentials(), defaults(), server.uri()).unwrap();
+        let url = DatabaseProvider::direct_connection_url(&client, "acme", "prj_123", "br_123")
+            .await
+            .unwrap();
+        assert_eq!(url.port(), Some(5432));
     }
 
     #[tokio::test]
