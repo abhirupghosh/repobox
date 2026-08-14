@@ -2865,8 +2865,10 @@ dependencies = [
  "async-trait",
  "nix 0.30.1",
  "repobox-core",
+ "serde",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
