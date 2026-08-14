@@ -53,7 +53,7 @@ code PR targets (see **Branch and PR rules** for the cross-repo closing rule).
 |---|---|---|
 | P0 — spike + prerequisites | [#11](https://github.com/abhirupghosh/repobox/issues/11) | P0-1 … P0-8, incl. P0-7F |
 | P1A — config + CLI | [#12](https://github.com/abhirupghosh/repobox/issues/12) | P1A-1 … P1A-7 |
-| P1B — resolver + secrets | [#13](https://github.com/abhirupghosh/repobox/issues/13) | P1B-1 … P1B-11, incl. cross-repo P1B-11M |
+| P1B — resolver + secrets | [#13](https://github.com/abhirupghosh/repobox/issues/13) | P1B-1 … P1B-12, incl. cross-repo P1B-11M |
 | P2 — branchable data | [#14](https://github.com/abhirupghosh/repobox/issues/14) | P2-1 … P2-9 |
 | P3 — containers | [#15](https://github.com/abhirupghosh/repobox/issues/15) | P3-1 … P3-8 |
 | P4 — hosted + images | [#16](https://github.com/abhirupghosh/repobox/issues/16) | P4-1 … P4-8 |
@@ -191,18 +191,19 @@ is binding, and `depends_on` serializes edits to a shared file so they never rac
 | `crates/repobox-provider-xata/src/client.rs` | Xata observed list/get using validated response time, then exact-name unresolved-create reconciliation mapping that preserves every candidate's immutable ID/name and parent/config facts | P2-7 after P2-2 → P2-5; P2-9 after P2-7; no mutation or unrelated client behavior change |
 | `crates/repobox-core/src/jobs.rs` | additive `append_fsynced` for EnvironmentPrune file+directory durable checkpoints | P2-7; existing schema/kinds/append/callers unchanged |
 | `crates/repobox-core/src/config.rs` | detection fix: optional `compose_service` under `Native` | P1A-1 (`WorkspaceConfig` lives in `workspace.rs`, **not** here) |
-| `crates/repobox-core/src/workspace.rs` | current WorkspaceConfig chain | serialized P1A-3 → P1B-11 → P2-9; any later editor must register a package and depend on P2-9 |
-| `crates/repobox-core/src/workspace.rs` + committed workspace fixture | strict secret-free Xata branch descriptor | WorkspaceConfig chain P1A-3 → P1B-11 → P2-9; fixture chain P1A-3 → P2-9; P2-9 is the one registered fixture transition |
+| `crates/repobox-core/src/workspace.rs` | strict backend-secret and explicit state-reachability schema extensions | P1A-3 creates; P1B-11 extends backend paths; P2-9 owns the Xata descriptor; P1B-12 owns topology and local-container fields; P4-4/P4-8 append after P1B-12 |
+| `crates/repobox-core/src/workspace.rs` + committed workspace fixture | strict secret-free Xata branch descriptor then explicit state topology | serialized P1A-3 → P1B-11 → P2-9 → P1B-12; P2-9 is the Xata transition and P1B-12 is the topology transition |
 | `crates/repobox-core/src/stack.rs` | wire types (`BindingMode`, `ModeSource`, `GuardCode`, `StackPlan`, `StackStatus`) | AX-3 — everyone else imports |
 | `crates/repobox/src/secrets.rs` | secret materialization | serialized P1B-4 → P1B-10 → P1B-11; preserve unrelated source behavior |
 | `crates/repobox/src/stack.rs` | resolver and runtime composition | serialized P1A-5 → P1A-6 → P1B-1 → P1B-2 → P1B-3 → P1B-7 → P1B-8 → P1B-9 → P1B-10 → P1B-11 → P2-7 |
 | `crates/repobox/src/stack.rs` | workspace branch-lifecycle bridge | serialized after P2-7 by P2-9; route only through EnvironmentManager/P2-5/P2-6, no direct provider create/delete |
+| `crates/repobox/src/stack.rs` | private explicit state-reachability closure | P1B-12 after P2-9 and before P3-6; preserve AX-3 wire types, traverse declared `consumes` edges only, validate reachable local recipes before secrets or runtime |
 | `crates/repobox/src/environment.rs` + new `stack_branch_lifecycle.rs` | fsynced deterministic create intent before the provider call; narrowly bounded exact reconciliation of a lost response; immutable provider-ID/provenance create/resume/cleanup; mandatory fresh stamp/preflight before each handoff | P2-9 only; ambiguous/unjournaled targets fail closed and are never deleted; P2-5/P2-6 retain their gate implementations |
 | `crates/repobox/tests/cli.rs` | stack CLI assertions | AX-3 — other test packages add their own `*.rs` (`contract_docs.rs`, `agent_context.rs`, `golden.rs`) |
 | `docs/agent-contract.md` | error-code table format + drift test | AX-4 (append-only); P2-7 appends only its `stack list`/`stack prune` grammar rows, then AX-7 performs the final command-grammar/connection refresh after P2-7 |
 | `scripts/generate-schemas.sh` loop + `contract_schemas()` | extend once; additions append behind it | AX-3 |
 | Golden files (`crates/repobox/tests/golden/`) | single system | AX-6 creates; P2-9 is the narrow registered successor for only `golden.rs` and `stack_plan_branched_backend.json` provider calls |
-| Committed workspace-manifest fixture | one copy; consumers reference it | serialized P1A-3 → P2-9; all other packages are read-only |
+| Committed workspace-manifest fixture | one copy; consumers reference it | serialized P1A-3 → P2-9 → P1B-12; P1B-12 owns only the explicit topology/container-field transition |
 | `Cargo.toml` members + `release.yml` crate arrays | serialized | P2-2 → P3-3 → P3-5 → P4-2 |
 | `docs/architecture.md` process/runtime crate rows and seams | serialized | P3-3 → P3-4 → P3-5 |
 
