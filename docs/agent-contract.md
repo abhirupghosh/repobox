@@ -84,7 +84,8 @@ All help pages include concrete examples. Long prose is available through `repob
   takes precedence over `REPOBOX_ENV`, which takes precedence over the current
   Git branch.
 - `stack up` accepts repeatable `--local SERVICE`, `--shared SERVICE`,
-  `--branch SERVICE`, `--hosted SERVICE`, and `--off SERVICE` mode selections.
+  `--branch SERVICE`, `--hosted SERVICE`, `--image SERVICE`, and
+  `--off SERVICE` mode selections.
   `--write` grants the separately confirmed, one-invocation shared-Postgres
   app-role escalation; it is not a persistent setting.
 - Stack resolution is `flag > environment > guard > manifest`. `REPOBOX_LOCAL`
