@@ -5319,11 +5319,16 @@ mod tests {
             ["stamp", "runtime_role", "verify"]
         );
 
+        let mut blocked_config = config.clone();
+        blocked_config.project.id = uuid::Uuid::new_v4();
+        let blocked_canonical = provider_branch_name(blocked_config.project.id, "feature").unwrap();
+        let blocked_key =
+            CredentialStore::database_key(blocked_config.project.id, &blocked_canonical, "db");
         let blocked_provider = FakeProvider::xata();
         {
             let mut state = blocked_provider.state.lock().unwrap();
             state.databases.push(test_database("prj_test", true));
-            state.branches.push(test_branch(&canonical, true));
+            state.branches.push(test_branch(&blocked_canonical, true));
             state.direct_connection_url = Some(Err(RepoboxError::new(
                 ErrorKind::Usage,
                 "provider_operation_unsupported",
@@ -5335,7 +5340,7 @@ mod tests {
         let blocked_credentials =
             CredentialStore::new(blocked_temp.path().join("credentials.json"));
         let mut blocked = EnvironmentManager::new(
-            &config,
+            &blocked_config,
             blocked_temp.path(),
             &blocked_provider,
             &blocked_credentials,
@@ -5346,16 +5351,16 @@ mod tests {
         .with_stamp_runner(&blocked_runner);
         let error = blocked
             .provision_service(
-                &canonical,
+                &blocked_canonical,
                 "db",
-                config.services.get("db").unwrap(),
+                blocked_config.services.get("db").unwrap(),
                 &ProvisionOptions::default(),
             )
             .await
             .unwrap_err();
         assert_eq!(error.code, "provider_operation_unsupported");
         assert!(blocked_runner.calls.lock().unwrap().is_empty());
-        assert!(blocked_credentials.database_urls(&key).is_err());
+        assert!(blocked_credentials.database_urls(&blocked_key).is_err());
     }
 
     #[tokio::test]
