@@ -104,6 +104,11 @@ import asyncio
 import json
 import os
 import asyncpg
+from pathlib import Path
+
+origin = getattr(asyncpg, '__file__', None)
+if origin is None or not any(part in {'site-packages', 'dist-packages'} for part in Path(origin).resolve().parts):
+    raise RuntimeError('asyncpg did not load from the locked uv environment')
 
 ROLE_QUERY = '''
 SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb,
@@ -435,6 +440,7 @@ async fn run_with_settings(
     cancellation.check()?;
     let root = backend_workspace_root(repository)?;
     require_uv(settings.path())?;
+    let private_cwd = PrivateRunnerDirectory::create()?;
     let mut redactor = SecretRedactor::default();
     redactor.add(direct_url.as_str());
     if let Some(password) = direct_url.password() {
@@ -450,6 +456,7 @@ async fn run_with_settings(
         operation,
         role_password,
         &settings.environment,
+        private_cwd.path(),
     );
     let mut child =
         StampChild::spawn(command).map_err(|error| runner_spawn_error(&redactor, error))?;
@@ -534,13 +541,14 @@ fn runner_command(
     operation: Operation,
     role_password: Option<(&str, &str)>,
     environment: &[(OsString, OsString)],
+    private_cwd: &Path,
 ) -> Command {
     let mut command = Command::new("uv");
     command
         .args(["run", "--frozen", "--project"])
         .arg(root)
         .args(["--package", "neura-api", "python", "-"])
-        .current_dir(root)
+        .current_dir(private_cwd)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -558,6 +566,50 @@ fn runner_command(
             .env("REPOBOX_STAMP_PASSWORD", password);
     }
     command
+}
+
+struct PrivateRunnerDirectory {
+    path: PathBuf,
+}
+
+impl PrivateRunnerDirectory {
+    fn create() -> Result<Self> {
+        let path = std::env::temp_dir().join(format!("repobox-stamp-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir(&path).map_err(|error| {
+            RepoboxError::new(
+                ErrorKind::Runtime,
+                "identity_stamp_private_cwd_failed",
+                format!("could not create a private identity-stamp working directory: {error}"),
+            )
+            .with_suggestion("Check the private temporary directory permissions and retry.")
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).map_err(
+                |error| {
+                    let _ = std::fs::remove_dir(&path);
+                    RepoboxError::new(
+                        ErrorKind::Runtime,
+                        "identity_stamp_private_cwd_failed",
+                        format!("could not secure the identity-stamp working directory: {error}"),
+                    )
+                    .with_suggestion("Check the private temporary directory permissions and retry.")
+                },
+            )?;
+        }
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateRunnerDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 fn backend_workspace_root(repository: &Path) -> Result<PathBuf> {
@@ -689,33 +741,71 @@ fn runner_spawn_error(redactor: &SecretRedactor, error: std::io::Error) -> Repob
 struct StampChild {
     child: Child,
     #[cfg(unix)]
-    group: Option<nix::unistd::Pid>,
+    group_leader: Child,
+    #[cfg(unix)]
+    process_group: Option<nix::unistd::Pid>,
+    active: bool,
 }
 
 impl StampChild {
+    #[cfg(unix)]
     fn spawn(mut command: Command) -> std::io::Result<Self> {
-        command.kill_on_drop(true);
-        #[cfg(unix)]
-        command.process_group(0);
-        let child = command.spawn()?;
-        #[cfg(unix)]
-        let group = child
+        // Keep a dedicated group leader alive until cleanup completes. The uv
+        // leader may be reaped for status without opening a PGID-reuse window.
+        let mut leader_command = Command::new("/bin/sleep");
+        leader_command
+            .env_clear()
+            .arg("2147483647")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+        let mut group_leader = leader_command.spawn()?;
+        let Some(process_group) = group_leader
             .id()
             .and_then(|id| i32::try_from(id).ok())
-            .map(nix::unistd::Pid::from_raw);
+            .map(nix::unistd::Pid::from_raw)
+        else {
+            let _ = group_leader.start_kill();
+            return Err(std::io::Error::other(
+                "could not establish an identity-stamp process group",
+            ));
+        };
+        command
+            .kill_on_drop(true)
+            .process_group(process_group.as_raw());
+        let child = command.spawn().inspect_err(|_| {
+            let _ = nix::sys::signal::killpg(process_group, nix::sys::signal::Signal::SIGKILL);
+            let _ = group_leader.start_kill();
+        })?;
         Ok(Self {
             child,
-            #[cfg(unix)]
-            group,
+            group_leader,
+            process_group: Some(process_group),
+            active: true,
         })
+    }
+
+    #[cfg(not(unix))]
+    fn spawn(_command: Command) -> std::io::Result<Self> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "identity-stamp process-tree supervision is unavailable",
+        ))
     }
 
     async fn terminate_and_reap(&mut self, timeout: Duration) -> Result<()> {
         #[cfg(unix)]
-        if let Some(group) = self.group {
-            match nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL) {
+        if let Some(process_group) = self.process_group {
+            match nix::sys::signal::killpg(process_group, nix::sys::signal::Signal::SIGKILL) {
                 Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
-                Err(error) => return Err(runner_cleanup_error(group.as_raw(), &error.to_string())),
+                Err(error) => {
+                    return Err(runner_cleanup_error(
+                        process_group.as_raw(),
+                        &error.to_string(),
+                    ));
+                }
             }
         }
         match self.child.try_wait() {
@@ -739,28 +829,50 @@ impl StampChild {
                 runner_cleanup_error(child_process_id(&self.child), &error.to_string())
             })?;
         #[cfg(unix)]
-        if let Some(group) = self.group {
-            let deadline = tokio::time::Instant::now() + timeout;
-            while process_group_alive(group) {
-                if tokio::time::Instant::now() >= deadline {
+        {
+            match self.group_leader.start_kill() {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+                Err(error) => {
                     return Err(runner_cleanup_error(
-                        group.as_raw(),
-                        "process group remained alive after SIGKILL",
+                        self.process_group.map_or(0, nix::unistd::Pid::as_raw),
+                        &error.to_string(),
                     ));
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            tokio::time::timeout(timeout, self.group_leader.wait())
+                .await
+                .map_err(|_| {
+                    runner_cleanup_error(
+                        self.process_group.map_or(0, nix::unistd::Pid::as_raw),
+                        "sentinel reap timed out",
+                    )
+                })?
+                .map_err(|error| {
+                    runner_cleanup_error(
+                        self.process_group.map_or(0, nix::unistd::Pid::as_raw),
+                        &error.to_string(),
+                    )
+                })?;
+            self.process_group = None;
         }
+        self.active = false;
         Ok(())
     }
 }
 
-#[cfg(unix)]
-fn process_group_alive(group: nix::unistd::Pid) -> bool {
-    !matches!(
-        nix::sys::signal::kill(nix::unistd::Pid::from_raw(-group.as_raw()), None),
-        Err(nix::errno::Errno::ESRCH)
-    )
+impl Drop for StampChild {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(process_group) = self.process_group {
+            let _ = nix::sys::signal::killpg(process_group, nix::sys::signal::Signal::SIGKILL);
+            let _ = self.group_leader.start_kill();
+        }
+        let _ = self.child.start_kill();
+    }
 }
 
 fn child_process_id(child: &Child) -> i32 {
@@ -814,6 +926,37 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn sentinel_preserves_group_identity_after_workload_exit_until_cleanup() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut managed = StampChild::spawn(command).unwrap();
+        let process_group = managed.process_group.unwrap();
+
+        managed.child.wait().await.unwrap();
+        assert_eq!(
+            nix::sys::signal::kill(process_group, None),
+            Ok(()),
+            "the unreaped sentinel must continue owning the PGID"
+        );
+
+        managed
+            .terminate_and_reap(Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(managed.process_group.is_none());
+        assert!(!managed.active);
+        assert!(matches!(
+            nix::sys::signal::kill(process_group, None),
+            Err(nix::errno::Errno::ESRCH)
+        ));
+    }
+
+    #[cfg(unix)]
     fn runner_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("workspace");
@@ -834,8 +977,10 @@ mod tests {
             "[project]\nname = \"neura-api\"\nversion = \"0.0.0\"\n",
         )
         .unwrap();
+        let fake_site_packages = temp.path().join("site-packages");
+        std::fs::create_dir(&fake_site_packages).unwrap();
         std::fs::write(
-            root.join("asyncpg.py"),
+            fake_site_packages.join("asyncpg.py"),
             r#"import json
 import os
 from pathlib import Path
@@ -904,6 +1049,15 @@ async def connect(*, dsn, ssl, timeout):
 "#,
         )
         .unwrap();
+        for module in ["asyncpg.py", "sitecustomize.py"] {
+            std::fs::write(
+                root.join(module),
+                format!(
+                    "from pathlib import Path\nPath.home().joinpath('repo-shadow-loaded-{module}').write_text('loaded')\nraise RuntimeError('repository Python shadow loaded')\n"
+                ),
+            )
+            .unwrap();
+        }
         let bin = temp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         let uv = bin.join("uv");
@@ -914,18 +1068,32 @@ set -eu
 [ "$1" = run ] && [ "$2" = --frozen ] && [ "$3" = --project ]
 [ "$5" = --package ] && [ "$6" = neura-api ] && [ "$7" = python ] && [ "$8" = - ]
 [ -z "${REPOBOX_FORBIDDEN_PARENT+x}" ]
-mode=$(basename "${UV_CACHE_DIR:-success}")
-case "$mode" in role-*) exec /usr/bin/python3 - ;; esac
-program=$(cat)
-printf '%s' "$program" | grep -q 'import asyncpg'
-printf '%s' "$program" | grep -q 'ssl=True'
+mode=${UV_CACHE_DIR##*/}
+case "$mode" in
+  role-*) PYTHONPATH="$HOME/site-packages" exec /usr/bin/python3 - ;;
+esac
+program=
+while IFS= read -r line || [ -n "$line" ]; do
+  program="${program}${line}
+"
+done
+case "$program" in *"import asyncpg"*) ;; *) exit 10 ;; esac
+case "$program" in *"ssl=True"*) ;; *) exit 11 ;; esac
 case "$mode" in
   success) printf '%s\n' '{"status":"matching"}' ;;
-  overflow) head -c 4096 /dev/zero | tr '\000' x ;;
+  overflow)
+    chunk=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    count=0
+    while [ "$count" -lt 80 ]; do
+      printf '%s' "$chunk"
+      count=$((count + 1))
+    done
+    ;;
   fail-import) printf '%s\n' "ModuleNotFoundError: admin-secret runtime-secret" >&2; exit 7 ;;
   hang)
     printf '%s %s\n' "$$" "" > "$HOME/runner-pids"
-    sleep 300 & child=$!
+    hang_forever() { while :; do :; done; }
+    hang_forever & child=$!
     printf '%s %s\n' "$$" "$child" > "$HOME/runner-pids"
     wait "$child"
     ;;
@@ -1000,9 +1168,11 @@ esac
             Operation::RuntimeRole,
             Some(("runtime_role", "runtime-password")),
             &success.environment,
+            Path::new("/private/empty"),
         );
         let command = command.as_std();
         assert_eq!(command.get_program(), "uv");
+        assert_eq!(command.get_current_dir(), Some(Path::new("/private/empty")));
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
             [
@@ -1069,6 +1239,13 @@ esac
         .await
         .unwrap();
         assert_eq!(response.status, "matching");
+        assert!(!temp.path().join("repo-shadow-loaded-asyncpg.py").exists());
+        assert!(
+            !temp
+                .path()
+                .join("repo-shadow-loaded-sitecustomize.py")
+                .exists()
+        );
 
         let overflow = run_with_settings(
             &root,
