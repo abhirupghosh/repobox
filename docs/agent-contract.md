@@ -327,6 +327,11 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 | `secret_source_unauthorized` | 4 | The configured secret source rejected its credential. | Run `infisical login` or refresh the configured Railway token, then retry `repobox stack up`. |
 | `shared_database_credential_unproven` | 5 | Shared Postgres did not resolve exclusively from the provisioned read-only tooling secret. | Run `infisical secrets get XATA_PREPROD_RO_URL --env=preprod --path=/repobox --plain >/dev/null`, then retry `repobox stack up --shared postgres`. |
 | `write_escalation_invalid_mode` | 2 | Write escalation was requested while Postgres was not shared. | Remove --write, or select shared postgres before requesting one-invocation app-role access. |
+| `workspace_branch_xata_invalid` | 2 | The workspace branch descriptor is not the strict secret-free Xata shape or selects a protected target. | Inspect the committed workspace descriptor and choose a derived `rbx-` target; never add a credential or connection URL to the manifest. |
+| `workspace_branch_confirmation_required` | 2 | Branch creation was requested without interactive approval or `--yes`. | Review the dry-run plan, then re-run the same command with `--yes`; do not bypass lifecycle checks. |
+| `workspace_branch_identity_unverified` | 5 | Durable lifecycle state and immutable provider observations do not prove one exact branch identity. | Inspect the durable lifecycle state and immutable provider ID; never retry or delete by branch name. |
+| `workspace_branch_preflight_required` | 5 | The locked workspace preflight did not pass immediately before credential handoff. | Inspect the durable lifecycle state and rerun the locked preflight after correcting its reported check; never bypass it. |
+| `workspace_branch_cleanup_incomplete` | 5 | Cleanup lacks compensating-delete authority or could not prove completion for the exact created ID. | Inspect the durable lifecycle state and immutable provider ID; never infer a delete target from the branch name. |
 
 ## Compatibility
 
