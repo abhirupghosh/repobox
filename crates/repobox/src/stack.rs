@@ -341,6 +341,32 @@ pub(crate) struct StackEnvironment {
     pub(crate) base_sources: BTreeMap<String, String>,
 }
 
+#[derive(Clone, Copy)]
+struct BaseBundleRef<'a> {
+    variables: &'a BTreeMap<String, String>,
+    sources: Option<&'a BTreeMap<String, String>>,
+}
+
+impl<'a> BaseBundleRef<'a> {
+    #[cfg(test)]
+    fn plain(variables: &'a BTreeMap<String, String>) -> Self {
+        Self {
+            variables,
+            sources: None,
+        }
+    }
+
+    fn with_sources(
+        variables: &'a BTreeMap<String, String>,
+        sources: &'a BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            variables,
+            sources: Some(sources),
+        }
+    }
+}
+
 impl std::fmt::Debug for StackEnvironment {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -1044,11 +1070,10 @@ fn resolve_stack_environment(
     manifest: &WorkspaceConfig,
     table: &BindingTable,
     attachments: &AttachmentPlan,
-    base_bundle: &BTreeMap<String, String>,
+    base_bundle: BaseBundleRef<'_>,
     tooling_bundle: &BTreeMap<String, String>,
     app_role_bundle: Option<&BTreeMap<String, String>>,
     cached_master_key: Option<&str>,
-    base_sources: Option<&BTreeMap<String, String>>,
 ) -> Result<StackEnvironment> {
     let shared_postgres = table
         .bindings
@@ -1068,7 +1093,7 @@ fn resolve_stack_environment(
     }
 
     if shared_postgres
-        && (base_bundle.contains_key("DATABASE_URL")
+        && (base_bundle.variables.contains_key("DATABASE_URL")
             || attachments.values.contains_key("DATABASE_URL")
             || attachments.templates.contains_key("DATABASE_URL")
             || attachments.generated.contains_key("DATABASE_URL")
@@ -1092,7 +1117,7 @@ fn resolve_stack_environment(
     let mut variables = BTreeMap::new();
     let mut layers = BTreeMap::new();
     let mut redactor = SecretRedactor::default();
-    for (name, value) in base_bundle {
+    for (name, value) in base_bundle.variables {
         if direct_database_names.contains(name) {
             continue;
         }
@@ -1226,7 +1251,7 @@ fn resolve_stack_environment(
         build_args,
         redactor,
         layers,
-        base_sources: base_sources.cloned().unwrap_or_default(),
+        base_sources: base_bundle.sources.cloned().unwrap_or_default(),
     })
 }
 
@@ -3523,11 +3548,10 @@ pub async fn dispatch(
                 &context.config,
                 &table,
                 &attachments,
-                &base_bundle,
+                BaseBundleRef::with_sources(&base_bundle, &backend_provenance),
                 &tooling_bundle,
                 app_role_bundle.as_ref(),
                 cached_master.as_deref(),
-                Some(&backend_provenance),
             )?;
             cache_provisioned_workspace_master_key(&context, &tooling_bundle)?;
             let (attachments, generated_config) =
@@ -3836,11 +3860,10 @@ pub async fn dispatch(
                 &context.config,
                 &table,
                 &attachments,
-                &base_bundle,
+                BaseBundleRef::with_sources(&base_bundle, &backend_provenance),
                 &tooling_bundle,
                 None,
                 cached_master.as_deref(),
-                Some(&backend_provenance),
             )?;
             cache_provisioned_workspace_master_key(&context, &tooling_bundle)?;
             let (attachments, generated_config) =
@@ -4653,9 +4676,8 @@ mod tests {
             &config,
             &table,
             &attachments,
-            &base,
+            BaseBundleRef::plain(&base),
             &tooling_bundle(),
-            None,
             None,
             None,
         )
@@ -4749,11 +4771,10 @@ mod tests {
                 &config,
                 &table,
                 &attachments,
-                &BTreeMap::new(),
+                BaseBundleRef::plain(&BTreeMap::new()),
                 &tooling,
                 None,
                 Some("cached-master"),
-                None,
             )
             .unwrap_err();
             assert_eq!(error.code, "shared_database_credential_unproven");
@@ -4767,9 +4788,8 @@ mod tests {
             &config,
             &table,
             &attachments,
-            &competing,
+            BaseBundleRef::plain(&competing),
             &tooling_bundle(),
-            None,
             None,
             None,
         )
@@ -4780,9 +4800,8 @@ mod tests {
             &config,
             &table,
             &attachments,
-            &BTreeMap::new(),
+            BaseBundleRef::plain(&BTreeMap::new()),
             &tooling_bundle(),
-            None,
             None,
             None,
         )
@@ -4811,9 +4830,8 @@ mod tests {
             &collision_config,
             &collision_table,
             &collision_attachments,
-            &BTreeMap::new(),
+            BaseBundleRef::plain(&BTreeMap::new()),
             &tooling_bundle(),
-            None,
             None,
             None,
         )
@@ -4842,10 +4860,9 @@ mod tests {
             &config,
             &table,
             &attachments,
-            &BTreeMap::new(),
+            BaseBundleRef::plain(&BTreeMap::new()),
             &tooling_bundle(),
             Some(&app_bundle),
-            None,
             None,
         )
         .expect("proven app-role credential is accepted");
@@ -4871,10 +4888,9 @@ mod tests {
                 &config,
                 &table,
                 &attachments,
-                &BTreeMap::new(),
+                BaseBundleRef::plain(&BTreeMap::new()),
                 &tooling_bundle(),
                 Some(&invalid_bundle),
-                None,
                 None,
             )
             .unwrap_err();
@@ -4908,9 +4924,8 @@ mod tests {
             &config,
             &table,
             &attachments,
-            &base,
+            BaseBundleRef::plain(&base),
             &tooling_bundle(),
-            None,
             None,
             None,
         )
@@ -4966,11 +4981,10 @@ mod tests {
             &config,
             &table,
             &attachments,
-            &base,
+            BaseBundleRef::with_sources(&base, &sources),
             &tooling_bundle(),
             None,
             None,
-            Some(&sources),
         )
         .expect("resolve stack environment");
         let plan = stack_plan(

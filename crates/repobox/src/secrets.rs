@@ -24,6 +24,7 @@ const RAILWAY_SOURCE: &str = "Railway";
 const SOURCE_COMMAND_TIMEOUT: Duration = Duration::from_mins(1);
 const MAX_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DIAGNOSTIC_BYTES: usize = 1024 * 1024;
+const INFISICAL_WRAPPER_PASSPHRASE: &str = "INFISICAL_VAULT_FILE_PASSPHRASE";
 
 pub const API_BUNDLE_PATH: &str = "/api";
 pub const FRONTEND_BUNDLE_PATH: &str = "/frontend";
@@ -142,7 +143,7 @@ pub async fn materialize_ordered_infisical<S: SecretBundleSource>(
             redactor.add(value);
         }
         for key in &descriptor.required_keys {
-            if !variables.get(key).is_some_and(|value| !value.is_empty()) {
+            if variables.get(key).is_none_or(|value| value.is_empty()) {
                 return Err(StackErrorCode::SecretBundleFailed.error(format!(
                     "Infisical path `{}` did not provide required variable `{key}`",
                     descriptor.path
@@ -348,6 +349,12 @@ fn remove_inherited_environment(
     variables: &mut BTreeMap<String, String>,
     inherited: &BTreeMap<String, String>,
 ) -> Result<()> {
+    // `infisical run` itself injects this wrapper-only control variable into
+    // the child `env -0` output even when it was absent from the command's
+    // inherited environment. It is not a user bundle value and must disappear
+    // before redactor registration, required-key checks, merge, or any output.
+    variables.remove(INFISICAL_WRAPPER_PASSPHRASE);
+
     // `infisical run -- env -0` reports both injected secrets and the minimal environment
     // needed to launch the CLI. Remove unchanged passthrough values, but fail closed if the
     // bundle attempts to override a runtime/authentication key: silently dropping that value
@@ -755,10 +762,10 @@ mod tests {
         async fn fetch(&self, _environment: &str, path: &str) -> Result<BTreeMap<String, String>> {
             let mut calls = self.calls.lock().unwrap();
             calls.push(path.to_owned());
-            if calls.len() == 1 {
-                if let Some(cancellation) = &self.cancel_after_first {
-                    cancellation.cancel();
-                }
+            if calls.len() == 1
+                && let Some(cancellation) = &self.cancel_after_first
+            {
+                cancellation.cancel();
             }
             Ok(self.bundles.get(path).cloned().unwrap_or_default())
         }
@@ -1007,6 +1014,65 @@ mod tests {
         let error = remove_inherited_environment(&mut absent_on_host, &inherited).unwrap_err();
         assert_eq!(error.code, "secret_bundle_failed");
         assert!(!error.message.contains(secret));
+    }
+
+    #[tokio::test]
+    async fn infisical_wrapper_passphrase_is_stripped_before_bundle_merge() {
+        let sentinel = "wrapper-passphrase-must-never-escape";
+        let inherited = BTreeMap::from([
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ("INFISICAL_TOKEN".to_owned(), "inherited-auth".to_owned()),
+        ]);
+        let mut captured = BTreeMap::from([
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ("INFISICAL_TOKEN".to_owned(), "inherited-auth".to_owned()),
+            (INFISICAL_WRAPPER_PASSPHRASE.to_owned(), sentinel.to_owned()),
+            ("API_REQUIRED".to_owned(), "api-secret".to_owned()),
+        ]);
+        remove_inherited_environment(&mut captured, &inherited).unwrap();
+        assert_eq!(
+            captured,
+            BTreeMap::from([("API_REQUIRED".to_owned(), "api-secret".to_owned())])
+        );
+
+        let source = FakeSource {
+            variables: captured,
+        };
+        let cancellation = OperationCancellation::default();
+        let (bundle, provenance, redactor) = materialize_ordered_infisical(
+            &source,
+            "preprod",
+            &[descriptor("/api", &["API_REQUIRED"], &[])],
+            &cancellation,
+        )
+        .await
+        .unwrap();
+        assert!(!bundle.contains_key(INFISICAL_WRAPPER_PASSPHRASE));
+        assert!(!provenance.contains_key(INFISICAL_WRAPPER_PASSPHRASE));
+        let downstream = format!(
+            "{} {} {}",
+            serde_json::to_string(&dry_run_summary(&bundle)).unwrap(),
+            serde_json::to_string(&bundle.keys().collect::<Vec<_>>()).unwrap(),
+            redactor.redact("ordinary diagnostic")
+        );
+        assert!(!downstream.contains(INFISICAL_WRAPPER_PASSPHRASE));
+        assert!(!downstream.contains(sentinel));
+
+        // The exception is exact, not a prefix whitelist. A new control name
+        // still fails before materialization or any fake workload launch.
+        let mut unknown_reserved = BTreeMap::from([(
+            "INFISICAL_UNRECOGNIZED_CONTROL".to_owned(),
+            sentinel.to_owned(),
+        )]);
+        let error = remove_inherited_environment(&mut unknown_reserved, &inherited).unwrap_err();
+        assert_eq!(error.code, "secret_bundle_failed");
+        assert!(!error.message.contains(sentinel));
+
+        let mut overridden_auth =
+            BTreeMap::from([("INFISICAL_TOKEN".to_owned(), sentinel.to_owned())]);
+        let error = remove_inherited_environment(&mut overridden_auth, &inherited).unwrap_err();
+        assert_eq!(error.code, "secret_bundle_failed");
+        assert!(!error.message.contains(sentinel));
     }
 
     #[tokio::test]
