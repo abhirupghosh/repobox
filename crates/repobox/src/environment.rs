@@ -733,6 +733,8 @@ impl<'a> EnvironmentManager<'a> {
             warnings: vec![
                 "Each restored PlanetScale Postgres branch has its own billable cluster."
                     .to_owned(),
+                "The workspace database preflight gates branch credential handoff when configured."
+                    .to_owned(),
             ],
             estimated_cost: Some(
                 "Provider pricing depends on the selected smallest eligible SKU.".to_owned(),
@@ -930,7 +932,7 @@ impl<'a> EnvironmentManager<'a> {
             let incomplete_steps = job
                 .steps
                 .iter()
-                .filter(|step| step.status != StepStatus::Succeeded)
+                .filter(|step| !matches!(step.status, StepStatus::Succeeded | StepStatus::Skipped))
                 .map(|step| step.name.clone())
                 .collect::<Vec<_>>();
             let incomplete_services = incomplete_environment_services(
@@ -1740,6 +1742,25 @@ impl<'a> EnvironmentManager<'a> {
             self.stamp_runner
                 .verify(&self.repository, &direct, &request, &self.cancellation)
                 .await?;
+            if let Some(preflight) = crate::preflight::resolve(&self.repository)? {
+                self.run_create_checkpoint(job, service_name, "preflight", async {
+                    crate::preflight::run_preflight(
+                        &preflight.argv,
+                        &runtime,
+                        &preflight.backend_root,
+                    )
+                    .await
+                })
+                .await?;
+            } else {
+                let step = format!("preflight:{service_name}");
+                job.update_step(
+                    &step,
+                    StepStatus::Skipped,
+                    Some("workspace has no database preflight hook".to_owned()),
+                )?;
+                self.jobs.append(job)?;
+            }
             self.credentials
                 .store_database_urls(&key, runtime.as_str(), runtime.as_str())?;
             return Ok(DatabaseBinding {
@@ -1828,6 +1849,7 @@ impl<'a> EnvironmentManager<'a> {
                 format!("provision:{service_name}"),
                 format!("identity_stamp:{service_name}"),
                 format!("runtime_role:{service_name}"),
+                format!("preflight:{service_name}"),
             ],
         );
         self.provision_service_with_job(
@@ -4305,10 +4327,10 @@ fn prepare_create_job_resources(
 ) -> Result<()> {
     for (service_name, service) in selected {
         if service.remote.provider_name() == "xata" {
-            for checkpoint in ["identity_stamp", "runtime_role"] {
+            for checkpoint in ["identity_stamp", "runtime_role", "preflight"] {
                 let name = format!("{checkpoint}:{service_name}");
                 if !job.steps.iter().any(|step| step.name == name) {
-                    if resumed {
+                    if resumed && checkpoint != "preflight" {
                         return Err(RepoboxError::new(
                             ErrorKind::Conflict,
                             "create_resume_identity_missing",
@@ -4579,7 +4601,7 @@ fn job_scope_matches(job: &JobRecord, step_prefix: &str, services: &[String]) ->
         .collect::<BTreeSet<_>>();
     let safety_steps_are_scoped = job.steps.iter().all(|step| {
         step.name.starts_with(step_prefix)
-            || ["identity_stamp:", "runtime_role:"]
+            || ["identity_stamp:", "runtime_role:", "preflight:"]
                 .into_iter()
                 .any(|prefix| {
                     step.name
@@ -5061,6 +5083,27 @@ mod tests {
         config
     }
 
+    fn install_workspace_without_preflight(root: &std::path::Path) {
+        std::fs::write(
+            root.join(repobox_core::workspace::WORKSPACE_FILE_NAME),
+            r"version: 1
+workspace: { id: 10000000-0000-4000-8000-000000000001, name: fixture }
+members:
+  - { name: backend, repo: abhirupghosh/platform, path: . }
+data: { base_environment: preprod }
+bindings: {}
+state:
+  postgres:
+    default_mode: branch
+    branch: { provider: xata, database: fixture, base_branch: preprod }
+secrets:
+  source: infisical
+  paths: { backend: /api, frontend: /frontend, tooling: /repobox }
+",
+        )
+        .unwrap();
+    }
+
     fn two_service_config() -> RepoboxConfig {
         let mut config = RepoboxConfig::new_compose("test", vec![PathBuf::from("compose.yml")]);
         let mut first = test_service();
@@ -5174,6 +5217,7 @@ mod tests {
                 .any(|step| step.name == "identity_stamp:db")
         );
         assert!(job.steps.iter().any(|step| step.name == "runtime_role:db"));
+        assert!(job.steps.iter().any(|step| step.name == "preflight:db"));
     }
 
     #[test]
@@ -5293,6 +5337,7 @@ mod tests {
         }
         let runner = FakeStampRunner::default();
         let temp = tempfile::tempdir().unwrap();
+        install_workspace_without_preflight(temp.path());
         let credentials = CredentialStore::new(temp.path().join("credentials.json"));
         let output = Output::new(false, ColorChoice::Never);
         let mut manager = EnvironmentManager::new(
@@ -5334,13 +5379,19 @@ mod tests {
         )
         .unwrap()));
         let owned_temp = tempfile::tempdir().unwrap();
+        install_workspace_without_preflight(owned_temp.path());
         let owned_credentials = CredentialStore::new(owned_temp.path().join("credentials.json"));
         let owned_runner = FakeStampRunner::default();
         let mut owned_job = JobRecord::new(
             JobKind::EnvironmentCreate,
             config.project.id,
             "feature",
-            ["provision:db", "identity_stamp:db", "runtime_role:db"],
+            [
+                "provision:db",
+                "identity_stamp:db",
+                "runtime_role:db",
+                "preflight:db",
+            ],
         );
         set_step_resource(
             &mut owned_job,
@@ -5378,6 +5429,15 @@ mod tests {
         assert_eq!(
             *owned_runner.calls.lock().unwrap(),
             ["stamp", "runtime_role", "verify"]
+        );
+        assert_eq!(
+            owned_job
+                .steps
+                .iter()
+                .find(|step| step.name == "preflight:db")
+                .unwrap()
+                .status,
+            StepStatus::Skipped
         );
 
         let mut blocked_config = config.clone();
@@ -5452,6 +5512,7 @@ mod tests {
         }
         let runner = FakeStampRunner::default();
         let temp = tempfile::tempdir().unwrap();
+        install_workspace_without_preflight(temp.path());
         let credentials = CredentialStore::new(temp.path().join("credentials.json"));
         let output = Output::new(false, ColorChoice::Never);
         let mut manager = EnvironmentManager::new(
