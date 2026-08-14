@@ -26,8 +26,8 @@ repobox
 │   ├── status
 │   ├── url
 │   ├── exec
-│   ├── list
-│   ├── prune
+│   ├── list [--remote]
+│   ├── prune --older-than DURATION [--yes]
 │   ├── logs
 │   └── restart
 ├── auth
@@ -247,6 +247,9 @@ Repobox preserves these stable error codes:
 | `operation_interrupted_cleanup_incomplete` | Cooperative cleanup failed or exceeded 30 seconds. | Inspect the named PlanetScale role, managed child, and Compose service before resuming. |
 | `operation_cleanup_failed` | The operation reached a result, but a required role or source-service cleanup failed. | Resolve the named residual resource before retrying or resuming. |
 | `native_runtime_cleanup_incomplete` | A native runtime missed its graceful shutdown window, or Repobox could not signal, stop, or reap it reliably. | Retain the cleanup diagnostic and inspect descendants and listening ports before another run. |
+| `compose_cleanup_anonymous_volume_unsupported` | A cleanup-aware Compose service declares an anonymous volume that cannot receive durable ownership identity. | Replace it with an explicitly managed or external named volume before start; do not retry unchanged. |
+| `compose_cleanup_identity_ambiguous` | Durable Compose authority is missing or a same-project resource does not carry the complete exact invocation identity. | Inspect the durable identity and every reported resource; never retry destructively unchanged. |
+| `compose_cleanup_incomplete` | Exact-ID cleanup was interrupted, failed, or preserved a non-external named volume without immutable delete authority. | Retain the typed state/report and retry the same identity after inspection, or perform the reported manual volume cleanup. |
 | `environment_recovery_required` | A create or pull lineage still owns the environment, including a terminal job with residual provider checkpoints. | Resume the exact UUID when permitted, or explicitly delete the environment before starting a different mutation or runtime. |
 | `environment_mutation_lineage_conflict` | More than one unresolved create/pull lineage targets the environment. | Inspect every named UUID, then explicitly delete the environment to reconcile recorded provider resources. |
 | `environment_not_ready_for_pull` | A new pull was requested for an environment whose previous mutation is incomplete. | Resume the exact earlier job or delete and recreate the environment; do not start a fresh pull. |
@@ -256,6 +259,16 @@ Repobox preserves these stable error codes:
 | `create_resume_identity_mismatch` | Current service configuration differs from the provider identity checkpointed by the create. | Restore the matching configuration to resume, or explicitly delete the environment using its recorded resources. |
 | `pull_staging_branch_missing` | A staged or credentialed pull checkpoint refers to a staging branch that no longer exists. | Do not recreate it implicitly or delete the canonical branch. Inspect the exact job and provider state, then reconcile by explicit deletion if needed. |
 | `environment_binding_config_mismatch` | Stored local state points at a different provider database or branch than current configuration. | Repobox blocks runtime, create, and new pull before mutation. Restore the matching configuration or explicitly delete and recreate the environment. |
+| `environment_credential_target_mismatch` | Stored Xata runtime URLs do not match the provider-confirmed branch target or canonical `pepper_app` role. | Do not start the runtime. Resume the exact durable create job to rotate credentials for the confirmed branch. |
+| `xata_base_branch_not_found` / `xata_branch_identity_ambiguous` | A configured logical Xata branch name resolves to zero or multiple provider branch IDs. | Correct the logical branch configuration or duplicate provider names before retrying. |
+| `xata_branch_identity_mismatch` | Xata returned an empty provider ID or a logical name different from the requested child branch. | Do not stamp, hand off credentials, or delete the returned branch automatically. Inspect and reconcile the provider response manually. |
+| `xata_branch_ownership_unproven` | A pre-existing Xata branch has neither an exact create marker nor a completed stored binding and is missing its identity stamp. | Do not write or delete it. Reconcile durable ownership evidence or use a different environment identity. |
+| `identity_stamp_missing` | The branch has no single `_repobox_identity` row. | Do not hand off credentials; recreate the sandbox branch through Repobox. |
+| `identity_stamp_mismatch` | The branch identity stamp differs from the selected project, environment, provider, or source branch. | Do not hand off credentials; reconcile the durable job or recreate the sandbox. |
+| `identity_stamp_refused_base_environment` | The identity stamp names a base branch such as preprod, main, or prod. | Do not hand off credentials or run migrations against that branch. |
+| `database_preflight_failed` | The workspace-owned database preflight refused the branch, timed out, or exited unsuccessfully. | Run `scripts/db_preflight.py --mode quick --json` through the backend's locked uv project, inspect its redacted stderr log, and retry only after the named checks pass. |
+| `database_preflight_unreadable` | The database preflight exited successfully without a readable JSON document. | Run the same locked script with `--json`, repair its output contract, and retry; Repobox will not hand off credentials. |
+| `database_preflight_missing` | The explicit workspace backend, canonical preflight script, locked project metadata, or uv runner is unavailable or escapes the workspace. | Restore the active workspace backend's `scripts/db_preflight.py`, `pyproject.toml`, `uv.lock`, and uv runner; do not substitute another checkout. |
 | `environment_delete_identity_missing` | Local state has no stored binding or create/pull checkpoint proving an exact delete target. | Inspect durable jobs and provider branches manually. Repobox will not delete a branch inferred only from current configuration. |
 | `environment_provision_incomplete` / `environment_pull_incomplete` | All attempted calls returned, but durable steps or configured bindings are still incomplete. | Inspect the exact job and state; resume the lineage rather than treating the environment as ready. |
 | `compose_pinned_service_reference_unsupported` | A surviving Compose service reaches a removed service through `links`, `network_mode`, or `volumes_from`. | Edit the Compose file to remove the reference or stop pinning the target service; do not retry unchanged. |
@@ -316,6 +329,12 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 | `secret_bundle_failed` | 1 | The configured secret source could not return or parse the required bundle. | Verify the configured Infisical or Railway bundle path, then retry `repobox stack up --json --no-input`. |
 | `secret_source_unauthorized` | 4 | The configured secret source rejected its credential. | Run `infisical login` or refresh the configured Railway token, then retry `repobox stack up`. |
 | `shared_database_credential_unproven` | 5 | Shared Postgres did not resolve exclusively from the provisioned read-only tooling secret. | Run `infisical secrets get XATA_PREPROD_RO_URL --env=preprod --path=/repobox --plain >/dev/null`, then retry `repobox stack up --shared postgres`. |
+| `write_escalation_invalid_mode` | 2 | Write escalation was requested while Postgres was not shared. | Remove --write, or select shared postgres before requesting one-invocation app-role access. |
+| `workspace_branch_xata_invalid` | 2 | The workspace branch descriptor is not the strict secret-free Xata shape or selects a protected target. | Inspect the committed workspace descriptor and choose a derived `rbx-` target; never add a credential or connection URL to the manifest. |
+| `workspace_branch_confirmation_required` | 2 | Branch creation was requested without interactive approval or `--yes`. | Review the dry-run plan, then re-run the same command with `--yes`; do not bypass lifecycle checks. |
+| `workspace_branch_identity_unverified` | 5 | Durable lifecycle state and immutable provider observations do not prove one exact branch identity. | Inspect the durable lifecycle state and immutable provider ID; never retry or delete by branch name. |
+| `workspace_branch_preflight_required` | 5 | The locked workspace preflight did not pass immediately before credential handoff. | Inspect the durable lifecycle state and rerun the locked preflight after correcting its reported check; never bypass it. |
+| `workspace_branch_cleanup_incomplete` | 5 | Cleanup lacks compensating-delete authority or could not prove completion for the exact created ID. | Inspect the durable lifecycle state and immutable provider ID; never infer a delete target from the branch name. |
 
 ## Compatibility
 

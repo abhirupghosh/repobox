@@ -1,5 +1,46 @@
 {
   "$defs": {
+    "BackendSecretPath": {
+      "additionalProperties": false,
+      "description": "One strict Infisical backend source in declaration order.",
+      "properties": {
+        "allow_overrides": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path": {
+          "type": "string"
+        },
+        "required_keys": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "path",
+        "required_keys",
+        "allow_overrides"
+      ],
+      "type": "object"
+    },
+    "BackendSecretPaths": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "$ref": "#/$defs/BackendSecretPath"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "Canonical ordered backend-secret-path configuration.\n\nThe custom deserializer accepts only the legacy scalar string or the\ncanonical vector.  In particular it never deserializes through an\narbitrary YAML value, which would let malformed map/scalar shapes evade\nthe descriptor's strict schema."
+    },
     "BindingConfig": {
       "additionalProperties": false,
       "description": "A code service binding (for example `api`, `worker`, or `web`).\n\n`publishes` inverts the wiring: a service declares the environment variables\nby which *others* reach it, so adding a member never requires editing an\nedge list.",
@@ -191,7 +232,8 @@
       "description": "Per-member paths within the secret store.",
       "properties": {
         "backend": {
-          "type": "string"
+          "$ref": "#/$defs/BackendSecretPaths",
+          "description": "Backend bundle paths.  Schema-v1 readers also accept the historical\nscalar form, but serialization is deliberately canonical: a strict,\nordered descriptor list."
         },
         "frontend": {
           "type": "string"
@@ -339,24 +381,46 @@
       "description": "The branch-mode configuration for a stateful dependency.",
       "properties": {
         "base_branch": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
-        "database": {
-          "type": [
-            "string",
-            "null"
-          ]
+        "instance_type": {
+          "type": "string"
+        },
+        "organization": {
+          "type": "string"
+        },
+        "postgres_version": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
         },
         "provider": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
+        },
+        "region": {
+          "type": "string"
+        },
+        "replicas": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "runtime_role": {
+          "type": "string"
         }
       },
+      "required": [
+        "provider",
+        "organization",
+        "project",
+        "base_branch",
+        "region",
+        "instance_type",
+        "postgres_version",
+        "replicas",
+        "runtime_role"
+      ],
       "type": "object"
     },
     "StateEnvBinding": {

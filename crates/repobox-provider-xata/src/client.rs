@@ -3,6 +3,7 @@ use std::env;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use reqwest::{Method, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
@@ -10,8 +11,8 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 use repobox_core::provider::{
-    Branch, ConnectionUrls, CreateBranchRequest, Database, DatabaseProvider, DatabaseRole,
-    ProviderCapabilities,
+    Branch, ConnectionUrls, CreateBranchRequest, CreateReconciliationObservation, Database,
+    DatabaseProvider, DatabaseRole, ObservedBranch, ObservedBranchListing, ProviderCapabilities,
 };
 use repobox_core::{ErrorKind, RepoboxError, Result};
 
@@ -269,6 +270,43 @@ impl XataClient {
     where
         B: Serialize + ?Sized,
     {
+        self.request_bytes_inner(method, url, body, false)
+            .await
+            .map(|(bytes, _)| bytes)
+    }
+
+    async fn request_bytes_with_observed_at<B>(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<&B>,
+    ) -> Result<(Vec<u8>, DateTime<Utc>)>
+    where
+        B: Serialize + ?Sized,
+    {
+        self.request_bytes_inner(method, url, body, true)
+            .await
+            .and_then(|(bytes, observed_at)| {
+                observed_at
+                    .ok_or_else(|| {
+                        branch_listing_unavailable(
+                            "Xata response omitted the required HTTP Date header",
+                        )
+                    })
+                    .map(|observed_at| (bytes, observed_at))
+            })
+    }
+
+    async fn request_bytes_inner<B>(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<&B>,
+        require_observed_at: bool,
+    ) -> Result<(Vec<u8>, Option<DateTime<Utc>>)>
+    where
+        B: Serialize + ?Sized,
+    {
         let retryable = method == Method::GET;
         for attempt in 0..=MAX_RETRIES {
             let mut request = self.credentials.authenticate(
@@ -325,10 +363,13 @@ impl XataClient {
                 continue;
             }
             if status.is_success() {
+                let observed_at = require_observed_at
+                    .then(|| validated_observed_at(response.headers()))
+                    .transpose()?;
                 return response
                     .bytes()
                     .await
-                    .map(|bytes| bytes.to_vec())
+                    .map(|bytes| (bytes.to_vec(), observed_at))
                     .map_err(|error| {
                         RepoboxError::new(
                             ErrorKind::Runtime,
@@ -424,6 +465,74 @@ impl XataClient {
                 })
             })
             .collect()
+    }
+
+    async fn list_observed_branch_responses(
+        &self,
+        organization: &str,
+        project: &str,
+    ) -> Result<(Vec<BranchResponse>, DateTime<Utc>)> {
+        let url = self.endpoint(&[
+            "organizations",
+            organization,
+            "projects",
+            project,
+            "branches",
+        ])?;
+        let (bytes, observed_at) = self
+            .request_bytes_with_observed_at::<serde_json::Value>(Method::GET, url, None)
+            .await?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
+            branch_listing_unavailable("Xata returned an invalid branch listing response")
+        })?;
+        let entries = value
+            .get("branches")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| {
+                branch_listing_unavailable(
+                    "Xata returned a branch listing whose `branches` field is not an array",
+                )
+            })?;
+        if entries.is_empty() {
+            return Err(branch_listing_unavailable(
+                "Xata returned an empty branch listing response",
+            ));
+        }
+        let branches = entries
+            .iter()
+            .cloned()
+            .map(|entry| {
+                serde_json::from_value(entry).map_err(|_| {
+                    branch_listing_unavailable(
+                        "Xata returned a malformed element in the branch listing",
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((branches, observed_at))
+    }
+
+    async fn get_observed_branch_response(
+        &self,
+        organization: &str,
+        project: &str,
+        branch_id: &str,
+    ) -> Result<(BranchResponse, DateTime<Utc>)> {
+        let url = self.endpoint(&[
+            "organizations",
+            organization,
+            "projects",
+            project,
+            "branches",
+            branch_id,
+        ])?;
+        let (bytes, observed_at) = self
+            .request_bytes_with_observed_at::<serde_json::Value>(Method::GET, url, None)
+            .await?;
+        let branch = serde_json::from_slice(&bytes).map_err(|_| {
+            branch_listing_unavailable("Xata returned an invalid branch detail response")
+        })?;
+        Ok((branch, observed_at))
     }
 
     async fn get_branch_response(
@@ -594,6 +703,7 @@ impl DatabaseProvider for XataClient {
             "branches",
         ])?;
         let created: BranchResponse = self.request(Method::POST, url, Some(&body)).await?;
+        verify_created_identity(&created, &request.name)?;
         let ready = self
             .wait_ready_response(
                 &request.organization,
@@ -602,6 +712,7 @@ impl DatabaseProvider for XataClient {
                 DEFAULT_READY_TIMEOUT,
             )
             .await?;
+        verify_created_identity(&ready, &request.name)?;
         self.verify_created_configuration(&ready)?;
         Ok(map_branch(ready))
     }
@@ -643,6 +754,78 @@ impl DatabaseProvider for XataClient {
         self.delete(url).await
     }
 
+    async fn list_observed_branches(
+        &self,
+        organization: &str,
+        database: &str,
+    ) -> Result<ObservedBranchListing> {
+        let (branches, observed_at) = self
+            .list_observed_branch_responses(organization, database)
+            .await?;
+        Ok(ObservedBranchListing {
+            branches: branches.into_iter().map(map_branch).collect(),
+            observed_at,
+        })
+    }
+
+    async fn get_observed_branch(
+        &self,
+        organization: &str,
+        database: &str,
+        branch_id: &str,
+    ) -> Result<ObservedBranch> {
+        let (branch, observed_at) = self
+            .get_observed_branch_response(organization, database, branch_id)
+            .await?;
+        Ok(ObservedBranch {
+            branch: map_branch(branch),
+            observed_at,
+        })
+    }
+
+    async fn delete_branch_by_id(
+        &self,
+        organization: &str,
+        database: &str,
+        branch_id: &str,
+    ) -> Result<()> {
+        self.delete_branch(organization, database, branch_id).await
+    }
+
+    async fn observe_create_reconciliation(
+        &self,
+        organization: &str,
+        database: &str,
+        canonical_name: &str,
+    ) -> Result<Vec<CreateReconciliationObservation>> {
+        let candidates = self
+            .list_branch_responses(organization, database)
+            .await?
+            .into_iter()
+            .filter(|branch| branch.name == canonical_name)
+            .collect::<Vec<_>>();
+        let mut observations = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            // Listing responses are intentionally not trusted for lifecycle
+            // identity: re-read each immutable id and require the complete
+            // detail response without collapsing same-name ambiguity.
+            let detail = self
+                .get_branch_response(organization, database, &candidate.id)
+                .await?;
+            observations.push(reconciliation_observation(detail, canonical_name)?);
+        }
+        Ok(observations)
+    }
+
+    async fn direct_connection_url(
+        &self,
+        organization: &str,
+        database: &str,
+        branch: &str,
+    ) -> Result<Url> {
+        Self::direct_connection_url(self, organization, database, branch).await
+    }
+
     fn connection_urls(&self, role: &DatabaseRole) -> Result<ConnectionUrls> {
         let direct = parse_direct_connection_url(&role.access_host_url)?;
         // Xata's transaction pooler breaks advisory locks and session-scoped
@@ -652,6 +835,58 @@ impl DatabaseProvider for XataClient {
             direct,
         })
     }
+}
+
+fn reconciliation_observation(
+    response: BranchResponse,
+    canonical_name: &str,
+) -> Result<CreateReconciliationObservation> {
+    let configuration = response.configuration.ok_or_else(|| {
+        branch_listing_unavailable("Xata omitted branch configuration during create reconciliation")
+    })?;
+    let parent_id = response.parent_id.ok_or_else(|| {
+        branch_listing_unavailable("Xata omitted parent identity during create reconciliation")
+    })?;
+    let postgres_version = postgres_major(&configuration.image)
+        .ok_or_else(|| {
+            branch_listing_unavailable(
+                "Xata returned an unrecognized PostgreSQL image during create reconciliation",
+            )
+        })?
+        .to_owned();
+    if response.id.is_empty()
+        || response.name != canonical_name
+        || parent_id.is_empty()
+        || response.region.is_empty()
+        || configuration.image.is_empty()
+        || configuration.instance_type.is_empty()
+    {
+        return Err(branch_listing_unavailable(
+            "Xata returned incomplete identity facts during create reconciliation",
+        ));
+    }
+    Ok(CreateReconciliationObservation {
+        provider_id: response.id,
+        canonical_name: response.name,
+        parent_id,
+        region: response.region,
+        postgres_image: configuration.image,
+        postgres_version,
+        instance_type: configuration.instance_type,
+        replicas: configuration.replicas,
+    })
+}
+
+fn verify_created_identity(response: &BranchResponse, requested_name: &str) -> Result<()> {
+    if response.id.is_empty() || response.name != requested_name {
+        return Err(RepoboxError::new(
+            ErrorKind::Conflict,
+            "xata_branch_identity_mismatch",
+            "Xata returned a branch identity that does not match the requested logical name",
+        )
+        .with_suggestion("Do not use or delete the returned branch automatically. Inspect the Xata create response and reconcile it manually."));
+    }
+    Ok(())
 }
 
 fn map_branch(response: BranchResponse) -> Branch {
@@ -668,6 +903,27 @@ fn map_branch(response: BranchResponse) -> Branch {
         production: false,
         created_at: response.created_at,
     }
+}
+
+fn validated_observed_at(headers: &reqwest::header::HeaderMap) -> Result<DateTime<Utc>> {
+    let values = headers.get_all(reqwest::header::DATE);
+    let mut values = values.iter();
+    let value = values.next().ok_or_else(|| {
+        branch_listing_unavailable("Xata response omitted the required HTTP Date header")
+    })?;
+    if values.next().is_some() {
+        return Err(branch_listing_unavailable(
+            "Xata response included multiple HTTP Date headers",
+        ));
+    }
+    let value = value.to_str().map_err(|_| {
+        branch_listing_unavailable("Xata response included a non-UTF-8 HTTP Date header")
+    })?;
+    DateTime::parse_from_rfc2822(value)
+        .map(|value| value.with_timezone(&Utc))
+        .map_err(|_| {
+            branch_listing_unavailable("Xata response included an invalid HTTP Date header")
+        })
 }
 
 fn parse_direct_connection_url(connection_string: &str) -> Result<Url> {
@@ -904,6 +1160,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn observed_branch_time_requires_same_response_date() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/organizations/acme/projects/prj_123/branches"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("date", "Fri, 14 Aug 2026 05:00:00 GMT")
+                    .set_body_json(serde_json::json!({"branches": [branch_summary()]})),
+            )
+            .mount(&server)
+            .await;
+        let client = XataClient::with_base_url(credentials(), defaults(), server.uri()).unwrap();
+        let listing = client
+            .list_observed_branches("acme", "prj_123")
+            .await
+            .unwrap();
+        assert_eq!(listing.branches.len(), 1);
+        assert_eq!(
+            listing.observed_at,
+            DateTime::parse_from_rfc2822("Fri, 14 Aug 2026 05:00:00 GMT")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+
+        let invalid_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("date", "not-an-http-date")
+                    .set_body_json(serde_json::json!({"branches": [branch_summary()]})),
+            )
+            .mount(&invalid_server)
+            .await;
+        let invalid = XataClient::with_base_url(credentials(), defaults(), invalid_server.uri())
+            .unwrap()
+            .list_observed_branches("acme", "prj_123")
+            .await
+            .unwrap_err();
+        assert_eq!(invalid.code, "xata_branch_listing_unavailable");
+    }
+
+    #[tokio::test]
+    async fn create_reconciliation_observation_preserves_parent_and_full_config() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/organizations/acme/projects/prj_123/branches"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "branches": [branch_summary()]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/organizations/acme/projects/prj_123/branches/br_123"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(branch_detail(HEALTHY_STATUS)))
+            .mount(&server)
+            .await;
+        let client = XataClient::with_base_url(credentials(), defaults(), server.uri()).unwrap();
+        let observed = client
+            .observe_create_reconciliation("acme", "prj_123", "rbx-example")
+            .await
+            .unwrap();
+        assert_eq!(
+            observed,
+            [CreateReconciliationObservation {
+                provider_id: "br_123".to_owned(),
+                canonical_name: "rbx-example".to_owned(),
+                parent_id: "br_parent".to_owned(),
+                region: "us-west-2".to_owned(),
+                postgres_image: "postgres:18.4".to_owned(),
+                postgres_version: "18".to_owned(),
+                instance_type: "xata.small".to_owned(),
+                replicas: 1,
+            }]
+        );
+    }
+
+    #[tokio::test]
     async fn empty_listing_body_is_unknown_not_empty() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -1039,6 +1372,36 @@ mod tests {
         assert_eq!(branch.state, HEALTHY_STATUS);
     }
 
+    #[tokio::test]
+    async fn create_refuses_returned_branch_with_a_different_name() {
+        let server = MockServer::start().await;
+        let mut wrong = branch_summary();
+        wrong["id"] = serde_json::json!("br_preprod");
+        wrong["name"] = serde_json::json!("preprod");
+        Mock::given(method("POST"))
+            .and(path("/organizations/acme/projects/prj_123/branches"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(wrong))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = XataClient::with_base_url(credentials(), defaults(), server.uri()).unwrap();
+
+        let error = client
+            .create_branch(&CreateBranchRequest {
+                organization: "acme".to_owned(),
+                database: "prj_123".to_owned(),
+                name: "rbx-example".to_owned(),
+                parent_branch: "br_parent".to_owned(),
+                backup_id: None,
+                cluster_size: None,
+            })
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code, "xata_branch_identity_mismatch");
+        assert!(error.suggestion.is_some());
+    }
+
     #[test]
     fn created_branch_rejects_mismatched_instance_type() {
         let mut detail = branch_detail(HEALTHY_STATUS);
@@ -1086,6 +1449,21 @@ mod tests {
             .unwrap();
         assert_eq!(url.port(), Some(5432));
         assert!(!url.host_str().unwrap().contains("pool"));
+    }
+
+    #[tokio::test]
+    async fn database_provider_direct_connection_url_delegates() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/organizations/acme/projects/prj_123/branches/br_123"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(branch_detail(HEALTHY_STATUS)))
+            .mount(&server)
+            .await;
+        let client = XataClient::with_base_url(credentials(), defaults(), server.uri()).unwrap();
+        let url = DatabaseProvider::direct_connection_url(&client, "acme", "prj_123", "br_123")
+            .await
+            .unwrap();
+        assert_eq!(url.port(), Some(5432));
     }
 
     #[tokio::test]

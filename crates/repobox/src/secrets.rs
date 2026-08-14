@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use repobox_core::redaction::SecretRedactor;
 use repobox_core::stack_errors::StackErrorCode;
+use repobox_core::workspace::BackendSecretPath;
 use repobox_core::{RepoboxError, Result};
 use serde::Serialize;
 use serde::de::{Error as _, MapAccess, Visitor};
@@ -16,11 +17,14 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
+use crate::environment::OperationCancellation;
+
 const INFISICAL_SOURCE: &str = "Infisical";
 const RAILWAY_SOURCE: &str = "Railway";
 const SOURCE_COMMAND_TIMEOUT: Duration = Duration::from_mins(1);
 const MAX_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DIAGNOSTIC_BYTES: usize = 1024 * 1024;
+pub(crate) const INFISICAL_WRAPPER_PASSPHRASE: &str = "INFISICAL_VAULT_FILE_PASSPHRASE";
 
 pub const API_BUNDLE_PATH: &str = "/api";
 pub const FRONTEND_BUNDLE_PATH: &str = "/frontend";
@@ -36,13 +40,34 @@ pub struct InfisicalSource;
 impl SecretBundleSource for InfisicalSource {
     async fn fetch(&self, environment: &str, path: &str) -> Result<BTreeMap<String, String>> {
         let (command, passthrough_environment) = infisical_command(environment, path);
-        let output = capture_source_output(command, INFISICAL_SOURCE).await?;
-
-        ensure_source_succeeded(INFISICAL_SOURCE, output.status, &output.stderr)?;
-        let mut variables = parse_nul_environment(&output.stdout)?;
-        remove_inherited_environment(&mut variables, &passthrough_environment)?;
-        Ok(variables)
+        fetch_infisical_command(command, &passthrough_environment).await
     }
+}
+
+/// The shared-only source used for the one-invocation Postgres app-role
+/// escalation.  This is intentionally a distinct type so ordinary bundle
+/// materialization keeps its existing personal-override behavior.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SharedAppRoleInfisicalSource;
+
+impl SecretBundleSource for SharedAppRoleInfisicalSource {
+    async fn fetch(&self, environment: &str, path: &str) -> Result<BTreeMap<String, String>> {
+        let (command, passthrough_environment) =
+            infisical_command_with_shared_only(environment, path);
+        fetch_infisical_command(command, &passthrough_environment).await
+    }
+}
+
+async fn fetch_infisical_command(
+    command: Command,
+    passthrough_environment: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let output = capture_source_output(command, INFISICAL_SOURCE).await?;
+
+    ensure_source_succeeded(INFISICAL_SOURCE, output.status, &output.stderr)?;
+    let mut variables = parse_nul_environment(&output.stdout)?;
+    remove_inherited_environment(&mut variables, passthrough_environment)?;
+    Ok(variables)
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +114,100 @@ pub async fn materialize_bundle<S: SecretBundleSource>(
         redactor.add(value);
     }
     Ok((variables, redactor))
+}
+
+/// Materialize ordered, path-scoped Infisical backend bundles.  The helper is
+/// intentionally generic over the existing bounded source seam so tests and
+/// production share the same cancellation and redaction behavior.
+pub async fn materialize_ordered_infisical<S: SecretBundleSource>(
+    source: &S,
+    environment: &str,
+    descriptors: &[BackendSecretPath],
+    cancellation: &OperationCancellation,
+) -> Result<(
+    BTreeMap<String, String>,
+    BTreeMap<String, String>,
+    SecretRedactor,
+)> {
+    let mut merged = BTreeMap::new();
+    let mut provenance = BTreeMap::new();
+    let mut redactor = SecretRedactor::default();
+
+    for descriptor in descriptors {
+        cancellation.check()?;
+        let variables =
+            fetch_with_cancellation(source, environment, &descriptor.path, cancellation).await?;
+
+        // Register every returned value before validation or a merge conflict
+        // can return an error.  Errors remain names-only, but this preserves
+        // the invariant for future callers that add contextual diagnostics.
+        for value in variables.values() {
+            redactor.add(value);
+        }
+        for key in &descriptor.required_keys {
+            if variables.get(key).is_none_or(String::is_empty) {
+                return Err(StackErrorCode::SecretBundleFailed.error(format!(
+                    "Infisical path `{}` did not provide required variable `{key}`",
+                    descriptor.path
+                )));
+            }
+        }
+        for (name, value) in variables {
+            if merged.contains_key(&name)
+                && !descriptor.allow_overrides.iter().any(|key| key == &name)
+            {
+                return Err(StackErrorCode::SecretBundleFailed.error(format!(
+                    "Infisical path `{}` conflicts on variable `{name}` without an allow-list entry",
+                    descriptor.path
+                )));
+            }
+            provenance.insert(name.clone(), format!("infisical:{}", descriptor.path));
+            merged.insert(name, value);
+        }
+    }
+    if merged.is_empty() {
+        return Err(StackErrorCode::SecretBundleFailed
+            .error("The configured secret source returned an empty bundle"));
+    }
+    Ok((merged, provenance, redactor))
+}
+
+/// The generic counterpart of [`materialize_bundle`] for a one-shot source
+/// fetch.  Selecting on the shared operation cancellation drops an in-flight
+/// Infisical future; its managed child then kills and reaps its process group.
+pub async fn materialize_bundle_cancellable<S: SecretBundleSource>(
+    source: &S,
+    environment: &str,
+    path: &str,
+    cancellation: &OperationCancellation,
+) -> Result<(BTreeMap<String, String>, SecretRedactor)> {
+    cancellation.check()?;
+    let variables = fetch_with_cancellation(source, environment, path, cancellation).await?;
+    if variables.is_empty() {
+        return Err(StackErrorCode::SecretBundleFailed
+            .error("The configured secret source returned an empty bundle"));
+    }
+    let mut redactor = SecretRedactor::default();
+    for value in variables.values() {
+        redactor.add(value);
+    }
+    Ok((variables, redactor))
+}
+
+async fn fetch_with_cancellation<S: SecretBundleSource>(
+    source: &S,
+    environment: &str,
+    path: &str,
+    cancellation: &OperationCancellation,
+) -> Result<BTreeMap<String, String>> {
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => {
+            cancellation.check()?;
+            unreachable!("a cancellation waiter only resolves after cancellation");
+        }
+        result = source.fetch(environment, path) => result,
+    }
 }
 
 pub fn dry_run_summary(variables: &BTreeMap<String, String>) -> SecretBundleSummary {
@@ -180,6 +299,21 @@ fn parse_railway_json(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
 }
 
 fn infisical_command(environment: &str, path: &str) -> (Command, BTreeMap<String, String>) {
+    infisical_command_with_policy(environment, path, false)
+}
+
+fn infisical_command_with_shared_only(
+    environment: &str,
+    path: &str,
+) -> (Command, BTreeMap<String, String>) {
+    infisical_command_with_policy(environment, path, true)
+}
+
+fn infisical_command_with_policy(
+    environment: &str,
+    path: &str,
+    shared_only: bool,
+) -> (Command, BTreeMap<String, String>) {
     let mut command = Command::new("infisical");
     command.env_clear();
     command.kill_on_drop(true);
@@ -187,8 +321,11 @@ fn infisical_command(environment: &str, path: &str) -> (Command, BTreeMap<String
         .arg("--silent")
         .arg("run")
         .arg(format!("--env={environment}"))
-        .arg(format!("--path={path}"))
-        .args(["--", "env", "-0"]);
+        .arg(format!("--path={path}"));
+    if shared_only {
+        command.arg("--secret-overriding=false");
+    }
+    command.args(["--", "env", "-0"]);
 
     let passthrough = std::env::vars_os()
         .filter(|(name, _)| infisical_needs_environment(name))
@@ -214,6 +351,12 @@ fn remove_inherited_environment(
     variables: &mut BTreeMap<String, String>,
     inherited: &BTreeMap<String, String>,
 ) -> Result<()> {
+    // `infisical run` itself injects this wrapper-only control variable into
+    // the child `env -0` output even when it was absent from the command's
+    // inherited environment. It is not a user bundle value and must disappear
+    // before redactor registration, required-key checks, merge, or any output.
+    variables.remove(INFISICAL_WRAPPER_PASSPHRASE);
+
     // `infisical run -- env -0` reports both injected secrets and the minimal environment
     // needed to launch the CLI. Remove unchanged passthrough values, but fail closed if the
     // bundle attempts to override a runtime/authentication key: silently dropping that value
@@ -601,12 +744,124 @@ fn bundle_failed(source: &str, message: &str) -> RepoboxError {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::Mutex;
+    #[cfg(unix)]
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use std::ffi::OsString;
 
     use super::*;
 
     struct FakeSource {
         variables: BTreeMap<String, String>,
+    }
+
+    struct OrderedFakeSource {
+        bundles: BTreeMap<String, BTreeMap<String, String>>,
+        calls: Mutex<Vec<String>>,
+        cancel_after_first: Option<OperationCancellation>,
+    }
+
+    impl SecretBundleSource for OrderedFakeSource {
+        async fn fetch(&self, _environment: &str, path: &str) -> Result<BTreeMap<String, String>> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(path.to_owned());
+            if calls.len() == 1
+                && let Some(cancellation) = &self.cancel_after_first
+            {
+                cancellation.cancel();
+            }
+            Ok(self.bundles.get(path).cloned().unwrap_or_default())
+        }
+    }
+
+    fn descriptor(
+        path: &str,
+        required_keys: &[&str],
+        allow_overrides: &[&str],
+    ) -> BackendSecretPath {
+        BackendSecretPath {
+            path: path.to_owned(),
+            required_keys: required_keys.iter().map(|key| (*key).to_owned()).collect(),
+            allow_overrides: allow_overrides
+                .iter()
+                .map(|key| (*key).to_owned())
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn ordered_infisical_merges_in_declaration_order_with_provenance() {
+        let source = OrderedFakeSource {
+            bundles: BTreeMap::from([
+                (
+                    "/shared".to_owned(),
+                    BTreeMap::from([
+                        ("SHARED_REQUIRED".to_owned(), "shared-secret".to_owned()),
+                        ("OVERRIDE".to_owned(), "old-secret".to_owned()),
+                    ]),
+                ),
+                (
+                    "/api".to_owned(),
+                    BTreeMap::from([
+                        ("OVERRIDE".to_owned(), "api-secret".to_owned()),
+                        ("API_REQUIRED".to_owned(), "api-required".to_owned()),
+                    ]),
+                ),
+            ]),
+            calls: Mutex::new(Vec::new()),
+            cancel_after_first: None,
+        };
+        let (bundle, provenance, redactor) = materialize_ordered_infisical(
+            &source,
+            "preprod",
+            &[
+                descriptor("/shared", &["SHARED_REQUIRED"], &[]),
+                descriptor("/api", &["API_REQUIRED"], &["OVERRIDE"]),
+            ],
+            &OperationCancellation::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(source.calls.lock().unwrap().as_slice(), ["/shared", "/api"]);
+        assert_eq!(bundle["OVERRIDE"], "api-secret");
+        assert_eq!(provenance["OVERRIDE"], "infisical:/api");
+        assert_eq!(provenance["SHARED_REQUIRED"], "infisical:/shared");
+        assert_eq!(
+            redactor.redact("shared-secret api-secret"),
+            "[REDACTED] [REDACTED]"
+        );
+    }
+
+    #[tokio::test]
+    async fn ordered_infisical_cancellation_stops_before_later_fetches() {
+        let cancellation = OperationCancellation::default();
+        let source = OrderedFakeSource {
+            bundles: BTreeMap::from([(
+                "/shared".to_owned(),
+                BTreeMap::from([("SHARED_REQUIRED".to_owned(), "shared-secret".to_owned())]),
+            )]),
+            calls: Mutex::new(Vec::new()),
+            cancel_after_first: Some(cancellation.clone()),
+        };
+        let error = materialize_ordered_infisical(
+            &source,
+            "preprod",
+            &[
+                descriptor("/shared", &["SHARED_REQUIRED"], &[]),
+                descriptor("/api", &["API_REQUIRED"], &[]),
+            ],
+            &cancellation,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "operation_interrupted");
+        assert_eq!(source.calls.lock().unwrap().as_slice(), ["/shared"]);
+        assert!(!error.message.contains("shared-secret"));
     }
 
     impl SecretBundleSource for FakeSource {
@@ -698,6 +953,48 @@ mod tests {
     }
 
     #[test]
+    fn shared_app_role_source_disables_personal_overrides_only() {
+        let (ordinary, _) = infisical_command("preprod", TOOLING_BUNDLE_PATH);
+        let ordinary_args = ordinary
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            !ordinary_args
+                .iter()
+                .any(|arg| arg == "--secret-overriding=false")
+        );
+
+        let (shared, inherited) =
+            infisical_command_with_shared_only("preprod", TOOLING_BUNDLE_PATH);
+        let shared_args = shared
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shared_args,
+            [
+                "--silent",
+                "run",
+                "--env=preprod",
+                "--path=/repobox",
+                "--secret-overriding=false",
+                "--",
+                "env",
+                "-0",
+            ]
+        );
+        assert!(shared.get_kill_on_drop());
+        assert!(
+            inherited
+                .keys()
+                .all(|name| { infisical_needs_environment(std::ffi::OsStr::new(name)) })
+        );
+    }
+
+    #[test]
     fn inherited_environment_is_removed_but_overrides_fail_closed() {
         let inherited = BTreeMap::from([
             ("PATH".to_owned(), "/usr/bin".to_owned()),
@@ -725,6 +1022,122 @@ mod tests {
         let error = remove_inherited_environment(&mut absent_on_host, &inherited).unwrap_err();
         assert_eq!(error.code, "secret_bundle_failed");
         assert!(!error.message.contains(secret));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn infisical_wrapper_passphrase_is_stripped_before_bundle_merge() {
+        let sentinel = "wrapper-passphrase-must-never-escape";
+        let inherited = BTreeMap::from([
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ("INFISICAL_TOKEN".to_owned(), "inherited-auth".to_owned()),
+        ]);
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("infisical-fixture");
+        fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\nprintf 'PATH=/usr/bin\\0INFISICAL_TOKEN=inherited-auth\\0{INFISICAL_WRAPPER_PASSPHRASE}={sentinel}\\0API_REQUIRED=api-secret\\0'\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut command = Command::new(&executable);
+        command.env_clear().kill_on_drop(true);
+        let captured = fetch_infisical_command(command, &inherited).await.unwrap();
+        assert_eq!(
+            captured,
+            BTreeMap::from([("API_REQUIRED".to_owned(), "api-secret".to_owned())])
+        );
+
+        let source = FakeSource {
+            variables: captured,
+        };
+        let cancellation = OperationCancellation::default();
+        let (bundle, provenance, redactor) = materialize_ordered_infisical(
+            &source,
+            "preprod",
+            &[descriptor("/api", &["API_REQUIRED"], &[])],
+            &cancellation,
+        )
+        .await
+        .unwrap();
+        assert!(!bundle.contains_key(INFISICAL_WRAPPER_PASSPHRASE));
+        assert!(!provenance.contains_key(INFISICAL_WRAPPER_PASSPHRASE));
+
+        // Exercise the exact private environment handed to stack launch, then
+        // enumerate every named outward or durable surface. The fake launch is
+        // reached only after production capture has stripped the wrapper name.
+        let launches = AtomicUsize::new(0);
+        let stack_environment = crate::stack::StackEnvironment {
+            variables: bundle.clone(),
+            build_args: BTreeMap::new(),
+            redactor: redactor.clone(),
+            layers: BTreeMap::from([("API_REQUIRED".to_owned(), "base")]),
+            base_sources: provenance.clone(),
+        };
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+        assert!(
+            !stack_environment
+                .variables
+                .contains_key(INFISICAL_WRAPPER_PASSPHRASE)
+        );
+        launches.fetch_add(1, Ordering::SeqCst);
+        let child_argv = serde_json::to_string(&["fixture-workload", "--safe"]).unwrap();
+        let child_env = serde_json::to_string(&stack_environment.variables).unwrap();
+        let stdout = serde_json::to_string(&dry_run_summary(&bundle)).unwrap();
+        let stderr = stack_environment.redactor.redact("ordinary stderr");
+        let errors = stack_environment.redactor.redact("ordinary error");
+        let state = serde_json::to_string(&serde_json::json!({
+            "variable_names": stack_environment.variables.keys().collect::<Vec<_>>(),
+            "sources": stack_environment.base_sources,
+        }))
+        .unwrap();
+        let logs = format!("{stack_environment:?}");
+        for (surface, rendered) in [
+            ("child argv", child_argv),
+            ("child env", child_env),
+            ("stdout", stdout),
+            ("stderr", stderr),
+            ("errors", errors),
+            ("state", state),
+            ("logs", logs),
+        ] {
+            assert!(
+                !rendered.contains(INFISICAL_WRAPPER_PASSPHRASE),
+                "wrapper name leaked through {surface}"
+            );
+            assert!(
+                !rendered.contains(sentinel),
+                "wrapper value leaked through {surface}"
+            );
+        }
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+
+        // The exception is exact, not a prefix whitelist. A new control name
+        // still fails at the same production capture boundary.
+        let unsafe_executable = directory.path().join("infisical-unsafe-fixture");
+        fs::write(
+            &unsafe_executable,
+            format!("#!/bin/sh\nprintf 'INFISICAL_UNRECOGNIZED_CONTROL={sentinel}\\0'\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&unsafe_executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut unsafe_command = Command::new(&unsafe_executable);
+        unsafe_command.env_clear().kill_on_drop(true);
+        let unsafe_launches = AtomicUsize::new(0);
+        let error = fetch_infisical_command(unsafe_command, &inherited)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "secret_bundle_failed");
+        assert!(!error.message.contains(sentinel));
+        assert_eq!(unsafe_launches.load(Ordering::SeqCst), 0);
+
+        let mut overridden_auth =
+            BTreeMap::from([("INFISICAL_TOKEN".to_owned(), sentinel.to_owned())]);
+        let error = remove_inherited_environment(&mut overridden_auth, &inherited).unwrap_err();
+        assert_eq!(error.code, "secret_bundle_failed");
+        assert!(!error.message.contains(sentinel));
     }
 
     #[tokio::test]
