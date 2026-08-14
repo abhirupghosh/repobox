@@ -1918,7 +1918,7 @@
    "out_of_scope": [
     "secret bundle fetching and generated secrets",
     "all golden files and golden refresh logic (AX-6 sole owner)",
-    "editing or copying the committed workspace fixture (this consumer is read-only; current edit chain is P1A-3 -> P2-9)",
+    "editing or copying the committed workspace fixture (this consumer is read-only; current edit chain is P1A-3 -> P2-9 -> P1B-12)",
     "cli.rs and app.rs wiring",
     "container or process spawning",
     "docs/schemas regeneration"
@@ -5661,7 +5661,7 @@
     },
     {
      "path": "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml",
-     "why": "The sole committed fixture; this package is a read-only consumer. Current edit chain is P1A-3 -> P2-9."
+     "why": "The sole committed fixture; this package is a read-only consumer. Current edit chain is P1A-3 -> P2-9 -> P1B-12."
     },
     {
      "path": "crates/repobox/tests/cli.rs",
@@ -5716,7 +5716,7 @@
    ],
    "out_of_scope": [
     "crates/repobox-core/src/workspace.rs and config.rs \u2014 P1A-3 owns WorkspaceConfig and its re-export; consume them, never modify them",
-    "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml \u2014 this package is a read-only consumer; current edit chain is P1A-3 -> P2-9",
+    "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml \u2014 this package is a read-only consumer; current edit chain is P1A-3 -> P2-9 -> P1B-12",
     "crates/repobox-core/src/stack.rs and stack_errors.rs (AX-3/AX-4 own them)",
     "crates/repobox/src/stack.rs \u2014 the resolver belongs to P1",
     "crates/repobox/src/cli.rs \u2014 no flag changes here",
@@ -5753,7 +5753,7 @@
     },
     {
      "path": "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml",
-     "why": "The sole committed fixture manifest that every golden is generated against. AX-6 is a read-only consumer; current edit chain is P1A-3 -> P2-9. Reference the actual path and report a conflict rather than editing it."
+     "why": "The sole committed fixture manifest that every golden is generated against. AX-6 is a read-only consumer; current edit chain is P1A-3 -> P2-9 -> P1B-12. Reference the actual path and report a conflict rather than editing it."
     },
     {
      "path": "crates/repobox-core/src/stack.rs",
