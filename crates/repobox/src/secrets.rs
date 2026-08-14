@@ -24,7 +24,7 @@ const RAILWAY_SOURCE: &str = "Railway";
 const SOURCE_COMMAND_TIMEOUT: Duration = Duration::from_mins(1);
 const MAX_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DIAGNOSTIC_BYTES: usize = 1024 * 1024;
-const INFISICAL_WRAPPER_PASSPHRASE: &str = "INFISICAL_VAULT_FILE_PASSPHRASE";
+pub(crate) const INFISICAL_WRAPPER_PASSPHRASE: &str = "INFISICAL_VAULT_FILE_PASSPHRASE";
 
 pub const API_BUNDLE_PATH: &str = "/api";
 pub const FRONTEND_BUNDLE_PATH: &str = "/frontend";

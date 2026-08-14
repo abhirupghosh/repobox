@@ -27,6 +27,7 @@ use crate::{ErrorKind, RepoboxError, Result};
 pub const WORKSPACE_FILE_NAME: &str = "repobox.workspace.yml";
 /// The only supported manifest schema version.
 pub const WORKSPACE_VERSION: u32 = 1;
+const INFISICAL_WRAPPER_CONTROL_NAME: &str = "INFISICAL_VAULT_FILE_PASSPHRASE";
 
 /// Top-level `repobox.workspace.yml` document.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -286,8 +287,18 @@ pub struct SecretPaths {
 /// the descriptor's strict schema.
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize)]
 #[serde(transparent)]
-#[schemars(with = "Vec<BackendSecretPath>")]
+#[schemars(with = "BackendSecretPathsSchema")]
 pub struct BackendSecretPaths(Vec<BackendSecretPath>);
+
+/// Schema-only mirror of the intentionally narrow compatibility reader.
+/// Runtime serialization remains canonical-array-only.
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+#[schemars(untagged)]
+enum BackendSecretPathsSchema {
+    LegacyScalar(String),
+    Canonical(Vec<BackendSecretPath>),
+}
 
 impl BackendSecretPaths {
     pub fn descriptors(&self) -> &[BackendSecretPath] {
@@ -541,6 +552,25 @@ fn validate_backend_secret_paths(secrets: &SecretsConfig) -> Result<()> {
             "backend secret paths must contain at least one descriptor",
         ));
     }
+    if secrets
+        .overrides
+        .contains_key(INFISICAL_WRAPPER_CONTROL_NAME)
+        || secrets
+            .generated_stable
+            .iter()
+            .any(|name| name == INFISICAL_WRAPPER_CONTROL_NAME)
+        || paths.iter().any(|descriptor| {
+            descriptor
+                .required_keys
+                .iter()
+                .chain(&descriptor.allow_overrides)
+                .any(|name| name == INFISICAL_WRAPPER_CONTROL_NAME)
+        })
+    {
+        return Err(invalid_backend_secret_path(
+            "a reserved secret-source control variable cannot be declared in workspace secrets",
+        ));
+    }
 
     if secrets.source == SecretSource::Railway {
         // Railway has no path-scoped API. Keep the historical one-service,
@@ -580,6 +610,18 @@ fn validate_infisical_path(path: &str) -> Result<()> {
     if path.is_empty() || path.trim() != path || !path.starts_with('/') || path == "/" {
         return Err(invalid_backend_secret_path(
             "Infisical backend secret paths must be non-empty absolute paths",
+        ));
+    }
+    if path.bytes().any(|byte| byte.is_ascii_control())
+        || path.contains(['?', '#', '@', ':', '\\'])
+        || path.split('/').skip(1).any(|segment| {
+            !segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        })
+    {
+        return Err(invalid_backend_secret_path(
+            "Infisical backend secret paths contain unsupported characters",
         ));
     }
     let parsed = Path::new(path);
@@ -659,5 +701,14 @@ mod tests {
         assert!(canonical.contains("- path: /api"));
         assert!(canonical.contains("required_keys: []"));
         assert!(canonical.contains("allow_overrides: []"));
+
+        let schema = WorkspaceConfig::json_schema();
+        let backend = &schema["$defs"]["BackendSecretPaths"];
+        let alternatives = backend["anyOf"]
+            .as_array()
+            .or_else(|| backend["oneOf"].as_array())
+            .expect("backend schema exposes the compatibility alternatives");
+        assert!(alternatives.iter().any(|shape| shape["type"] == "string"));
+        assert!(alternatives.iter().any(|shape| shape["type"] == "array"));
     }
 }
