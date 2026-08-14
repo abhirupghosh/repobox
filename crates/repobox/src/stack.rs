@@ -347,6 +347,19 @@ struct BaseBundleRef<'a> {
     sources: Option<&'a BTreeMap<String, String>>,
 }
 
+/// Ordered, secret-free source metadata emitted beside a dry-run plan.
+///
+/// This stays private so P1B-11 can expose every descriptor, including paths
+/// with no declared keys, without changing AX-3's public `StackPlan` or
+/// `EnvAssignment` wire types. The surrounding stream envelope supplies the
+/// additive `schema_version: 1` contract.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+struct PlannedSecretSource {
+    source: String,
+    required_keys: Vec<String>,
+    allow_overrides: Vec<String>,
+}
+
 impl<'a> BaseBundleRef<'a> {
     #[cfg(test)]
     fn plain(variables: &'a BTreeMap<String, String>) -> Self {
@@ -1405,30 +1418,29 @@ fn planned_stack_environment(
             },
         );
     }
-    if manifest.secrets.source == SecretSource::Infisical {
-        for descriptor in manifest.secrets.paths.backend.descriptors() {
-            for name in descriptor
-                .required_keys
-                .iter()
-                .chain(descriptor.allow_overrides.iter())
-            {
-                // A descriptor is planning metadata, not a resolved value.
-                // Keep the first declared source visible for a duplicate name;
-                // the later allow-list is also represented by that name's
-                // declaration and is enforced only after materialization.
-                assignments
-                    .entry(name.clone())
-                    .or_insert_with(|| EnvAssignment {
-                        name: name.clone(),
-                        layer: EnvLayer::Base,
-                        source: format!("infisical:{}", descriptor.path),
-                        build_arg: false,
-                        secret: true,
-                    });
-            }
-        }
-    }
     Ok(assignments.into_values().collect())
+}
+
+fn planned_secret_sources(manifest: &WorkspaceConfig) -> Vec<PlannedSecretSource> {
+    match manifest.secrets.source {
+        SecretSource::Infisical => manifest
+            .secrets
+            .paths
+            .backend
+            .descriptors()
+            .iter()
+            .map(|descriptor| PlannedSecretSource {
+                source: format!("infisical:{}", descriptor.path),
+                required_keys: descriptor.required_keys.clone(),
+                allow_overrides: descriptor.allow_overrides.clone(),
+            })
+            .collect(),
+        SecretSource::Railway => vec![PlannedSecretSource {
+            source: "railway:api".to_owned(),
+            required_keys: Vec::new(),
+            allow_overrides: Vec::new(),
+        }],
+    }
 }
 
 fn apply_state_attachment_values(
@@ -3434,12 +3446,97 @@ fn reject_shared_migration(table: &BindingTable, argv: &[String]) -> Result<()> 
     Ok(())
 }
 
-async fn selected_environment(repository: &Path, explicit: Option<&str>) -> Result<String> {
+fn local_git_directory(repository: &Path) -> Result<PathBuf> {
+    let dot_git = repository
+        .ancestors()
+        .map(|ancestor| ancestor.join(".git"))
+        .find(|candidate| candidate.exists())
+        .ok_or_else(|| {
+            RepoboxError::new(
+                ErrorKind::Usage,
+                "git_metadata_unavailable",
+                "could not find local .git metadata without invoking Git",
+            )
+            .with_suggestion("Pass `--environment NAME` for an offline dry-run.")
+        })?;
+    if dot_git.is_dir() {
+        return Ok(dot_git);
+    }
+    let pointer = fs::read_to_string(&dot_git).map_err(|error| {
+        RepoboxError::new(
+            ErrorKind::Usage,
+            "git_metadata_unavailable",
+            format!(
+                "could not read local Git metadata at {}: {error}",
+                dot_git.display()
+            ),
+        )
+        .with_suggestion("Pass `--environment NAME` for an offline dry-run.")
+    })?;
+    let path = pointer
+        .trim()
+        .strip_prefix("gitdir:")
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| {
+            RepoboxError::new(
+                ErrorKind::Usage,
+                "git_metadata_unavailable",
+                "the local .git file does not contain a gitdir pointer",
+            )
+            .with_suggestion("Pass `--environment NAME` for an offline dry-run.")
+        })?;
+    let path = PathBuf::from(path);
+    Ok(if path.is_absolute() {
+        path
+    } else {
+        dot_git
+            .parent()
+            .expect("a .git path always has a parent")
+            .join(path)
+    })
+}
+
+fn offline_current_environment(repository: &Path) -> Result<String> {
+    let head_path = local_git_directory(repository)?.join("HEAD");
+    let head = fs::read_to_string(&head_path).map_err(|error| {
+        RepoboxError::new(
+            ErrorKind::Usage,
+            "git_metadata_unavailable",
+            format!(
+                "could not read local Git HEAD at {}: {error}",
+                head_path.display()
+            ),
+        )
+        .with_suggestion("Pass `--environment NAME` for an offline dry-run.")
+    })?;
+    let branch = head
+        .trim()
+        .strip_prefix("ref: refs/heads/")
+        .filter(|branch| !branch.is_empty())
+        .ok_or_else(|| {
+            RepoboxError::new(
+                ErrorKind::Usage,
+                "detached_environment_requires_name",
+                "an offline dry-run cannot derive an environment from detached HEAD",
+            )
+            .with_suggestion("Pass `--environment NAME` for an offline dry-run.")
+        })?;
+    validate_environment_name(branch)?;
+    Ok(branch.to_owned())
+}
+
+async fn selected_environment(
+    repository: &Path,
+    explicit: Option<&str>,
+    offline: bool,
+) -> Result<String> {
     match explicit {
         Some(environment) => {
             validate_environment_name(environment)?;
             Ok(environment.to_owned())
         }
+        None if offline => offline_current_environment(repository),
         None => crate::git::current_environment(repository).await,
     }
 }
@@ -3497,8 +3594,12 @@ pub async fn dispatch(
     match command {
         StackCommand::Up(args) => {
             validate_explicit_mode_flags(&context.config, &args)?;
-            let environment =
-                selected_environment(repository, args.environment.environment.as_deref()).await?;
+            let environment = selected_environment(
+                repository,
+                args.environment.environment.as_deref(),
+                cli.dry_run,
+            )
+            .await?;
             let flags = explicit_mode_selections(&args)?;
             let local =
                 env::var_os("REPOBOX_LOCAL").map(|value| value.to_string_lossy().into_owned());
@@ -3529,6 +3630,7 @@ pub async fn dispatch(
                     generated_config.as_ref(),
                 );
                 output.stream("plan", &plan)?;
+                output.stream("secret_sources", &planned_secret_sources(&context.config))?;
                 return output.stream_mutation(
                     &plan,
                     Some("repobox stack down".to_owned()),
@@ -3819,8 +3921,12 @@ pub async fn dispatch(
                 )
                 .with_suggestion("Run `repobox stack exec -- COMMAND [ARGS...]`."));
             }
-            let environment =
-                selected_environment(repository, args.environment.environment.as_deref()).await?;
+            let environment = selected_environment(
+                repository,
+                args.environment.environment.as_deref(),
+                cli.dry_run,
+            )
+            .await?;
             let local =
                 env::var_os("REPOBOX_LOCAL").map(|value| value.to_string_lossy().into_owned());
             let branch =
@@ -3846,6 +3952,7 @@ pub async fn dispatch(
                     generated_config.as_ref(),
                 );
                 output.stream("plan", &plan)?;
+                output.stream("secret_sources", &planned_secret_sources(&context.config))?;
                 return output.stream_mutation(
                     &plan,
                     Some("repobox stack down".to_owned()),
@@ -3904,7 +4011,8 @@ pub async fn dispatch(
             )
         }
         StackCommand::Down(args) => {
-            let environment = selected_environment(repository, args.environment.as_deref()).await?;
+            let environment =
+                selected_environment(repository, args.environment.as_deref(), false).await?;
             let state_path = stack_state_path(&context, &environment);
             let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
             let invocation_identity = state.invocation_identity();
@@ -3940,14 +4048,15 @@ pub async fn dispatch(
             )
         }
         StackCommand::Status(args) => {
-            let environment = selected_environment(repository, args.environment.as_deref()).await?;
+            let environment =
+                selected_environment(repository, args.environment.as_deref(), false).await?;
             let state_path = stack_state_path(&context, &environment);
             let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
             let status = status_with_liveness(state)?;
             output.data("stack status", &status)
         }
         StackCommand::Url(args) => {
-            let environment = selected_environment(repository, None).await?;
+            let environment = selected_environment(repository, None, false).await?;
             let state_path = stack_state_path(&context, &environment);
             let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
             let urls = state
