@@ -643,6 +643,15 @@ impl DatabaseProvider for XataClient {
         self.delete(url).await
     }
 
+    async fn direct_connection_url(
+        &self,
+        organization: &str,
+        database: &str,
+        branch: &str,
+    ) -> Result<Url> {
+        Self::direct_connection_url(self, organization, database, branch).await
+    }
+
     fn connection_urls(&self, role: &DatabaseRole) -> Result<ConnectionUrls> {
         let direct = parse_direct_connection_url(&role.access_host_url)?;
         // Xata's transaction pooler breaks advisory locks and session-scoped
@@ -1086,6 +1095,21 @@ mod tests {
             .unwrap();
         assert_eq!(url.port(), Some(5432));
         assert!(!url.host_str().unwrap().contains("pool"));
+    }
+
+    #[tokio::test]
+    async fn database_provider_direct_connection_url_delegates() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/organizations/acme/projects/prj_123/branches/br_123"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(branch_detail(HEALTHY_STATUS)))
+            .mount(&server)
+            .await;
+        let client = XataClient::with_base_url(credentials(), defaults(), server.uri()).unwrap();
+        let url = DatabaseProvider::direct_connection_url(&client, "acme", "prj_123", "br_123")
+            .await
+            .unwrap();
+        assert_eq!(url.port(), Some(5432));
     }
 
     #[tokio::test]

@@ -40,7 +40,7 @@ use crate::cli::{
 use crate::context::{ProjectContext, requested_repository};
 use crate::credentials::CredentialStore;
 use crate::environment::{
-    EnvironmentManager, OperationCancellation, ProvisionOptions, environment_variables,
+    EnvironmentManager, OperationCancellation, ProvisionOptions,
     guard_run_against_unresolved_mutation, job_store, state_for_environment, state_store,
     stored_environment_variables,
 };
@@ -338,7 +338,16 @@ async fn run_project(
     context.config = RepoboxConfig::load(&context.config_path)?;
     let state = state_store(&context.config, &context.paths).load(context.config.project.id)?;
     let record = state_for_environment(&state, &environment)?;
-    let variables = environment_variables(&context.config, record, &credentials)?;
+    let verification_provider = provider(&context.config, &credentials)?;
+    let variables = crate::environment::verified_environment_variables(
+        &context.config,
+        &context.repository,
+        &*verification_provider,
+        record,
+        &credentials,
+        cancellation,
+    )
+    .await?;
     match &context.config.runtime {
         RuntimeConfig::Compose { .. } => {
             let runtime = compose_runtime(&context, &environment, &variables).await?;
@@ -1488,11 +1497,15 @@ async fn jobs(
                         if restart {
                             let state = state_store(&context.config, &context.paths)
                                 .load(context.config.project.id)?;
-                            let variables = environment_variables(
+                            let variables = crate::environment::verified_environment_variables(
                                 &context.config,
+                                &context.repository,
+                                &*provider,
                                 state_for_environment(&state, &job.environment)?,
                                 &credentials,
-                            )?;
+                                cancellation,
+                            )
+                            .await?;
                             let runtime =
                                 compose_runtime(&context, &job.environment, &variables).await?;
                             if output.json() {
@@ -2327,11 +2340,15 @@ async fn pull(
     let mutation = manager.pull(&environment, &options).await?;
     if restart {
         let state = state_store(&context.config, &context.paths).load(context.config.project.id)?;
-        let variables = environment_variables(
+        let variables = crate::environment::verified_environment_variables(
             &context.config,
+            &context.repository,
+            &*provider,
             state_for_environment(&state, &environment)?,
             &credentials,
-        )?;
+            cancellation,
+        )
+        .await?;
         let compose = compose_runtime(&context, &environment, &variables).await?;
         if output.json() {
             compose.start_quiet(&variables).await?;

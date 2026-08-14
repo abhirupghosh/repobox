@@ -144,6 +144,24 @@ pub trait DatabaseProvider: Send + Sync {
     ) -> Result<Branch>;
     async fn delete_branch(&self, organization: &str, database: &str, branch: &str) -> Result<()>;
 
+    /// Return the provider's branch-scoped direct `PostgreSQL` URL.
+    ///
+    /// This is deliberately separate from a role URL: safety checks that run
+    /// before a runtime credential is materialized need the provider-owned
+    /// branch URL, and providers that cannot prove that target must fail
+    /// closed.
+    async fn direct_connection_url(
+        &self,
+        _organization: &str,
+        _database: &str,
+        _branch: &str,
+    ) -> Result<Url> {
+        Err(provider_operation_unsupported(
+            self.name(),
+            "get a direct branch connection URL",
+        ))
+    }
+
     async fn list_backups(
         &self,
         _organization: &str,
@@ -372,6 +390,14 @@ mod tests {
         assert_unsupported(block_on_ready(provider.create_role(&role_request)));
         assert_unsupported(block_on_ready(
             provider.delete_role("org", "db", "branch", "role", None),
+        ));
+    }
+
+    #[test]
+    fn direct_connection_url_default_is_unsupported() {
+        let provider = BranchOnlyProvider;
+        assert_unsupported(block_on_ready(
+            provider.direct_connection_url("org", "db", "branch"),
         ));
     }
 
