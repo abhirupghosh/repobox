@@ -7,8 +7,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-#[cfg(not(unix))]
-use std::sync::{Mutex, OnceLock};
 
 use repobox_core::provider::{
     Branch, CreateBranchRequest, CreateReconciliationObservation, DatabaseProvider,
@@ -21,13 +19,13 @@ use sha2::{Digest, Sha256};
 use crate::environment::WorkspaceBranchRequest;
 
 const JOURNAL_VERSION: u32 = 1;
-#[cfg(not(unix))]
-static ACTIVE_COORDINATORS: OnceLock<Mutex<std::collections::BTreeSet<PathBuf>>> = OnceLock::new();
 
 struct CoordinatorReservation {
     _path: PathBuf,
     #[cfg(unix)]
     _lock: nix::fcntl::Flock<fs::File>,
+    #[cfg(windows)]
+    _lock: fs::File,
 }
 
 impl CoordinatorReservation {
@@ -51,31 +49,31 @@ impl CoordinatorReservation {
                 _lock: lock,
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            let active =
-                ACTIVE_COORDINATORS.get_or_init(|| Mutex::new(std::collections::BTreeSet::new()));
-            let mut active = active
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !active.insert(path.to_path_buf()) {
-                return Err(identity_unverified());
-            }
+            use std::os::windows::fs::OpenOptionsExt as _;
+
+            let parent = path.parent().ok_or_else(identity_unverified)?;
+            fs::create_dir_all(parent).map_err(|_| identity_unverified())?;
+            let lock_path = path.with_extension("lock");
+            let lock = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(lock_path)
+                .map_err(|_| identity_unverified())?;
             Ok(Self {
                 _path: path.to_path_buf(),
+                _lock: lock,
             })
         }
-    }
-}
-
-impl Drop for CoordinatorReservation {
-    fn drop(&mut self) {
-        #[cfg(not(unix))]
-        ACTIVE_COORDINATORS
-            .get_or_init(|| Mutex::new(std::collections::BTreeSet::new()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self._path);
+        #[cfg(all(not(unix), not(windows)))]
+        {
+            let _ = path;
+            Err(identity_unverified())
+        }
     }
 }
 
@@ -723,6 +721,17 @@ mod tests {
 
     fn create_error() -> RepoboxError {
         RepoboxError::new(ErrorKind::Runtime, "lost_response", "lost")
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn coordinator_reservation_is_exclusive_and_released() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("branch-lifecycle.json");
+        let first = CoordinatorReservation::acquire(&path).unwrap();
+        assert!(CoordinatorReservation::acquire(&path).is_err());
+        drop(first);
+        CoordinatorReservation::acquire(&path).unwrap();
     }
 
     #[tokio::test]
