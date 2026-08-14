@@ -4253,7 +4253,7 @@
     },
     {
      "check": "only the P3-5A durable Native fence is declared and P3-6 is its serialized consumer",
-     "command": "jq -e '([.packages[] | select(.id == \"P3-5A\") | .changes[].file] | unique) == [\"crates/repobox-process/src/lib.rs\",\"crates/repobox-runtime-native/src/driver.rs\",\"crates/repobox/src/app.rs\",\"crates/repobox/src/stack.rs\",\"crates/repobox/tests/native_reconnect.rs\"] and ([.packages[] | select(.id == \"P3-6\") | .depends_on] | index(\"P3-5A\") != null)' docs/features/sandboxed-stacks-packages.json"
+     "command": "jq -e '([.packages[] | select(.id == \"P3-5A\") | .changes[].file] | unique) == [\"crates/repobox-process/src/lib.rs\",\"crates/repobox-runtime-native/src/driver.rs\",\"crates/repobox/src/app.rs\",\"crates/repobox/src/stack.rs\",\"crates/repobox/tests/native_reconnect.rs\"] and (.packages[] | select(.id == \"P3-6\") | (.depends_on | index(\"P3-5A\") != null))' docs/features/sandboxed-stacks-packages.json"
     },
     {
      "check": "format, lint, locked workspace tests, and the bundled package gate pass",
