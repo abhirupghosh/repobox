@@ -319,6 +319,12 @@
             }
           ]
         },
+        "consumes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "default_mode": {
           "$ref": "#/$defs/BindingMode"
         },
@@ -453,26 +459,37 @@
       "additionalProperties": false,
       "description": "The local-container configuration for a stateful dependency.",
       "properties": {
-        "args": {
+        "command": {
           "items": {
             "type": "string"
           },
           "type": "array"
         },
-        "image": {
-          "type": "string"
-        },
-        "port": {
+        "container_port": {
           "format": "uint16",
           "maximum": 65535,
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "host_port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "image": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
-      "required": [
-        "image",
-        "port"
-      ],
       "type": "object"
     },
     "StateOffConfig": {

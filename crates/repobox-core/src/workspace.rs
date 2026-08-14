@@ -147,6 +147,8 @@ pub struct GeneratedSecretConfig {
 #[serde(deny_unknown_fields)]
 pub struct StateBindingConfig {
     pub default_mode: BindingMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consumes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared: Option<StateSharedConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,10 +276,14 @@ fn invalid_workspace_xata(message: impl Into<String>) -> RepoboxError {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StateLocalConfig {
-    pub image: String,
-    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub args: Vec<String>,
+    pub command: Vec<String>,
 }
 
 /// The off-mode configuration for a stateful dependency.
@@ -553,14 +559,6 @@ impl WorkspaceConfig {
                     "Add the member to members[] or correct the binding's member field.",
                 ));
             }
-            if binding.local.is_none() {
-                return Err(RepoboxError::new(
-                    ErrorKind::Usage,
-                    "missing_local_recipe",
-                    format!("binding `{name}` must declare a local recipe"),
-                )
-                .with_suggestion("Add a `local.exec` argv for the binding."));
-            }
             for consumed in &binding.consumes {
                 if !known_binding_names.contains(consumed.as_str()) {
                     return Err(RepoboxError::new(
@@ -610,13 +608,15 @@ impl WorkspaceConfig {
                 )
                 .with_suggestion("Stateful services accept shared, branch, local, or off."));
             }
-            if service.default_mode == BindingMode::Local && service.local.is_none() {
-                return Err(RepoboxError::new(
-                    ErrorKind::Usage,
-                    "missing_local_recipe",
-                    format!("state service `{name}` defaults to local but declares no local block"),
-                )
-                .with_suggestion("Add a `local` image/port block for the service."));
+            for consumed in &service.consumes {
+                if !known_binding_names.contains(consumed.as_str()) {
+                    return Err(RepoboxError::new(
+                        ErrorKind::Usage,
+                        "unknown_binding_reference",
+                        format!("state binding `{name}` consumes unknown binding `{consumed}`"),
+                    )
+                    .with_suggestion("Reference an existing binding name in consumes[]."));
+                }
             }
             if let Some(branch) = &service.branch {
                 branch.validate_xata()?;

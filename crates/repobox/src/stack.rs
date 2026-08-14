@@ -18,7 +18,8 @@ use repobox_core::stack::{
 };
 use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::workspace::{
-    self, BindingRole, EnvValueConfig, SecretSource, StateEnvBinding, TierOverride, WorkspaceConfig,
+    self, BindingRole, EnvValueConfig, SecretSource, StateEnvBinding, StateLocalConfig,
+    TierOverride, WorkspaceConfig,
 };
 use repobox_core::{ErrorKind, RepoboxError, Result};
 use serde::{Deserialize, Serialize};
@@ -69,7 +70,8 @@ pub(crate) struct ResolvedBinding {
     wire: StackBinding,
     role: Option<BindingRole>,
     consumes: Vec<String>,
-    has_local_recipe: bool,
+    local_exec_complete: bool,
+    state_local: Option<StateLocalConfig>,
     publish_templates: BTreeMap<String, String>,
     attachment_env: BTreeMap<String, AttachmentConfig>,
     build_arg_names: BTreeSet<String>,
@@ -104,8 +106,31 @@ pub(crate) struct BindingTable {
     environment: String,
     bindings: Vec<ResolvedBinding>,
     isolation: IsolationPlan,
+    reachability: StateReachability,
     guard_outcomes: Vec<GuardOutcome>,
     overridden_guards: Vec<GuardOutcome>,
+}
+
+/// Process-private closure of bindings needed by locally executed code.
+///
+/// This deliberately does not extend the AX-3 wire contract. Non-local modes
+/// are terminal nodes: they may be referenced, but their own dependencies do
+/// not become local workloads.
+#[derive(Clone, Debug, Default)]
+struct StateReachability {
+    nodes: BTreeSet<String>,
+    local_states: BTreeSet<String>,
+}
+
+impl StateReachability {
+    fn contains(&self, name: &str) -> bool {
+        self.nodes.contains(name)
+    }
+
+    #[cfg(test)]
+    fn contains_local_state(&self, name: &str) -> bool {
+        self.local_states.contains(name)
+    }
 }
 
 /// Secret-free liveness data supplied by the stack supervisor.
@@ -671,19 +696,22 @@ fn resolve_modes(
     selections: &ModeSelections,
     confirmed: bool,
 ) -> Result<BindingTable> {
+    let table = resolve_selected_modes(manifest, environment, selections)?;
+    finish_mode_resolution(manifest, table, selections, confirmed)
+}
+
+fn resolve_selected_modes(
+    manifest: &WorkspaceConfig,
+    environment: &str,
+    selections: &ModeSelections,
+) -> Result<BindingTable> {
     validate_environment_name(environment)?;
     validate_selection_names(manifest, selections)?;
 
     let namespace = namespace_prefix(manifest.workspace.id, environment)?;
-    let namespace_env = manifest
-        .state
-        .values()
-        .filter_map(|binding| binding.namespace_env.as_ref())
-        .map(|name| (name.clone(), namespace.clone()))
-        .collect();
     let isolation = IsolationPlan {
         namespace: namespace.clone(),
-        namespace_env,
+        namespace_env: BTreeMap::new(),
     };
 
     let mut bindings = Vec::with_capacity(manifest.bindings.len() + manifest.state.len());
@@ -731,7 +759,10 @@ fn resolve_modes(
             },
             role: Some(binding.role),
             consumes: binding.consumes.clone(),
-            has_local_recipe: binding.local.is_some(),
+            local_exec_complete: binding.local.as_ref().is_some_and(|local| {
+                !local.exec.is_empty() && local.exec.iter().all(|part| !part.trim().is_empty())
+            }),
+            state_local: None,
             publish_templates: binding.publishes.clone(),
             attachment_env,
             build_arg_names,
@@ -763,8 +794,9 @@ fn resolve_modes(
                 publishes: BTreeMap::new(),
             },
             role: None,
-            consumes: Vec::new(),
-            has_local_recipe: binding.local.is_some(),
+            consumes: binding.consumes.clone(),
+            local_exec_complete: false,
+            state_local: binding.local.clone(),
             publish_templates: BTreeMap::new(),
             attachment_env,
             build_arg_names: BTreeSet::new(),
@@ -781,11 +813,153 @@ fn resolve_modes(
         environment: environment.to_owned(),
         bindings,
         isolation,
+        reachability: StateReachability::default(),
         guard_outcomes: Vec::new(),
         overridden_guards: Vec::new(),
     };
-    apply_guards(&mut table, selections, confirmed)?;
+    table.reachability = compute_state_reachability(&table)?;
     Ok(table)
+}
+
+fn finish_mode_resolution(
+    manifest: &WorkspaceConfig,
+    mut table: BindingTable,
+    selections: &ModeSelections,
+    confirmed: bool,
+) -> Result<BindingTable> {
+    apply_guards(&mut table, selections, confirmed)?;
+    table.reachability = compute_state_reachability(&table)?;
+    let namespace = table.isolation.namespace.clone();
+    table.isolation.namespace_env = manifest
+        .state
+        .iter()
+        .filter(|(name, _)| table.reachability.contains(name))
+        .filter_map(|(_, binding)| binding.namespace_env.as_ref())
+        .map(|name| (name.clone(), namespace.clone()))
+        .collect();
+    Ok(table)
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct ResolutionActivityCounters {
+    guards: usize,
+    secrets: usize,
+    runtime: usize,
+}
+
+#[cfg(test)]
+fn resolve_modes_with_activity_counters(
+    manifest: &WorkspaceConfig,
+    environment: &str,
+    selections: &ModeSelections,
+    confirmed: bool,
+    activity: &mut ResolutionActivityCounters,
+) -> Result<BindingTable> {
+    let table = resolve_selected_modes(manifest, environment, selections)?;
+    activity.guards += 1;
+    let table = finish_mode_resolution(manifest, table, selections, confirmed)?;
+    // These counters stand in for the first downstream boundaries. They are
+    // incremented only after topology and guards have both succeeded.
+    activity.secrets += 1;
+    activity.runtime += 1;
+    Ok(table)
+}
+
+fn compute_state_reachability(table: &BindingTable) -> Result<StateReachability> {
+    let bindings = table
+        .bindings
+        .iter()
+        .map(|binding| (binding.wire.name.as_str(), binding))
+        .collect::<BTreeMap<_, _>>();
+
+    for binding in &table.bindings {
+        for consumed in &binding.consumes {
+            if consumed == &binding.wire.name {
+                return Err(StackErrorCode::BindingCycleDetected.error(format!(
+                    "workspace binding `{}` consumes itself",
+                    binding.wire.name
+                )));
+            }
+            if !bindings.contains_key(consumed.as_str()) {
+                return Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
+                    "workspace binding `{}` consumes unknown binding `{consumed}`",
+                    binding.wire.name
+                )));
+            }
+        }
+    }
+
+    let mut states = BTreeMap::<&str, u8>::new();
+    let mut path = Vec::<&str>::new();
+    for name in bindings.keys().copied() {
+        visit_consumes(name, &bindings, &mut states, &mut path)?;
+    }
+
+    let roots = table
+        .bindings
+        .iter()
+        .filter(|binding| {
+            binding.wire.kind == BindingKind::Code && binding.wire.mode == BindingMode::Local
+        })
+        .map(|binding| binding.wire.name.clone())
+        .collect::<BTreeSet<_>>();
+    for root in &roots {
+        let binding = bindings
+            .get(root.as_str())
+            .expect("local root is present in binding index");
+        if !binding.local_exec_complete {
+            return Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
+                "reachable local code binding `{root}` requires a non-empty local exec recipe"
+            )));
+        }
+    }
+
+    let mut reachable = StateReachability::default();
+    let mut pending = roots;
+    while let Some(name) = pending.pop_first() {
+        if !reachable.nodes.insert(name.clone()) {
+            continue;
+        }
+        let binding = bindings
+            .get(name.as_str())
+            .expect("reachable binding is present in binding index");
+        if binding.wire.kind == BindingKind::State && binding.wire.mode == BindingMode::Local {
+            validate_local_state_recipe(binding)?;
+            reachable.local_states.insert(name.clone());
+        }
+        for consumed in &binding.consumes {
+            let target = bindings
+                .get(consumed.as_str())
+                .expect("consumes targets were validated above");
+            if target.wire.mode == BindingMode::Local {
+                pending.insert(consumed.clone());
+            } else {
+                reachable.nodes.insert(consumed.clone());
+            }
+        }
+    }
+    Ok(reachable)
+}
+
+fn validate_local_state_recipe(binding: &ResolvedBinding) -> Result<()> {
+    let invalid = binding.state_local.as_ref().is_none_or(|local| {
+        local
+            .image
+            .as_deref()
+            .is_none_or(|image| image.trim().is_empty())
+            || local.host_port.is_none_or(|port| port == 0)
+            || local.container_port.is_none_or(|port| port == 0)
+            || local.command.is_empty()
+            || local.command.iter().any(|part| part.trim().is_empty())
+    });
+    if invalid {
+        return Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
+            "reachable local state binding `{}` requires a non-empty image, non-zero host_port and container_port, and a non-empty command",
+            binding.wire.name
+        )));
+    }
+    Ok(())
 }
 
 /// Apply the role- and dependency-derived guard layer after mode selection.
@@ -808,8 +982,12 @@ fn apply_guards(
         .map(|binding| (binding.wire.name.clone(), binding.consumes.clone()))
         .collect::<Vec<_>>();
 
-    if !local_queue_consumers.is_empty() {
-        let consumers = local_queue_consumers
+    let local_temporal_consumers = local_queue_consumers
+        .iter()
+        .filter(|(_, consumes)| consumes.iter().any(|name| name == "temporal"))
+        .collect::<Vec<_>>();
+    if !local_temporal_consumers.is_empty() {
+        let consumers = local_temporal_consumers
             .iter()
             .map(|(name, _)| format!("`{name}`"))
             .collect::<Vec<_>>()
@@ -825,6 +1003,7 @@ fn apply_guards(
                 "local queue consumer(s) {consumers} require `temporal` to be `local` to avoid polling shared preprod task queues"
             ),
         )?;
+        table.reachability = compute_state_reachability(table)?;
     }
 
     let shared_migration_bindings = table
@@ -832,6 +1011,7 @@ fn apply_guards(
         .iter()
         .filter(|binding| {
             binding.wire.kind == BindingKind::State
+                && table.reachability.contains(&binding.wire.name)
                 && binding.wire.mode == BindingMode::Shared
                 && binding.attachment_env.values().any(|config| {
                     matches!(
@@ -854,11 +1034,11 @@ fn apply_guards(
         });
     }
 
-    if table
-        .bindings
-        .iter()
-        .any(|binding| binding.wire.name == "redis" && binding.wire.mode == BindingMode::Shared)
-    {
+    if table.bindings.iter().any(|binding| {
+        binding.wire.name == "redis"
+            && table.reachability.contains("redis")
+            && binding.wire.mode == BindingMode::Shared
+    }) {
         apply_forcing_guard(
             table,
             selections,
@@ -868,6 +1048,7 @@ fn apply_guards(
             BindingMode::Local,
             "`redis` must be `local` because shared preprod Redis is passwordless and inaccessible outside its private network".to_owned(),
         )?;
+        table.reachability = compute_state_reachability(table)?;
     }
 
     let local_nats_consumers = local_queue_consumers
@@ -903,6 +1084,7 @@ fn apply_guards(
         .iter()
         .filter(|binding| {
             binding.role == Some(BindingRole::Http)
+                && table.reachability.contains(&binding.wire.name)
                 && binding.wire.mode == BindingMode::Shared
                 && binding
                     .consumes
@@ -1012,12 +1194,12 @@ fn validate_forced_local_target(
     binding_name: &str,
     guard: GuardCode,
 ) -> Result<()> {
-    if binding.wire.kind == BindingKind::State && binding.has_local_recipe {
-        return Ok(());
+    if binding.wire.kind == BindingKind::State {
+        return validate_local_state_recipe(binding);
     }
 
     Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
-        "guard `{}` cannot force `{binding_name}` to `local`: the target must be a state binding with a `local` image/port recipe in {}",
+        "guard `{}` cannot force `{binding_name}` to `local`: the target must be a state binding with a complete local container recipe in {}",
         guard.as_str(),
         workspace::WORKSPACE_FILE_NAME,
     )))
@@ -1101,11 +1283,11 @@ fn expand_templates(table: &BindingTable) -> Result<AttachmentPlan> {
     let mut generated = BTreeMap::new();
     let mut claimed_names = BTreeMap::<String, String>::new();
 
-    for binding in table
-        .bindings
-        .iter()
-        .filter(|binding| binding.wire.mode != BindingMode::Off)
-    {
+    for binding in table.bindings.iter().filter(|binding| {
+        binding.wire.mode != BindingMode::Off
+            && (binding.wire.kind != BindingKind::State
+                || table.reachability.contains(&binding.wire.name))
+    }) {
         let source = format!("binding `{}`", binding.wire.name);
 
         for (name, template) in &binding.publish_templates {
@@ -1174,10 +1356,11 @@ fn resolve_stack_environment(
     let workspace_branch_database_url = tooling_bundle
         .get(WORKSPACE_BRANCH_DATABASE_URL)
         .filter(|value| !value.is_empty());
-    let shared_postgres = table
-        .bindings
-        .iter()
-        .any(|binding| binding.wire.name == "postgres" && binding.wire.mode == BindingMode::Shared);
+    let shared_postgres = table.bindings.iter().any(|binding| {
+        binding.wire.name == "postgres"
+            && table.reachability.contains("postgres")
+            && binding.wire.mode == BindingMode::Shared
+    });
     let direct_database_names = shared_postgres_direct_names(manifest, shared_postgres);
 
     if shared_postgres
@@ -1402,10 +1585,11 @@ fn planned_stack_environment(
     attachments: &AttachmentPlan,
     write_escalation: bool,
 ) -> Result<Vec<EnvAssignment>> {
-    let shared_postgres = table
-        .bindings
-        .iter()
-        .any(|binding| binding.wire.name == "postgres" && binding.wire.mode == BindingMode::Shared);
+    let shared_postgres = table.bindings.iter().any(|binding| {
+        binding.wire.name == "postgres"
+            && table.reachability.contains("postgres")
+            && binding.wire.mode == BindingMode::Shared
+    });
     let direct_names = shared_postgres_direct_names(manifest, shared_postgres);
     if shared_postgres
         && table
@@ -1447,11 +1631,9 @@ fn planned_stack_environment(
             },
         );
     }
-    for resolved in table
-        .bindings
-        .iter()
-        .filter(|binding| binding.wire.kind == BindingKind::State)
-    {
+    for resolved in table.bindings.iter().filter(|binding| {
+        binding.wire.kind == BindingKind::State && table.reachability.contains(&binding.wire.name)
+    }) {
         if resolved.wire.mode == BindingMode::Off {
             continue;
         }
@@ -1548,11 +1730,9 @@ fn apply_state_attachment_values(
     shared_postgres: bool,
     workspace_branch_database_url: Option<&str>,
 ) -> Result<()> {
-    for resolved in table
-        .bindings
-        .iter()
-        .filter(|binding| binding.wire.kind == BindingKind::State)
-    {
+    for resolved in table.bindings.iter().filter(|binding| {
+        binding.wire.kind == BindingKind::State && table.reachability.contains(&binding.wire.name)
+    }) {
         let config = manifest
             .state
             .get(&resolved.wire.name)
@@ -1578,8 +1758,14 @@ fn apply_state_attachment_values(
                         ))
                     })?;
                     let descriptor = &config.env[name];
+                    let host_port = local.host_port.ok_or_else(|| {
+                        StackErrorCode::WorkspaceManifestInvalid.error(format!(
+                            "reachable local state binding `{}` has no host_port",
+                            resolved.wire.name
+                        ))
+                    })?;
                     let value =
-                        local_state_attachment_value(&resolved.wire.name, local.port, descriptor)?;
+                        local_state_attachment_value(&resolved.wire.name, host_port, descriptor)?;
                     insert_environment_value(variables, layers, name, &value, LAYER_ATTACHMENT);
                 }
                 BindingMode::Off => {
@@ -1864,7 +2050,10 @@ fn collect_service_config_rewrites(
 ) -> Result<BTreeMap<String, serde_yaml_ng::Value>> {
     let mut rewrites = BTreeMap::new();
     for binding in &table.bindings {
-        if binding.wire.kind != BindingKind::State || binding.wire.mode != BindingMode::Off {
+        if binding.wire.kind != BindingKind::State
+            || !table.reachability.contains(&binding.wire.name)
+            || binding.wire.mode != BindingMode::Off
+        {
             continue;
         }
         let Some(tier_override) = &binding.off_tier_override else {
@@ -2426,6 +2615,7 @@ fn stack_plan(
         .collect();
     let provider_calls = if table.bindings.iter().any(|binding| {
         binding.wire.kind == repobox_core::stack::BindingKind::State
+            && table.reachability.contains(&binding.wire.name)
             && binding.wire.mode == BindingMode::Branch
     }) {
         [
@@ -3561,10 +3751,11 @@ fn is_migration_command(argv: &[String]) -> bool {
 }
 
 fn reject_shared_migration(table: &BindingTable, argv: &[String]) -> Result<()> {
-    let shared_postgres = table
-        .bindings
-        .iter()
-        .any(|binding| binding.wire.name == "postgres" && binding.wire.mode == BindingMode::Shared);
+    let shared_postgres = table.bindings.iter().any(|binding| {
+        binding.wire.name == "postgres"
+            && table.reachability.contains("postgres")
+            && binding.wire.mode == BindingMode::Shared
+    });
     if shared_postgres && is_migration_command(argv) {
         return Err(StackErrorCode::MigrationAgainstSharedDataRefused
             .error("stack exec refused a migration-shaped command while postgres is shared"));
@@ -3673,10 +3864,11 @@ pub(crate) async fn selected_environment(
 }
 
 fn postgres_is_shared(table: &BindingTable) -> bool {
-    table
-        .bindings
-        .iter()
-        .any(|binding| binding.wire.name == "postgres" && binding.wire.mode == BindingMode::Shared)
+    table.bindings.iter().any(|binding| {
+        binding.wire.name == "postgres"
+            && table.reachability.contains("postgres")
+            && binding.wire.mode == BindingMode::Shared
+    })
 }
 
 fn validate_write_escalation_mode(table: &BindingTable, requested: bool) -> Result<()> {
@@ -4625,10 +4817,11 @@ fn workspace_branch_request(
     table: &BindingTable,
     parent_id: &str,
 ) -> Result<Option<crate::environment::WorkspaceBranchRequest>> {
-    let branched = table
-        .bindings
-        .iter()
-        .any(|binding| binding.wire.name == "postgres" && binding.wire.mode == BindingMode::Branch);
+    let branched = table.bindings.iter().any(|binding| {
+        binding.wire.name == "postgres"
+            && table.reachability.contains("postgres")
+            && binding.wire.mode == BindingMode::Branch
+    });
     if !branched {
         return Ok(None);
     }
@@ -5424,7 +5617,7 @@ mod tests {
     use repobox_core::stack_errors::StackErrorCode;
     use repobox_core::workspace::{
         BindingMode as WorkspaceBindingMode, BindingRole, EnvValueConfig, GeneratedSecretConfig,
-        StateEnvBinding, WorkspaceConfig,
+        StateEnvBinding, StateLocalConfig, WorkspaceConfig,
     };
     use repobox_core::{ErrorKind, RepoboxError, Result};
     use tempfile::tempdir;
@@ -6617,13 +6810,14 @@ services:
 
     use super::{
         AttachmentConfig, BaseBundleRef, BindingObservation, BindingTable, GuardOutcome,
-        GuardSeverity, ModeSelections, ResolvedBinding, SERVICE_CONFIG_ENV,
-        SERVICE_CONFIG_OUTPUT_FILE, SERVICE_CONFIG_SOURCE_FILE, WorkspaceContext,
-        affirmative_response, environment_mode_selections, expand_templates,
-        explicit_mode_selections, generate_service_config, plan_service_config,
+        GuardSeverity, ModeSelections, ResolutionActivityCounters, ResolvedBinding,
+        SERVICE_CONFIG_ENV, SERVICE_CONFIG_OUTPUT_FILE, SERVICE_CONFIG_SOURCE_FILE,
+        StateReachability, WorkspaceContext, affirmative_response, environment_mode_selections,
+        expand_templates, explicit_mode_selections, generate_service_config, plan_service_config,
         planned_stack_environment, prepare_service_config, reject_shared_migration, resolve_modes,
-        resolve_stack_environment, resolved_environment_assignments, stack_plan,
-        stack_status_from_table, validate_explicit_mode_flags, validate_write_escalation_mode,
+        resolve_modes_with_activity_counters, resolve_stack_environment,
+        resolved_environment_assignments, stack_plan, stack_status_from_table,
+        validate_explicit_mode_flags, validate_write_escalation_mode,
     };
     use crate::cli::{EnvironmentSelector, StackUpArgs};
 
@@ -6667,16 +6861,207 @@ services:
         WorkspaceConfig::from_yaml(WORKSPACE_FIXTURE).expect("parse workspace fixture")
     }
 
-    fn generated_config_table(blob_mode: BindingMode) -> BindingTable {
+    #[test]
+    fn local_roots_traverse_declared_edges_and_stop_at_non_local_nodes() {
+        let mut config = workspace_config();
+        config
+            .bindings
+            .get_mut("api")
+            .expect("api fixture")
+            .consumes = vec![
+            "postgres".to_owned(),
+            "redis".to_owned(),
+            "blob".to_owned(),
+            "temporal".to_owned(),
+        ];
+        config
+            .state
+            .get_mut("postgres")
+            .expect("postgres fixture")
+            .consumes = vec!["nats".to_owned()];
         let mut selections = ModeSelections::default();
-        selections.flags.insert("blob".to_owned(), blob_mode);
-        resolve_modes(
-            &workspace_config(),
-            "feature/generated-config",
+        selections
+            .flags
+            .insert("api".to_owned(), BindingMode::Local);
+
+        let table = resolve_modes(&config, "feature/reachable", &selections, false)
+            .expect("resolve explicit topology");
+
+        assert_eq!(
+            table.reachability.nodes,
+            BTreeSet::from([
+                "api".to_owned(),
+                "blob".to_owned(),
+                "postgres".to_owned(),
+                "redis".to_owned(),
+                "temporal".to_owned(),
+            ])
+        );
+        assert!(table.reachability.contains_local_state("redis"));
+        assert!(!table.reachability.contains("nats"));
+    }
+
+    #[test]
+    fn reachable_local_state_requires_complete_container_recipe_before_downstream_activity() {
+        let mut config = workspace_config();
+        config
+            .bindings
+            .get_mut("api")
+            .expect("api fixture")
+            .consumes = vec!["redis".to_owned()];
+        config.state.get_mut("redis").expect("redis fixture").local = Some(StateLocalConfig {
+            image: Some(String::new()),
+            host_port: None,
+            container_port: None,
+            command: Vec::new(),
+        });
+        let mut selections = ModeSelections::default();
+        selections
+            .flags
+            .insert("api".to_owned(), BindingMode::Local);
+        let mut activity = ResolutionActivityCounters::default();
+
+        let result = resolve_modes_with_activity_counters(
+            &config,
+            "feature/incomplete",
             &selections,
             false,
+            &mut activity,
+        );
+
+        let error = result.expect_err("incomplete reachable recipe must fail");
+        assert_eq!(error.kind, ErrorKind::Usage);
+        assert_eq!(error.code, "workspace_manifest_invalid");
+        assert!(
+            error
+                .message
+                .contains("reachable local state binding `redis`")
+        );
+        assert_eq!(activity.guards, 0);
+        assert_eq!(activity.secrets, 0);
+        assert_eq!(activity.runtime, 0);
+    }
+
+    #[test]
+    fn topology_rejects_unknown_targets_and_cycles_before_downstream_activity() {
+        let mut unknown = workspace_config();
+        unknown
+            .bindings
+            .get_mut("api")
+            .expect("api fixture")
+            .consumes = vec!["missing".to_owned()];
+        let mut selections = ModeSelections::default();
+        selections
+            .flags
+            .insert("api".to_owned(), BindingMode::Local);
+        let mut unknown_activity = ResolutionActivityCounters::default();
+        let unknown_error = resolve_modes_with_activity_counters(
+            &unknown,
+            "feature/unknown",
+            &selections,
+            false,
+            &mut unknown_activity,
         )
-        .expect("resolve generated-config modes")
+        .expect_err("unknown target must fail");
+        assert_eq!(unknown_error.code, "workspace_manifest_invalid");
+        assert_eq!(unknown_activity.guards, 0);
+        assert_eq!(unknown_activity.secrets, 0);
+        assert_eq!(unknown_activity.runtime, 0);
+
+        let mut cycle = workspace_config();
+        cycle.bindings.get_mut("api").expect("api fixture").consumes = vec!["web".to_owned()];
+        let mut cycle_activity = ResolutionActivityCounters::default();
+        let cycle_error = resolve_modes_with_activity_counters(
+            &cycle,
+            "feature/cycle",
+            &selections,
+            false,
+            &mut cycle_activity,
+        )
+        .expect_err("cycle must fail");
+        assert_eq!(cycle_error.code, "binding_cycle_detected");
+        assert_eq!(cycle_activity.guards, 0);
+        assert_eq!(cycle_activity.secrets, 0);
+        assert_eq!(cycle_activity.runtime, 0);
+    }
+
+    #[test]
+    fn unreachable_incomplete_local_state_is_parseable_and_ignored() {
+        let mut config = workspace_config();
+        let nats = config.state.get_mut("nats").expect("nats fixture");
+        nats.default_mode = WorkspaceBindingMode::Local;
+        nats.local = Some(StateLocalConfig {
+            image: None,
+            host_port: None,
+            container_port: None,
+            command: Vec::new(),
+        });
+        let reparsed = WorkspaceConfig::from_yaml(
+            &config.to_yaml().expect("serialize incomplete state recipe"),
+        )
+        .expect("incomplete unreachable state recipe remains parseable");
+
+        let table = resolve_modes(
+            &reparsed,
+            "feature/unreachable",
+            &ModeSelections::default(),
+            false,
+        )
+        .expect("unreachable incomplete recipe is ignored");
+        assert!(!table.reachability.contains("nats"));
+    }
+
+    #[test]
+    fn guards_apply_only_to_reachable_nodes() {
+        let mut config = workspace_config();
+        config
+            .bindings
+            .get_mut("worker")
+            .expect("worker fixture")
+            .consumes = vec!["temporal".to_owned()];
+        config
+            .state
+            .get_mut("postgres")
+            .expect("postgres fixture")
+            .default_mode = WorkspaceBindingMode::Shared;
+
+        let mut selections = ModeSelections::default();
+        selections
+            .flags
+            .insert("worker".to_owned(), BindingMode::Local);
+        let table = resolve_modes(&config, "feature/guards", &selections, false)
+            .expect("resolve reachable worker");
+
+        assert!(table.reachability.contains("temporal"));
+        assert!(!table.reachability.contains("postgres"));
+        assert!(
+            table
+                .guard_outcomes
+                .iter()
+                .any(|outcome| { outcome.guard == GuardCode::SharedTemporalRefused })
+        );
+        assert!(
+            !table
+                .guard_outcomes
+                .iter()
+                .any(|outcome| { outcome.guard == GuardCode::MigrationAgainstSharedDataRefused })
+        );
+    }
+
+    fn generated_config_table(blob_mode: BindingMode) -> BindingTable {
+        let mut config = workspace_config();
+        config
+            .bindings
+            .get_mut("api")
+            .expect("api fixture")
+            .consumes = vec!["blob".to_owned()];
+        let mut selections = ModeSelections::default();
+        selections.flags.insert("blob".to_owned(), blob_mode);
+        selections
+            .flags
+            .insert("api".to_owned(), BindingMode::Local);
+        resolve_modes(&config, "feature/generated-config", &selections, false)
+            .expect("resolve generated-config modes")
     }
 
     fn write_source_service_config(repository: &Path) -> PathBuf {
@@ -6692,13 +7077,23 @@ services:
     }
 
     fn resolved_default_table(config: &WorkspaceConfig) -> BindingTable {
-        resolve_modes(
-            config,
-            "feature/env-layers",
-            &ModeSelections::default(),
-            false,
-        )
-        .expect("resolve default table")
+        let mut config = config.clone();
+        config
+            .bindings
+            .get_mut("api")
+            .expect("api fixture")
+            .consumes = vec![
+            "postgres".to_owned(),
+            "redis".to_owned(),
+            "blob".to_owned(),
+            "temporal".to_owned(),
+        ];
+        let selections = ModeSelections {
+            flags: BTreeMap::from([("api".to_owned(), BindingMode::Local)]),
+            env: BTreeMap::new(),
+        };
+        resolve_modes(&config, "feature/env-layers", &selections, false)
+            .expect("resolve default table")
     }
 
     fn tooling_bundle() -> BTreeMap<String, String> {
@@ -6741,7 +7136,8 @@ services:
                 },
                 role: Some(BindingRole::Http),
                 consumes: vec![STATUS_PRIVATE_SENTINEL.to_owned()],
-                has_local_recipe: true,
+                local_exec_complete: true,
+                state_local: None,
                 publish_templates: BTreeMap::from([(
                     "PRIVATE_TEMPLATE".to_owned(),
                     STATUS_PRIVATE_SENTINEL.to_owned(),
@@ -6763,6 +7159,10 @@ services:
                     "REDIS_KEY_PREFIX".to_owned(),
                     "rbx-status".to_owned(),
                 )]),
+            },
+            reachability: StateReachability {
+                nodes: BTreeSet::from(["api".to_owned()]),
+                local_states: BTreeSet::new(),
             },
             guard_outcomes: Vec::new(),
             overridden_guards: Vec::new(),
@@ -8243,23 +8643,7 @@ services:
         assert_eq!(table.workspace, "platform");
         assert_eq!(table.environment, "feature/resolver");
         assert!(table.isolation.namespace.starts_with("rbx-0a6d2cb9-"));
-        assert_eq!(
-            table.isolation.namespace_env,
-            BTreeMap::from([
-                (
-                    "REDIS_KEY_PREFIX".to_owned(),
-                    table.isolation.namespace.clone()
-                ),
-                (
-                    "S3_KEY_PREFIX".to_owned(),
-                    table.isolation.namespace.clone()
-                ),
-                (
-                    "NEURA_TEMPORAL_NAMESPACE".to_owned(),
-                    table.isolation.namespace.clone()
-                ),
-            ])
-        );
+        assert!(table.isolation.namespace_env.is_empty());
 
         let web = binding(&table, "web");
         assert_eq!(web.wire.mode, BindingMode::Local);
@@ -8525,24 +8909,22 @@ services:
     fn binding_cycle_detected() {
         let yaml = workspace_yaml_with_binding_consume("api", "web");
         let config = WorkspaceConfig::from_yaml(&yaml).expect("cycle is otherwise valid YAML");
-        let table = resolve_modes(
+        let error = resolve_modes(
             &config,
             "feature/consumes-cycle",
             &ModeSelections::default(),
             false,
         )
-        .expect("modes resolve before expansion");
-
-        let error = expand_templates(&table).expect_err("api -> web -> api must fail");
+        .expect_err("api -> web -> api must fail before expansion");
         assert_catalog_error(error.clone(), StackErrorCode::BindingCycleDetected);
         assert!(error.message.contains("api -> web -> api"));
     }
 
     #[test]
-    fn inactive_bindings_do_not_create_consumes_cycles() {
+    fn inactive_bindings_still_reject_invalid_topology() {
         let yaml = workspace_yaml_with_binding_consume("api", "web");
         let config = WorkspaceConfig::from_yaml(&yaml).expect("cycle is otherwise valid YAML");
-        let table = resolve_modes(
+        let error = resolve_modes(
             &config,
             "feature/inactive-consumes-cycle",
             &ModeSelections {
@@ -8554,9 +8936,8 @@ services:
             },
             false,
         )
-        .expect("modes resolve before expansion");
-
-        expand_templates(&table).expect("inactive cycle must not reject active attachment plan");
+        .expect_err("invalid topology is rejected before mode-dependent work");
+        assert_catalog_error(error, StackErrorCode::BindingCycleDetected);
     }
 
     #[test]
@@ -8761,17 +9142,31 @@ services:
         let mut flags = BTreeMap::new();
         match case {
             GuardCase::SharedTemporal => {
-                let consumer = config.bindings.remove("worker").expect("worker binding");
+                let mut consumer = config.bindings.remove("worker").expect("worker binding");
+                consumer.consumes = vec!["temporal".to_owned()];
                 config.bindings.insert("jobs".to_owned(), consumer);
                 flags.insert("jobs".to_owned(), BindingMode::Local);
             }
-            GuardCase::MigrationAgainstSharedData => {}
+            GuardCase::MigrationAgainstSharedData => {
+                config
+                    .bindings
+                    .get_mut("api")
+                    .expect("api binding")
+                    .consumes = vec!["postgres".to_owned()];
+                flags.insert("api".to_owned(), BindingMode::Local);
+            }
             GuardCase::RedisNeverShared => {
                 config
                     .state
                     .get_mut("redis")
                     .expect("redis binding")
                     .default_mode = WorkspaceBindingMode::Shared;
+                config
+                    .bindings
+                    .get_mut("api")
+                    .expect("api binding")
+                    .consumes = vec!["redis".to_owned()];
+                flags.insert("api".to_owned(), BindingMode::Local);
             }
             GuardCase::NatsRequired => {
                 let mut consumer = config.bindings.remove("worker").expect("worker binding");
@@ -8781,6 +9176,9 @@ services:
             }
             GuardCase::SharedFrontend => {
                 flags.insert("api".to_owned(), BindingMode::Local);
+                let worker = config.bindings.get_mut("worker").expect("worker binding");
+                worker.consumes = vec!["web".to_owned()];
+                flags.insert("worker".to_owned(), BindingMode::Local);
             }
         }
         (
@@ -8870,31 +9268,26 @@ services:
     }
 
     #[test]
-    fn guard_rejects_manifest_missing_active_temporal_target() {
+    fn manifest_rejects_missing_explicit_consumes_target_before_guards() {
         let directory = tempdir().expect("workspace tempdir");
         let manifest_path = directory.path().join("repobox.workspace.yml");
-        fs::write(&manifest_path, workspace_yaml_without_state("temporal"))
-            .expect("write workspace fixture without temporal");
-        let context = WorkspaceContext::load(directory.path())
-            .expect("manifest without temporal remains structurally valid");
-        let selections = ModeSelections {
-            flags: BTreeMap::from([("worker".to_owned(), BindingMode::Local)]),
-            env: BTreeMap::new(),
-        };
-
-        let error = resolve_modes(
-            &context.config,
-            "feature/missing-guard-target",
-            &selections,
-            false,
+        let mut manifest: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(&workspace_yaml_without_state("temporal"))
+                .expect("parse workspace fixture without temporal");
+        manifest["bindings"]["worker"]["consumes"] =
+            serde_yaml_ng::Value::Sequence(vec![serde_yaml_ng::Value::String(
+                "temporal".to_owned(),
+            )]);
+        fs::write(
+            &manifest_path,
+            serde_yaml_ng::to_string(&manifest).expect("serialize invalid topology fixture"),
         )
-        .expect_err("active temporal guard must reject a missing target");
-
-        assert_catalog_error(error.clone(), StackErrorCode::WorkspaceManifestInvalid);
-        assert!(error.message.contains("shared_temporal_refused"));
+        .expect("write workspace fixture without temporal");
+        let error = WorkspaceContext::load(directory.path())
+            .expect_err("manifest cannot reference an undeclared topology target");
+        assert_eq!(error.kind, ErrorKind::Usage);
+        assert_eq!(error.code, "workspace_manifest_invalid");
         assert!(error.message.contains("`temporal`"));
-        assert!(error.message.contains("repobox.workspace.yml"));
-        assert!(error.message.contains("active guard target is missing"));
     }
 
     #[test]
@@ -8960,13 +9353,25 @@ services:
                 yaml = serde_yaml_ng::to_string(&manifest)
                     .expect("serialize NATS manifest without local recipe");
             }
-            let config = WorkspaceConfig::from_yaml(&yaml)
+            let mut config = WorkspaceConfig::from_yaml(&yaml)
                 .expect("shared/off state target need not declare a local recipe");
+            let consumer = if matches!(case, GuardCase::RedisNeverShared) {
+                "api"
+            } else {
+                "worker"
+            };
+            config
+                .bindings
+                .get_mut(consumer)
+                .expect("guard consumer")
+                .consumes = vec![target.to_owned()];
             let flags = match case {
                 GuardCase::SharedTemporal | GuardCase::NatsRequired => {
                     BTreeMap::from([("worker".to_owned(), BindingMode::Local)])
                 }
-                GuardCase::RedisNeverShared => BTreeMap::new(),
+                GuardCase::RedisNeverShared => {
+                    BTreeMap::from([("api".to_owned(), BindingMode::Local)])
+                }
                 GuardCase::MigrationAgainstSharedData | GuardCase::SharedFrontend => unreachable!(),
             };
 
@@ -8982,10 +9387,9 @@ services:
             .expect_err("guard must not force a target without a local recipe");
 
             assert_catalog_error(error.clone(), StackErrorCode::WorkspaceManifestInvalid);
-            assert!(error.message.contains(case.code().as_str()));
             assert!(error.message.contains(&format!("`{target}`")));
             assert!(error.message.contains("state binding"));
-            assert!(error.message.contains("`local` image/port recipe"));
+            assert!(error.message.contains("non-empty image"));
 
             if matches!(case, GuardCase::SharedTemporal | GuardCase::NatsRequired) {
                 let mut already_local_flags = flags;
@@ -9002,10 +9406,9 @@ services:
                 .expect_err("an already-local active guard target must have a local recipe");
 
                 assert_catalog_error(error.clone(), StackErrorCode::WorkspaceManifestInvalid);
-                assert!(error.message.contains(case.code().as_str()));
                 assert!(error.message.contains(&format!("`{target}`")));
                 assert!(error.message.contains("state binding"));
-                assert!(error.message.contains("`local` image/port recipe"));
+                assert!(error.message.contains("non-empty image"));
             }
         }
     }
@@ -9013,8 +9416,13 @@ services:
     #[test]
     fn guard_confirmed_override_preserves_shared_target_without_local_recipe() {
         let yaml = workspace_yaml_without_state_local("temporal");
-        let config = WorkspaceConfig::from_yaml(&yaml)
+        let mut config = WorkspaceConfig::from_yaml(&yaml)
             .expect("shared temporal need not declare a local recipe");
+        config
+            .bindings
+            .get_mut("worker")
+            .expect("worker binding")
+            .consumes = vec!["temporal".to_owned()];
         let selections = ModeSelections {
             flags: BTreeMap::from([
                 ("worker".to_owned(), BindingMode::Local),
