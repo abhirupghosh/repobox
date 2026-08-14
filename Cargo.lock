@@ -2818,9 +2818,11 @@ dependencies = [
  "predicates",
  "ratatui",
  "repobox-core",
+ "repobox-process",
  "repobox-provider-planetscale",
  "repobox-provider-xata",
  "repobox-runtime-compose",
+ "repobox-runtime-native",
  "reqwest",
  "rpassword",
  "schemars",
@@ -2853,6 +2855,19 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.19",
  "url",
+ "uuid",
+]
+
+[[package]]
+name = "repobox-process"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "nix 0.30.1",
+ "repobox-core",
+ "serde",
+ "tempfile",
+ "tokio",
  "uuid",
 ]
 
@@ -2894,10 +2909,22 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "repobox-core",
+ "repobox-process",
  "serde",
  "serde_json",
  "serde_yaml_ng",
  "sha2 0.11.0",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "repobox-runtime-native"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "repobox-core",
+ "repobox-process",
  "tempfile",
  "tokio",
 ]

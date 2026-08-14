@@ -524,6 +524,16 @@ fn golden_stack_plan_branched_backend() {
     assert_eq!(temporal["mode"], "local");
     assert_eq!(temporal["mode_source"], "guard");
     assert_eq!(temporal["guard"]["code"], "shared_temporal_refused");
+    assert_eq!(
+        plan["data"]["provider_calls"],
+        serde_json::json!([
+            {"provider":"xata","action":"create_branch","resource":"postgres"},
+            {"provider":"repobox","action":"stamp_identity","resource":"postgres"},
+            {"provider":"repobox","action":"ensure_runtime_role","resource":"postgres"},
+            {"provider":"repobox","action":"run_preflight","resource":"postgres"},
+            {"provider":"repobox","action":"handoff_credentials","resource":"postgres"}
+        ])
+    );
     assert_golden("stack_plan_branched_backend", plan);
 }
 
@@ -713,7 +723,16 @@ fn stack_up_dry_run_makes_zero_provider_calls() {
     );
     assert!(!marker.exists(), "provider or network shim was invoked");
     let plan = first_jsonl_object(&output.stdout);
-    assert_eq!(plan["data"]["provider_calls"], serde_json::json!([]));
+    assert_eq!(
+        plan["data"]["provider_calls"],
+        serde_json::json!([
+            {"provider":"xata","action":"create_branch","resource":"postgres"},
+            {"provider":"repobox","action":"stamp_identity","resource":"postgres"},
+            {"provider":"repobox","action":"ensure_runtime_role","resource":"postgres"},
+            {"provider":"repobox","action":"run_preflight","resource":"postgres"},
+            {"provider":"repobox","action":"handoff_credentials","resource":"postgres"}
+        ])
+    );
     assert_eq!(
         repository_snapshot(repository.path()),
         before,

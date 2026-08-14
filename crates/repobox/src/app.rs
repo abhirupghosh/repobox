@@ -1,11 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
-#[cfg(unix)]
-use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use clap::CommandFactory;
@@ -14,14 +12,22 @@ use repobox_core::jobs::{JobKind, JobStatus};
 use repobox_core::paths::RepoboxPaths;
 use repobox_core::provider::DatabaseProvider;
 use repobox_core::runtime::RuntimeDriver;
+use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::state::EnvironmentStatus;
-use repobox_core::workspace::WorkspaceConfig;
+use repobox_core::workspace::{StateBranchConfig, WorkspaceConfig};
 use repobox_core::{ErrorKind, RepoboxError, Result};
+#[cfg(unix)]
+use repobox_process::configure_native_process_group;
+use repobox_process::{
+    InterruptDelivery, RuntimeChildControl, RuntimeLogDriver, RuntimeLogOptions, RuntimeLogStream,
+    cancellation_requested, native_runtime_forced_cleanup_incomplete,
+};
 use repobox_provider_planetscale::{
     PlanetScaleClient, PlanetScaleCredentials, PlanetScaleDeviceAuth,
 };
 use repobox_provider_xata::{XataClient, XataCredentials, XataDefaults};
 use repobox_runtime_compose::{ComposeRuntime, detect_configuration};
+use repobox_runtime_native::NativeRuntime;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command as TokioCommand;
@@ -30,63 +36,18 @@ use uuid::Uuid;
 
 use crate::cli::{
     AuthCommand, BootstrapChoice, Cli, Command, CompletionShell, ConfigCommand, EnvCommand,
-    HelpArgs, InitArgs, InitRuntime, JobCommand, ServiceCommand, TelemetryCommand,
+    HelpArgs, InitArgs, InitRuntime, JobCommand, ServiceCommand, StackCommand, TelemetryCommand,
 };
 use crate::context::{ProjectContext, requested_repository};
 use crate::credentials::CredentialStore;
 use crate::environment::{
-    EnvironmentManager, OperationCancellation, ProvisionOptions, environment_variables,
+    EnvironmentManager, OperationCancellation, ProvisionOptions,
     guard_run_against_unresolved_mutation, job_store, state_for_environment, state_store,
     stored_environment_variables,
 };
 use crate::initialize;
 use crate::output::Output;
 use crate::tui::{DashboardEvent, DashboardOptions};
-
-const NATIVE_RUNTIME_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(10);
-const FOREGROUND_SIGNAL_PROPAGATION_GRACE_PERIOD: Duration = Duration::from_millis(50);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RuntimeChildControl {
-    Immediate,
-    NativeForeground,
-    NativeIsolated,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum InterruptDelivery {
-    Forward,
-    ForegroundAlreadySignaled,
-}
-
-impl RuntimeChildControl {
-    fn isolates_process_group(self) -> bool {
-        matches!(self, Self::NativeIsolated)
-    }
-
-    fn supports_graceful_interrupt(self) -> bool {
-        cfg!(unix) && !matches!(self, Self::Immediate)
-    }
-}
-
-fn native_child_control(interactive: bool, structured_output: bool) -> RuntimeChildControl {
-    if interactive && !structured_output {
-        RuntimeChildControl::NativeForeground
-    } else {
-        RuntimeChildControl::NativeIsolated
-    }
-}
-
-fn native_inherits_stdin(interactive: bool, structured_output: bool) -> bool {
-    interactive && !structured_output
-}
-
-#[cfg(unix)]
-fn configure_native_process_group(command: &mut TokioCommand, control: RuntimeChildControl) {
-    if control.isolates_process_group() {
-        command.process_group(0);
-    }
-}
 
 pub async fn run(cli: Cli, output: &Output, cancellation: &OperationCancellation) -> Result<()> {
     maybe_update_notice(&cli, output).await;
@@ -111,7 +72,7 @@ pub async fn run(cli: Cli, output: &Output, cancellation: &OperationCancellation
             .await
         }
         Command::Stack(command) => {
-            let mut operation = Box::pin(crate::stack::dispatch(
+            let mut operation = Box::pin(stack_command(
                 &cli,
                 output,
                 &repository,
@@ -140,6 +101,178 @@ pub async fn run(cli: Cli, output: &Output, cancellation: &OperationCancellation
         Command::AgentContext(args) => agent_context(output, &repository, args.schemas).await,
         Command::Help(args) => help(output, &args),
     }
+}
+
+async fn stack_command(
+    cli: &Cli,
+    output: &Output,
+    repository: &Path,
+    command: StackCommand,
+    cancellation: &OperationCancellation,
+) -> Result<()> {
+    stack_command_with_factory(
+        cli,
+        output,
+        repository,
+        command,
+        cancellation,
+        &ProductionRemoteStackFactory,
+    )
+    .await
+}
+
+trait RemoteStackFactory: Send + Sync {
+    fn confirm_prune(&self, cli: &Cli) -> Result<()>;
+
+    fn provider(&self, context: &ProjectContext) -> Result<Box<dyn DatabaseProvider>>;
+
+    fn stamp_runner(&self) -> &dyn crate::stamp::StampRunner;
+
+    fn paths(&self, context: &ProjectContext) -> RepoboxPaths;
+}
+
+struct ProductionRemoteStackFactory;
+
+impl RemoteStackFactory for ProductionRemoteStackFactory {
+    fn confirm_prune(&self, cli: &Cli) -> Result<()> {
+        confirm(
+            cli,
+            "Prune identity-verified expired Xata sandbox branches?",
+        )
+    }
+
+    fn provider(&self, context: &ProjectContext) -> Result<Box<dyn DatabaseProvider>> {
+        let store = credential_store(&context.paths);
+        provider(&context.config, &store)
+    }
+
+    fn stamp_runner(&self) -> &dyn crate::stamp::StampRunner {
+        &crate::stamp::MANAGED_STAMP_RUNNER
+    }
+
+    fn paths(&self, context: &ProjectContext) -> RepoboxPaths {
+        context.paths.clone()
+    }
+}
+
+async fn stack_command_with_factory(
+    cli: &Cli,
+    output: &Output,
+    repository: &Path,
+    command: StackCommand,
+    cancellation: &OperationCancellation,
+    factory: &dyn RemoteStackFactory,
+) -> Result<()> {
+    let remote_registry = matches!(&command, StackCommand::List(args) if args.remote)
+        || matches!(&command, StackCommand::Prune(_));
+    if !remote_registry {
+        let workspace = crate::stack::WorkspaceContext::load(repository)?;
+        if !crate::stack::command_requests_workspace_branch(&workspace.config, &command) {
+            return crate::stack::dispatch(cli, output, repository, command, cancellation).await;
+        }
+        confirm_workspace_branch(cli)?;
+        if cli.dry_run {
+            return crate::stack::dispatch(cli, output, repository, command, cancellation).await;
+        }
+        let descriptor = workspace
+            .config
+            .state
+            .get("postgres")
+            .and_then(|state| state.branch.as_ref())
+            .ok_or_else(|| {
+                StackErrorCode::WorkspaceBranchXataInvalid
+                    .error("postgres branch mode requires a strict Xata descriptor")
+            })?;
+        let requested_environment = match &command {
+            StackCommand::Up(args) => args.environment.environment.as_deref(),
+            StackCommand::Exec(args) => args.environment.environment.as_deref(),
+            _ => None,
+        };
+        let selected_environment =
+            crate::stack::selected_environment(repository, requested_environment, false).await?;
+        descriptor.validate_target(&selected_environment)?;
+        let api_key =
+            crate::stack::materialize_workspace_xata_api_key(&workspace.config, cancellation)
+                .await?;
+        let materialized_at = Instant::now();
+        let remote = descriptor.xata_remote()?;
+        let provider = workspace_xata_client(
+            descriptor,
+            &remote,
+            FreshWorkspaceXataCredential {
+                api_key: &api_key,
+                materialized_at,
+            },
+            Instant::now(),
+        )?;
+        let parents = provider
+            .list_branches(&descriptor.organization, &descriptor.project)
+            .await?
+            .into_iter()
+            .filter(|branch| branch.name == descriptor.base_branch)
+            .collect::<Vec<_>>();
+        let [parent] = parents.as_slice() else {
+            return Err(StackErrorCode::WorkspaceBranchIdentityUnverified.error(
+                "the configured Xata base branch did not resolve to exactly one immutable ID",
+            ));
+        };
+        return crate::stack::dispatch_with_workspace_branch(
+            cli,
+            output,
+            repository,
+            command,
+            cancellation,
+            Some(crate::stack::WorkspaceBranchDependencies {
+                provider: provider.as_ref(),
+                stamp_runner: factory.stamp_runner(),
+                parent_id: parent.id.clone(),
+            }),
+        )
+        .await;
+    }
+    if matches!(&command, StackCommand::Prune(_)) {
+        // Resolve every refusal/approval before configuration-derived remote
+        // dependencies, credentials, provider creation, jobs, or networking.
+        // Dry-run never prompts.
+        factory.confirm_prune(cli)?;
+    }
+
+    // This provider gate is deliberately before CredentialStore construction:
+    // local stack commands and unsupported remote configurations must not load
+    // a secret or authenticate just because a user asked for registry help.
+    let context = ProjectContext::load(repository)?;
+    let targets = crate::stack::remote_xata_targets(&context.config)?;
+    let provider = factory.provider(&context)?;
+    let paths = factory.paths(&context);
+    crate::stack::dispatch_remote(
+        cli,
+        output,
+        command,
+        cancellation,
+        crate::stack::RemoteStackDependencies {
+            config: &context.config,
+            repository: &context.repository,
+            paths: &paths,
+            provider: provider.as_ref(),
+            stamp_runner: factory.stamp_runner(),
+            targets,
+        },
+    )
+    .await
+}
+
+fn confirm_workspace_branch(cli: &Cli) -> Result<()> {
+    confirm(cli, "Create or resume the isolated Xata workspace branch?").map_err(|error| {
+        if matches!(
+            error.code.as_str(),
+            "confirmation_required" | "operation_canceled"
+        ) {
+            StackErrorCode::WorkspaceBranchConfirmationRequired
+                .error("workspace branch creation was not approved")
+        } else {
+            error
+        }
+    })
 }
 
 async fn maybe_update_notice(cli: &Cli, output: &Output) {
@@ -378,7 +511,16 @@ async fn run_project(
     context.config = RepoboxConfig::load(&context.config_path)?;
     let state = state_store(&context.config, &context.paths).load(context.config.project.id)?;
     let record = state_for_environment(&state, &environment)?;
-    let variables = environment_variables(&context.config, record, &credentials)?;
+    let verification_provider = provider(&context.config, &credentials)?;
+    let variables = crate::environment::verified_environment_variables(
+        &context.config,
+        &context.repository,
+        &*verification_provider,
+        record,
+        &credentials,
+        cancellation,
+    )
+    .await?;
     match &context.config.runtime {
         RuntimeConfig::Compose { .. } => {
             let runtime = compose_runtime(&context, &environment, &variables).await?;
@@ -428,44 +570,32 @@ async fn run_project(
                     "Run without --detach, or configure Docker Compose for managed background services.",
                 ));
             }
-            let (program, arguments) = native.command.split_first().ok_or_else(|| {
-                RepoboxError::new(
-                    ErrorKind::Usage,
-                    "native_command_required",
-                    "native runtime command is empty",
-                )
-            })?;
-            let mut command = TokioCommand::new(program);
-            command
-                .args(arguments)
-                .current_dir(context.repository.join(&native.working_directory))
-                .envs(&variables);
-            command.kill_on_drop(true);
-            let child_control = native_child_control(native.interactive, output.json());
-            #[cfg(unix)]
-            configure_native_process_group(&mut command, child_control);
+            let runtime = NativeRuntime::new(
+                environment.clone(),
+                native,
+                &context.repository,
+                output.json(),
+            )?;
+            runtime.start(&variables, false).await?;
             if output.json() {
-                let child = command
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()?;
                 output.stream(
                     "runtime_started",
                     &serde_json::json!({"environment": environment, "runtime": "native"}),
                 )?;
+                let stream = runtime
+                    .take_log_stream(&RuntimeLogOptions {
+                        service: None,
+                        follow: true,
+                        tail: 200,
+                    })
+                    .await?;
                 stream_log_child(
                     output,
-                    child,
+                    stream,
                     LogStreamOptions {
                         interruptible: true,
-                        stderr_service: "native",
-                        compose_format: false,
-                        failure_code: "native_runtime_failed",
-                        process_label: "native runtime",
                         redactor: runtime_redactor(&variables),
                         cancellation: Some(cancellation.clone()),
-                        child_control,
                         output_lock: None,
                     },
                 )
@@ -475,29 +605,7 @@ async fn run_project(
                     &serde_json::json!({"environment": environment, "runtime": "native"}),
                 );
             }
-            let child = command
-                .stdin(if native_inherits_stdin(native.interactive, false) {
-                    Stdio::inherit()
-                } else {
-                    Stdio::null()
-                })
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .spawn()?;
-            let (status, interrupted) =
-                wait_native_runtime_child(child, cancellation, child_control).await?;
-            if interrupted {
-                return Ok(());
-            }
-            if status.success() {
-                Ok(())
-            } else {
-                Err(RepoboxError::new(
-                    ErrorKind::Runtime,
-                    "native_runtime_failed",
-                    format!("native command exited with {status}"),
-                ))
-            }
+            runtime.wait_for_exit(cancellation).await
         }
     }
 }
@@ -510,9 +618,15 @@ async fn dashboard(
     cancellation: &OperationCancellation,
 ) -> Result<()> {
     let redactor = runtime_redactor(variables);
-    let mut child = runtime.spawn_logs(None, true, 200).await?;
-    let stdout = child.stdout.take().expect("logs stdout is piped");
-    let stderr = child.stderr.take().expect("logs stderr is piped");
+    let mut stream = runtime
+        .take_log_stream(&RuntimeLogOptions {
+            service: None,
+            follow: true,
+            tail: 200,
+        })
+        .await?;
+    let stdout = stream.take_stdout().expect("logs stdout is piped");
+    let stderr = stream.take_stderr().expect("logs stderr is piped");
     let (sender, receiver) = mpsc::channel(2_000);
     let stdout_sender = sender.clone();
     let stdout_redactor = redactor.clone();
@@ -530,12 +644,13 @@ async fn dashboard(
         }
     });
     let stderr_sender = sender.clone();
+    let diagnostic_service = stream.diagnostic_service;
     tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if stderr_sender
                 .send(DashboardEvent::Log {
-                    service: "docker".to_owned(),
+                    service: diagnostic_service.to_owned(),
                     line: redactor.redact(&line),
                 })
                 .await
@@ -547,7 +662,7 @@ async fn dashboard(
     });
     let exit_sender = sender;
     tokio::spawn(async move {
-        let code = child.wait().await.ok().and_then(|status| status.code());
+        let code = stream.wait().await.ok().and_then(|status| status.code());
         let _ = exit_sender
             .send(DashboardEvent::ProcessExited { code })
             .await;
@@ -586,19 +701,20 @@ async fn run_compose_json(
         "runtime_started",
         &serde_json::json!({"environment": environment, "runtime": "compose"}),
     )?;
-    let child = runtime.spawn_logs(None, true, 200).await?;
+    let stream = runtime
+        .take_log_stream(&RuntimeLogOptions {
+            service: None,
+            follow: true,
+            tail: 200,
+        })
+        .await?;
     let logs_result = stream_log_child(
         output,
-        child,
+        stream,
         LogStreamOptions {
             interruptible: true,
-            stderr_service: "docker",
-            compose_format: true,
-            failure_code: "compose_logs_failed",
-            process_label: "Docker Compose logs",
             redactor: runtime_redactor(variables),
             cancellation: Some(cancellation.clone()),
-            child_control: RuntimeChildControl::Immediate,
             output_lock: None,
         },
     )
@@ -621,19 +737,20 @@ async fn run_compose_plain(
     cancellation: &OperationCancellation,
 ) -> Result<()> {
     runtime.start(variables, true).await?;
-    let child = runtime.spawn_logs(None, true, 200).await?;
+    let stream = runtime
+        .take_log_stream(&RuntimeLogOptions {
+            service: None,
+            follow: true,
+            tail: 200,
+        })
+        .await?;
     let logs_result = stream_log_child(
         output,
-        child,
+        stream,
         LogStreamOptions {
             interruptible: true,
-            stderr_service: "docker",
-            compose_format: true,
-            failure_code: "compose_logs_failed",
-            process_label: "Docker Compose logs",
             redactor: runtime_redactor(variables),
             cancellation: Some(cancellation.clone()),
-            child_control: RuntimeChildControl::Immediate,
             output_lock: None,
         },
     )
@@ -727,19 +844,20 @@ async fn logs(
     let environment = context.environment(environment_name).await?;
     let variables = available_runtime_variables(&context, &environment)?;
     let runtime = compose_runtime(&context, &environment, &BTreeMap::new()).await?;
-    let child = runtime.spawn_logs(service, follow, tail).await?;
+    let stream = runtime
+        .take_log_stream(&RuntimeLogOptions {
+            service: service.map(str::to_owned),
+            follow,
+            tail,
+        })
+        .await?;
     stream_log_child(
         output,
-        child,
+        stream,
         LogStreamOptions {
             interruptible: follow,
-            stderr_service: "docker",
-            compose_format: true,
-            failure_code: "compose_logs_failed",
-            process_label: "Docker Compose logs",
             redactor: runtime_redactor(&variables),
             cancellation: None,
-            child_control: RuntimeChildControl::Immediate,
             output_lock: None,
         },
     )
@@ -748,312 +866,18 @@ async fn logs(
 
 struct LogStreamOptions {
     interruptible: bool,
-    stderr_service: &'static str,
-    compose_format: bool,
-    failure_code: &'static str,
-    process_label: &'static str,
     redactor: repobox_core::redaction::SecretRedactor,
     cancellation: Option<OperationCancellation>,
-    child_control: RuntimeChildControl,
     output_lock: Option<std::sync::Arc<std::sync::Mutex<()>>>,
-}
-
-struct ManagedRuntimeChild {
-    child: tokio::process::Child,
-    #[cfg(unix)]
-    process_group: Option<nix::unistd::Pid>,
-    control: RuntimeChildControl,
-    active: bool,
-}
-
-impl ManagedRuntimeChild {
-    fn new(child: tokio::process::Child, control: RuntimeChildControl) -> Self {
-        #[cfg(unix)]
-        let process_group = control
-            .isolates_process_group()
-            .then(|| child.id())
-            .flatten()
-            .and_then(|id| i32::try_from(id).ok())
-            .map(nix::unistd::Pid::from_raw);
-        Self {
-            child,
-            #[cfg(unix)]
-            process_group,
-            control,
-            active: true,
-        }
-    }
-
-    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        let status = self.child.wait().await?;
-        self.active = false;
-        #[cfg(unix)]
-        {
-            self.process_group = None;
-        }
-        Ok(status)
-    }
-
-    #[cfg(unix)]
-    fn signal_process_group(&self, signal: nix::sys::signal::Signal) -> std::io::Result<()> {
-        let Some(process_group) = self.process_group else {
-            return Ok(());
-        };
-        match nix::sys::signal::killpg(process_group, signal) {
-            Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
-            Err(error) => Err(std::io::Error::from_raw_os_error(error as i32)),
-        }
-    }
-
-    #[cfg(unix)]
-    fn signal_child(&self, signal: nix::sys::signal::Signal) -> std::io::Result<()> {
-        let Some(pid) = self
-            .child
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .map(nix::unistd::Pid::from_raw)
-        else {
-            return Ok(());
-        };
-        match nix::sys::signal::kill(pid, signal) {
-            Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
-            Err(error) => Err(std::io::Error::from_raw_os_error(error as i32)),
-        }
-    }
-
-    fn send_graceful_interrupt(&mut self) -> std::io::Result<bool> {
-        if !self.control.supports_graceful_interrupt() {
-            self.child.start_kill()?;
-            return Ok(false);
-        }
-        #[cfg(unix)]
-        {
-            match self.control {
-                RuntimeChildControl::NativeIsolated => {
-                    self.signal_process_group(nix::sys::signal::Signal::SIGINT)?;
-                    return Ok(true);
-                }
-                RuntimeChildControl::NativeForeground => {
-                    self.signal_child(nix::sys::signal::Signal::SIGINT)?;
-                    return Ok(true);
-                }
-                RuntimeChildControl::Immediate => {}
-            }
-        }
-        debug_assert!(!self.control.supports_graceful_interrupt());
-        self.child.start_kill()?;
-        Ok(false)
-    }
-
-    fn start_kill(&mut self) -> std::io::Result<()> {
-        #[cfg(unix)]
-        if self.control.isolates_process_group() {
-            self.signal_process_group(nix::sys::signal::Signal::SIGKILL)?;
-        }
-        match self.child.start_kill() {
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
-            result => result,
-        }
-    }
-}
-
-impl Drop for ManagedRuntimeChild {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        #[cfg(unix)]
-        if self.control.isolates_process_group() {
-            let _ = self.signal_process_group(nix::sys::signal::Signal::SIGKILL);
-        }
-        let _ = self.child.start_kill();
-    }
-}
-
-async fn stop_interrupted_runtime(
-    child: &mut ManagedRuntimeChild,
-    delivery: InterruptDelivery,
-) -> Result<(std::process::ExitStatus, bool)> {
-    let control = child.control;
-    let graceful = match delivery {
-        InterruptDelivery::Forward => child.send_graceful_interrupt().map_err(|error| {
-            native_runtime_cleanup_io_error(control, "deliver interrupt", error)
-        })?,
-        InterruptDelivery::ForegroundAlreadySignaled => {
-            debug_assert_eq!(child.control, RuntimeChildControl::NativeForeground);
-            true
-        }
-    };
-    if graceful {
-        if let Ok(status) =
-            tokio::time::timeout(NATIVE_RUNTIME_SHUTDOWN_GRACE_PERIOD, child.wait()).await
-        {
-            return status
-                .map(|status| (status, false))
-                .map_err(|error| native_runtime_cleanup_io_error(control, "reap child", error));
-        }
-        child
-            .start_kill()
-            .map_err(|error| native_runtime_cleanup_io_error(control, "force-stop child", error))?;
-        let status = child.wait().await.map_err(|error| {
-            native_runtime_cleanup_io_error(control, "reap forced child", error)
-        })?;
-        return Ok((status, true));
-    }
-    let status = child
-        .wait()
-        .await
-        .map_err(|error| native_runtime_cleanup_io_error(control, "reap child", error))?;
-    Ok((status, false))
-}
-
-async fn foreground_ctrl_c(control: RuntimeChildControl) -> std::io::Result<()> {
-    if control == RuntimeChildControl::NativeForeground {
-        tokio::signal::ctrl_c().await
-    } else {
-        std::future::pending::<std::io::Result<()>>().await
-    }
-}
-
-async fn wait_native_runtime_child(
-    child: tokio::process::Child,
-    cancellation: &OperationCancellation,
-    control: RuntimeChildControl,
-) -> Result<(std::process::ExitStatus, bool)> {
-    let mut child = ManagedRuntimeChild::new(child, control);
-    let foreground_signal = foreground_ctrl_c(control);
-    tokio::pin!(foreground_signal);
-    tokio::select! {
-        biased;
-        signal = &mut foreground_signal => {
-            signal.map_err(|error| {
-                native_runtime_cleanup_io_error(control, "observe foreground Ctrl-C", error)
-            })?;
-            let (status, forced) = stop_interrupted_runtime(
-                &mut child,
-                InterruptDelivery::ForegroundAlreadySignaled,
-            ).await?;
-            if forced {
-                return Err(native_runtime_forced_cleanup_incomplete(control));
-            }
-            Ok((status, true))
-        }
-        () = cancellation.cancelled() => {
-            let delivery = if control == RuntimeChildControl::NativeForeground {
-                match tokio::time::timeout(
-                    FOREGROUND_SIGNAL_PROPAGATION_GRACE_PERIOD,
-                    &mut foreground_signal,
-                ).await {
-                    Ok(signal) => {
-                        signal.map_err(|error| {
-                            native_runtime_cleanup_io_error(
-                                control,
-                                "observe foreground Ctrl-C",
-                                error,
-                            )
-                        })?;
-                        InterruptDelivery::ForegroundAlreadySignaled
-                    }
-                    Err(_) => InterruptDelivery::Forward,
-                }
-            } else {
-                InterruptDelivery::Forward
-            };
-            let (status, forced) =
-                stop_interrupted_runtime(&mut child, delivery).await?;
-            if forced {
-                return Err(native_runtime_forced_cleanup_incomplete(control));
-            }
-            Ok((status, true))
-        }
-        status = child.wait() => {
-            let status = status?;
-            let interrupted = native_foreground_status_was_interrupted(status, control);
-            Ok((status, interrupted))
-        },
-    }
-}
-
-fn native_foreground_status_was_interrupted(
-    status: std::process::ExitStatus,
-    control: RuntimeChildControl,
-) -> bool {
-    if control != RuntimeChildControl::NativeForeground {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        status.signal() == Some(nix::libc::SIGINT) || status.code() == Some(128 + nix::libc::SIGINT)
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
-}
-
-fn native_runtime_cleanup_io_error(
-    control: RuntimeChildControl,
-    action: &str,
-    error: std::io::Error,
-) -> RepoboxError {
-    let cleanup_target = if cfg!(unix) && control.isolates_process_group() {
-        "isolated process-group cleanup"
-    } else {
-        "child-process cleanup"
-    };
-    native_runtime_cleanup_incomplete(
-        format!("failed to {action} during interruption: {error}"),
-        format!("{cleanup_target} could not be confirmed"),
-    )
-}
-
-fn native_runtime_forced_cleanup_incomplete(control: RuntimeChildControl) -> RepoboxError {
-    let forced_cleanup = if cfg!(unix) && control.isolates_process_group() {
-        "its process group was killed"
-    } else {
-        "the child process was killed"
-    };
-    native_runtime_cleanup_incomplete(
-        format!(
-            "native runtime did not exit within {} seconds",
-            NATIVE_RUNTIME_SHUTDOWN_GRACE_PERIOD.as_secs()
-        ),
-        forced_cleanup,
-    )
-}
-
-fn native_runtime_cleanup_incomplete(
-    detail: impl std::fmt::Display,
-    cleanup_outcome: impl std::fmt::Display,
-) -> RepoboxError {
-    RepoboxError::new(
-        ErrorKind::Runtime,
-        "native_runtime_cleanup_incomplete",
-        format!(
-            "{detail}; {cleanup_outcome}, and independently detached descendants may remain",
-        ),
-    )
-    .with_suggestion(
-        "Inspect the native command's descendants and listening ports before running Repobox again.",
-    )
-}
-
-async fn cancellation_requested(cancellation: Option<&OperationCancellation>) {
-    if let Some(cancellation) = cancellation {
-        cancellation.cancelled().await;
-    } else {
-        std::future::pending::<()>().await;
-    }
 }
 
 async fn stream_log_child(
     output: &Output,
-    child: tokio::process::Child,
+    mut stream: RuntimeLogStream,
     options: LogStreamOptions,
 ) -> Result<()> {
-    let mut child = ManagedRuntimeChild::new(child, options.child_control);
-    let stdout = child.child.stdout.take().expect("logs stdout is piped");
-    let stderr = child.child.stderr.take().expect("logs stderr is piped");
+    let stdout = stream.take_stdout().expect("logs stdout is piped");
+    let stderr = stream.take_stderr().expect("logs stderr is piped");
     let (sender, mut receiver) = mpsc::unbounded_channel::<(bool, String)>();
     let stdout_sender = sender.clone();
     tokio::spawn(async move {
@@ -1097,8 +921,8 @@ async fn stream_log_child(
         let line = redact_runtime_log_line(&options.redactor, &line);
         if output.json() {
             let (service, line) = if is_stderr {
-                (options.stderr_service.to_owned(), line)
-            } else if options.compose_format {
+                (stream.diagnostic_service.to_owned(), line)
+            } else if stream.compose_format {
                 parse_compose_log(&line)
             } else {
                 ("native".to_owned(), line)
@@ -1124,22 +948,20 @@ async fn stream_log_child(
     }
 
     let (status, forced) = if interrupted {
-        stop_interrupted_runtime(&mut child, InterruptDelivery::Forward).await?
+        stream.stop_interrupted(InterruptDelivery::FORWARD).await?
     } else {
-        (child.wait().await?, false)
+        (stream.wait().await?, false)
     };
     if forced {
-        return Err(native_runtime_forced_cleanup_incomplete(
-            options.child_control,
-        ));
+        return Err(native_runtime_forced_cleanup_incomplete(stream.control()));
     }
     if interrupted || status.success() {
         Ok(())
     } else {
         Err(RepoboxError::new(
             ErrorKind::Runtime,
-            options.failure_code,
-            format!("{} exited with {status}", options.process_label),
+            stream.failure_code,
+            format!("{} exited with {status}", stream.process_label),
         ))
     }
 }
@@ -1848,11 +1670,15 @@ async fn jobs(
                         if restart {
                             let state = state_store(&context.config, &context.paths)
                                 .load(context.config.project.id)?;
-                            let variables = environment_variables(
+                            let variables = crate::environment::verified_environment_variables(
                                 &context.config,
+                                &context.repository,
+                                &*provider,
                                 state_for_environment(&state, &job.environment)?,
                                 &credentials,
-                            )?;
+                                cancellation,
+                            )
+                            .await?;
                             let runtime =
                                 compose_runtime(&context, &job.environment, &variables).await?;
                             if output.json() {
@@ -2687,11 +2513,15 @@ async fn pull(
     let mutation = manager.pull(&environment, &options).await?;
     if restart {
         let state = state_store(&context.config, &context.paths).load(context.config.project.id)?;
-        let variables = environment_variables(
+        let variables = crate::environment::verified_environment_variables(
             &context.config,
+            &context.repository,
+            &*provider,
             state_for_environment(&state, &environment)?,
             &credentials,
-        )?;
+            cancellation,
+        )
+        .await?;
         let compose = compose_runtime(&context, &environment, &variables).await?;
         if output.json() {
             compose.start_quiet(&variables).await?;
@@ -2951,18 +2781,22 @@ pub(crate) async fn run_stack_process(
         drop(child);
         return Ok(());
     }
+    let stream = RuntimeLogStream::new(
+        child,
+        child_control,
+        false,
+        "stack",
+        "native_runtime_failed",
+        "stack exec process",
+    )
+    .await?;
     stream_log_child(
         output,
-        child,
+        stream,
         LogStreamOptions {
             interruptible: true,
-            stderr_service: "stack",
-            compose_format: false,
-            failure_code: "native_runtime_failed",
-            process_label: "stack exec process",
             redactor,
             cancellation: Some(cancellation.clone()),
-            child_control,
             output_lock: Some(options.output_lock),
         },
     )
@@ -3369,14 +3203,50 @@ fn xata_defaults(remote: &RemoteServiceConfig) -> Result<XataDefaults> {
     ))
 }
 
+fn construct_xata_client(
+    remote: &RemoteServiceConfig,
+    credentials: XataCredentials,
+) -> Result<Box<dyn DatabaseProvider>> {
+    let RemoteServiceConfig::Xata { .. } = remote else {
+        return Err(StackErrorCode::WorkspaceBranchXataInvalid
+            .error("workspace branch provider must be Xata"));
+    };
+    Ok(Box::new(XataClient::new(
+        credentials,
+        xata_defaults(remote)?,
+    )?))
+}
+
+struct FreshWorkspaceXataCredential<'a> {
+    api_key: &'a str,
+    materialized_at: Instant,
+}
+
+fn workspace_xata_client(
+    descriptor: &StateBranchConfig,
+    configured: &RemoteServiceConfig,
+    credential: FreshWorkspaceXataCredential<'_>,
+    now: Instant,
+) -> Result<Box<dyn DatabaseProvider>> {
+    descriptor.validate_xata()?;
+    let expected = descriptor.xata_remote()?;
+    if &expected != configured
+        || credential.api_key.is_empty()
+        || credential.api_key.trim() != credential.api_key
+        || now.saturating_duration_since(credential.materialized_at) > Duration::from_secs(30)
+    {
+        return Err(StackErrorCode::WorkspaceBranchXataInvalid.error(
+            "workspace Xata descriptor and freshly materialized credential did not pass the construction boundary",
+        ));
+    }
+    construct_xata_client(configured, XataCredentials::new(credential.api_key))
+}
+
 fn provider(config: &RepoboxConfig, store: &CredentialStore) -> Result<Box<dyn DatabaseProvider>> {
     match provider_remote(config)? {
         Some(remote @ RemoteServiceConfig::Xata { .. }) => {
             let (credentials, _) = store.xata_credentials()?;
-            Ok(Box::new(XataClient::new(
-                credentials,
-                xata_defaults(remote)?,
-            )?))
+            construct_xata_client(remote, credentials)
         }
         Some(RemoteServiceConfig::Planetscale { .. }) | None => {
             let (credentials, _) = store.provider_credentials()?;
@@ -3387,10 +3257,9 @@ fn provider(config: &RepoboxConfig, store: &CredentialStore) -> Result<Box<dyn D
 
 fn planning_provider(config: &RepoboxConfig) -> Result<Box<dyn DatabaseProvider>> {
     match provider_remote(config)? {
-        Some(remote @ RemoteServiceConfig::Xata { .. }) => Ok(Box::new(XataClient::new(
-            XataCredentials::new("planning-only"),
-            xata_defaults(remote)?,
-        )?)),
+        Some(remote @ RemoteServiceConfig::Xata { .. }) => {
+            construct_xata_client(remote, XataCredentials::new("planning-only"))
+        }
         Some(RemoteServiceConfig::Planetscale { .. }) | None => Ok(Box::new(
             PlanetScaleClient::new(PlanetScaleCredentials::service_token("", ""))?,
         )),
@@ -3398,10 +3267,23 @@ fn planning_provider(config: &RepoboxConfig) -> Result<Box<dyn DatabaseProvider>
 }
 
 fn confirm(cli: &Cli, message: &str) -> Result<()> {
+    confirm_with(cli, message, io::stdin().is_terminal(), || {
+        let mut response = String::new();
+        io::stdin().read_line(&mut response)?;
+        Ok(response)
+    })
+}
+
+fn confirm_with(
+    cli: &Cli,
+    message: &str,
+    interactive: bool,
+    mut read_response: impl FnMut() -> Result<String>,
+) -> Result<()> {
     if cli.dry_run || cli.yes {
         return Ok(());
     }
-    if cli.no_input || !io::stdin().is_terminal() {
+    if cli.no_input || !interactive {
         return Err(
             RepoboxError::new(ErrorKind::Usage, "confirmation_required", message)
                 .with_suggestion("Review with `--dry-run --json`, then rerun with `--yes`."),
@@ -3409,8 +3291,7 @@ fn confirm(cli: &Cli, message: &str) -> Result<()> {
     }
     eprint!("{message} [y/N] ");
     io::stderr().flush()?;
-    let mut response = String::new();
-    io::stdin().read_line(&mut response)?;
+    let response = read_response()?;
     if matches!(response.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
         Ok(())
     } else {
@@ -3513,26 +3394,389 @@ fn read_telemetry(path: &Path) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::path::PathBuf;
-    #[cfg(target_os = "linux")]
-    use std::process::Stdio;
-    #[cfg(target_os = "linux")]
-    use std::time::Duration;
+    use std::future::Future;
+    use std::path::Path;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
-    use repobox_core::config::{NativeConfig, RepoboxConfig, RuntimeConfig};
+    use async_trait::async_trait;
+    use repobox_core::config::{NativeConfig, RemoteServiceConfig, RepoboxConfig, RuntimeConfig};
+    use repobox_core::identity::{namespace_prefix, provider_branch_name};
+    use repobox_core::paths::RepoboxPaths;
+    use repobox_core::provider::{
+        Branch, CreateBranchRequest, Database, DatabaseProvider, ObservedBranch,
+        ObservedBranchListing, ProviderCapabilities,
+    };
+    use repobox_core::workspace::StateBranchConfig;
     use repobox_core::{ErrorKind, RepoboxError};
-    #[cfg(target_os = "linux")]
-    use tokio::process::Command as TokioCommand;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::PathBuf;
 
     use super::{
-        AuthPending, OperationCancellation, RuntimeChildControl, agent_runtime_guidance,
-        compose_runtime_variables, database_connection_guidance, finish_compose_shutdown,
-        native_child_control, native_inherits_stdin, native_runtime_cleanup_io_error,
-        planning_provider, stack_process_needs_runtime_environment,
+        AuthPending, FreshWorkspaceXataCredential, OperationCancellation, RemoteStackFactory,
+        agent_runtime_guidance, compose_runtime_variables, confirm_with,
+        database_connection_guidance, finish_compose_shutdown, planning_provider,
+        stack_command_with_factory, stack_process_needs_runtime_environment, workspace_xata_client,
     };
-    #[cfg(target_os = "linux")]
-    use super::{configure_native_process_group, wait_native_runtime_child};
+
+    #[test]
+    fn workspace_xata_factory_adapter_rejects_empty_planetscale_mismatch_and_stale_credential_before_construction()
+     {
+        let descriptor = StateBranchConfig {
+            provider: "xata".to_owned(),
+            organization: "org".to_owned(),
+            project: "project".to_owned(),
+            base_branch: "preprod".to_owned(),
+            region: "us-west-2".to_owned(),
+            instance_type: "xata.small".to_owned(),
+            postgres_version: "18".to_owned(),
+            replicas: 1,
+            runtime_role: "pepper_app".to_owned(),
+        };
+        let remote = descriptor.xata_remote().unwrap();
+        let now = Instant::now();
+        assert_eq!(
+            workspace_xata_client(
+                &descriptor,
+                &remote,
+                FreshWorkspaceXataCredential {
+                    api_key: "",
+                    materialized_at: now
+                },
+                now
+            )
+            .err()
+            .unwrap()
+            .code,
+            "workspace_branch_xata_invalid"
+        );
+        let planetscale = RemoteServiceConfig::planetscale("org", "db", "main", "PS-10");
+        assert!(
+            workspace_xata_client(
+                &descriptor,
+                &planetscale,
+                FreshWorkspaceXataCredential {
+                    api_key: "key",
+                    materialized_at: now
+                },
+                now
+            )
+            .is_err()
+        );
+        let mut mismatch = descriptor.clone();
+        mismatch.project = "other".to_owned();
+        assert!(
+            workspace_xata_client(
+                &mismatch,
+                &remote,
+                FreshWorkspaceXataCredential {
+                    api_key: "key",
+                    materialized_at: now
+                },
+                now
+            )
+            .is_err()
+        );
+        assert!(
+            workspace_xata_client(
+                &descriptor,
+                &remote,
+                FreshWorkspaceXataCredential {
+                    api_key: "key",
+                    materialized_at: now.checked_sub(Duration::from_secs(31)).unwrap()
+                },
+                now
+            )
+            .is_err()
+        );
+        assert_eq!(
+            workspace_xata_client(
+                &descriptor,
+                &remote,
+                FreshWorkspaceXataCredential {
+                    api_key: "key",
+                    materialized_at: now
+                },
+                now
+            )
+            .unwrap()
+            .name(),
+            "xata"
+        );
+    }
+    use crate::cli::{
+        Cli, ColorChoice, EnvironmentSelector, StackCommand, StackListArgs, StackPruneArgs,
+    };
+    use crate::output::Output;
+    use crate::stamp::{StampIdentity, StampRequest, StampRunner};
+    use url::Url;
+
+    #[derive(Clone)]
+    struct AppFakeProvider {
+        branch: ObservedBranch,
+        present: Arc<AtomicBool>,
+        network_reads: Arc<AtomicUsize>,
+        deletes: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl DatabaseProvider for AppFakeProvider {
+        fn name(&self) -> &'static str {
+            "fake-xata"
+        }
+
+        async fn validate_auth(&self) -> repobox_core::Result<ProviderCapabilities> {
+            Ok(ProviderCapabilities::default())
+        }
+
+        async fn list_databases(&self, _organization: &str) -> repobox_core::Result<Vec<Database>> {
+            unreachable!("not used by stack routing proof")
+        }
+
+        async fn list_branches(
+            &self,
+            _organization: &str,
+            _database: &str,
+        ) -> repobox_core::Result<Vec<Branch>> {
+            unreachable!("observed listing is required")
+        }
+
+        async fn get_branch(
+            &self,
+            _organization: &str,
+            _database: &str,
+            _branch: &str,
+        ) -> repobox_core::Result<Branch> {
+            unreachable!("observed lookup is required")
+        }
+
+        async fn create_branch(
+            &self,
+            _request: &CreateBranchRequest,
+        ) -> repobox_core::Result<Branch> {
+            unreachable!("not used by stack routing proof")
+        }
+
+        async fn rename_branch(
+            &self,
+            _organization: &str,
+            _database: &str,
+            _branch: &str,
+            _new_name: &str,
+        ) -> repobox_core::Result<Branch> {
+            unreachable!("not used by stack routing proof")
+        }
+
+        async fn delete_branch(
+            &self,
+            _organization: &str,
+            _database: &str,
+            _branch: &str,
+        ) -> repobox_core::Result<()> {
+            unreachable!("immutable delete is required")
+        }
+
+        async fn list_observed_branches(
+            &self,
+            _organization: &str,
+            _database: &str,
+        ) -> repobox_core::Result<ObservedBranchListing> {
+            self.network_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(ObservedBranchListing {
+                branches: vec![self.branch.branch.clone()],
+                observed_at: self.branch.observed_at,
+            })
+        }
+
+        async fn get_observed_branch(
+            &self,
+            _organization: &str,
+            _database: &str,
+            _branch_id: &str,
+        ) -> repobox_core::Result<ObservedBranch> {
+            self.network_reads.fetch_add(1, Ordering::SeqCst);
+            if self.present.load(Ordering::SeqCst) {
+                Ok(self.branch.clone())
+            } else {
+                Err(RepoboxError::new(
+                    ErrorKind::NotFound,
+                    "branch_not_found",
+                    "fake branch absent",
+                ))
+            }
+        }
+
+        async fn delete_branch_by_id(
+            &self,
+            _organization: &str,
+            _database: &str,
+            _branch_id: &str,
+        ) -> repobox_core::Result<()> {
+            self.deletes.fetch_add(1, Ordering::SeqCst);
+            self.present.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn direct_connection_url(
+            &self,
+            _organization: &str,
+            _database: &str,
+            _branch: &str,
+        ) -> repobox_core::Result<Url> {
+            self.network_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(Url::parse("postgresql://localhost/fake").unwrap())
+        }
+    }
+
+    struct AppFakeStamp {
+        identity: StampIdentity,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl StampRunner for AppFakeStamp {
+        fn write<'a>(
+            &'a self,
+            _repository: &'a Path,
+            _direct_url: &'a Url,
+            _request: &'a StampRequest,
+            _cancellation: &'a OperationCancellation,
+        ) -> Pin<Box<dyn Future<Output = repobox_core::Result<()>> + Send + 'a>> {
+            Box::pin(async { unreachable!("not used by stack routing proof") })
+        }
+
+        fn verify<'a>(
+            &'a self,
+            _repository: &'a Path,
+            _direct_url: &'a Url,
+            _request: &'a StampRequest,
+            _cancellation: &'a OperationCancellation,
+        ) -> Pin<Box<dyn Future<Output = repobox_core::Result<()>> + Send + 'a>> {
+            Box::pin(async { unreachable!("not used by stack routing proof") })
+        }
+
+        fn runtime_role<'a>(
+            &'a self,
+            _repository: &'a Path,
+            _direct_url: &'a Url,
+            _request: &'a StampRequest,
+            _role: &'a str,
+            _password: &'a str,
+            _cancellation: &'a OperationCancellation,
+        ) -> Pin<Box<dyn Future<Output = repobox_core::Result<Url>> + Send + 'a>> {
+            Box::pin(async { unreachable!("not used by stack routing proof") })
+        }
+
+        fn inspect<'a>(
+            &'a self,
+            _repository: &'a Path,
+            _direct_url: &'a Url,
+            _cancellation: &'a OperationCancellation,
+        ) -> Pin<Box<dyn Future<Output = repobox_core::Result<StampIdentity>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                Ok(self.identity.clone())
+            })
+        }
+    }
+
+    struct CountingRemoteFactory {
+        credential_loads: Arc<AtomicUsize>,
+        provider_calls: Arc<AtomicUsize>,
+        network_reads: Arc<AtomicUsize>,
+        deletes: Arc<AtomicUsize>,
+        stamp_reads: Arc<AtomicUsize>,
+        provider: AppFakeProvider,
+        stamp: AppFakeStamp,
+        interactive: bool,
+        response: &'static str,
+        paths: RepoboxPaths,
+    }
+
+    impl CountingRemoteFactory {
+        fn new(interactive: bool, response: &'static str) -> Self {
+            let project_id = uuid::Uuid::parse_str("018f2c9a-1234-7123-8123-123456789abc").unwrap();
+            let environment = "feature-app-routing";
+            let name = provider_branch_name(project_id, environment).unwrap();
+            let created_at = chrono::Utc::now() - chrono::Duration::hours(100);
+            let branch = ObservedBranch {
+                branch: Branch {
+                    id: "branch-id-app-routing".to_owned(),
+                    name: name.clone(),
+                    state: "ready".to_owned(),
+                    ready: true,
+                    production: false,
+                    created_at,
+                },
+                observed_at: created_at + chrono::Duration::hours(100),
+            };
+            let network_reads = Arc::new(AtomicUsize::new(0));
+            let deletes = Arc::new(AtomicUsize::new(0));
+            let stamp_reads = Arc::new(AtomicUsize::new(0));
+            let root = tempfile::tempdir().unwrap().keep();
+            Self {
+                credential_loads: Arc::new(AtomicUsize::new(0)),
+                provider_calls: Arc::new(AtomicUsize::new(0)),
+                network_reads: Arc::clone(&network_reads),
+                deletes: Arc::clone(&deletes),
+                stamp_reads: Arc::clone(&stamp_reads),
+                provider: AppFakeProvider {
+                    branch,
+                    present: Arc::new(AtomicBool::new(true)),
+                    network_reads,
+                    deletes,
+                },
+                stamp: AppFakeStamp {
+                    identity: StampIdentity {
+                        project_id,
+                        environment: environment.to_owned(),
+                        provider: "xata".to_owned(),
+                        organization: "acme".to_owned(),
+                        database_name: "prj_demo".to_owned(),
+                        branch: name,
+                        namespace: namespace_prefix(project_id, environment).unwrap(),
+                        source_branch: environment.to_owned(),
+                    },
+                    reads: stamp_reads,
+                },
+                interactive,
+                response,
+                paths: RepoboxPaths {
+                    config_dir: root.join("config"),
+                    state_dir: root.join("state"),
+                    cache_dir: root.join("cache"),
+                },
+            }
+        }
+    }
+
+    impl RemoteStackFactory for CountingRemoteFactory {
+        fn confirm_prune(&self, cli: &Cli) -> repobox_core::Result<()> {
+            confirm_with(cli, "confirm?", self.interactive, || {
+                Ok(self.response.to_owned())
+            })
+        }
+
+        fn provider(
+            &self,
+            _context: &crate::context::ProjectContext,
+        ) -> repobox_core::Result<Box<dyn DatabaseProvider>> {
+            self.credential_loads.fetch_add(1, Ordering::SeqCst);
+            self.provider_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(self.provider.clone()))
+        }
+
+        fn stamp_runner(&self) -> &dyn crate::stamp::StampRunner {
+            &self.stamp
+        }
+
+        fn paths(&self, _context: &crate::context::ProjectContext) -> RepoboxPaths {
+            self.paths.clone()
+        }
+    }
 
     #[test]
     fn stack_process_environment_allowlist_excludes_parent_credentials() {
@@ -3607,52 +3851,6 @@ mod tests {
     }
 
     #[test]
-    fn interactive_native_human_output_stays_in_foreground_process_group() {
-        assert_eq!(
-            native_child_control(true, false),
-            RuntimeChildControl::NativeForeground
-        );
-        assert_eq!(
-            native_child_control(true, true),
-            RuntimeChildControl::NativeIsolated
-        );
-        assert_eq!(
-            native_child_control(false, false),
-            RuntimeChildControl::NativeIsolated
-        );
-        assert!(native_inherits_stdin(true, false));
-        assert!(!native_inherits_stdin(false, false));
-        assert!(!native_inherits_stdin(true, true));
-    }
-
-    #[test]
-    fn child_control_graceful_signal_capability_is_platform_accurate() {
-        assert!(!RuntimeChildControl::Immediate.supports_graceful_interrupt());
-        assert_eq!(
-            RuntimeChildControl::NativeForeground.supports_graceful_interrupt(),
-            cfg!(unix)
-        );
-        assert_eq!(
-            RuntimeChildControl::NativeIsolated.supports_graceful_interrupt(),
-            cfg!(unix)
-        );
-    }
-
-    #[test]
-    fn native_interruption_io_failure_preserves_cleanup_diagnostic() {
-        let error = native_runtime_cleanup_io_error(
-            RuntimeChildControl::NativeIsolated,
-            "reap forced child",
-            std::io::Error::other("waitpid failed"),
-        );
-
-        assert_eq!(error.code, "native_runtime_cleanup_incomplete");
-        assert!(error.message.contains("reap forced child"));
-        assert!(error.message.contains("waitpid failed"));
-        assert!(error.message.contains("cleanup could not be confirmed"));
-    }
-
-    #[test]
     fn agent_runtime_guidance_uses_detach_only_for_compose() {
         let compose = RepoboxConfig::new_compose("compose", vec![PathBuf::from("compose.yml")]);
         let (_, detach_supported, command) = agent_runtime_guidance(Some(&compose));
@@ -3724,6 +3922,358 @@ services:
         assert_eq!(guidance["port"], 5432);
         assert_eq!(guidance["pooler_allowed"], false);
         assert_eq!(guidance["tls_mode"], "verify-full");
+    }
+
+    #[tokio::test]
+    async fn stack_remote_dependencies_are_xata_only_and_local_paths_are_provider_free() {
+        let mut config = RepoboxConfig::from_yaml(
+            r#"
+version: 1
+project:
+  id: 018f2c9a-1234-7123-8123-123456789abc
+  name: demo
+runtime:
+  driver: native
+  native: { command: ["true"] }
+services:
+  primary:
+    kind: postgres
+    primary: true
+    local: {}
+    remote: { provider: xata, organization: acme, project: prj_demo, base_branch: release }
+    env: { pooled: DATABASE_URL, direct: DIRECT_DATABASE_URL }
+  replica:
+    kind: postgres
+    primary: false
+    local: {}
+    remote: { provider: xata, organization: acme, project: prj_demo, base_branch: preprod }
+    env: { pooled: REPLICA_URL, direct: REPLICA_DIRECT_URL }
+"#,
+        )
+        .unwrap();
+        let targets = crate::stack::remote_xata_targets(&config).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].organization, "acme");
+        assert_eq!(targets[0].database, "prj_demo");
+        assert_eq!(targets[0].base_branches, ["preprod", "release"]);
+
+        let repobox_core::config::RemoteServiceConfig::Xata { project, .. } =
+            &mut config.services.get_mut("replica").unwrap().remote
+        else {
+            unreachable!()
+        };
+        *project = "prj_other".to_owned();
+        let targets = crate::stack::remote_xata_targets(&config).unwrap();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].database, "prj_demo");
+        assert_eq!(targets[1].database, "prj_other");
+
+        let factory = CountingRemoteFactory::new(false, "");
+        let repository = tempfile::tempdir().unwrap();
+        let local = stack_command_with_factory(
+            &Cli {
+                dry_run: false,
+                json: false,
+                yes: false,
+                no_input: true,
+                repo: None,
+                color: ColorChoice::Never,
+                command: None,
+            },
+            &Output::new(false, ColorChoice::Never),
+            repository.path(),
+            StackCommand::List(StackListArgs {
+                environment: EnvironmentSelector::default(),
+                remote: false,
+            }),
+            &OperationCancellation::default(),
+            &factory,
+        )
+        .await;
+        assert_eq!(local.unwrap_err().code, "workspace_manifest_not_found");
+        assert_eq!(factory.credential_loads.load(Ordering::SeqCst), 0);
+        assert_eq!(factory.provider_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(factory.network_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(factory.deletes.load(Ordering::SeqCst), 0);
+
+        for (label, dry_run, yes, no_input, interactive, response, expected) in [
+            ("yes", false, true, true, false, "", Ok(())),
+            ("dry_run", true, false, true, false, "", Ok(())),
+            (
+                "no_input",
+                false,
+                false,
+                true,
+                true,
+                "yes",
+                Err("confirmation_required"),
+            ),
+            (
+                "non_tty",
+                false,
+                false,
+                false,
+                false,
+                "yes",
+                Err("confirmation_required"),
+            ),
+            ("interactive_yes", false, false, false, true, "yes", Ok(())),
+            (
+                "interactive_decline",
+                false,
+                false,
+                false,
+                true,
+                "no",
+                Err("operation_canceled"),
+            ),
+        ] {
+            let decision_cli = Cli {
+                dry_run,
+                json: false,
+                yes,
+                no_input,
+                repo: None,
+                color: ColorChoice::Never,
+                command: None,
+            };
+            let result = confirm_with(&decision_cli, "confirm?", interactive, || {
+                Ok(response.to_owned())
+            });
+            match expected {
+                Ok(()) => assert!(result.is_ok(), "approval row {label}"),
+                Err(code) => assert_eq!(result.unwrap_err().code, code, "approval row {label}"),
+            }
+        }
+
+        fs::write(
+            repository
+                .path()
+                .join(repobox_core::config::CONFIG_FILE_NAME),
+            r#"
+version: 1
+project: { id: 018f2c9a-1234-7123-8123-123456789abc, name: demo }
+runtime: { driver: native, native: { command: ["true"] } }
+services:
+  db:
+    kind: postgres
+    primary: true
+    local: {}
+    remote: { provider: xata, organization: acme, project: prj_demo, base_branch: preprod }
+    env: { pooled: DATABASE_URL, direct: DIRECT_DATABASE_URL }
+"#,
+        )
+        .unwrap();
+
+        for (dry_run, yes) in [(false, true), (true, false)] {
+            let allowed = CountingRemoteFactory::new(false, "");
+            let result = stack_command_with_factory(
+                &Cli {
+                    dry_run,
+                    json: false,
+                    yes,
+                    no_input: true,
+                    repo: None,
+                    color: ColorChoice::Never,
+                    command: None,
+                },
+                &Output::new(false, ColorChoice::Never),
+                repository.path(),
+                StackCommand::Prune(StackPruneArgs {
+                    older_than: Some("72h".to_owned()),
+                }),
+                &OperationCancellation::default(),
+                &allowed,
+            )
+            .await;
+            assert!(result.is_ok());
+            assert_eq!(allowed.credential_loads.load(Ordering::SeqCst), 1);
+            assert_eq!(allowed.provider_calls.load(Ordering::SeqCst), 1);
+            assert!(allowed.network_reads.load(Ordering::SeqCst) > 0);
+            assert!(allowed.stamp_reads.load(Ordering::SeqCst) > 0);
+            assert_eq!(
+                allowed.deletes.load(Ordering::SeqCst),
+                usize::from(!dry_run)
+            );
+        }
+
+        for manifest in [
+            r#"
+version: 1
+project: { id: 018f2c9a-1234-7123-8123-123456789abc, name: demo }
+runtime: { driver: native, native: { command: ["true"] } }
+services:
+  db:
+    kind: postgres
+    primary: true
+    local: {}
+    remote: { provider: planetscale, organization: acme, database: demo, base_branch: main }
+    env: { pooled: DATABASE_URL, direct: DIRECT_DATABASE_URL }
+"#,
+            r#"
+version: 1
+project: { id: 018f2c9a-1234-7123-8123-123456789abc, name: demo }
+runtime: { driver: native, native: { command: ["true"] } }
+services:
+  xata:
+    kind: postgres
+    primary: true
+    local: {}
+    remote: { provider: xata, organization: acme, project: prj_demo, base_branch: preprod }
+    env: { pooled: DATABASE_URL, direct: DIRECT_DATABASE_URL }
+  planetscale:
+    kind: postgres
+    primary: false
+    local: {}
+    remote: { provider: planetscale, organization: acme, database: demo, base_branch: main }
+    env: { pooled: OTHER_URL, direct: OTHER_DIRECT_URL }
+"#,
+        ] {
+            fs::write(
+                repository
+                    .path()
+                    .join(repobox_core::config::CONFIG_FILE_NAME),
+                manifest,
+            )
+            .unwrap();
+            let refused = CountingRemoteFactory::new(false, "");
+            let error = stack_command_with_factory(
+                &Cli {
+                    dry_run: true,
+                    json: false,
+                    yes: false,
+                    no_input: true,
+                    repo: None,
+                    color: ColorChoice::Never,
+                    command: None,
+                },
+                &Output::new(false, ColorChoice::Never),
+                repository.path(),
+                StackCommand::List(StackListArgs {
+                    environment: EnvironmentSelector::default(),
+                    remote: true,
+                }),
+                &OperationCancellation::default(),
+                &refused,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, "provider_operation_unsupported");
+            assert_eq!(refused.credential_loads.load(Ordering::SeqCst), 0);
+            assert_eq!(refused.provider_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(refused.network_reads.load(Ordering::SeqCst), 0);
+            assert_eq!(refused.deletes.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn prune_approval_precedes_remote_dependency_activity() {
+        let cli = Cli {
+            dry_run: false,
+            json: false,
+            yes: false,
+            no_input: true,
+            repo: None,
+            color: ColorChoice::Never,
+            command: None,
+        };
+        let factory = CountingRemoteFactory::new(false, "");
+        let repository = tempfile::tempdir().unwrap();
+        let result = stack_command_with_factory(
+            &cli,
+            &Output::new(false, ColorChoice::Never),
+            repository.path(),
+            StackCommand::Prune(StackPruneArgs {
+                older_than: Some("72h".to_owned()),
+            }),
+            &OperationCancellation::default(),
+            &factory,
+        )
+        .await;
+        assert_eq!(result.unwrap_err().code, "confirmation_required");
+        assert_eq!(factory.credential_loads.load(Ordering::SeqCst), 0);
+        assert_eq!(factory.provider_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(factory.network_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(factory.deletes.load(Ordering::SeqCst), 0);
+
+        fs::write(
+            repository
+                .path()
+                .join(repobox_core::config::CONFIG_FILE_NAME),
+            r#"
+version: 1
+project: { id: 018f2c9a-1234-7123-8123-123456789abc, name: demo }
+runtime: { driver: native, native: { command: ["true"] } }
+services:
+  db:
+    kind: postgres
+    primary: true
+    local: {}
+    remote: { provider: xata, organization: acme, project: prj_demo, base_branch: preprod }
+    env: { pooled: DATABASE_URL, direct: DIRECT_DATABASE_URL }
+"#,
+        )
+        .unwrap();
+
+        for (dry_run, yes, no_input, interactive, response, expected_code) in [
+            (false, true, true, false, "", None),
+            (true, false, true, false, "", None),
+            (
+                false,
+                false,
+                true,
+                true,
+                "yes",
+                Some("confirmation_required"),
+            ),
+            (
+                false,
+                false,
+                false,
+                false,
+                "yes",
+                Some("confirmation_required"),
+            ),
+            (false, false, false, true, "yes", None),
+            (false, false, false, true, "no", Some("operation_canceled")),
+        ] {
+            let decision_cli = Cli {
+                dry_run,
+                json: false,
+                yes,
+                no_input,
+                repo: None,
+                color: ColorChoice::Never,
+                command: None,
+            };
+            let routed = CountingRemoteFactory::new(interactive, response);
+            let decision = stack_command_with_factory(
+                &decision_cli,
+                &Output::new(false, ColorChoice::Never),
+                repository.path(),
+                StackCommand::Prune(StackPruneArgs {
+                    older_than: Some("72h".to_owned()),
+                }),
+                &OperationCancellation::default(),
+                &routed,
+            )
+            .await;
+            if let Some(code) = expected_code {
+                assert_eq!(decision.unwrap_err().code, code);
+                assert_eq!(routed.credential_loads.load(Ordering::SeqCst), 0);
+                assert_eq!(routed.provider_calls.load(Ordering::SeqCst), 0);
+                assert_eq!(routed.network_reads.load(Ordering::SeqCst), 0);
+                assert_eq!(routed.stamp_reads.load(Ordering::SeqCst), 0);
+                assert_eq!(routed.deletes.load(Ordering::SeqCst), 0);
+            } else {
+                assert!(decision.is_ok());
+                assert_eq!(routed.credential_loads.load(Ordering::SeqCst), 1);
+                assert_eq!(routed.provider_calls.load(Ordering::SeqCst), 1);
+                assert!(routed.network_reads.load(Ordering::SeqCst) > 0);
+                assert!(routed.stamp_reads.load(Ordering::SeqCst) > 0);
+                assert_eq!(routed.deletes.load(Ordering::SeqCst), usize::from(!dry_run));
+            }
+        }
     }
 
     #[test]
@@ -3850,125 +4400,5 @@ services:
         assert!(error.message.contains("compose_stop_failed"));
         assert!(error.message.contains("Docker daemon stopped responding"));
         assert_eq!(error.request_id.as_deref(), Some("stop-request"));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn interactive_native_child_inherits_callers_process_group() {
-        let control = native_child_control(true, false);
-        let mut command = TokioCommand::new("sleep");
-        command
-            .arg("30")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        configure_native_process_group(&mut command, control);
-        let mut child = command.spawn().unwrap();
-        let child_pid = nix::unistd::Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap());
-
-        assert_eq!(
-            nix::unistd::getpgid(Some(child_pid)).unwrap(),
-            nix::unistd::getpgrp(),
-            "interactive native child must share the caller's foreground-capable process group"
-        );
-
-        child.kill().await.unwrap();
-        child.wait().await.unwrap();
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn foreground_native_sigint_exit_is_a_clean_interruption() {
-        let control = RuntimeChildControl::NativeForeground;
-        let mut command = TokioCommand::new("sh");
-        command
-            .args(["-c", "kill -INT $$"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        configure_native_process_group(&mut command, control);
-        let child = command.spawn().unwrap();
-        let cancellation = OperationCancellation::default();
-
-        let (status, interrupted) = tokio::time::timeout(Duration::from_secs(2), async move {
-            wait_native_runtime_child(child, &cancellation, control).await
-        })
-        .await
-        .expect("SIGINT-exited child should be reaped promptly")
-        .unwrap();
-
-        assert!(!status.success());
-        assert!(interrupted);
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn assert_native_interrupt_cleans_detached_descendant(control: RuntimeChildControl) {
-        let temp = tempfile::tempdir().unwrap();
-        let pid_path = temp.path().join("detached.pid");
-        let mut command = TokioCommand::new("sh");
-        command
-            .args([
-                "-c",
-                "detached=; \
-                 cleanup() { kill \"$detached\" 2>/dev/null || true; \
-                 wait \"$detached\" 2>/dev/null || true; exit 0; }; \
-                 trap cleanup INT TERM; \
-                 setsid sleep 30 & detached=$!; \
-                 printf '%s' \"$detached\" > \"$1.tmp\"; \
-                 mv \"$1.tmp\" \"$1\"; \
-                 wait \"$detached\"",
-                "sh",
-            ])
-            .arg(&pid_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        configure_native_process_group(&mut command, control);
-        let child = command.spawn().unwrap();
-        let cancellation = OperationCancellation::default();
-        let operation_cancellation = cancellation.clone();
-        let wait = tokio::spawn(async move {
-            wait_native_runtime_child(child, &operation_cancellation, control).await
-        });
-        for _ in 0..100 {
-            if pid_path.is_file() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let detached_pid = std::fs::read_to_string(&pid_path)
-            .unwrap()
-            .parse::<i32>()
-            .unwrap();
-
-        cancellation.cancel();
-        // `wait_native_runtime_child` owns the production cleanup deadline.
-        // A shorter test-only timeout makes this process-scheduling assertion
-        // flaky on contended CI runners without testing a real contract.
-        let (_, interrupted) = wait.await.unwrap().unwrap();
-
-        assert!(interrupted);
-        assert_eq!(
-            nix::sys::signal::kill(nix::unistd::Pid::from_raw(detached_pid), None),
-            Err(nix::errno::Errno::ESRCH),
-            "native wrapper left its detached descendant running"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn isolated_native_interrupt_allows_parent_to_clean_detached_descendant() {
-        assert_native_interrupt_cleans_detached_descendant(RuntimeChildControl::NativeIsolated)
-            .await;
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn foreground_native_interrupt_allows_parent_to_clean_detached_descendant() {
-        assert_native_interrupt_cleans_detached_descendant(RuntimeChildControl::NativeForeground)
-            .await;
     }
 }
