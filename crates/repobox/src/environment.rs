@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use repobox_core::config::{BootstrapMode, RepoboxConfig, RuntimeConfig, ServiceConfig};
-use repobox_core::identity::provider_branch_name;
+use repobox_core::identity::{namespace_prefix, provider_branch_name};
 use repobox_core::jobs::{JobKind, JobRecord, JobStatus, JobStore, StepStatus};
 use repobox_core::output::{DryRunPlan, PlannedCall};
 use repobox_core::provider::{
@@ -39,6 +39,9 @@ const FAILED_STREAM_EXIT_GRACE_PERIOD: Duration = Duration::from_secs(2);
 const DOCKER_CLEANUP_COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
 const LOCAL_POSTGRES_READINESS_TIMEOUT: Duration = Duration::from_mins(1);
 const LOCAL_POSTGRES_READINESS_POLL_INTERVAL: Duration = Duration::from_millis(500);
+// P0-7F and migration 0120 establish grants/default privileges for this
+// inherited application role. A fresh generic login would have no table grants.
+const XATA_RUNTIME_ROLE: &str = "pepper_app";
 const CONTROLLED_COMMAND_SCRIPT: &str = r#"
 child=
 watcher=
@@ -653,6 +656,7 @@ pub struct EnvironmentManager<'a> {
     output: &'a Output,
     readiness: ProviderReadinessPolicy,
     cancellation: OperationCancellation,
+    stamp_runner: &'a dyn crate::stamp::StampRunner,
 }
 
 impl<'a> EnvironmentManager<'a> {
@@ -675,11 +679,18 @@ impl<'a> EnvironmentManager<'a> {
             output,
             readiness: ProviderReadinessPolicy::default(),
             cancellation: OperationCancellation::default(),
+            stamp_runner: &crate::stamp::MANAGED_STAMP_RUNNER,
         }
     }
 
     pub fn with_cancellation(mut self, cancellation: OperationCancellation) -> Self {
         self.cancellation = cancellation;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_stamp_runner(mut self, runner: &'a dyn crate::stamp::StampRunner) -> Self {
+        self.stamp_runner = runner;
         self
     }
 
@@ -855,14 +866,28 @@ impl<'a> EnvironmentManager<'a> {
                     Ok(()) => {
                         state.bootstrapped_services.insert(bootstrap_marker);
                         self.state_store.save(&state)?;
-                        self.provision_service(&provider_branch, &name, &service, options)
-                            .await
+                        self.provision_service_with_job(
+                            environment,
+                            &provider_branch,
+                            &name,
+                            &service,
+                            options,
+                            &mut job,
+                        )
+                        .await
                     }
                     Err(error) => Err(error),
                 }
             } else {
-                self.provision_service(&provider_branch, &name, &service, options)
-                    .await
+                self.provision_service_with_job(
+                    environment,
+                    &provider_branch,
+                    &name,
+                    &service,
+                    options,
+                    &mut job,
+                )
+                .await
             };
             match result {
                 Ok(binding) => {
@@ -1405,24 +1430,31 @@ impl<'a> EnvironmentManager<'a> {
         }
     }
 
-    async fn provision_service(
+    async fn provision_service_with_job(
         &mut self,
+        environment: &str,
         provider_branch: &str,
         service_name: &str,
         service: &ServiceConfig,
         options: &ProvisionOptions,
+        job: &mut JobRecord,
     ) -> Result<DatabaseBinding> {
         self.cancellation.check()?;
         let organization = service.remote.organization();
         let database = service.remote.database();
         let base_branch = service.remote.base_branch();
-        let cluster_size = service.remote.cluster_size().unwrap_or("auto-smallest");
-        let sizes = if cluster_size == "auto-smallest" {
-            self.provider.list_cluster_sizes(organization).await?
+        let xata = self.provider.name() == "xata";
+        let size = if xata {
+            None
         } else {
-            vec![cluster_size.to_owned()]
+            let cluster_size = service.remote.cluster_size().unwrap_or("auto-smallest");
+            let sizes = if cluster_size == "auto-smallest" {
+                self.provider.list_cluster_sizes(organization).await?
+            } else {
+                vec![cluster_size.to_owned()]
+            };
+            Some(select_smallest_size(&sizes)?)
         };
-        let size = select_smallest_size(&sizes)?;
         self.cancellation.check()?;
 
         let database_exists = self
@@ -1430,6 +1462,16 @@ impl<'a> EnvironmentManager<'a> {
             .await?;
         self.cancellation.check()?;
         if !database_exists {
+            if xata {
+                return Err(RepoboxError::new(
+                    ErrorKind::NotFound,
+                    "xata_project_not_found",
+                    format!("Xata project `{organization}/{database}` does not exist"),
+                )
+                .with_suggestion(
+                    "Configure an existing Xata project; Repobox does not create projects implicitly.",
+                ));
+            }
             match service.bootstrap.mode {
                 BootstrapMode::Attach => {
                     return Err(RepoboxError::new(
@@ -1453,7 +1495,7 @@ impl<'a> EnvironmentManager<'a> {
                             organization: organization.to_owned(),
                             name: database.to_owned(),
                             region: None,
-                            cluster_size: size.clone(),
+                            cluster_size: size.clone().expect("PlanetScale has a cluster size"),
                             major_version: None,
                         })
                         .await?;
@@ -1470,6 +1512,7 @@ impl<'a> EnvironmentManager<'a> {
         let key =
             CredentialStore::database_key(self.config.project.id, provider_branch, service_name);
         if branch_exists
+            && self.provider.name() != "xata"
             && optional_database_urls(self.credentials.database_urls(&key))?.is_some()
             && let Some(role) = self
                 .provider
@@ -1493,41 +1536,132 @@ impl<'a> EnvironmentManager<'a> {
 
         if !branch_exists {
             self.cancellation.check()?;
-            let backup = self
-                .latest_backup(
-                    organization,
-                    database,
-                    base_branch,
-                    options.create_backup
-                        || !database_exists
-                        || service.bootstrap.mode == BootstrapMode::Import,
-                    options.wait_for_backup
-                        || !database_exists
-                        || service.bootstrap.mode == BootstrapMode::Import,
-                )
-                .await?;
-            self.cancellation.check()?;
-            self.output.progress(&format!(
-                "restoring {organization}/{database}/{provider_branch} from backup {}",
-                backup.name
-            ));
+            let backup_id = if xata {
+                self.output.progress(&format!(
+                    "forking {organization}/{database}/{base_branch} to {provider_branch}"
+                ));
+                None
+            } else {
+                let backup = self
+                    .latest_backup(
+                        organization,
+                        database,
+                        base_branch,
+                        options.create_backup
+                            || !database_exists
+                            || service.bootstrap.mode == BootstrapMode::Import,
+                        options.wait_for_backup
+                            || !database_exists
+                            || service.bootstrap.mode == BootstrapMode::Import,
+                    )
+                    .await?;
+                self.cancellation.check()?;
+                self.output.progress(&format!(
+                    "restoring {organization}/{database}/{provider_branch} from backup {}",
+                    backup.name
+                ));
+                Some(backup.id)
+            };
             self.provider
                 .create_branch(&CreateBranchRequest {
                     organization: organization.to_owned(),
                     database: database.to_owned(),
                     name: provider_branch.to_owned(),
                     parent_branch: base_branch.to_owned(),
-                    backup_id: Some(backup.id),
-                    cluster_size: Some(size),
+                    backup_id,
+                    cluster_size: size,
                 })
                 .await?;
+            if xata {
+                // Persist ownership immediately after the provider confirms
+                // creation. A resumed job may write a missing stamp only with
+                // this evidence; an unrelated pre-existing branch is verify-only.
+                let step = format!("identity_stamp:{service_name}");
+                set_step_resource(
+                    job,
+                    &step,
+                    serde_json::json!({
+                        "created_by_job": true,
+                        "organization": organization,
+                        "database": database,
+                        "branch": provider_branch,
+                    }),
+                )?;
+                self.jobs.append(job)?;
+            }
             self.wait_for_branch(organization, database, provider_branch)
                 .await?;
             self.cancellation.check()?;
         }
 
         self.cancellation.check()?;
-        let desired_role_name = role_name(provider_branch, service_name);
+        let desired_role_name = if xata {
+            XATA_RUNTIME_ROLE.to_owned()
+        } else {
+            role_name(provider_branch, service_name)
+        };
+        if xata {
+            let direct = self
+                .provider
+                .direct_connection_url(organization, database, provider_branch)
+                .await?;
+            let request = stamp_request(self.config, environment, service, provider_branch);
+            let job_owns_branch = !branch_exists
+                || xata_branch_owned_by_job(
+                    job,
+                    service_name,
+                    organization,
+                    database,
+                    provider_branch,
+                );
+            self.run_create_checkpoint(job, service_name, "identity_stamp", async {
+                if job_owns_branch {
+                    self.stamp_runner
+                        .write(&self.repository, &direct, &request, &self.cancellation)
+                        .await
+                } else {
+                    self.stamp_runner
+                        .verify(&self.repository, &direct, &request, &self.cancellation)
+                        .await
+                }
+            })
+            .await?;
+            let password = format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            );
+            let runtime = self
+                .run_create_checkpoint(job, service_name, "runtime_role", async {
+                    self.stamp_runner
+                        .runtime_role(
+                            &self.repository,
+                            &direct,
+                            &request,
+                            &desired_role_name,
+                            &password,
+                            &self.cancellation,
+                        )
+                        .await
+                })
+                .await?;
+            self.stamp_runner
+                .verify(&self.repository, &direct, &request, &self.cancellation)
+                .await?;
+            self.credentials
+                .store_database_urls(&key, runtime.as_str(), runtime.as_str())?;
+            return Ok(DatabaseBinding {
+                service: service_name.to_owned(),
+                provider: service.remote.provider_name().to_owned(),
+                organization: organization.to_owned(),
+                database: database.to_owned(),
+                branch: provider_branch.to_owned(),
+                role_id: desired_role_name.clone(),
+                role_name: desired_role_name,
+                ready: true,
+                updated_at: Utc::now(),
+            });
+        }
         let existing = self
             .provider
             .list_roles(organization, database, provider_branch)
@@ -1584,6 +1718,59 @@ impl<'a> EnvironmentManager<'a> {
             ready: true,
             updated_at: Utc::now(),
         })
+    }
+
+    #[cfg(test)]
+    async fn provision_service(
+        &mut self,
+        provider_branch: &str,
+        service_name: &str,
+        service: &ServiceConfig,
+        options: &ProvisionOptions,
+    ) -> Result<DatabaseBinding> {
+        let mut job = JobRecord::new(
+            JobKind::EnvironmentCreate,
+            self.config.project.id,
+            "test",
+            [
+                format!("provision:{service_name}"),
+                format!("identity_stamp:{service_name}"),
+                format!("runtime_role:{service_name}"),
+            ],
+        );
+        self.provision_service_with_job(
+            "test",
+            provider_branch,
+            service_name,
+            service,
+            options,
+            &mut job,
+        )
+        .await
+    }
+
+    async fn run_create_checkpoint<T>(
+        &self,
+        job: &mut JobRecord,
+        service: &str,
+        checkpoint: &str,
+        operation: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let step = format!("{checkpoint}:{service}");
+        job.update_step(&step, StepStatus::Running, None)?;
+        self.jobs.append(job)?;
+        match operation.await {
+            Ok(value) => {
+                job.update_step(&step, StepStatus::Succeeded, None)?;
+                self.jobs.append(job)?;
+                Ok(value)
+            }
+            Err(error) => {
+                job.update_step(&step, StepStatus::Failed, Some(error.message.clone()))?;
+                self.jobs.append(job)?;
+                Err(error)
+            }
+        }
     }
 
     async fn pull_service(
@@ -3141,10 +3328,13 @@ fn process_failure_message(
     }
 }
 
-pub fn environment_variables(
+pub async fn verified_environment_variables(
     config: &RepoboxConfig,
+    repository: &std::path::Path,
+    provider: &dyn DatabaseProvider,
     record: &EnvironmentRecord,
     credentials: &CredentialStore,
+    cancellation: &OperationCancellation,
 ) -> Result<BTreeMap<String, String>> {
     if record.status != EnvironmentStatus::Ready {
         return Err(RepoboxError::new(
@@ -3198,12 +3388,44 @@ pub fn environment_variables(
                 "Do not start the runtime with stale credentials. Resume the matching durable job or delete and recreate the environment.",
             ));
         }
+        if service.remote.provider_name() == "xata" {
+            let direct_url = provider
+                .direct_connection_url(organization, database, &expected_branch)
+                .await?;
+            Box::pin(crate::stamp::verify_stamp(
+                repository,
+                &direct_url,
+                &stamp_request(config, &record.name, service, &expected_branch),
+                cancellation,
+            ))
+            .await?;
+        }
         let key = CredentialStore::database_key(config.project.id, &record.provider_branch, name);
         let (pooled, direct) = credentials.database_urls(&key)?;
         variables.insert(service.env.pooled.clone(), pooled);
         variables.insert(service.env.direct.clone(), direct);
     }
     Ok(variables)
+}
+
+fn stamp_request(
+    config: &RepoboxConfig,
+    environment: &str,
+    service: &ServiceConfig,
+    branch: &str,
+) -> crate::stamp::StampRequest {
+    crate::stamp::StampRequest {
+        project_id: config.project.id,
+        environment: environment.to_owned(),
+        provider: service.remote.provider_name().to_owned(),
+        organization: service.remote.organization().to_owned(),
+        database: service.remote.database().to_owned(),
+        branch: branch.to_owned(),
+        namespace: namespace_prefix(config.project.id, environment)
+            .expect("validated environment has a namespace prefix"),
+        source_branch: environment.to_owned(),
+        base_branch: service.remote.base_branch().to_owned(),
+    }
 }
 
 pub fn stored_environment_variables(
@@ -3803,6 +4025,41 @@ fn set_step_resource(job: &mut JobRecord, step: &str, value: serde_json::Value) 
     Ok(())
 }
 
+fn xata_branch_owned_by_job(
+    job: &JobRecord,
+    service: &str,
+    organization: &str,
+    database: &str,
+    branch: &str,
+) -> bool {
+    let step = format!("identity_stamp:{service}");
+    job.steps
+        .iter()
+        .find(|candidate| candidate.name == step)
+        .is_some_and(|checkpoint| {
+            checkpoint
+                .resource
+                .get("created_by_job")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+                && checkpoint
+                    .resource
+                    .get("organization")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(organization)
+                && checkpoint
+                    .resource
+                    .get("database")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(database)
+                && checkpoint
+                    .resource
+                    .get("branch")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(branch)
+        })
+}
+
 fn prepare_create_job_resources(
     job: &mut JobRecord,
     selected: &BTreeMap<String, ServiceConfig>,
@@ -3810,6 +4067,30 @@ fn prepare_create_job_resources(
     resumed: bool,
 ) -> Result<()> {
     for (service_name, service) in selected {
+        if service.remote.provider_name() == "xata" {
+            for checkpoint in ["identity_stamp", "runtime_role"] {
+                let name = format!("{checkpoint}:{service_name}");
+                if !job.steps.iter().any(|step| step.name == name) {
+                    if resumed {
+                        return Err(RepoboxError::new(
+                            ErrorKind::Conflict,
+                            "create_resume_identity_missing",
+                            format!("create job has no `{name}` safety checkpoint"),
+                        )
+                        .with_suggestion(
+                            "Do not resume a pre-stamp Xata create; reconcile or explicitly delete its branch first.",
+                        ));
+                    }
+                    job.steps.push(repobox_core::jobs::JobStep {
+                        name,
+                        status: StepStatus::Pending,
+                        attempts: 0,
+                        message: None,
+                        resource: serde_json::Value::Null,
+                    });
+                }
+            }
+        }
         let step_name = format!("provision:{service_name}");
         let step = job
             .steps
@@ -4056,9 +4337,20 @@ fn job_scope_matches(job: &JobRecord, step_prefix: &str, services: &[String]) ->
     let actual = job
         .steps
         .iter()
+        .filter(|step| step.name.starts_with(step_prefix))
         .map(|step| step.name.clone())
         .collect::<BTreeSet<_>>();
-    expected == actual
+    let safety_steps_are_scoped = job.steps.iter().all(|step| {
+        step.name.starts_with(step_prefix)
+            || ["identity_stamp:", "runtime_role:"]
+                .into_iter()
+                .any(|prefix| {
+                    step.name
+                        .strip_prefix(prefix)
+                        .is_some_and(|service| services.iter().any(|expected| expected == service))
+                })
+    });
+    expected == actual && safety_steps_are_scoped
 }
 
 fn provider_timeout(kind: &str, name: &str) -> RepoboxError {
@@ -4119,18 +4411,88 @@ mod tests {
         delete_role_calls: usize,
         connection_url_calls: usize,
         connection_urls_override: Option<ConnectionUrls>,
+        direct_connection_url: Option<Result<Url>>,
+        direct_connection_url_calls: usize,
         cancel_after_delete: Option<OperationCancellation>,
     }
 
-    #[derive(Default)]
     struct FakeProvider {
+        name: &'static str,
         state: Mutex<FakeProviderState>,
+    }
+
+    impl Default for FakeProvider {
+        fn default() -> Self {
+            Self {
+                name: "planetscale",
+                state: Mutex::new(FakeProviderState::default()),
+            }
+        }
+    }
+
+    impl FakeProvider {
+        fn xata() -> Self {
+            Self {
+                name: "xata",
+                state: Mutex::new(FakeProviderState::default()),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeStampRunner {
+        calls: Mutex<Vec<&'static str>>,
+        roles: Mutex<Vec<String>>,
+    }
+
+    impl crate::stamp::StampRunner for FakeStampRunner {
+        fn write<'a>(
+            &'a self,
+            _repository: &'a std::path::Path,
+            _direct_url: &'a Url,
+            _request: &'a crate::stamp::StampRequest,
+            _cancellation: &'a OperationCancellation,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                self.calls.lock().unwrap().push("stamp");
+                Ok(())
+            })
+        }
+
+        fn verify<'a>(
+            &'a self,
+            _repository: &'a std::path::Path,
+            _direct_url: &'a Url,
+            _request: &'a crate::stamp::StampRequest,
+            _cancellation: &'a OperationCancellation,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                self.calls.lock().unwrap().push("verify");
+                Ok(())
+            })
+        }
+
+        fn runtime_role<'a>(
+            &'a self,
+            _repository: &'a std::path::Path,
+            direct_url: &'a Url,
+            _request: &'a crate::stamp::StampRequest,
+            role: &'a str,
+            _password: &'a str,
+            _cancellation: &'a OperationCancellation,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Url>> + Send + 'a>> {
+            Box::pin(async move {
+                self.calls.lock().unwrap().push("runtime_role");
+                self.roles.lock().unwrap().push(role.to_owned());
+                Ok(direct_url.clone())
+            })
+        }
     }
 
     #[async_trait]
     impl DatabaseProvider for FakeProvider {
         fn name(&self) -> &'static str {
-            "planetscale"
+            self.name
         }
 
         async fn validate_auth(&self) -> Result<ProviderCapabilities> {
@@ -4251,6 +4613,23 @@ mod tests {
                 cancellation.cancel();
             }
             Ok(())
+        }
+
+        async fn direct_connection_url(
+            &self,
+            _organization: &str,
+            _database: &str,
+            _branch: &str,
+        ) -> Result<Url> {
+            let mut state = self.state.lock().unwrap();
+            state.direct_connection_url_calls += 1;
+            state.direct_connection_url.take().unwrap_or_else(|| {
+                Err(RepoboxError::new(
+                    ErrorKind::Usage,
+                    "provider_operation_unsupported",
+                    "direct URL unavailable",
+                ))
+            })
         }
 
         async fn list_backups(
@@ -4524,6 +4903,176 @@ mod tests {
         assert!(!fallback_called.get());
     }
 
+    #[test]
+    fn identity_stamp_job_ledger_checkpoints() {
+        let mut config = test_config();
+        config.services.get_mut("db").unwrap().remote = RemoteServiceConfig::Xata {
+            organization: "test-org".to_owned(),
+            project: "test-project".to_owned(),
+            base_branch: "preprod".to_owned(),
+            region: "us-west-2".to_owned(),
+            instance_type: "xata.small".to_owned(),
+            postgres_version: "18".to_owned(),
+            replicas: 1,
+        };
+        let mut job = JobRecord::new(
+            JobKind::EnvironmentCreate,
+            config.project.id,
+            "feature",
+            ["provision:db"],
+        );
+        let canonical = provider_branch_name(config.project.id, "feature").unwrap();
+        prepare_create_job_resources(&mut job, &config.services, &canonical, false).unwrap();
+        assert!(
+            job.steps
+                .iter()
+                .any(|step| step.name == "identity_stamp:db")
+        );
+        assert!(job.steps.iter().any(|step| step.name == "runtime_role:db"));
+    }
+
+    #[tokio::test]
+    async fn identity_stamp_consumes_provider_direct_url_before_handoff() {
+        let mut config = test_config();
+        set_remote_xata(&mut config.services.get_mut("db").unwrap().remote);
+        let canonical = provider_branch_name(config.project.id, "feature").unwrap();
+        let provider = FakeProvider::xata();
+        {
+            let mut state = provider.state.lock().unwrap();
+            state.databases.push(test_database("prj_test", true));
+            state.branches.push(test_branch(&canonical, true));
+            state.direct_connection_url = Some(Ok(Url::parse(
+                "postgresql://xata:admin@db.example/xata",
+            )
+            .unwrap()));
+        }
+        let runner = FakeStampRunner::default();
+        let temp = tempfile::tempdir().unwrap();
+        let credentials = CredentialStore::new(temp.path().join("credentials.json"));
+        let output = Output::new(false, ColorChoice::Never);
+        let mut manager = EnvironmentManager::new(
+            &config,
+            temp.path(),
+            &provider,
+            &credentials,
+            StateStore::new(temp.path().join("state.json")),
+            JobStore::new(temp.path().join("jobs.jsonl")),
+            &output,
+        )
+        .with_stamp_runner(&runner);
+        let binding = manager
+            .provision_service(
+                &canonical,
+                "db",
+                config.services.get("db").unwrap(),
+                &ProvisionOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(binding.provider, "xata");
+        assert_eq!(
+            *runner.calls.lock().unwrap(),
+            ["verify", "runtime_role", "verify"]
+        );
+        assert_eq!(*runner.roles.lock().unwrap(), [XATA_RUNTIME_ROLE]);
+        assert_eq!(
+            provider.state.lock().unwrap().direct_connection_url_calls,
+            1
+        );
+        let key = CredentialStore::database_key(config.project.id, &canonical, "db");
+        assert!(credentials.database_urls(&key).is_ok());
+
+        // A resumed job with a durable successful-create checkpoint owns the
+        // existing branch and may safely finish the missing stamp write.
+        provider.state.lock().unwrap().direct_connection_url = Some(Ok(Url::parse(
+            "postgresql://xata:admin@db.example/xata",
+        )
+        .unwrap()));
+        let owned_temp = tempfile::tempdir().unwrap();
+        let owned_credentials = CredentialStore::new(owned_temp.path().join("credentials.json"));
+        let owned_runner = FakeStampRunner::default();
+        let mut owned_job = JobRecord::new(
+            JobKind::EnvironmentCreate,
+            config.project.id,
+            "feature",
+            ["provision:db", "identity_stamp:db", "runtime_role:db"],
+        );
+        set_step_resource(
+            &mut owned_job,
+            "identity_stamp:db",
+            serde_json::json!({
+                "created_by_job": true,
+                "organization": "test-org",
+                "database": "prj_test",
+                "branch": canonical,
+            }),
+        )
+        .unwrap();
+        let mut owned_manager = EnvironmentManager::new(
+            &config,
+            owned_temp.path(),
+            &provider,
+            &owned_credentials,
+            StateStore::new(owned_temp.path().join("state.json")),
+            JobStore::new(owned_temp.path().join("jobs.jsonl")),
+            &output,
+        )
+        .with_stamp_runner(&owned_runner);
+        owned_manager
+            .provision_service_with_job(
+                "feature",
+                &canonical,
+                "db",
+                config.services.get("db").unwrap(),
+                &ProvisionOptions::default(),
+                &mut owned_job,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            *owned_runner.calls.lock().unwrap(),
+            ["stamp", "runtime_role", "verify"]
+        );
+
+        let blocked_provider = FakeProvider::xata();
+        {
+            let mut state = blocked_provider.state.lock().unwrap();
+            state.databases.push(test_database("prj_test", true));
+            state.branches.push(test_branch(&canonical, true));
+            state.direct_connection_url = Some(Err(RepoboxError::new(
+                ErrorKind::Usage,
+                "provider_operation_unsupported",
+                "direct URL unavailable",
+            )));
+        }
+        let blocked_runner = FakeStampRunner::default();
+        let blocked_temp = tempfile::tempdir().unwrap();
+        let blocked_credentials =
+            CredentialStore::new(blocked_temp.path().join("credentials.json"));
+        let mut blocked = EnvironmentManager::new(
+            &config,
+            blocked_temp.path(),
+            &blocked_provider,
+            &blocked_credentials,
+            StateStore::new(blocked_temp.path().join("state.json")),
+            JobStore::new(blocked_temp.path().join("jobs.jsonl")),
+            &output,
+        )
+        .with_stamp_runner(&blocked_runner);
+        let error = blocked
+            .provision_service(
+                &canonical,
+                "db",
+                config.services.get("db").unwrap(),
+                &ProvisionOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "provider_operation_unsupported");
+        assert!(blocked_runner.calls.lock().unwrap().is_empty());
+        assert!(blocked_credentials.database_urls(&key).is_err());
+    }
+
     #[tokio::test]
     async fn provision_read_failure_never_rotates_an_existing_role() {
         let config = test_config();
@@ -4674,8 +5223,8 @@ mod tests {
         assert_eq!(error.code, "credential_decode_failed");
     }
 
-    #[test]
-    fn runtime_variables_reject_ready_binding_from_previous_database_config() {
+    #[tokio::test]
+    async fn runtime_variables_reject_ready_binding_from_previous_database_config() {
         let mut config = test_config();
         let canonical = provider_branch_name(config.project.id, "feature").unwrap();
         let temp = tempfile::tempdir().unwrap();
@@ -4693,14 +5242,24 @@ mod tests {
             None,
         );
 
-        let error = environment_variables(&config, &record, &credentials).unwrap_err();
+        let provider = FakeProvider::default();
+        let error = verified_environment_variables(
+            &config,
+            temp.path(),
+            &provider,
+            &record,
+            &credentials,
+            &OperationCancellation::default(),
+        )
+        .await
+        .unwrap_err();
 
         assert_eq!(error.code, "environment_binding_config_mismatch");
         assert!(error.message.contains("new-database"));
     }
 
-    #[test]
-    fn runtime_variables_reject_ready_binding_from_previous_provider() {
+    #[tokio::test]
+    async fn runtime_variables_reject_ready_binding_from_previous_provider() {
         let mut config = test_config();
         let canonical = provider_branch_name(config.project.id, "feature").unwrap();
         let temp = tempfile::tempdir().unwrap();
@@ -4714,7 +5273,17 @@ mod tests {
         set_remote_xata(remote);
         set_remote_identity(remote, None, Some("app"), None);
 
-        let error = environment_variables(&config, &record, &credentials).unwrap_err();
+        let provider = FakeProvider::xata();
+        let error = verified_environment_variables(
+            &config,
+            temp.path(),
+            &provider,
+            &record,
+            &credentials,
+            &OperationCancellation::default(),
+        )
+        .await
+        .unwrap_err();
 
         assert_eq!(error.code, "environment_binding_config_mismatch");
     }

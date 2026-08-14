@@ -9,6 +9,7 @@ mod initialize;
 mod output;
 mod secrets;
 mod stack;
+mod stamp;
 mod tui;
 
 use std::future::Future;
