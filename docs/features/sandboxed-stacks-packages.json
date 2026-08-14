@@ -3036,8 +3036,12 @@
    "size": "M",
    "context": [
     {
-     "path": "../platform/scripts/db_preflight.py",
-     "why": "the canonical sibling-backend --json document shape and exit semantics"
+     "path": "<workspace backend member root>/scripts/db_preflight.py",
+     "why": "the canonical backend-owned --json document shape and exit semantics; the root is resolved from the active workspace context, never from a fixed checkout or cwd"
+    },
+    {
+     "path": "<workspace backend member root>/pyproject.toml and uv.lock",
+     "why": "the locked Neura Python project metadata required beside the preflight script; both must belong to the same resolved backend root"
     },
     {
      "path": "crates/repobox-core/src/redaction.rs",
@@ -3064,7 +3068,7 @@
     {
      "file": "crates/repobox/src/preflight.rs",
      "action": "create",
-     "detail": "`run_preflight(argv, database_url, workdir)` spawns the configured argv with `--json` appended, `DATABASE_URL` passed via env only, and a bounded timeout."
+     "detail": "`run_preflight(argv, database_url, backend_root)` resolves the Neura backend member from the explicit active repository/workspace context, then spawns the configured hook with `--json` appended, `DATABASE_URL` passed via env only, and a bounded timeout. The resolved root is the only child cwd and must contain `scripts/db_preflight.py`, `pyproject.toml`, and `uv.lock`; invoke through that root's locked `uv run --locked` project environment, never an ambient Python environment."
     },
     {
      "file": "crates/repobox/src/preflight.rs",
@@ -3084,12 +3088,12 @@
     {
      "file": "crates/repobox/src/environment.rs",
      "action": "edit",
-     "detail": "Insert a `preflight` job-ledger step between `identity_stamp` and credential handoff; skip cleanly (StepStatus::Skipped) when no preflight argv is configured."
+     "detail": "Insert a `preflight` job-ledger step between `identity_stamp` and credential handoff; skip cleanly (StepStatus::Skipped) when no preflight argv is configured. Carry the P2-5 explicit active repository argument into backend-root resolution: load its workspace context, resolve only the declared `backend` member below that workspace root, and reject missing, escaping, or ambiguous paths before child creation. Never infer from cwd, search parent/sibling directories, read an override environment variable, or substitute another checkout."
     },
     {
      "file": "crates/repobox/src/preflight.rs",
      "action": "edit",
-     "detail": "Tests using a fixture script that emits a passing document, a failing document, malformed output, and a nonzero exit with an empty body."
+     "detail": "Tests use an isolated fake workspace/backend root containing a fixture script plus `pyproject.toml` and `uv.lock`; the fake locked runner records its cwd and argv. Cover passing, failing, malformed, and empty-nonzero documents; prove `--repo PATH`/the explicit repository selects that fixture backend even when cwd and a sibling alternate checkout contain another script; and prove each missing script/project/lock file fails `database_preflight_missing` before child creation."
     },
     {
      "file": "crates/repobox/src/main.rs",
@@ -3106,6 +3110,18 @@
     {
      "check": "preflight tests pass",
      "command": "cargo test -p repobox --locked -- preflight"
+    },
+    {
+     "check": "the preflight runner uses the explicit workspace backend root rather than cwd or another checkout",
+     "command": "cargo test -p repobox --locked -- preflight::tests::uses_explicit_workspace_backend_root_not_cwd"
+    },
+    {
+     "check": "the backend script and locked project metadata are required before child creation",
+     "command": "cargo test -p repobox --locked -- preflight::tests::requires_backend_script_and_locked_project_metadata"
+    },
+    {
+     "check": "P2-6 no longer names the vanished research checkout",
+     "command": "needle='/tmp/repobox-'; needle+='research'; ! jq -r '.packages[] | select(.id == \"P2-6\") | (.. | strings?)' docs/features/sandboxed-stacks-packages.json | rg -F \"$needle\""
     },
     {
      "check": "new error codes documented",
@@ -3130,7 +3146,8 @@
    "agent_brief": "The platform repo ships `scripts/db_preflight.py`, which already encodes hard-won knowledge: the FORCE-RLS role gate, the libpq-vs-asyncpg TLS parameter incompatibility, and the session-state proofs that fail under a transaction pooler. repobox must call it, not reimplement it. Add `crates/repobox/src/preflight.rs` that runs the argv configured in the workspace manifest's `state.postgres.preflight` (P1 delivers that config field), appends `--json`, passes `DATABASE_URL` through the environment only, parses the resulting document, and turns any non-zero exit into a stable `database_preflight_failed` error carrying the failing check names and a suggestion. Every failure mode must fail closed: unparseable output on a zero exit is a failure, not a pass. Wire it as a resumable job-ledger step between the identity stamp and credential handoff, and redact all captured stderr through SecretRedactor with the existing 64 KiB cap.",
    "corrections": [
     "Add 'mod preflight;' to main.rs. Acceptance runs inside a fixture repository (repo root has no .repobox.yml \u2014 bare cargo run exits 3 before any JSON) or as a cargo test case.",
-    "XATA CONNECTIVITY FINDING (verified 2026-08-10 on a dev laptop): psql/libpq HANGS on Xata pgwire's TLS handshake (TCP+SSLRequest succeed, handshake stalls; PGGSSENCMODE=disable does not help). asyncpg with ssl=True connects instantly. Every acceptance check and tooling path that shells to `psql` must instead use the app's asyncpg engine or a python asyncpg probe. Xata control plane over HTTPS 443 (`xata` CLI, org API key) works fine."
+    "XATA CONNECTIVITY FINDING (verified 2026-08-10 on a dev laptop): psql/libpq HANGS on Xata pgwire's TLS handshake (TCP+SSLRequest succeed, handshake stalls; PGGSSENCMODE=disable does not help). asyncpg with ssl=True connects instantly. Every acceptance check and tooling path that shells to `psql` must instead use the app's asyncpg engine or a python asyncpg probe. Xata control plane over HTTPS 443 (`xata` CLI, org API key) works fine.",
+    "SUPERSEDING BACKEND-ROOT CONTRACT (2026-08-14): This overrides the drafted prompt's vanished research-checkout first-read path and any implication that a sibling checkout, cwd, parent search, PATH-discovered script, or environment override is acceptable. The active repository passed by the P2-5 boundary is authoritative: load that repository's workspace manifest, resolve exactly its declared `backend` member under the workspace root, canonicalize and containment-check it, and require that exact root to contain `scripts/db_preflight.py`, `pyproject.toml`, and `uv.lock`. Run only there through `uv run --locked`; fail closed as `database_preflight_missing` before spawning when the manifest/member/root/script/project/lock/runner is unavailable or escapes the workspace. Use no arbitrary alternate checkout. The P2-6 tests must build isolated fake workspace/backend roots and prove the selected root/cwd/argv derives from the explicit repository even when cwd and a sibling contain decoy scripts; they must prove every required artifact is checked before child creation."
    ]
   },
   {
