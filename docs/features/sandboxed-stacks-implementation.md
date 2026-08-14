@@ -37,7 +37,7 @@ Product-side agent-friendliness is enforced per package: `--json/--dry-run/--yes
 | **P3** — containers | P3-1…P3-8, incl. P3-4A | repobox | Transform parity on stop/restart/logs/status, supervision extraction, ownership-bounded destructive Compose cleanup, `repobox-runtime-native`, N-instance supervisor, multi-member compose, TUI panes |
 | **P4** — hosted + images | P4-1…P4-8 | all three | `repobox-runtime-railway` (`--hosted`), WorkOS wildcard, GHCR publishing, `image:` binding mode. **Deferrable**; D10/D11 gated |
 | **AX** — agent experience + protocol | AX-1…AX-7 | repobox | Ledger + PR template, `verify-package.sh`, wire types + schemas, error-code catalog, agent-context workspace block, golden files, docs refresh |
-| **Gate** | P1-EXIT | platform | Deletes the spike, repoints SETUP.md, dates the ADR |
+| **Gate** | P1-EXIT | platform | Deletes the spike, repoints SETUP.md, and removes only launcher-dependent tests while preserving the collected runtime-role/branch-smoke suite |
 
 **Phase gates:**
 
