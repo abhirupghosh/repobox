@@ -177,16 +177,38 @@ fn read_xata_request(stream: &mut TcpStream) -> Result<XataRequest, XataRequestE
         if version != "HTTP/1.1" {
             return Err(XataRequestError::Malformed("HTTP version is unsupported"));
         }
-        let content_length = headers
-            .lines()
-            .skip(1)
-            .filter_map(|line| line.split_once(':'))
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+        let mut content_length = None;
+        for line in headers.lines().skip(1) {
+            let (name, value) = line
+                .split_once(':')
+                .ok_or(XataRequestError::Malformed("header line is invalid"))?;
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+            {
+                return Err(XataRequestError::Malformed("header name is invalid"));
+            }
+            if !name.eq_ignore_ascii_case("content-length") {
+                continue;
+            }
+            if content_length.is_some() {
+                return Err(XataRequestError::Malformed(
+                    "Content-Length appears more than once",
+                ));
+            }
+            let value = value.trim();
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(XataRequestError::Malformed("Content-Length is invalid"));
+            }
+            content_length = Some(
+                value
+                    .parse::<usize>()
+                    .map_err(|_| XataRequestError::Malformed("Content-Length overflows"))?,
+            );
+        }
         let content_length = match content_length {
-            Some((_, value)) => value
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| XataRequestError::Malformed("Content-Length is invalid"))?,
+            Some(content_length) => content_length,
             None if method == "GET" => 0,
             None => return Err(XataRequestError::Malformed("Content-Length is missing")),
         };
@@ -510,6 +532,44 @@ fn xata_stub_rejects_stalled_partial_request_without_branch_json() {
     assert!(
         !response.contains("\"id\":\"br-preprod\""),
         "partial request must never receive branch JSON: {response}"
+    );
+}
+
+#[test]
+fn xata_stub_rejects_conflicting_content_lengths_without_branch_success() {
+    let xata = XataStub::start();
+    let mut stream = TcpStream::connect(xata.address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let body = br#"{"name":"rbx-conflicting-length"}"#;
+    stream
+        .write_all(
+            format!(
+                "POST {BRANCHES_PATH} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nContent-Length: {}\r\n\r\n",
+                xata.address,
+                body.len(),
+                body.len() + 1
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    stream.write_all(body).unwrap();
+
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+
+    assert!(
+        response.starts_with("HTTP/1.1 400 Bad Request"),
+        "conflicting Content-Length request received an unexpected response: {response}"
+    );
+    assert!(
+        !response.starts_with("HTTP/1.1 2"),
+        "conflicting Content-Length request must never succeed: {response}"
+    );
+    assert!(
+        !response.contains("\"id\":\"br-target\""),
+        "conflicting Content-Length request must never receive branch JSON: {response}"
     );
 }
 
