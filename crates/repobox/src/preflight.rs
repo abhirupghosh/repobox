@@ -17,14 +17,32 @@ use repobox_core::workspace::{WORKSPACE_FILE_NAME, WorkspaceConfig};
 use repobox_core::{ErrorKind, RepoboxError, Result};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use url::Url;
+
+use crate::environment::OperationCancellation;
 
 const BACKEND_MEMBER: &str = "backend";
 const POSTGRES_STATE: &str = "postgres";
 const PREFLIGHT_SCRIPT: &str = "scripts/db_preflight.py";
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_mins(1);
+const PREFLIGHT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+// `scripts/db_preflight.py::_run` emits each of these in both full and quick
+// mode. The configured argv below preserves its default role guard, so the
+// two role checks are mandatory too.
+const EXPECTED_QUICK_CHECKS: &[&str] = &[
+    "server_version",
+    "extensions",
+    "pgvector",
+    "pgcrypto",
+    "connection_headroom",
+    "advisory_lock_session",
+    "session_gucs",
+    "prepared_statements",
+    "role_rls",
+    "role_grants",
+];
 
 #[derive(Clone, Debug)]
 pub struct PreflightConfig {
@@ -44,13 +62,17 @@ pub fn resolve(repository: &Path) -> Result<Option<PreflightConfig>> {
         )));
     }
     let workspace_root = canonical_directory(repository, "active repository")?;
-    let manifest_root = manifest.parent().expect("workspace manifest has a parent");
-    if canonical_directory(manifest_root, "workspace root")? != workspace_root {
+    let canonical_manifest = manifest.canonicalize().map_err(|error| {
+        missing(format!(
+            "could not resolve the active repository workspace manifest: {error}"
+        ))
+    })?;
+    if canonical_manifest != workspace_root.join(WORKSPACE_FILE_NAME) {
         return Err(missing(
-            "the workspace manifest does not belong to the explicit active repository",
+            "the workspace manifest escapes the explicit active repository",
         ));
     }
-    let workspace = WorkspaceConfig::load(&manifest).map_err(|error| {
+    let workspace = WorkspaceConfig::load(&canonical_manifest).map_err(|error| {
         missing(format!(
             "the active repository workspace manifest could not be loaded: {}",
             error.message
@@ -103,14 +125,18 @@ pub fn run_preflight<'a>(
     argv: &'a [String],
     database_url: &'a Url,
     backend_root: &'a Path,
+    cancellation: &'a OperationCancellation,
 ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
     let settings = RunnerSettings::production();
-    Box::pin(async move { run_with_settings(argv, database_url, backend_root, &settings).await })
+    Box::pin(async move {
+        run_with_settings(argv, database_url, backend_root, cancellation, &settings).await
+    })
 }
 
 struct RunnerSettings {
     timeout: Duration,
     output_limit: usize,
+    cleanup_timeout: Duration,
     environment: Vec<(OsString, OsString)>,
 }
 
@@ -119,6 +145,7 @@ impl RunnerSettings {
         Self {
             timeout: PREFLIGHT_TIMEOUT,
             output_limit: OUTPUT_LIMIT,
+            cleanup_timeout: PREFLIGHT_CLEANUP_TIMEOUT,
             environment: ["PATH", "HOME", "XDG_CACHE_HOME", "UV_CACHE_DIR"]
                 .into_iter()
                 .filter_map(|name| std::env::var_os(name).map(|value| (name.into(), value)))
@@ -138,9 +165,11 @@ fn run_with_settings<'a>(
     argv: &'a [String],
     database_url: &'a Url,
     backend_root: &'a Path,
+    cancellation: &'a OperationCancellation,
     settings: &'a RunnerSettings,
 ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
     Box::pin(async move {
+        cancellation.check()?;
         let backend_root = canonical_directory(backend_root, "backend member")?;
         require_backend_artifacts(&backend_root)?;
         validate_argv(argv, &backend_root)?;
@@ -163,55 +192,68 @@ fn run_with_settings<'a>(
             .env("DATABASE_URL", database_url.as_str())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
         for (name, value) in &settings.environment {
             command.env(name, value);
         }
 
-        let mut child = command.spawn().map_err(|error| {
+        let mut child = PreflightChild::spawn(command).map_err(|error| {
             missing(format!(
                 "could not start the locked database preflight runner: {}",
                 redactor.redact(&error.to_string())
             ))
         })?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| failed("the database preflight runner did not expose stdout", ""))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| failed("the database preflight runner did not expose stderr", ""))?;
+        let Some(stdout) = child.child.stdout.take() else {
+            let outcome = Err(failed(
+                &redactor,
+                "the database preflight runner did not expose stdout",
+                "",
+            ));
+            let cleanup = child.terminate_and_reap(settings.cleanup_timeout).await;
+            return finish_cleanup(outcome, cleanup);
+        };
+        let Some(stderr) = child.child.stderr.take() else {
+            let outcome = Err(failed(
+                &redactor,
+                "the database preflight runner did not expose stderr",
+                "",
+            ));
+            let cleanup = child.terminate_and_reap(settings.cleanup_timeout).await;
+            return finish_cleanup(outcome, cleanup);
+        };
         let execution = async {
             let (status, stdout, stderr) = tokio::try_join!(
-                child.wait(),
+                child.child.wait(),
                 read_tail(stdout, settings.output_limit),
                 read_tail(stderr, settings.output_limit),
             )?;
             Ok::<_, std::io::Error>((status, stdout, stderr))
         };
-        let (status, stdout, stderr) =
-            match tokio::time::timeout(settings.timeout, Box::pin(execution)).await {
-                Ok(Ok(result)) => result,
-                Ok(Err(error)) => {
-                    return Err(failed(
-                        format!(
-                            "the database preflight runner could not be observed: {}",
-                            redactor.redact(&error.to_string())
-                        ),
-                        "",
-                    ));
-                }
-                Err(_) => {
-                    let _ = child.start_kill();
-                    let _ = child.wait().await;
-                    return Err(failed(
-                        "the database preflight runner exceeded its 60 second bound",
-                        "",
-                    ));
-                }
-            };
+        let outcome = tokio::select! {
+            result = tokio::time::timeout(settings.timeout, Box::pin(execution)) => match result {
+                Ok(Ok(result)) => Ok(result),
+                Ok(Err(error)) => Err(failed(
+                    &redactor,
+                    format!(
+                        "the database preflight runner could not be observed: {}",
+                        redactor.redact(&error.to_string())
+                    ),
+                    "",
+                )),
+                Err(_) => Err(failed(
+                    &redactor,
+                    "the database preflight runner exceeded its 60 second bound",
+                    "",
+                )),
+            },
+            () = cancellation.cancelled() => {
+                Err(cancellation
+                    .check()
+                    .expect_err("cancelled() implies check() fails"))
+            }
+        };
+        let cleanup = child.terminate_and_reap(settings.cleanup_timeout).await;
+        let (status, stdout, stderr) = finish_cleanup(outcome, cleanup)?;
 
         let stderr = redactor.redact(String::from_utf8_lossy(&stderr).trim());
         let parsed = serde_json::from_slice::<PreflightDocument>(&stdout);
@@ -223,24 +265,20 @@ fn run_with_settings<'a>(
                 format!("failing checks: {}", names.join(", "))
             };
             return Err(failed(
+                &redactor,
                 format!("database preflight exited with {status}; {detail}"),
                 &stderr,
             ));
         }
 
-        let document = parsed.map_err(|_| {
-        RepoboxError::new(
-            ErrorKind::Runtime,
-            "database_preflight_unreadable",
-            "database preflight exited successfully but emitted unreadable JSON",
-        )
-        .with_suggestion(
-            "Run `scripts/db_preflight.py --mode quick --json` through the backend's locked uv project and inspect its stderr log.",
-        )
-    })?;
+        let document = parsed.map_err(|_| unreadable())?;
+        if document.checks.is_empty() {
+            return Err(unreadable());
+        }
         let names = failing_checks(&document);
         if !document.ok || !names.is_empty() {
             return Err(failed(
+                &redactor,
                 if names.is_empty() {
                     "database preflight JSON reported a refusal without check names".to_owned()
                 } else {
@@ -251,6 +289,17 @@ fn run_with_settings<'a>(
                 },
                 &stderr,
             ));
+        }
+        let missing_checks = EXPECTED_QUICK_CHECKS
+            .iter()
+            .filter(|expected| !document.checks.iter().any(|check| check.name == **expected))
+            .copied()
+            .collect::<Vec<_>>();
+        if !missing_checks.is_empty() {
+            return Err(unreadable_with_detail(format!(
+                "database preflight omitted required quick-mode checks: {}",
+                missing_checks.join(", ")
+            )));
         }
         Ok(())
     })
@@ -367,15 +416,209 @@ fn missing(message: impl Into<String>) -> RepoboxError {
         )
 }
 
-fn failed(message: impl Into<String>, stderr: &str) -> RepoboxError {
+fn unreadable() -> RepoboxError {
+    unreadable_with_detail("database preflight exited successfully but emitted unreadable JSON")
+}
+
+fn unreadable_with_detail(message: impl Into<String>) -> RepoboxError {
+    RepoboxError::new(
+        ErrorKind::Runtime,
+        "database_preflight_unreadable",
+        message,
+    )
+    .with_suggestion(
+        "Run `scripts/db_preflight.py --mode quick --json` through the backend's locked uv project and inspect its stderr log.",
+    )
+}
+
+fn failed(redactor: &SecretRedactor, message: impl Into<String>, stderr: &str) -> RepoboxError {
     let mut message = message.into();
     if !stderr.is_empty() {
         message.push_str("; preflight log: ");
         message.push_str(stderr);
     }
-    RepoboxError::new(ErrorKind::Runtime, "database_preflight_failed", message).with_suggestion(
+    RepoboxError::new(
+        ErrorKind::Runtime,
+        "database_preflight_failed",
+        redactor.redact(&message),
+    )
+    .with_suggestion(
         "Run `scripts/db_preflight.py --mode quick --json` through the backend's locked uv project and inspect its stderr log.",
     )
+}
+
+fn finish_cleanup<T>(outcome: Result<T>, cleanup: Result<()>) -> Result<T> {
+    match (outcome, cleanup) {
+        (outcome, Ok(())) => outcome,
+        (Err(error), Err(cleanup_error)) if error.code == "operation_interrupted" => {
+            Err(RepoboxError::new(
+                ErrorKind::Runtime,
+                "operation_interrupted_cleanup_incomplete",
+                format!(
+                    "the database preflight was interrupted but cleanup could not be proven: {}",
+                    cleanup_error.message
+                ),
+            )
+            .with_suggestion(
+                "Inspect the named process group before resuming the exact durable job.",
+            ))
+        }
+        (_, Err(cleanup_error)) => Err(cleanup_error),
+    }
+}
+
+struct PreflightChild {
+    child: Child,
+    #[cfg(unix)]
+    group_leader: Child,
+    #[cfg(unix)]
+    process_group: Option<nix::unistd::Pid>,
+    active: bool,
+}
+
+impl PreflightChild {
+    #[cfg(unix)]
+    fn spawn(mut command: Command) -> std::io::Result<Self> {
+        // Keep a dedicated group leader alive until cleanup completes. `uv`
+        // may exit before a descendant that still owns the credential and
+        // output pipes; the sentinel prevents its process-group ID being reused.
+        let mut leader_command = Command::new("/bin/sleep");
+        leader_command
+            .env_clear()
+            .arg("2147483647")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+        let mut group_leader = leader_command.spawn()?;
+        let Some(process_group) = group_leader
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .map(nix::unistd::Pid::from_raw)
+        else {
+            let _ = group_leader.start_kill();
+            return Err(std::io::Error::other(
+                "could not establish a database-preflight process group",
+            ));
+        };
+        command
+            .kill_on_drop(true)
+            .process_group(process_group.as_raw());
+        let child = command.spawn().inspect_err(|_| {
+            let _ = nix::sys::signal::killpg(process_group, nix::sys::signal::Signal::SIGKILL);
+            let _ = group_leader.start_kill();
+        })?;
+        Ok(Self {
+            child,
+            group_leader,
+            process_group: Some(process_group),
+            active: true,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn spawn(_command: Command) -> std::io::Result<Self> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "database-preflight process-tree supervision is unavailable",
+        ))
+    }
+
+    async fn terminate_and_reap(&mut self, timeout: Duration) -> Result<()> {
+        #[cfg(unix)]
+        if let Some(process_group) = self.process_group {
+            match nix::sys::signal::killpg(process_group, nix::sys::signal::Signal::SIGKILL) {
+                Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+                Err(error) => {
+                    return Err(preflight_cleanup_error(
+                        process_group.as_raw(),
+                        &error.to_string(),
+                    ));
+                }
+            }
+        }
+        match self.child.try_wait() {
+            Ok(Some(_)) => {}
+            Ok(None) => self.child.start_kill().map_err(|error| {
+                preflight_cleanup_error(child_process_id(&self.child), &error.to_string())
+            })?,
+            Err(error) => {
+                return Err(preflight_cleanup_error(
+                    child_process_id(&self.child),
+                    &error.to_string(),
+                ));
+            }
+        }
+        tokio::time::timeout(timeout, self.child.wait())
+            .await
+            .map_err(|_| {
+                preflight_cleanup_error(child_process_id(&self.child), "bounded reap timed out")
+            })?
+            .map_err(|error| {
+                preflight_cleanup_error(child_process_id(&self.child), &error.to_string())
+            })?;
+        #[cfg(unix)]
+        {
+            match self.group_leader.start_kill() {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+                Err(error) => {
+                    return Err(preflight_cleanup_error(
+                        self.process_group.map_or(0, nix::unistd::Pid::as_raw),
+                        &error.to_string(),
+                    ));
+                }
+            }
+            tokio::time::timeout(timeout, self.group_leader.wait())
+                .await
+                .map_err(|_| {
+                    preflight_cleanup_error(
+                        self.process_group.map_or(0, nix::unistd::Pid::as_raw),
+                        "sentinel reap timed out",
+                    )
+                })?
+                .map_err(|error| {
+                    preflight_cleanup_error(
+                        self.process_group.map_or(0, nix::unistd::Pid::as_raw),
+                        &error.to_string(),
+                    )
+                })?;
+            self.process_group = None;
+        }
+        self.active = false;
+        Ok(())
+    }
+}
+
+impl Drop for PreflightChild {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(process_group) = self.process_group {
+            let _ = nix::sys::signal::killpg(process_group, nix::sys::signal::Signal::SIGKILL);
+            let _ = self.group_leader.start_kill();
+        }
+        let _ = self.child.start_kill();
+    }
+}
+
+fn child_process_id(child: &Child) -> i32 {
+    child
+        .id()
+        .and_then(|id| i32::try_from(id).ok())
+        .unwrap_or(0)
+}
+
+fn preflight_cleanup_error(group: i32, detail: &str) -> RepoboxError {
+    RepoboxError::new(
+        ErrorKind::Runtime,
+        "database_preflight_failed",
+        format!("database-preflight process group {group} may remain: {detail}"),
+    )
+    .with_suggestion("Inspect the named process group before retrying credential handoff.")
 }
 
 async fn read_tail<R>(mut reader: R, limit: usize) -> std::io::Result<Vec<u8>>
@@ -418,7 +661,7 @@ mod tests {
     }
 
     impl Fixture {
-        fn new(stdout: &str, stderr: &str, exit: i32) -> Self {
+        fn new(stdout: impl AsRef<str>, stderr: impl AsRef<str>, exit: i32) -> Self {
             let temp = tempfile::tempdir().unwrap();
             let repository = temp.path().join("workspace");
             let backend = repository.join("backend");
@@ -441,8 +684,8 @@ mod tests {
                 cwd_record.display(),
                 argv_record.display(),
                 started_record.display(),
-                shell_quote(stdout),
-                shell_quote(stderr),
+                shell_quote(stdout.as_ref()),
+                shell_quote(stderr.as_ref()),
                 exit,
             );
             let uv = bin.join("uv");
@@ -463,19 +706,42 @@ mod tests {
             RunnerSettings {
                 timeout: Duration::from_secs(5),
                 output_limit: OUTPUT_LIMIT,
+                cleanup_timeout: Duration::from_secs(1),
                 environment: vec![("PATH".into(), self.bin.as_os_str().to_owned())],
             }
         }
 
         async fn run(&self, argv: &[String]) -> Result<()> {
+            self.run_with(argv, &OperationCancellation::default(), self.settings())
+                .await
+        }
+
+        async fn run_with(
+            &self,
+            argv: &[String],
+            cancellation: &OperationCancellation,
+            settings: RunnerSettings,
+        ) -> Result<()> {
             let config = resolve(&self.repository)?.expect("fixture config");
             run_with_settings(
                 argv,
                 &Url::parse("postgresql://app:secret@db.example/xata").unwrap(),
                 &config.backend_root,
-                &self.settings(),
+                cancellation,
+                &settings,
             )
             .await
+        }
+
+        fn install_forking_runner(&self, pid_record: &Path) {
+            let runner = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\n/bin/sleep 30 &\nprintf '%s\\n' \"$!\" >> '{}'\nwait\n",
+                pid_record.display(),
+                pid_record.display(),
+            );
+            let uv = self.bin.join("uv");
+            fs::write(&uv, runner).unwrap();
+            fs::set_permissions(&uv, fs::Permissions::from_mode(0o700)).unwrap();
         }
     }
 
@@ -501,8 +767,15 @@ secrets:
         values.iter().map(|value| (*value).to_owned()).collect()
     }
 
-    fn pass_document() -> &'static str {
-        r#"{"ok":true,"checks":[{"name":"role_rls","ok":true,"skipped":false}]}"#
+    fn pass_document() -> String {
+        serde_json::json!({
+            "ok": true,
+            "checks": EXPECTED_QUICK_CHECKS
+                .iter()
+                .map(|name| serde_json::json!({"name": name, "ok": true, "skipped": false}))
+                .collect::<Vec<_>>(),
+        })
+        .to_string()
     }
 
     fn shell_quote(value: &str) -> String {
@@ -563,6 +836,28 @@ secrets:
         );
         assert!(!missing_manifest.started_record.exists());
 
+        let escaping_manifest = Fixture::new(pass_document(), "", 0);
+        let manifest_path = escaping_manifest.repository.join(WORKSPACE_FILE_NAME);
+        fs::remove_file(&manifest_path).unwrap();
+        let alternate_manifest = escaping_manifest
+            .temp
+            .path()
+            .join("alternate-workspace.yml");
+        fs::write(
+            &alternate_manifest,
+            manifest().replace(
+                "    preflight: [python, scripts/db_preflight.py, --mode, quick]\n",
+                "",
+            ),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&alternate_manifest, &manifest_path).unwrap();
+        assert_eq!(
+            resolve(&escaping_manifest.repository).unwrap_err().code,
+            "database_preflight_missing"
+        );
+        assert!(!escaping_manifest.started_record.exists());
+
         for invalid_manifest in [
             manifest().replace("name: backend", "name: api"),
             manifest().replace("path: backend", "path: missing-backend"),
@@ -611,6 +906,21 @@ secrets:
         assert!(refusal.message.contains("role_rls"));
         assert!(!refusal.message.contains("secret"));
 
+        let secret_url = "postgresql://app:secret@db.example/xata";
+        let secret_name = Fixture::new(
+            serde_json::json!({
+                "ok": false,
+                "checks": [{"name": secret_url, "ok": false}],
+            })
+            .to_string(),
+            "",
+            1,
+        );
+        let secret_error = secret_name.run(&strings(&ARGV)).await.unwrap_err();
+        assert_eq!(secret_error.code, "database_preflight_failed");
+        assert!(!secret_error.message.contains(secret_url));
+        assert!(!secret_error.message.contains("secret"));
+
         let malformed = Fixture::new("not json", "", 0);
         assert_eq!(
             malformed.run(&strings(&ARGV)).await.unwrap_err().code,
@@ -622,6 +932,109 @@ secrets:
             empty.run(&strings(&ARGV)).await.unwrap_err().code,
             "database_preflight_failed"
         );
+
+        let empty_success = Fixture::new(r#"{"ok":true,"checks":[]}"#, "", 0);
+        assert_eq!(
+            empty_success.run(&strings(&ARGV)).await.unwrap_err().code,
+            "database_preflight_unreadable"
+        );
+
+        let incomplete_success = Fixture::new(
+            r#"{"ok":true,"checks":[{"name":"role_rls","ok":true}]}"#,
+            "",
+            0,
+        );
+        assert_eq!(
+            incomplete_success
+                .run(&strings(&ARGV))
+                .await
+                .unwrap_err()
+                .code,
+            "database_preflight_unreadable"
+        );
+    }
+
+    async fn wait_for_pid_record(path: &Path) {
+        for _ in 0..100 {
+            if fs::read_to_string(path).is_ok_and(|pids| pids.lines().count() == 2) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("preflight runner did not record its process tree");
+    }
+
+    async fn assert_recorded_processes_reaped(path: &Path) {
+        let pids = fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|pid| pid.parse::<i32>().unwrap())
+            .collect::<Vec<_>>();
+        for _ in 0..100 {
+            if pids.iter().all(|pid| {
+                matches!(
+                    nix::sys::signal::kill(nix::unistd::Pid::from_raw(*pid), None),
+                    Err(nix::errno::Errno::ESRCH)
+                )
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("database-preflight process group was not fully reaped");
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_and_reaps_complete_process_tree() {
+        let fixture = Fixture::new(pass_document(), "", 0);
+        let pid_record = fixture.temp.path().join("timeout-pids");
+        fixture.install_forking_runner(&pid_record);
+        let mut settings = fixture.settings();
+        settings.timeout = Duration::from_millis(200);
+        let error = fixture
+            .run_with(&strings(&ARGV), &OperationCancellation::default(), settings)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "database_preflight_failed");
+        wait_for_pid_record(&pid_record).await;
+        assert_recorded_processes_reaped(&pid_record).await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_kills_and_reaps_complete_process_tree() {
+        let fixture = Fixture::new(pass_document(), "", 0);
+        let pid_record = fixture.temp.path().join("cancellation-pids");
+        fixture.install_forking_runner(&pid_record);
+        let cancellation = OperationCancellation::default();
+        let trigger = cancellation.clone();
+        let trigger_path = pid_record.clone();
+        let cancel = tokio::spawn(async move {
+            wait_for_pid_record(&trigger_path).await;
+            trigger.cancel();
+        });
+        let error = fixture
+            .run_with(&strings(&ARGV), &cancellation, fixture.settings())
+            .await
+            .unwrap_err();
+        cancel.await.unwrap();
+        assert_eq!(error.code, "operation_interrupted");
+        assert_recorded_processes_reaped(&pid_record).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_future_kills_complete_process_tree() {
+        let fixture = Fixture::new(pass_document(), "", 0);
+        let pid_record = fixture.temp.path().join("dropped-future-pids");
+        fixture.install_forking_runner(&pid_record);
+        let cancellation = OperationCancellation::default();
+        let argv = strings(&ARGV);
+        let mut run = Box::pin(fixture.run_with(&argv, &cancellation, fixture.settings()));
+        tokio::select! {
+            result = &mut run => panic!("forking runner exited early: {result:?}"),
+            () = wait_for_pid_record(&pid_record) => {}
+        }
+        drop(run);
+        assert_recorded_processes_reaped(&pid_record).await;
     }
 
     #[tokio::test]
