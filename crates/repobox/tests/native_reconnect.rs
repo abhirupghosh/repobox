@@ -87,7 +87,7 @@ secrets:
         }
     }
 
-    fn command(&self) -> Command {
+    fn command_with_stage(&self, include_stage: bool) -> Command {
         let path = format!(
             "{}:{}",
             self.bin.display(),
@@ -105,14 +105,25 @@ secrets:
             .env_remove("REPOBOX_LOCAL")
             .env_remove("REPOBOX_BRANCH")
             .env_remove("REPOBOX_ENV");
-        if let Some(stage) = &self.crash_stage {
+        if include_stage && let Some(stage) = &self.crash_stage {
             command.env("REPOBOX_TEST_STACK_CRASH_STAGE", stage);
         }
         command
     }
 
+    fn command(&self) -> Command {
+        self.command_with_stage(true)
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         self.command().args(args).output().expect("run repobox")
+    }
+
+    fn run_without_stage(&self, args: &[&str]) -> Output {
+        self.command_with_stage(false)
+            .args(args)
+            .output()
+            .expect("run repobox without injected stage")
     }
 
     fn start(&self) -> Value {
@@ -285,6 +296,33 @@ fn wait_for_process_absence(pid: u64) {
     }
 }
 
+fn wait_for_test_path(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for test barrier {}",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn direct_child_pids(parent: u64) -> Vec<u64> {
+    let output = Command::new("pgrep")
+        .args(["-P", &parent.to_string()])
+        .output()
+        .expect("inspect private supervisor children");
+    if output.status.code() == Some(1) {
+        return Vec::new();
+    }
+    assert_success(&output, "inspect private supervisor children");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| line.trim().parse().expect("child pid"))
+        .collect()
+}
+
 fn wait_for_logs_containing(fixture: &Fixture, expected: &str) -> Output {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -325,6 +363,93 @@ fn raw_endpoint(fixture: &Fixture) -> StdUnixStream {
     let stream = StdUnixStream::connect(endpoint_name);
     std::env::set_current_dir(original).unwrap();
     stream.expect("connect raw private endpoint")
+}
+
+#[test]
+fn native_initial_setup_failures_cleanup_exact_authority_and_retry() {
+    const UP_ARGS: &[&str] = &[
+        "stack",
+        "up",
+        "--environment",
+        ENVIRONMENT,
+        "--local",
+        "app",
+        "--detach",
+        "--yes",
+        "--json",
+        "--no-input",
+    ];
+    for (stage, expected_children) in [
+        ("initial_group_guard_spawn_failure", 1),
+        ("initial_group_guard_identity_failure", 2),
+        ("initial_drainer_attach_failure", 2),
+        ("initial_record_write_failure", 2),
+    ] {
+        let fixture = Fixture::new_with_stage("while :; do sleep 1; done", Some(stage));
+        let ready = fixture.root.path().join(format!(".{stage}.ready"));
+        let release = fixture.root.path().join(format!(".{stage}.release"));
+        let mut up = fixture.command();
+        up.args(UP_ARGS)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let up = up.spawn().expect("spawn injected initial Native setup");
+        wait_for_test_path(&ready);
+
+        let state_path = fixture.state_path();
+        let state: Value =
+            serde_json::from_slice(&fs::read(&state_path).expect("read setup state"))
+                .expect("parse setup state");
+        let supervisor_pid = state["processes"][0]["supervisor_pid"]
+            .as_u64()
+            .expect("setup supervisor pid");
+        let child_pids = direct_child_pids(supervisor_pid);
+        assert_eq!(
+            child_pids.len(),
+            expected_children,
+            "stage {stage} did not reach its intended owned-child boundary"
+        );
+        let endpoint = state_path.parent().unwrap().join("native-app.sock");
+        assert!(endpoint.exists(), "stage {stage} did not bind its endpoint");
+
+        fs::write(&release, b"release").expect("release injected setup failure");
+        let output = up
+            .wait_with_output()
+            .expect("wait for injected setup failure");
+        assert!(
+            !output.status.success(),
+            "stage {stage} unexpectedly succeeded"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("stack_state_invalid"),
+            "stage {stage} returned a non-catalog error: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        wait_for_process_absence(supervisor_pid);
+        for pid in child_pids {
+            wait_for_process_absence(pid);
+        }
+        assert!(
+            !endpoint.exists(),
+            "stage {stage} retained its exact socket"
+        );
+        if state_path.exists() {
+            let state: Value =
+                serde_json::from_slice(&fs::read(&state_path).expect("read cleaned setup state"))
+                    .expect("parse cleaned setup state");
+            assert!(
+                state["processes"].as_array().is_some_and(Vec::is_empty),
+                "stage {stage} retained its supervisor journal entry"
+            );
+        }
+
+        let retry = fixture.run_without_stage(UP_ARGS);
+        assert_success(&retry, &format!("clean retry after {stage}"));
+        fixture.down();
+        assert!(
+            !endpoint.exists(),
+            "retry after {stage} retained its socket"
+        );
+    }
 }
 
 #[test]
