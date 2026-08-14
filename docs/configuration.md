@@ -243,7 +243,7 @@ source environment: it describes the shared source, never the derived sandbox
 target.
 
 `bindings` describe code services. A binding has a `role`, can select shared,
-local, hosted, or off execution, and uses `publishes`/`consumes` to wire
+local, hosted, image-backed, or off execution, and uses `publishes`/`consumes` to wire
 endpoints. `env` supports literal `value` or deterministic `generated` values;
 `build_arg: true` marks values that must be present during a build.
 
