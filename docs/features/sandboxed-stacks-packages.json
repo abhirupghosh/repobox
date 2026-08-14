@@ -6514,7 +6514,7 @@
     },
     {
      "check": "the wrapper-only Infisical vault passphrase is stripped before bundle merge and cannot reach any workload or output surface",
-     "command": "bash -o pipefail -c 'cargo test -p repobox --lib --locked secrets::tests::infisical_wrapper_passphrase_is_stripped_before_bundle_merge -- --list | grep -qx \"secrets::tests::infisical_wrapper_passphrase_is_stripped_before_bundle_merge: test\"' && cargo test -p repobox --lib --locked secrets::tests::infisical_wrapper_passphrase_is_stripped_before_bundle_merge -- --exact"
+     "command": "bash -o pipefail -c 'cargo test -p repobox --bin repobox --locked secrets::tests::infisical_wrapper_passphrase_is_stripped_before_bundle_merge -- --list | grep -qx \"secrets::tests::infisical_wrapper_passphrase_is_stripped_before_bundle_merge: test\"' && cargo test -p repobox --bin repobox --locked secrets::tests::infisical_wrapper_passphrase_is_stripped_before_bundle_merge -- --exact"
     },
     {
      "check": "Railway keeps one service fetch and rejects Infisical ordered composition before source access",
