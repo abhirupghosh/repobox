@@ -362,6 +362,7 @@ fn stack_branch_up_and_exec_rerun_gates_before_each_handoff() {
     let xata = XataStub::start();
     let up = command(repository.path(), &repository.path().join("unexpected"))
         .env("REPOBOX_XATA_API_URL", xata.url())
+        .env("HOME", isolated_root.join("home"))
         .env("XDG_CONFIG_HOME", isolated_root.join("config"))
         .env("XDG_STATE_HOME", isolated_root.join("state"))
         .env("XDG_CACHE_HOME", isolated_root.join("cache"))
@@ -393,6 +394,7 @@ fn stack_branch_up_and_exec_rerun_gates_before_each_handoff() {
     let exec = command(repository.path(), &repository.path().join("unexpected"))
         .env("REPOBOX_XATA_API_URL", xata.url())
         .env("REPOBOX_BRANCH", "postgres")
+        .env("HOME", isolated_root.join("home"))
         .env("XDG_CONFIG_HOME", isolated_root.join("config"))
         .env("XDG_STATE_HOME", isolated_root.join("state"))
         .env("XDG_CACHE_HOME", isolated_root.join("cache"))
@@ -448,6 +450,7 @@ fn stack_branch_up_and_exec_rerun_gates_before_each_handoff() {
     );
 
     let down = command(repository.path(), &repository.path().join("unexpected"))
+        .env("HOME", isolated_root.join("home"))
         .env("XDG_CONFIG_HOME", isolated_root.join("config"))
         .env("XDG_STATE_HOME", isolated_root.join("state"))
         .env("XDG_CACHE_HOME", isolated_root.join("cache"))
