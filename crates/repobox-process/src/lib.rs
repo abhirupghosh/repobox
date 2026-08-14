@@ -7,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use repobox_core::runtime::RuntimeDriver;
 use repobox_core::{ErrorKind, RepoboxError, Result};
+use serde::{Deserialize, Serialize};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::watch;
 
@@ -128,6 +129,215 @@ impl RuntimeLogStream {
 #[async_trait]
 pub trait RuntimeLogDriver: RuntimeDriver {
     async fn take_log_stream(&self, options: &RuntimeLogOptions) -> Result<RuntimeLogStream>;
+}
+
+/// Docker resource kinds that may participate in durable cleanup authority.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeResourceKind {
+    Container,
+    Volume,
+    Network,
+}
+
+/// One exact external resource excluded from ownership and deletion.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct RuntimeDeclaredExternal {
+    pub kind: RuntimeResourceKind,
+    pub engine_name: String,
+}
+
+/// Immutable, secret-free authority prepared from the exact transformed project before start.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RuntimeCleanupAuthority {
+    pub schema_version: u8,
+    pub declared_externals: Vec<RuntimeDeclaredExternal>,
+    pub ownership_projection_sha256: String,
+}
+
+/// Durable identity for exactly one runtime invocation.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RuntimeCleanupIdentity {
+    pub invocation_id: uuid::Uuid,
+    pub runtime_instance: String,
+    pub driver_kind: String,
+    pub driver_resource_id: String,
+    pub authority: Option<RuntimeCleanupAuthority>,
+}
+
+/// Whether a reported resource belongs to this exact invocation.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeResourceDisposition {
+    Owned,
+    NonOwned,
+}
+
+/// One deterministic cleanup report entry.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RuntimeOwnedResource {
+    pub kind: RuntimeResourceKind,
+    pub engine_name: String,
+    pub immutable_id: Option<String>,
+    pub disposition: RuntimeResourceDisposition,
+    pub reason: Option<String>,
+}
+
+/// Machine-recoverable result of an exact-identity cleanup attempt.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RuntimeCleanupReport {
+    pub deleted: Vec<RuntimeOwnedResource>,
+    pub preserved: Vec<RuntimeOwnedResource>,
+    pub remaining: Vec<RuntimeOwnedResource>,
+}
+
+/// Cleanup failure that retains the exact recovery report.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RuntimeCleanupFailure {
+    pub error: RepoboxError,
+    pub report: RuntimeCleanupReport,
+}
+
+impl RuntimeCleanupAuthority {
+    pub fn validate(&self) -> Result<()> {
+        if self.schema_version != 1
+            || self.ownership_projection_sha256.len() != 64
+            || !self
+                .ownership_projection_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(cleanup_identity_ambiguous("cleanup authority is malformed"));
+        }
+        let mut previous = None;
+        for external in &self.declared_externals {
+            if matches!(external.kind, RuntimeResourceKind::Container)
+                || !valid_runtime_token(&external.engine_name)
+                || previous.is_some_and(|value| value >= external)
+            {
+                return Err(cleanup_identity_ambiguous(
+                    "cleanup authority contains an invalid or duplicate external resource",
+                ));
+            }
+            previous = Some(external);
+        }
+        Ok(())
+    }
+}
+
+impl RuntimeCleanupIdentity {
+    pub fn new(
+        invocation_id: &str,
+        runtime_instance: impl Into<String>,
+        driver_kind: impl Into<String>,
+        driver_resource_id: impl Into<String>,
+        authority: Option<RuntimeCleanupAuthority>,
+    ) -> Result<Self> {
+        let identity = Self {
+            invocation_id: invocation_id
+                .parse()
+                .map_err(|_| cleanup_identity_ambiguous("cleanup invocation UUID is malformed"))?,
+            runtime_instance: runtime_instance.into(),
+            driver_kind: driver_kind.into(),
+            driver_resource_id: driver_resource_id.into(),
+            authority,
+        };
+        identity.validate()?;
+        Ok(identity)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.invocation_id.is_nil()
+            || !valid_runtime_token(&self.runtime_instance)
+            || !valid_runtime_token(&self.driver_kind)
+            || !valid_runtime_token(&self.driver_resource_id)
+        {
+            return Err(cleanup_identity_ambiguous("cleanup identity is malformed"));
+        }
+        if let Some(authority) = &self.authority {
+            authority.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl RuntimeOwnedResource {
+    pub fn validate(&self) -> Result<()> {
+        if !valid_runtime_token(&self.engine_name)
+            || self
+                .immutable_id
+                .as_deref()
+                .is_some_and(|value| !valid_runtime_token(value))
+            || self.reason.as_deref().is_some_and(str::is_empty)
+        {
+            return Err(cleanup_identity_ambiguous(
+                "cleanup report contains a malformed resource",
+            ));
+        }
+        match (self.kind, self.disposition, self.immutable_id.as_deref()) {
+            (RuntimeResourceKind::Volume, _, None)
+            | (RuntimeResourceKind::Container | RuntimeResourceKind::Network, _, Some(_)) => {}
+            _ => {
+                return Err(cleanup_identity_ambiguous(
+                    "cleanup report contains invalid immutable resource authority",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl RuntimeCleanupReport {
+    pub fn validate(&self) -> Result<()> {
+        for resources in [&self.deleted, &self.preserved, &self.remaining] {
+            let mut previous = None;
+            for resource in resources {
+                resource.validate()?;
+                let key = (
+                    resource.kind,
+                    resource.engine_name.as_str(),
+                    resource.immutable_id.as_deref(),
+                    resource.disposition,
+                );
+                if previous.is_some_and(|value| value >= key) {
+                    return Err(cleanup_identity_ambiguous(
+                        "cleanup report resources are not deterministic and unique",
+                    ));
+                }
+                previous = Some(key);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn valid_runtime_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 255
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-/".contains(&byte))
+}
+
+pub fn cleanup_identity_ambiguous(message: impl Into<String>) -> RepoboxError {
+    RepoboxError::new(
+        ErrorKind::Conflict,
+        "compose_cleanup_identity_ambiguous",
+        message,
+    )
+    .with_suggestion(
+        "Inspect the durable cleanup identity and same-project resources; never retry destructively unchanged.",
+    )
+}
+
+/// Object-safe process-owned destructive-cleanup extension.
+#[async_trait]
+pub trait RuntimeCleanupDriver: RuntimeLogDriver {
+    async fn cleanup(
+        &self,
+        identity: &RuntimeCleanupIdentity,
+        cancellation: &OperationCancellation,
+    ) -> std::result::Result<RuntimeCleanupReport, RuntimeCleanupFailure>;
 }
 
 /// Selects how Repobox controls a child process during interruption and cleanup.
@@ -711,6 +921,7 @@ mod tests {
     use super::stop_interrupted_runtime;
     use super::{
         InterruptDelivery, ManagedRuntimeChild, OperationCancellation, RuntimeChildControl,
+        RuntimeCleanupDriver, RuntimeCleanupFailure, RuntimeCleanupIdentity, RuntimeCleanupReport,
         RuntimeLogDriver, RuntimeLogOptions, RuntimeLogStream, native_child_control,
         native_inherits_stdin, native_runtime_cleanup_io_error,
     };
@@ -769,6 +980,17 @@ mod tests {
                 "fake_log_unavailable",
                 "the fake driver has no process",
             ))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RuntimeCleanupDriver for FakeLogDriver {
+        async fn cleanup(
+            &self,
+            _identity: &RuntimeCleanupIdentity,
+            _cancellation: &OperationCancellation,
+        ) -> std::result::Result<RuntimeCleanupReport, RuntimeCleanupFailure> {
+            Ok(RuntimeCleanupReport::default())
         }
     }
 
@@ -838,6 +1060,12 @@ mod tests {
     #[test]
     fn runtime_log_driver_is_object_safe() {
         let driver: Box<dyn RuntimeLogDriver> = Box::new(FakeLogDriver);
+        assert_eq!(driver.instance(), "fake");
+    }
+
+    #[test]
+    fn runtime_cleanup_extension_is_object_safe() {
+        let driver: Box<dyn RuntimeCleanupDriver> = Box::new(FakeLogDriver);
         assert_eq!(driver.instance(), "fake");
     }
 
