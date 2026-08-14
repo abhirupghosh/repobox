@@ -2954,6 +2954,7 @@ struct NativeWireError {
 
 struct NativeSupervisorState {
     child: Option<tokio::process::Child>,
+    workload_process_group: Option<i32>,
     payload: StackSupervisorPayload,
     ring: Arc<Mutex<NativeLogRing>>,
     notify: Arc<Notify>,
@@ -3117,6 +3118,56 @@ fn spawn_native_command(
     Ok((child, gate))
 }
 
+fn validate_native_program(payload: &StackSupervisorPayload) -> Result<()> {
+    let Some(program) = payload.argv.first() else {
+        return Err(RepoboxError::new(
+            ErrorKind::Usage,
+            "native_command_required",
+            "stack supervisor received an empty command",
+        ));
+    };
+    let program_path = Path::new(program);
+    let candidates = if program_path.components().count() > 1 {
+        vec![if program_path.is_absolute() {
+            program_path.to_path_buf()
+        } else {
+            payload.working_directory.join(program_path)
+        }]
+    } else {
+        let path = payload
+            .variables
+            .get("PATH")
+            .map(std::ffi::OsString::from)
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        std::env::split_paths(&path)
+            .map(|directory| directory.join(program_path))
+            .collect()
+    };
+    let executable = candidates.into_iter().any(|candidate| {
+        fs::metadata(candidate).is_ok_and(|metadata| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                metadata.is_file()
+            }
+        })
+    });
+    if executable {
+        Ok(())
+    } else {
+        Err(RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "private supervisor could not resolve an executable workload program",
+        ))
+    }
+}
+
 fn attach_native_drainers(
     child: &mut tokio::process::Child,
     state: &NativeSupervisorState,
@@ -3177,6 +3228,62 @@ async fn stop_exact_native_child(child: &mut tokio::process::Child) -> Result<()
             .map_err(|_| native_control_state_invalid("Native child reap failed"))?;
     }
     Ok(())
+}
+
+#[cfg(unix)]
+async fn stop_retained_native_process_group(process_group: i32) -> Result<()> {
+    let group = nix::unistd::Pid::from_raw(process_group);
+    let group_alive =
+        || match nix::sys::signal::kill(nix::unistd::Pid::from_raw(-process_group), None) {
+            Ok(()) | Err(nix::errno::Errno::EPERM) => Ok(true),
+            Err(nix::errno::Errno::ESRCH) => Ok(false),
+            Err(error) => Err(native_control_state_invalid(format!(
+                "Native workload group inspection failed: {error}"
+            ))),
+        };
+    if !group_alive()? {
+        return Ok(());
+    }
+    match nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGTERM) {
+        Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+        Err(error) => {
+            return Err(native_control_state_invalid(format!(
+                "Native workload group shutdown failed: {error}"
+            )));
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    if group_alive()? {
+        match nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL) {
+            Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+            Err(error) => {
+                return Err(native_control_state_invalid(format!(
+                    "Native workload group forced shutdown failed: {error}"
+                )));
+            }
+        }
+    }
+    for _ in 0..40 {
+        loop {
+            match nix::sys::wait::waitpid(
+                nix::unistd::Pid::from_raw(-1),
+                Some(nix::sys::wait::WaitPidFlag::WNOHANG),
+            ) {
+                Ok(nix::sys::wait::WaitStatus::StillAlive) | Err(nix::errno::Errno::ECHILD) => {
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        if !group_alive()? {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Err(native_control_state_invalid(
+        "Native workload group remained after forced shutdown",
+    ))
 }
 
 fn refresh_native_terminal(state: &mut NativeSupervisorState) -> Result<()> {
@@ -3294,6 +3401,10 @@ async fn restart_native_supervisor(
         .await
         .map_err(|_| native_control_state_invalid("Native restart gate close failed"))?;
     state.child = Some(replacement);
+    state.workload_process_group = Some(
+        i32::try_from(replacement_pid)
+            .map_err(|_| native_control_state_invalid("Native pid exceeds platform range"))?,
+    );
     crate::stack::commit_native_restart(&state.state_path, &state.binding, generation)?;
     tokio::time::sleep(Duration::from_millis(10)).await;
     refresh_native_terminal(state)?;
@@ -3354,8 +3465,12 @@ async fn handle_native_request(
         NativeControlRequest::Down | NativeControlRequest::Reconcile => {
             if let Some(child) = state.child.as_mut() {
                 stop_exact_native_child(child).await?;
+            } else if let Some(process_group) = state.workload_process_group {
+                #[cfg(unix)]
+                stop_retained_native_process_group(process_group).await?;
             }
             state.child = None;
+            state.workload_process_group = None;
             let retention = state
                 .ring
                 .lock()
@@ -3663,12 +3778,40 @@ pub(crate) async fn run_private_stack_supervisor(state_path: &Path, binding: &st
     let metadata = fs::symlink_metadata(&endpoint).map_err(|_| {
         native_control_state_invalid("Native endpoint identity could not be inspected")
     })?;
-    let (mut child, mut initial_gate) = spawn_native_command(&payload, true)?;
+    if cfg!(debug_assertions) && payload.crash_stage.as_deref() == Some("workload_spawn_failure") {
+        let _ = fs::remove_file(&endpoint);
+        crate::stack::unregister_stack_supervisor(state_path, binding)?;
+        return Err(RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "injected private supervisor workload spawn failure",
+        ));
+    }
+    // Resolve the executable before creating the gated child. This preserves
+    // the all-bindings launch barrier without letting a successful shell gate
+    // hide an absent or non-executable workload program.
+    if let Err(error) = validate_native_program(&payload) {
+        let _ = fs::remove_file(&endpoint);
+        crate::stack::unregister_stack_supervisor(state_path, binding)?;
+        return Err(error);
+    }
+    let (mut child, mut initial_gate) = match spawn_native_command(&payload, true) {
+        Ok(spawned) => spawned,
+        Err(error) => {
+            let _ = fs::remove_file(&endpoint);
+            crate::stack::unregister_stack_supervisor(state_path, binding)?;
+            return Err(error);
+        }
+    };
     let workload_pid = child
         .id()
         .ok_or_else(|| native_control_state_invalid("workload pid unavailable"))?;
     let mut supervisor = NativeSupervisorState {
         child: None,
+        workload_process_group: Some(
+            i32::try_from(workload_pid)
+                .map_err(|_| native_control_state_invalid("Native pid exceeds platform range"))?,
+        ),
         payload,
         ring: Arc::new(Mutex::new(NativeLogRing::default())),
         notify: Arc::new(Notify::new()),
@@ -3676,7 +3819,18 @@ pub(crate) async fn run_private_stack_supervisor(state_path: &Path, binding: &st
         binding: binding.to_owned(),
     };
     attach_native_drainers(&mut child, &supervisor)?;
-    supervisor.child = Some(child);
+    if cfg!(debug_assertions)
+        && supervisor.payload.crash_stage.as_deref() == Some("workload_spawn_before_record")
+    {
+        stop_exact_native_child(&mut child).await?;
+        let _ = fs::remove_file(&endpoint);
+        crate::stack::unregister_stack_supervisor(state_path, binding)?;
+        return Err(RepoboxError::new(
+            ErrorKind::Runtime,
+            "native_runtime_failed",
+            "injected private supervisor crash before workload record",
+        ));
+    }
     crate::stack::record_stack_workload(
         state_path,
         binding,
@@ -3685,6 +3839,7 @@ pub(crate) async fn run_private_stack_supervisor(state_path: &Path, binding: &st
         metadata.dev(),
         metadata.ino(),
     )?;
+    supervisor.child = Some(child);
     let initial_gate = initial_gate.as_mut().ok_or_else(|| {
         native_control_state_invalid("initial Native workload gate is unavailable")
     })?;

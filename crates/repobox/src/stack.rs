@@ -154,7 +154,11 @@ impl Default for BindingObservation {
     }
 }
 
-const STACK_STATE_VERSION: u32 = 3;
+// P3-5A extends the version-2 journal additively. Keeping the version stable
+// preserves recovery of journals written by the immediately preceding stack
+// lifecycle package while the optional native_control block is validated
+// independently.
+const STACK_STATE_VERSION: u32 = 2;
 const STACK_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const STACK_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const STACK_LOCK_BACKOFF: Duration = Duration::from_millis(25);
@@ -6043,6 +6047,16 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 .iter()
                 .filter(|process| process.native_control.is_some())
             {
+                // A supervisor that is conclusively gone cannot authenticate
+                // an endpoint request. Preserve the existing read-only status
+                // behavior and report the liveness observation assembled
+                // above; identity mismatches still proceed to the strict
+                // endpoint verifier and fail closed.
+                if let Some(supervisor_pid) = process.supervisor_pid
+                    && observed_process_start_identity(supervisor_pid)?.is_none()
+                {
+                    continue;
+                }
                 let response = crate::app::native_control_request(
                     &state_path,
                     &process.binding,
