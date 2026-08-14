@@ -5,6 +5,8 @@
 ## Initiative
 
 - [Branch-scoped development data](/docs/features/branch-scoped-data.md): v0.1 feature specification, behavior, architecture, risk, security, rollout, and test contract.
+- [Sandboxed stacks](/docs/features/sandboxed-stacks.md): preprod-anchored sandboxes: manifest, binding modes, guards, data plane, and phased delivery.
+- [Sandboxed stacks execution protocol](/docs/features/sandboxed-stacks-protocol.md): agent execution protocol, branch and PR rules, CI gates, and file fences.
 
 ## Reference
 
