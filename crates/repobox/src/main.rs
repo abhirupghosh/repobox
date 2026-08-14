@@ -7,6 +7,7 @@ mod environment;
 mod git;
 mod initialize;
 mod output;
+mod preflight;
 mod secrets;
 mod stack;
 mod stamp;
