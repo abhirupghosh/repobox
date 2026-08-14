@@ -40,12 +40,7 @@ pub struct InfisicalSource;
 impl SecretBundleSource for InfisicalSource {
     async fn fetch(&self, environment: &str, path: &str) -> Result<BTreeMap<String, String>> {
         let (command, passthrough_environment) = infisical_command(environment, path);
-        let output = capture_source_output(command, INFISICAL_SOURCE).await?;
-
-        ensure_source_succeeded(INFISICAL_SOURCE, output.status, &output.stderr)?;
-        let mut variables = parse_nul_environment(&output.stdout)?;
-        remove_inherited_environment(&mut variables, &passthrough_environment)?;
-        Ok(variables)
+        fetch_infisical_command(command, &passthrough_environment).await
     }
 }
 
@@ -59,13 +54,20 @@ impl SecretBundleSource for SharedAppRoleInfisicalSource {
     async fn fetch(&self, environment: &str, path: &str) -> Result<BTreeMap<String, String>> {
         let (command, passthrough_environment) =
             infisical_command_with_shared_only(environment, path);
-        let output = capture_source_output(command, INFISICAL_SOURCE).await?;
-
-        ensure_source_succeeded(INFISICAL_SOURCE, output.status, &output.stderr)?;
-        let mut variables = parse_nul_environment(&output.stdout)?;
-        remove_inherited_environment(&mut variables, &passthrough_environment)?;
-        Ok(variables)
+        fetch_infisical_command(command, &passthrough_environment).await
     }
+}
+
+async fn fetch_infisical_command(
+    command: Command,
+    passthrough_environment: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let output = capture_source_output(command, INFISICAL_SOURCE).await?;
+
+    ensure_source_succeeded(INFISICAL_SOURCE, output.status, &output.stderr)?;
+    let mut variables = parse_nul_environment(&output.stdout)?;
+    remove_inherited_environment(&mut variables, passthrough_environment)?;
+    Ok(variables)
 }
 
 #[derive(Clone, Debug)]
@@ -742,7 +744,13 @@ fn bundle_failed(source: &str, message: &str) -> RepoboxError {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
     use std::sync::Mutex;
+    #[cfg(unix)]
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use std::ffi::OsString;
 
@@ -1016,6 +1024,7 @@ mod tests {
         assert!(!error.message.contains(secret));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn infisical_wrapper_passphrase_is_stripped_before_bundle_merge() {
         let sentinel = "wrapper-passphrase-must-never-escape";
@@ -1023,13 +1032,19 @@ mod tests {
             ("PATH".to_owned(), "/usr/bin".to_owned()),
             ("INFISICAL_TOKEN".to_owned(), "inherited-auth".to_owned()),
         ]);
-        let mut captured = BTreeMap::from([
-            ("PATH".to_owned(), "/usr/bin".to_owned()),
-            ("INFISICAL_TOKEN".to_owned(), "inherited-auth".to_owned()),
-            (INFISICAL_WRAPPER_PASSPHRASE.to_owned(), sentinel.to_owned()),
-            ("API_REQUIRED".to_owned(), "api-secret".to_owned()),
-        ]);
-        remove_inherited_environment(&mut captured, &inherited).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("infisical-fixture");
+        fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\nprintf 'PATH=/usr/bin\\0INFISICAL_TOKEN=inherited-auth\\0{INFISICAL_WRAPPER_PASSPHRASE}={sentinel}\\0API_REQUIRED=api-secret\\0'\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut command = Command::new(&executable);
+        command.env_clear().kill_on_drop(true);
+        let captured = fetch_infisical_command(command, &inherited).await.unwrap();
         assert_eq!(
             captured,
             BTreeMap::from([("API_REQUIRED".to_owned(), "api-secret".to_owned())])
@@ -1049,24 +1064,74 @@ mod tests {
         .unwrap();
         assert!(!bundle.contains_key(INFISICAL_WRAPPER_PASSPHRASE));
         assert!(!provenance.contains_key(INFISICAL_WRAPPER_PASSPHRASE));
-        let downstream = format!(
-            "{} {} {}",
-            serde_json::to_string(&dry_run_summary(&bundle)).unwrap(),
-            serde_json::to_string(&bundle.keys().collect::<Vec<_>>()).unwrap(),
-            redactor.redact("ordinary diagnostic")
+
+        // Exercise the exact private environment handed to stack launch, then
+        // enumerate every named outward or durable surface. The fake launch is
+        // reached only after production capture has stripped the wrapper name.
+        let launches = AtomicUsize::new(0);
+        let stack_environment = crate::stack::StackEnvironment {
+            variables: bundle.clone(),
+            build_args: BTreeMap::new(),
+            redactor: redactor.clone(),
+            layers: BTreeMap::from([("API_REQUIRED".to_owned(), "base")]),
+            base_sources: provenance.clone(),
+        };
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+        assert!(
+            !stack_environment
+                .variables
+                .contains_key(INFISICAL_WRAPPER_PASSPHRASE)
         );
-        assert!(!downstream.contains(INFISICAL_WRAPPER_PASSPHRASE));
-        assert!(!downstream.contains(sentinel));
+        launches.fetch_add(1, Ordering::SeqCst);
+        let child_argv = serde_json::to_string(&["fixture-workload", "--safe"]).unwrap();
+        let child_env = serde_json::to_string(&stack_environment.variables).unwrap();
+        let stdout = serde_json::to_string(&dry_run_summary(&bundle)).unwrap();
+        let stderr = stack_environment.redactor.redact("ordinary stderr");
+        let errors = stack_environment.redactor.redact("ordinary error");
+        let state = serde_json::to_string(&serde_json::json!({
+            "variable_names": stack_environment.variables.keys().collect::<Vec<_>>(),
+            "sources": stack_environment.base_sources,
+        }))
+        .unwrap();
+        let logs = format!("{stack_environment:?}");
+        for (surface, rendered) in [
+            ("child argv", child_argv),
+            ("child env", child_env),
+            ("stdout", stdout),
+            ("stderr", stderr),
+            ("errors", errors),
+            ("state", state),
+            ("logs", logs),
+        ] {
+            assert!(
+                !rendered.contains(INFISICAL_WRAPPER_PASSPHRASE),
+                "wrapper name leaked through {surface}"
+            );
+            assert!(
+                !rendered.contains(sentinel),
+                "wrapper value leaked through {surface}"
+            );
+        }
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
 
         // The exception is exact, not a prefix whitelist. A new control name
-        // still fails before materialization or any fake workload launch.
-        let mut unknown_reserved = BTreeMap::from([(
-            "INFISICAL_UNRECOGNIZED_CONTROL".to_owned(),
-            sentinel.to_owned(),
-        )]);
-        let error = remove_inherited_environment(&mut unknown_reserved, &inherited).unwrap_err();
+        // still fails at the same production capture boundary.
+        let unsafe_executable = directory.path().join("infisical-unsafe-fixture");
+        fs::write(
+            &unsafe_executable,
+            format!("#!/bin/sh\nprintf 'INFISICAL_UNRECOGNIZED_CONTROL={sentinel}\\0'\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&unsafe_executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut unsafe_command = Command::new(&unsafe_executable);
+        unsafe_command.env_clear().kill_on_drop(true);
+        let unsafe_launches = AtomicUsize::new(0);
+        let error = fetch_infisical_command(unsafe_command, &inherited)
+            .await
+            .unwrap_err();
         assert_eq!(error.code, "secret_bundle_failed");
         assert!(!error.message.contains(sentinel));
+        assert_eq!(unsafe_launches.load(Ordering::SeqCst), 0);
 
         let mut overridden_auth =
             BTreeMap::from([("INFISICAL_TOKEN".to_owned(), sentinel.to_owned())]);
