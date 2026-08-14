@@ -230,39 +230,61 @@ fn read_xata_request(stream: &mut TcpStream) -> Result<XataRequest, XataRequestE
     }
 }
 
-fn write_xata_response(stream: &mut TcpStream, status: &str, body: &serde_json::Value) {
+fn write_xata_response(
+    stream: &mut impl Write,
+    status: &str,
+    body: &serde_json::Value,
+) -> std::io::Result<()> {
     let body = serde_json::to_vec(body).unwrap();
     write!(
         stream,
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
-    )
-    .unwrap();
-    stream.write_all(&body).unwrap();
+    )?;
+    stream.write_all(&body)
 }
 
-fn reject_xata_request(stream: &mut TcpStream, status: &str, message: impl Into<String>) {
-    write_xata_response(
+fn is_peer_close(error_kind: IoErrorKind) -> bool {
+    matches!(
+        error_kind,
+        IoErrorKind::ConnectionReset | IoErrorKind::ConnectionAborted | IoErrorKind::BrokenPipe
+    )
+}
+
+fn reject_xata_request(stream: &mut impl Write, status: &str, message: impl Into<String>) {
+    let result = write_xata_response(
         stream,
         status,
         &serde_json::json!({"error": message.into()}),
     );
+    if let Err(error) = result {
+        assert!(
+            is_peer_close(error.kind()),
+            "Xata stub rejection write failed: {error}"
+        );
+    }
 }
 
 fn read_xata_response_allowing_peer_close(stream: &mut TcpStream) -> String {
     let mut response = Vec::new();
     match stream.read_to_end(&mut response) {
         Ok(_) => {}
-        Err(error)
-            if matches!(
-                error.kind(),
-                IoErrorKind::ConnectionReset
-                    | IoErrorKind::ConnectionAborted
-                    | IoErrorKind::BrokenPipe
-            ) => {}
+        Err(error) if is_peer_close(error.kind()) => {}
         Err(error) => panic!("Xata stub response read failed: {error}"),
     }
     String::from_utf8(response).unwrap()
+}
+
+struct FailingWriter(IoErrorKind);
+
+impl Write for FailingWriter {
+    fn write(&mut self, _buffer: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::from(self.0))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn branch(name: &str, id: &str, parent: Option<&str>) -> serde_json::Value {
@@ -358,7 +380,7 @@ fn handle_xata(
             return;
         }
     };
-    write_xata_response(&mut stream, "200 OK", &response);
+    write_xata_response(&mut stream, "200 OK", &response).unwrap();
 }
 
 fn install_live_shims(repository: &Path, marker: &Path) {
@@ -548,6 +570,41 @@ fn xata_stub_rejects_stalled_partial_request_without_branch_json() {
         !response.contains("\"id\":"),
         "partial request must never receive branch JSON: {response}"
     );
+}
+
+#[test]
+fn xata_stub_rejection_writes_tolerate_only_peer_close_errors() {
+    for error_kind in [
+        IoErrorKind::ConnectionReset,
+        IoErrorKind::ConnectionAborted,
+        IoErrorKind::BrokenPipe,
+    ] {
+        assert!(is_peer_close(error_kind));
+        reject_xata_request(
+            &mut FailingWriter(error_kind),
+            "400 Bad Request",
+            "malformed request",
+        );
+    }
+
+    for error_kind in [
+        IoErrorKind::TimedOut,
+        IoErrorKind::WouldBlock,
+        IoErrorKind::Other,
+    ] {
+        assert!(
+            !is_peer_close(error_kind),
+            "unexpected peer-close classification for {error_kind:?}"
+        );
+    }
+
+    let valid_route_error = write_xata_response(
+        &mut FailingWriter(IoErrorKind::BrokenPipe),
+        "200 OK",
+        &branch("preprod", "br-preprod", None),
+    )
+    .unwrap_err();
+    assert_eq!(valid_route_error.kind(), IoErrorKind::BrokenPipe);
 }
 
 #[test]
