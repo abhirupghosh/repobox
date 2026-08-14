@@ -175,6 +175,28 @@ impl JobStore {
         Ok(())
     }
 
+    /// Append a destructive-operation checkpoint and make both the record and
+    /// its containing directory durable before the next provider side effect.
+    pub fn append_fsynced(&self, job: &JobRecord) -> Result<()> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        serde_json::to_writer(&mut file, job).map_err(|error| {
+            RepoboxError::new(ErrorKind::Runtime, "job_encode_failed", error.to_string())
+        })?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        if let Some(parent) = self.path.parent() {
+            fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    }
+
     pub fn list(&self) -> Result<Vec<JobRecord>> {
         let file = match fs::File::open(&self.path) {
             Ok(file) => file,
