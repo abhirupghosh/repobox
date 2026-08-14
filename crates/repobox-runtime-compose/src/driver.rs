@@ -1,13 +1,22 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use repobox_core::runtime::{RuntimeDetection, RuntimeDriver, RuntimeServiceStatus, RuntimeStatus};
 use repobox_core::{ErrorKind, RepoboxError, Result};
+use repobox_process::{
+    OperationCancellation, RuntimeCleanupAuthority, RuntimeCleanupDriver, RuntimeCleanupFailure,
+    RuntimeCleanupIdentity, RuntimeCleanupReport, RuntimeDeclaredExternal, RuntimeOwnedResource,
+    RuntimeResourceDisposition, RuntimeResourceKind, cleanup_identity_ambiguous,
+};
 use repobox_process::{RuntimeChildControl, RuntimeLogDriver, RuntimeLogOptions, RuntimeLogStream};
-use tokio::io::AsyncWriteExt;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::detect::{detect_configuration, detect_repository, resolve_project};
@@ -41,12 +50,52 @@ pub struct ComposeRuntime {
     environment_by_service: BTreeMap<String, BTreeMap<String, String>>,
     global_environment: BTreeMap<String, String>,
     active_log_streams: Arc<Mutex<BTreeSet<RuntimeLogOptions>>>,
+    cleanup_identity: Option<Arc<RuntimeCleanupIdentity>>,
+    docker_program: PathBuf,
 }
 
 struct LogStreamReservation {
     active: Arc<Mutex<BTreeSet<RuntimeLogOptions>>>,
     options: Option<RuntimeLogOptions>,
 }
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DockerResource {
+    kind: RuntimeResourceKind,
+    engine_name: String,
+    immutable_id: Option<String>,
+    labels: BTreeMap<String, String>,
+    attachments: Vec<(RuntimeResourceKind, String)>,
+    attached_container_ids: Vec<String>,
+}
+
+#[derive(Default)]
+struct CleanupSnapshot {
+    resources: Vec<DockerResource>,
+}
+
+struct ClassifiedCleanup {
+    containers: Vec<DockerResource>,
+    networks: Vec<DockerResource>,
+    volumes: Vec<DockerResource>,
+    externals: Vec<DockerResource>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DockerCaptureError {
+    Io,
+    LimitExceeded,
+}
+
+enum DockerCaptureOutcome {
+    Complete(std::result::Result<(ExitStatus, Vec<u8>, Vec<u8>), DockerCaptureError>),
+    Cancelled,
+    TimedOut,
+}
+
+const DOCKER_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+const DOCKER_OUTPUT_LIMIT: usize = 1024 * 1024;
+const DOCKER_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl Drop for LogStreamReservation {
     fn drop(&mut self) {
@@ -78,14 +127,36 @@ impl ComposeRuntime {
             environment_by_service,
             global_environment,
             active_log_streams: Arc::new(Mutex::new(BTreeSet::new())),
+            cleanup_identity: None,
+            docker_program: PathBuf::from("docker"),
         }
     }
 
-    async fn transformed_yaml(
+    /// Supplies the durable identity+authority fsynced by the lifecycle owner.
+    pub fn with_cleanup_identity(mut self, identity: RuntimeCleanupIdentity) -> Result<Self> {
+        identity.validate()?;
+        if identity.driver_kind != "compose"
+            || identity.runtime_instance != self.project_name
+            || identity.driver_resource_id != self.project_name
+        {
+            return Err(cleanup_identity_ambiguous(
+                "Compose cleanup identity does not match this exact project",
+            ));
+        }
+        self.cleanup_identity = Some(Arc::new(identity));
+        Ok(self)
+    }
+
+    /// Overrides the Docker executable, primarily for hermetic runtime adapters.
+    pub fn with_docker_program(mut self, program: impl Into<PathBuf>) -> Self {
+        self.docker_program = program.into();
+        self
+    }
+
+    async fn transformed_project(
         &self,
         global_environment: &BTreeMap<String, String>,
-        unresolved_interpolation: UnresolvedInterpolation,
-    ) -> Result<String> {
+    ) -> Result<ComposeProject> {
         let absolute_files: Vec<_> = self
             .files
             .iter()
@@ -99,7 +170,7 @@ impl ComposeRuntime {
             .collect();
         let mut interpolation_environment = self.global_environment.clone();
         interpolation_environment.extend(global_environment.clone());
-        let project = transform_project(
+        transform_project(
             resolve_project(
                 &self.repository,
                 &absolute_files,
@@ -110,7 +181,30 @@ impl ComposeRuntime {
             &self.remote_services,
             &self.environment_by_service,
             &interpolation_environment,
-        )?;
+        )
+    }
+
+    async fn transformed_yaml(
+        &self,
+        global_environment: &BTreeMap<String, String>,
+        unresolved_interpolation: UnresolvedInterpolation,
+        managed_start: bool,
+    ) -> Result<String> {
+        let mut project = self.transformed_project(global_environment).await?;
+        if managed_start {
+            let identity = self.cleanup_identity.as_ref().ok_or_else(|| {
+                cleanup_identity_ambiguous("managed Compose start requires a durable identity")
+            })?;
+            let prepared = prepare_managed_project(&mut project, identity, &self.project_name)?;
+            let durable = identity.authority.as_ref().ok_or_else(|| {
+                cleanup_identity_ambiguous("durable Compose cleanup authority is missing")
+            })?;
+            if &prepared != durable {
+                return Err(cleanup_identity_ambiguous(
+                    "durable Compose cleanup authority does not match the transformed project",
+                ));
+            }
+        }
         let yaml = serde_yaml_ng::to_string(&project).map_err(|error| {
             RepoboxError::new(
                 ErrorKind::Runtime,
@@ -119,6 +213,35 @@ impl ComposeRuntime {
             )
         })?;
         Ok(finalize_transformed_yaml(yaml, unresolved_interpolation))
+    }
+
+    /// Prepares the secret-free authority that the lifecycle owner must durably fsync.
+    pub async fn prepare_cleanup_identity(
+        &self,
+        mut identity: RuntimeCleanupIdentity,
+        environment: &BTreeMap<String, String>,
+    ) -> Result<RuntimeCleanupIdentity> {
+        identity.validate()?;
+        if identity.driver_kind != "compose"
+            || identity.runtime_instance != self.project_name
+            || identity.driver_resource_id != self.project_name
+        {
+            return Err(cleanup_identity_ambiguous(
+                "Compose cleanup identity does not match this exact project",
+            ));
+        }
+        if identity.authority.is_some() {
+            return Err(cleanup_identity_ambiguous(
+                "cleanup authority must be prepared exactly once before start",
+            ));
+        }
+        let mut project = self.transformed_project(environment).await?;
+        identity.authority = Some(prepare_managed_project(
+            &mut project,
+            &identity,
+            &self.project_name,
+        )?);
+        Ok(identity)
     }
 
     pub fn project_name(&self) -> &str {
@@ -135,9 +258,10 @@ impl ComposeRuntime {
             .transformed_yaml(
                 &BTreeMap::new(),
                 UnresolvedInterpolation::PreserveForLifecycle,
+                false,
             )
             .await?;
-        let mut command = Command::new("docker");
+        let mut command = Command::new(&self.docker_program);
         command.current_dir(&self.repository).arg("compose");
         self.add_profiles(&mut command);
         command
@@ -205,11 +329,12 @@ impl ComposeRuntime {
         stdio_policy: ComposeStdio,
         error_code: &'static str,
         unresolved_interpolation: UnresolvedInterpolation,
+        managed_start: bool,
     ) -> Result<ComposeExecution> {
         let yaml = self
-            .transformed_yaml(environment, unresolved_interpolation)
+            .transformed_yaml(environment, unresolved_interpolation, managed_start)
             .await?;
-        let mut command = Command::new("docker");
+        let mut command = Command::new(&self.docker_program);
         command.current_dir(&self.repository).arg("compose");
         self.add_profiles(&mut command);
         command
@@ -289,8 +414,17 @@ impl ComposeRuntime {
         detach: bool,
         quiet: bool,
     ) -> Result<()> {
-        let args = if detach {
+        if let Some(identity) = &self.cleanup_identity {
+            let snapshot = self.inspect_cleanup_resources(None).await?;
+            classify_snapshot(identity, snapshot)?;
+        }
+        let managed = self.cleanup_identity.is_some();
+        let args = if detach && managed {
+            vec!["up", "--detach"]
+        } else if detach {
             vec!["up", "--detach", "--remove-orphans"]
+        } else if managed {
+            vec!["up"]
         } else {
             vec!["up", "--remove-orphans"]
         };
@@ -306,6 +440,7 @@ impl ComposeRuntime {
                 stdio,
                 "compose_start_failed",
                 UnresolvedInterpolation::Reject,
+                managed,
             )
             .await?
         else {
@@ -335,6 +470,7 @@ impl ComposeRuntime {
                 stdio,
                 "compose_stop_failed",
                 UnresolvedInterpolation::PreserveForLifecycle,
+                false,
             )
             .await?
         else {
@@ -368,6 +504,7 @@ impl ComposeRuntime {
                 stdio,
                 "compose_restart_failed",
                 UnresolvedInterpolation::PreserveForLifecycle,
+                false,
             )
             .await?
         else {
@@ -389,6 +526,961 @@ impl ComposeRuntime {
             command.arg("--profile").arg(profile);
         }
     }
+
+    async fn docker_output(
+        &self,
+        args: &[String],
+        code: &'static str,
+        cancellation: Option<&OperationCancellation>,
+    ) -> Result<Output> {
+        let mut command = Command::new(&self.docker_program);
+        command
+            .current_dir(&self.repository)
+            .args(args)
+            .envs(&self.global_environment)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn().map_err(|_| {
+            bounded_docker_error(code, "could not spawn the bounded Docker command")
+        })?;
+        let stdout = child
+            .stdout
+            .take()
+            .expect("piped Docker stdout is available");
+        let stderr = child
+            .stderr
+            .take()
+            .expect("piped Docker stderr is available");
+        let outcome = {
+            let capture = async {
+                tokio::try_join!(
+                    async { child.wait().await.map_err(|_| DockerCaptureError::Io) },
+                    read_capped_docker_output(stdout),
+                    read_capped_docker_output(stderr),
+                )
+            };
+            tokio::pin!(capture);
+            if let Some(cancellation) = cancellation {
+                tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => DockerCaptureOutcome::Cancelled,
+                    result = tokio::time::timeout(DOCKER_COMMAND_TIMEOUT, &mut capture) => {
+                        match result {
+                            Ok(result) => DockerCaptureOutcome::Complete(result),
+                            Err(_) => DockerCaptureOutcome::TimedOut,
+                        }
+                    }
+                }
+            } else {
+                match tokio::time::timeout(DOCKER_COMMAND_TIMEOUT, &mut capture).await {
+                    Ok(result) => DockerCaptureOutcome::Complete(result),
+                    Err(_) => DockerCaptureOutcome::TimedOut,
+                }
+            }
+        };
+        let (status, stdout, stderr) = match outcome {
+            DockerCaptureOutcome::Complete(Ok(output)) => output,
+            DockerCaptureOutcome::Complete(Err(DockerCaptureError::LimitExceeded)) => {
+                terminate_and_reap_docker(&mut child, code).await?;
+                return Err(bounded_docker_error(
+                    code,
+                    "Docker output exceeded the bounded capture limit; diagnostics were redacted",
+                ));
+            }
+            DockerCaptureOutcome::Complete(Err(DockerCaptureError::Io)) => {
+                terminate_and_reap_docker(&mut child, code).await?;
+                return Err(bounded_docker_error(
+                    code,
+                    "Docker output could not be captured safely; diagnostics were redacted",
+                ));
+            }
+            DockerCaptureOutcome::Cancelled => {
+                terminate_and_reap_docker(&mut child, code).await?;
+                return Err(repobox_process::operation_interrupted());
+            }
+            DockerCaptureOutcome::TimedOut => {
+                terminate_and_reap_docker(&mut child, code).await?;
+                return Err(bounded_docker_error(
+                    code,
+                    "Docker command timed out and was reaped; diagnostics were redacted",
+                ));
+            }
+        };
+        let output = Output {
+            status,
+            stdout,
+            stderr,
+        };
+        if !output.status.success() {
+            return Err(bounded_docker_error(
+                code,
+                "bounded Docker command failed; diagnostics were redacted",
+            ));
+        }
+        Ok(output)
+    }
+
+    async fn list_resource_ids(
+        &self,
+        kind: RuntimeResourceKind,
+        cancellation: Option<&OperationCancellation>,
+    ) -> Result<Vec<String>> {
+        let noun = match kind {
+            RuntimeResourceKind::Container => "container",
+            RuntimeResourceKind::Volume => "volume",
+            RuntimeResourceKind::Network => "network",
+        };
+        let mut args = vec![noun.to_owned(), "ls".to_owned()];
+        if matches!(kind, RuntimeResourceKind::Container) {
+            args.push("--all".to_owned());
+        }
+        args.extend([
+            "--filter".to_owned(),
+            format!("label=com.docker.compose.project={}", self.project_name),
+            "--format".to_owned(),
+            if matches!(kind, RuntimeResourceKind::Volume) {
+                "{{.Name}}".to_owned()
+            } else {
+                "{{.ID}}".to_owned()
+            },
+        ]);
+        let output = self
+            .docker_output(&args, "compose_cleanup_identity_ambiguous", cancellation)
+            .await?;
+        let mut identifiers = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        identifiers.sort();
+        if identifiers.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(cleanup_identity_ambiguous(
+                "Docker returned duplicate same-project resource identities",
+            ));
+        }
+        Ok(identifiers)
+    }
+
+    async fn inspect_resource(
+        &self,
+        kind: RuntimeResourceKind,
+        identifier: &str,
+        cancellation: Option<&OperationCancellation>,
+    ) -> Result<DockerResource> {
+        let noun = match kind {
+            RuntimeResourceKind::Container => "container",
+            RuntimeResourceKind::Volume => "volume",
+            RuntimeResourceKind::Network => "network",
+        };
+        let args = vec![noun.to_owned(), "inspect".to_owned(), identifier.to_owned()];
+        let output = self
+            .docker_output(&args, "compose_cleanup_identity_ambiguous", cancellation)
+            .await?;
+        let values: Vec<Value> = serde_json::from_slice(&output.stdout)
+            .map_err(|_| cleanup_identity_ambiguous("Docker inspect returned malformed JSON"))?;
+        if values.len() != 1 {
+            return Err(cleanup_identity_ambiguous(
+                "Docker inspect did not return exactly one resource",
+            ));
+        }
+        parse_inspected_resource(kind, &values[0])
+    }
+
+    async fn inspect_cleanup_resources(
+        &self,
+        cancellation: Option<&OperationCancellation>,
+    ) -> Result<CleanupSnapshot> {
+        let mut resources = Vec::new();
+        for kind in [
+            RuntimeResourceKind::Container,
+            RuntimeResourceKind::Volume,
+            RuntimeResourceKind::Network,
+        ] {
+            for identifier in self.list_resource_ids(kind, cancellation).await? {
+                resources.push(
+                    self.inspect_resource(kind, &identifier, cancellation)
+                        .await?,
+                );
+            }
+        }
+        let attached_container_ids = resources
+            .iter()
+            .filter(|resource| resource.kind == RuntimeResourceKind::Network)
+            .flat_map(|resource| resource.attached_container_ids.iter().cloned())
+            .collect::<BTreeSet<_>>();
+        for container_id in attached_container_ids {
+            if resources.iter().any(|resource| {
+                resource.kind == RuntimeResourceKind::Container
+                    && resource.immutable_id.as_deref() == Some(&container_id)
+            }) {
+                continue;
+            }
+            resources.push(
+                self.inspect_resource(RuntimeResourceKind::Container, &container_id, cancellation)
+                    .await?,
+            );
+        }
+        let attachments = resources
+            .iter()
+            .filter(|resource| resource.kind == RuntimeResourceKind::Container)
+            .flat_map(|resource| resource.attachments.iter().cloned())
+            .collect::<BTreeSet<_>>();
+        for (kind, engine_name) in attachments {
+            if resources
+                .iter()
+                .any(|resource| resource.kind == kind && resource.engine_name == engine_name)
+            {
+                continue;
+            }
+            let resource = self
+                .inspect_resource(kind, &engine_name, cancellation)
+                .await?;
+            if resource.engine_name != engine_name {
+                return Err(cleanup_identity_ambiguous(
+                    "attached Docker resource identity changed during inspection",
+                ));
+            }
+            resources.push(resource);
+        }
+        resources.sort_by(|left, right| {
+            (&left.kind, &left.engine_name, &left.immutable_id).cmp(&(
+                &right.kind,
+                &right.engine_name,
+                &right.immutable_id,
+            ))
+        });
+        if resources
+            .windows(2)
+            .any(|pair| pair[0].kind == pair[1].kind && pair[0].engine_name == pair[1].engine_name)
+        {
+            return Err(cleanup_identity_ambiguous(
+                "Docker returned duplicate resource identities",
+            ));
+        }
+        Ok(CleanupSnapshot { resources })
+    }
+
+    async fn remove_immutable(
+        &self,
+        kind: RuntimeResourceKind,
+        immutable_id: &str,
+        cancellation: &OperationCancellation,
+    ) -> Result<()> {
+        cancellation.check()?;
+        let noun = match kind {
+            RuntimeResourceKind::Container => "container",
+            RuntimeResourceKind::Network => "network",
+            RuntimeResourceKind::Volume => {
+                return Err(cleanup_identity_ambiguous(
+                    "Docker volumes have no immutable compare-and-delete authority",
+                ));
+            }
+        };
+        let mut args = vec![noun.to_owned(), "rm".to_owned()];
+        if matches!(kind, RuntimeResourceKind::Container) {
+            args.push("--force".to_owned());
+        }
+        args.push(immutable_id.to_owned());
+        self.docker_output(&args, "compose_cleanup_incomplete", Some(cancellation))
+            .await
+            .map(|_| ())
+    }
+}
+
+async fn read_capped_docker_output<R: AsyncRead + Unpin>(
+    reader: R,
+) -> std::result::Result<Vec<u8>, DockerCaptureError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(DOCKER_OUTPUT_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| DockerCaptureError::Io)?;
+    if bytes.len() > DOCKER_OUTPUT_LIMIT {
+        return Err(DockerCaptureError::LimitExceeded);
+    }
+    Ok(bytes)
+}
+
+async fn terminate_and_reap_docker(
+    child: &mut tokio::process::Child,
+    code: &'static str,
+) -> Result<()> {
+    let kill_result = match child.start_kill() {
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+        result => result,
+    };
+    let reap_result = tokio::time::timeout(DOCKER_REAP_TIMEOUT, child.wait()).await;
+    if kill_result.is_err() || !matches!(reap_result, Ok(Ok(_))) {
+        return Err(bounded_docker_error(
+            code,
+            "Docker child could not be terminated and reaped safely; diagnostics were redacted",
+        ));
+    }
+    Ok(())
+}
+
+fn bounded_docker_error(code: &'static str, message: &'static str) -> RepoboxError {
+    if code == "compose_cleanup_identity_ambiguous" {
+        cleanup_identity_ambiguous(message)
+    } else {
+        cleanup_incomplete(message)
+    }
+}
+
+const LABEL_MANAGED: &str = "com.neura.repobox.managed";
+const LABEL_INVOCATION: &str = "com.neura.repobox.invocation";
+const LABEL_INSTANCE: &str = "com.neura.repobox.instance";
+const LABEL_DRIVER: &str = "com.neura.repobox.driver";
+const LABEL_DRIVER_RESOURCE: &str = "com.neura.repobox.driver-resource";
+
+fn ownership_labels(identity: &RuntimeCleanupIdentity) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (LABEL_MANAGED.to_owned(), "true".to_owned()),
+        (
+            LABEL_INVOCATION.to_owned(),
+            identity.invocation_id.to_string(),
+        ),
+        (LABEL_INSTANCE.to_owned(), identity.runtime_instance.clone()),
+        (LABEL_DRIVER.to_owned(), identity.driver_kind.clone()),
+        (
+            LABEL_DRIVER_RESOURCE.to_owned(),
+            identity.driver_resource_id.clone(),
+        ),
+    ])
+}
+
+fn prepare_managed_project(
+    project: &mut ComposeProject,
+    identity: &RuntimeCleanupIdentity,
+    project_name: &str,
+) -> Result<RuntimeCleanupAuthority> {
+    reject_anonymous_volumes(project)?;
+    let labels = ownership_labels(identity);
+    for service in project.services.values_mut() {
+        merge_reserved_labels(&mut service.extra, &labels)?;
+    }
+    ensure_default_network(project);
+
+    let mut externals = Vec::new();
+    let mut resources = Vec::new();
+    for (field, kind) in [
+        ("volumes", RuntimeResourceKind::Volume),
+        ("networks", RuntimeResourceKind::Network),
+    ] {
+        let Some(Value::Object(definitions)) = project.extra.get_mut(field) else {
+            continue;
+        };
+        for (logical_name, definition) in definitions {
+            let definition = normalize_resource_definition(definition)?;
+            let external = resource_is_external(definition);
+            let engine_name = resource_engine_name(definition).unwrap_or_else(|| {
+                if external {
+                    logical_name.clone()
+                } else {
+                    format!("{project_name}_{logical_name}")
+                }
+            });
+            if external {
+                externals.push(RuntimeDeclaredExternal {
+                    kind,
+                    engine_name: engine_name.clone(),
+                });
+            } else {
+                merge_reserved_resource_labels(definition, &labels)?;
+            }
+            resources.push(serde_json::json!({
+                "kind": kind,
+                "logical_name": logical_name,
+                "engine_name": engine_name,
+                "external": external,
+                "labels": if external { BTreeMap::new() } else { labels.clone() },
+            }));
+        }
+    }
+    externals.sort();
+    externals.dedup();
+
+    let services = project
+        .services
+        .iter()
+        .map(|(name, service)| {
+            serde_json::json!({
+                "name": name,
+                "attachments": normalized_service_attachments(service),
+                "labels": labels,
+            })
+        })
+        .collect::<Vec<_>>();
+    resources.sort_by_key(ToString::to_string);
+    let projection = serde_json::json!({
+        "services": services,
+        "resources": resources,
+        "reserved_labels": ownership_labels(identity),
+    });
+    let canonical = serde_json::to_vec(&projection).map_err(|error| {
+        RepoboxError::new(
+            ErrorKind::Runtime,
+            "compose_transform_failed",
+            format!("could not encode cleanup ownership projection: {error}"),
+        )
+    })?;
+    let authority = RuntimeCleanupAuthority {
+        schema_version: 1,
+        declared_externals: externals,
+        ownership_projection_sha256: Sha256::digest(canonical).iter().fold(
+            String::with_capacity(64),
+            |mut digest, byte| {
+                write!(digest, "{byte:02x}").expect("writing into a String cannot fail");
+                digest
+            },
+        ),
+    };
+    authority.validate()?;
+    Ok(authority)
+}
+
+fn reject_anonymous_volumes(project: &ComposeProject) -> Result<()> {
+    for (name, service) in &project.services {
+        let Some(Value::Array(mounts)) = service.extra.get("volumes") else {
+            continue;
+        };
+        for mount in mounts {
+            let anonymous = match mount {
+                Value::String(value) => !value.contains(':') || value.starts_with(':'),
+                Value::Object(value) => {
+                    value
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("volume")
+                        == "volume"
+                        && value
+                            .get("source")
+                            .and_then(Value::as_str)
+                            .is_none_or(str::is_empty)
+                }
+                _ => true,
+            };
+            if anonymous {
+                return Err(RepoboxError::new(
+                    ErrorKind::Usage,
+                    "compose_cleanup_anonymous_volume_unsupported",
+                    format!("service `{name}` declares an anonymous volume"),
+                )
+                .with_suggestion(
+                    "Replace the anonymous mount with an explicitly managed or external named volume before start.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_default_network(project: &mut ComposeProject) {
+    let networks = project
+        .extra
+        .entry("networks".to_owned())
+        .or_insert_with(|| Value::Object(serde_json::Map::default()));
+    if let Value::Object(networks) = networks {
+        networks
+            .entry("default".to_owned())
+            .or_insert_with(|| Value::Object(serde_json::Map::default()));
+    }
+}
+
+fn normalize_resource_definition(value: &mut Value) -> Result<&mut serde_json::Map<String, Value>> {
+    if value.is_null() {
+        *value = Value::Object(serde_json::Map::default());
+    }
+    value.as_object_mut().ok_or_else(|| {
+        cleanup_identity_ambiguous("Compose resource definition is not an inspectable mapping")
+    })
+}
+
+fn resource_is_external(value: &serde_json::Map<String, Value>) -> bool {
+    matches!(value.get("external"), Some(Value::Bool(true)))
+        || matches!(value.get("external"), Some(Value::Object(_)))
+}
+
+fn resource_engine_name(value: &serde_json::Map<String, Value>) -> Option<String> {
+    value
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            value
+                .get("external")
+                .and_then(Value::as_object)
+                .and_then(|external| external.get("name"))
+                .and_then(Value::as_str)
+        })
+        .map(str::to_owned)
+}
+
+fn merge_reserved_labels(
+    extra: &mut BTreeMap<String, Value>,
+    required: &BTreeMap<String, String>,
+) -> Result<()> {
+    let labels = extra
+        .entry("labels".to_owned())
+        .or_insert_with(|| Value::Object(serde_json::Map::default()));
+    merge_reserved_label_value(labels, required)
+}
+
+fn merge_reserved_resource_labels(
+    extra: &mut serde_json::Map<String, Value>,
+    required: &BTreeMap<String, String>,
+) -> Result<()> {
+    let labels = extra
+        .entry("labels".to_owned())
+        .or_insert_with(|| Value::Object(serde_json::Map::default()));
+    merge_reserved_label_value(labels, required)
+}
+
+fn merge_reserved_label_value(
+    labels: &mut Value,
+    required: &BTreeMap<String, String>,
+) -> Result<()> {
+    if let Value::Array(entries) = labels {
+        let mut normalized = serde_json::Map::new();
+        for entry in entries.iter().filter_map(Value::as_str) {
+            let (key, value) = entry.split_once('=').unwrap_or((entry, ""));
+            if key.is_empty()
+                || normalized
+                    .insert(key.to_owned(), Value::String(value.to_owned()))
+                    .is_some()
+            {
+                return Err(cleanup_identity_ambiguous(
+                    "Compose labels contain an invalid or duplicate entry",
+                ));
+            }
+        }
+        *labels = Value::Object(normalized);
+    }
+    let map = labels.as_object_mut().ok_or_else(|| {
+        cleanup_identity_ambiguous("reserved Compose labels must use mapping or list syntax")
+    })?;
+    for (key, value) in required {
+        if let Some(existing) = map.get(key)
+            && existing.as_str() != Some(value)
+        {
+            return Err(cleanup_identity_ambiguous(format!(
+                "reserved ownership label `{key}` conflicts with durable identity"
+            )));
+        }
+        map.insert(key.clone(), Value::String(value.clone()));
+    }
+    Ok(())
+}
+
+fn normalized_service_attachments(service: &crate::model::ComposeService) -> Vec<Value> {
+    let mut attachments = Vec::new();
+    if let Some(Value::Array(volumes)) = service.extra.get("volumes") {
+        for volume in volumes {
+            let source = match volume {
+                Value::String(value) => value.split_once(':').map(|(source, _)| source),
+                Value::Object(value)
+                    if value
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("volume")
+                        == "volume" =>
+                {
+                    value.get("source").and_then(Value::as_str)
+                }
+                _ => None,
+            };
+            if let Some(source) = source.filter(|source| !is_bind_source(source)) {
+                attachments.push(serde_json::json!({"kind": "volume", "name": source}));
+            }
+        }
+    }
+    if let Some(networks) = service.extra.get("networks") {
+        match networks {
+            Value::Array(values) => attachments.extend(
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|name| serde_json::json!({"kind": "network", "name": name})),
+            ),
+            Value::Object(values) => attachments.extend(
+                values
+                    .keys()
+                    .map(|name| serde_json::json!({"kind": "network", "name": name})),
+            ),
+            _ => {}
+        }
+    } else if !service.extra.contains_key("network_mode") {
+        attachments.push(serde_json::json!({"kind": "network", "name": "default"}));
+    }
+    attachments.sort_by_key(Value::to_string);
+    attachments.dedup();
+    attachments
+}
+
+fn parse_inspected_resource(kind: RuntimeResourceKind, value: &Value) -> Result<DockerResource> {
+    let object = value.as_object().ok_or_else(|| {
+        cleanup_identity_ambiguous("Docker inspect returned a non-object resource")
+    })?;
+    let engine_name = match kind {
+        RuntimeResourceKind::Container => object
+            .get("Name")
+            .and_then(Value::as_str)
+            .map(|name| name.trim_start_matches('/')),
+        RuntimeResourceKind::Volume | RuntimeResourceKind::Network => {
+            object.get("Name").and_then(Value::as_str)
+        }
+    }
+    .filter(|name| !name.is_empty())
+    .ok_or_else(|| cleanup_identity_ambiguous("Docker inspect omitted the resource name"))?
+    .to_owned();
+    let immutable_id = match kind {
+        RuntimeResourceKind::Container | RuntimeResourceKind::Network => Some(
+            object
+                .get("Id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    cleanup_identity_ambiguous("Docker inspect omitted the immutable resource ID")
+                })?
+                .to_owned(),
+        ),
+        RuntimeResourceKind::Volume => None,
+    };
+    let label_value = match kind {
+        RuntimeResourceKind::Container => object
+            .get("Config")
+            .and_then(Value::as_object)
+            .and_then(|config| config.get("Labels")),
+        RuntimeResourceKind::Volume | RuntimeResourceKind::Network => object.get("Labels"),
+    };
+    let labels = parse_inspected_labels(label_value)?;
+    let mut attachments = Vec::new();
+    let mut attached_container_ids = Vec::new();
+    if kind == RuntimeResourceKind::Container {
+        let mounts = object
+            .get("Mounts")
+            .and_then(Value::as_array)
+            .ok_or_else(|| cleanup_identity_ambiguous("Docker inspect omitted container mounts"))?;
+        for mount in mounts {
+            let mount = mount.as_object().ok_or_else(|| {
+                cleanup_identity_ambiguous("Docker inspect returned an invalid container mount")
+            })?;
+            match mount.get("Type").and_then(Value::as_str) {
+                Some("bind" | "tmpfs") => {}
+                Some("volume") => {
+                    let name = mount
+                        .get("Name")
+                        .and_then(Value::as_str)
+                        .filter(|name| !name.is_empty())
+                        .ok_or_else(|| {
+                            cleanup_identity_ambiguous(
+                                "Docker inspect omitted an attached volume name",
+                            )
+                        })?;
+                    attachments.push((RuntimeResourceKind::Volume, name.to_owned()));
+                }
+                _ => {
+                    return Err(cleanup_identity_ambiguous(
+                        "Docker inspect returned an unclassifiable container mount",
+                    ));
+                }
+            }
+        }
+        let networks = object
+            .get("NetworkSettings")
+            .and_then(Value::as_object)
+            .and_then(|settings| settings.get("Networks"))
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                cleanup_identity_ambiguous("Docker inspect omitted container networks")
+            })?;
+        attachments.extend(
+            networks
+                .keys()
+                .map(|name| (RuntimeResourceKind::Network, name.clone())),
+        );
+        attachments.sort();
+        attachments.dedup();
+    } else if kind == RuntimeResourceKind::Network {
+        let containers = object
+            .get("Containers")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                cleanup_identity_ambiguous("Docker inspect omitted attached network containers")
+            })?;
+        attached_container_ids.extend(containers.keys().cloned());
+        attached_container_ids.sort();
+        attached_container_ids.dedup();
+    }
+    Ok(DockerResource {
+        kind,
+        engine_name,
+        immutable_id,
+        labels,
+        attachments,
+        attached_container_ids,
+    })
+}
+
+fn parse_inspected_labels(value: Option<&Value>) -> Result<BTreeMap<String, String>> {
+    match value {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(Value::Object(labels)) => labels
+            .iter()
+            .map(|(key, value)| {
+                value
+                    .as_str()
+                    .map(|value| (key.clone(), value.to_owned()))
+                    .ok_or_else(|| {
+                        cleanup_identity_ambiguous(
+                            "Docker inspect returned a non-string resource label",
+                        )
+                    })
+            })
+            .collect(),
+        Some(_) => Err(cleanup_identity_ambiguous(
+            "Docker inspect returned invalid resource labels",
+        )),
+    }
+}
+
+fn identity_matches_resource(identity: &RuntimeCleanupIdentity, resource: &DockerResource) -> bool {
+    ownership_labels(identity)
+        .iter()
+        .all(|(key, value)| resource.labels.get(key) == Some(value))
+}
+
+fn durable_external(authority: &RuntimeCleanupAuthority, resource: &DockerResource) -> bool {
+    authority
+        .declared_externals
+        .binary_search(&RuntimeDeclaredExternal {
+            kind: resource.kind,
+            engine_name: resource.engine_name.clone(),
+        })
+        .is_ok()
+}
+
+fn validate_compose_identity(identity: &RuntimeCleanupIdentity, project_name: &str) -> Result<()> {
+    identity.validate()?;
+    if identity.driver_kind != "compose"
+        || identity.runtime_instance != project_name
+        || identity.driver_resource_id != project_name
+        || identity.authority.is_none()
+    {
+        return Err(cleanup_identity_ambiguous(
+            "Compose cleanup identity does not match this exact project and durable authority",
+        ));
+    }
+    Ok(())
+}
+
+fn classify_snapshot(
+    identity: &RuntimeCleanupIdentity,
+    snapshot: CleanupSnapshot,
+) -> Result<ClassifiedCleanup> {
+    validate_compose_identity(identity, &identity.driver_resource_id)?;
+    let authority = identity.authority.as_ref().expect("validated authority");
+    let mut classified = ClassifiedCleanup {
+        containers: Vec::new(),
+        networks: Vec::new(),
+        volumes: Vec::new(),
+        externals: Vec::new(),
+    };
+    for resource in snapshot.resources {
+        if durable_external(authority, &resource) {
+            classified.externals.push(resource);
+            continue;
+        }
+        if !identity_matches_resource(identity, &resource) {
+            return Err(cleanup_identity_ambiguous(format!(
+                "same-project {} `{}` does not carry the complete durable ownership tuple",
+                resource_kind_name(resource.kind),
+                resource.engine_name
+            )));
+        }
+        match resource.kind {
+            RuntimeResourceKind::Container => classified.containers.push(resource),
+            RuntimeResourceKind::Network => classified.networks.push(resource),
+            RuntimeResourceKind::Volume => classified.volumes.push(resource),
+        }
+    }
+    Ok(classified)
+}
+
+fn resource_kind_name(kind: RuntimeResourceKind) -> &'static str {
+    match kind {
+        RuntimeResourceKind::Container => "container",
+        RuntimeResourceKind::Volume => "volume",
+        RuntimeResourceKind::Network => "network",
+    }
+}
+
+fn report_resource(
+    resource: &DockerResource,
+    disposition: RuntimeResourceDisposition,
+    reason: Option<&str>,
+) -> RuntimeOwnedResource {
+    RuntimeOwnedResource {
+        kind: resource.kind,
+        engine_name: resource.engine_name.clone(),
+        immutable_id: resource.immutable_id.clone(),
+        disposition,
+        reason: reason.map(str::to_owned),
+    }
+}
+
+fn normalize_report(report: &mut RuntimeCleanupReport) {
+    for resources in [
+        &mut report.deleted,
+        &mut report.preserved,
+        &mut report.remaining,
+    ] {
+        resources.sort_by(|left, right| {
+            (
+                left.kind,
+                &left.engine_name,
+                &left.immutable_id,
+                left.disposition,
+            )
+                .cmp(&(
+                    right.kind,
+                    &right.engine_name,
+                    &right.immutable_id,
+                    right.disposition,
+                ))
+        });
+        resources.dedup_by(|left, right| {
+            left.kind == right.kind
+                && left.engine_name == right.engine_name
+                && left.immutable_id == right.immutable_id
+                && left.disposition == right.disposition
+        });
+    }
+}
+
+fn reconcile_cleanup_report(
+    identity: &RuntimeCleanupIdentity,
+    original: &ClassifiedCleanup,
+    post: CleanupSnapshot,
+) -> RuntimeCleanupReport {
+    let authority = identity.authority.as_ref().expect("validated authority");
+    let post_keys = post
+        .resources
+        .iter()
+        .map(|resource| {
+            (
+                resource.kind,
+                resource.immutable_id.clone(),
+                resource.engine_name.clone(),
+            )
+        })
+        .collect::<BTreeSet<_>>();
+    let original_keys = original
+        .containers
+        .iter()
+        .chain(&original.networks)
+        .chain(&original.volumes)
+        .chain(&original.externals)
+        .map(|resource| {
+            (
+                resource.kind,
+                resource.immutable_id.clone(),
+                resource.engine_name.clone(),
+            )
+        })
+        .collect::<BTreeSet<_>>();
+    let mut report = RuntimeCleanupReport::default();
+    for resource in original.containers.iter().chain(&original.networks) {
+        let key = (
+            resource.kind,
+            resource.immutable_id.clone(),
+            resource.engine_name.clone(),
+        );
+        if post_keys.contains(&key) {
+            report.remaining.push(report_resource(
+                resource,
+                RuntimeResourceDisposition::Owned,
+                Some("exact immutable resource remains after cleanup"),
+            ));
+        } else {
+            report.deleted.push(report_resource(
+                resource,
+                RuntimeResourceDisposition::Owned,
+                Some("exact immutable resource is absent after cleanup"),
+            ));
+        }
+    }
+    for resource in &original.volumes {
+        let entry = report_resource(
+            resource,
+            RuntimeResourceDisposition::Owned,
+            Some("Docker volumes have no immutable compare-and-delete authority; remove manually"),
+        );
+        report.preserved.push(entry.clone());
+        report.remaining.push(entry);
+    }
+    for resource in &original.externals {
+        report.preserved.push(report_resource(
+            resource,
+            RuntimeResourceDisposition::NonOwned,
+            Some("durable declared external resource"),
+        ));
+    }
+    for resource in post.resources {
+        let key = (
+            resource.kind,
+            resource.immutable_id.clone(),
+            resource.engine_name.clone(),
+        );
+        if original_keys.contains(&key) {
+            continue;
+        }
+        if durable_external(authority, &resource) {
+            report.preserved.push(report_resource(
+                &resource,
+                RuntimeResourceDisposition::NonOwned,
+                Some("durable declared external resource observed after snapshot"),
+            ));
+        } else if identity_matches_resource(identity, &resource) {
+            let entry = report_resource(
+                &resource,
+                RuntimeResourceDisposition::Owned,
+                Some("exact-owned resource appeared after the immutable cleanup snapshot"),
+            );
+            report.preserved.push(entry.clone());
+            report.remaining.push(entry);
+        } else {
+            report.preserved.push(report_resource(
+                &resource,
+                RuntimeResourceDisposition::NonOwned,
+                Some("foreign resource appeared after the immutable cleanup snapshot"),
+            ));
+        }
+    }
+    normalize_report(&mut report);
+    report
+}
+
+fn cleanup_incomplete(message: impl Into<String>) -> RepoboxError {
+    RepoboxError::new(
+        ErrorKind::Runtime,
+        "compose_cleanup_incomplete",
+        message,
+    )
+    .with_suggestion(
+        "Retain the cleanup state and report; retry the same durable identity after inspection or perform the reported manual volume cleanup.",
+    )
+}
+
+fn is_bind_source(source: &str) -> bool {
+    source.starts_with('/')
+        || source.starts_with("./")
+        || source.starts_with("../")
+        || source.starts_with('~')
+        || source.contains('\\')
 }
 
 fn finalize_transformed_yaml(
@@ -558,6 +1650,7 @@ impl RuntimeDriver for ComposeRuntime {
                 ComposeStdio::Capture,
                 "compose_runtime_failed",
                 UnresolvedInterpolation::PreserveForLifecycle,
+                false,
             )
             .await?
         else {
@@ -627,6 +1720,98 @@ impl RuntimeLogDriver for ComposeRuntime {
         )
         .await?;
         Ok(stream.with_release_on_drop(move || drop(reservation)))
+    }
+}
+
+#[async_trait]
+impl RuntimeCleanupDriver for ComposeRuntime {
+    async fn cleanup(
+        &self,
+        identity: &RuntimeCleanupIdentity,
+        cancellation: &OperationCancellation,
+    ) -> std::result::Result<RuntimeCleanupReport, RuntimeCleanupFailure> {
+        let empty_failure = |error| RuntimeCleanupFailure {
+            error,
+            report: RuntimeCleanupReport::default(),
+        };
+        validate_compose_identity(identity, &self.project_name).map_err(empty_failure)?;
+        let initial_snapshot = self
+            .inspect_cleanup_resources(Some(cancellation))
+            .await
+            .map_err(empty_failure)?;
+        let original = classify_snapshot(identity, initial_snapshot).map_err(empty_failure)?;
+
+        let mut operation_error = cancellation.check().err();
+        if operation_error.is_none() {
+            for resource in original.containers.iter().chain(&original.networks) {
+                let immutable_id = resource
+                    .immutable_id
+                    .as_deref()
+                    .expect("classified container/network has immutable ID");
+                if let Err(error) = self
+                    .remove_immutable(resource.kind, immutable_id, cancellation)
+                    .await
+                {
+                    operation_error = Some(error);
+                    break;
+                }
+            }
+        }
+
+        let post_snapshot = match self.inspect_cleanup_resources(None).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let mut report = RuntimeCleanupReport::default();
+                for resource in original
+                    .containers
+                    .iter()
+                    .chain(&original.networks)
+                    .chain(&original.volumes)
+                {
+                    report.remaining.push(report_resource(
+                        resource,
+                        RuntimeResourceDisposition::Owned,
+                        Some("post-cleanup inspection failed; exact absence is unproven"),
+                    ));
+                }
+                for resource in &original.externals {
+                    report.preserved.push(report_resource(
+                        resource,
+                        RuntimeResourceDisposition::NonOwned,
+                        Some("durable declared external resource"),
+                    ));
+                }
+                normalize_report(&mut report);
+                return Err(RuntimeCleanupFailure { error, report });
+            }
+        };
+        let report = reconcile_cleanup_report(identity, &original, post_snapshot);
+        if let Err(error) = report.validate() {
+            return Err(RuntimeCleanupFailure { error, report });
+        }
+        if !report.remaining.is_empty() {
+            let message = operation_error.map_or_else(
+                || "exact-owned Docker resources remain after bounded cleanup".to_owned(),
+                |error| {
+                    format!(
+                        "bounded Docker cleanup was interrupted or failed: {}",
+                        error.code
+                    )
+                },
+            );
+            return Err(RuntimeCleanupFailure {
+                error: cleanup_incomplete(message),
+                report,
+            });
+        }
+        if let Some(error) = operation_error {
+            // A lost/nonzero response is harmless only when re-inspection proves the exact owned
+            // set absent. Preserve the stable diagnostic in the report-free success boundary.
+            if error.code == "operation_interrupted" {
+                return Err(RuntimeCleanupFailure { error, report });
+            }
+        }
+        Ok(report)
     }
 }
 
