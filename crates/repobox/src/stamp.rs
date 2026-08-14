@@ -1281,7 +1281,10 @@ esac
         let mode_path = temp.join(mode);
         let path = std::env::join_paths([bin, Path::new("/bin")]).unwrap();
         RunnerSettings {
-            timeout: Duration::from_secs(2),
+            // macOS hosted runners can take several seconds to start the
+            // shell/Python fixture under load. This test-only budget avoids
+            // racing process startup; timeout-specific tests override it.
+            timeout: Duration::from_secs(15),
             output_limit: 1024,
             cleanup_timeout: Duration::from_secs(1),
             environment: vec![
