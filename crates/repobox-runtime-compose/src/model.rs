@@ -16,7 +16,7 @@ pub(crate) struct ComposeProject {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(crate) struct ComposeService {
     pub image: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "ComposeEnvironment::is_empty")]
     pub environment: ComposeEnvironment,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub depends_on: Value,
@@ -34,6 +34,11 @@ pub(crate) enum ComposeEnvironment {
 }
 
 impl ComposeEnvironment {
+    // Only the unit Empty variant; empty Map/List must still serialize.
+    pub(crate) const fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
     pub fn as_map(&self) -> BTreeMap<String, String> {
         match self {
             Self::Map(values) => values
