@@ -13,9 +13,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code)]
 pub(crate) enum RuntimeGroupKind {
     Compose,
+    #[allow(dead_code)]
     Native,
 }
 
@@ -26,7 +26,6 @@ pub(crate) struct SupervisedInstance {
     pub(crate) driver: Box<dyn RuntimeCleanupDriver>,
     pub(crate) environment: BTreeMap<String, String>,
     pub(crate) cleanup_identity: RuntimeCleanupIdentity,
-    #[allow(dead_code)]
     pub(crate) kind: RuntimeGroupKind,
 }
 
@@ -107,6 +106,13 @@ pub(crate) struct RuntimeSupervisor {
 
 impl RuntimeSupervisor {
     pub(crate) fn new(instances: Vec<SupervisedInstance>) -> Self {
+        debug_assert!(
+            instances
+                .iter()
+                .skip_while(|instance| instance.kind == RuntimeGroupKind::Compose)
+                .all(|instance| instance.kind == RuntimeGroupKind::Native),
+            "Compose groups must precede Native workloads"
+        );
         Self { instances }
     }
 

@@ -3023,24 +3023,32 @@ fn persist_runtime_cleanup_attempt(
     attempt: &SupervisedCleanupAttempt,
 ) -> Result<()> {
     with_stack_lock(state_path, || {
-        let mut current = read_stack_state(state_path)?;
-        if current.invocation_identity() != *expected {
-            return Err(invalid_stack_state(
-                "runtime cleanup journal was replaced before report persistence",
-            ));
-        }
-        for runtime in &mut current.runtimes {
-            if let Some(report) = attempt.report.instances.get(&runtime.name) {
-                runtime.cleanup_report = report.clone();
-                runtime.cleanup_complete = report.remaining.is_empty()
-                    && !attempt
-                        .failures
-                        .iter()
-                        .any(|failure| failure.starts_with(&format!("{} (", runtime.name)));
-            }
-        }
-        write_stack_state(state_path, &current)
+        persist_runtime_cleanup_attempt_locked(state_path, expected, attempt)
     })
+}
+
+fn persist_runtime_cleanup_attempt_locked(
+    state_path: &Path,
+    expected: &StackInvocationIdentity,
+    attempt: &SupervisedCleanupAttempt,
+) -> Result<()> {
+    let mut current = read_stack_state(state_path)?;
+    if current.invocation_identity() != *expected {
+        return Err(invalid_stack_state(
+            "runtime cleanup journal was replaced before report persistence",
+        ));
+    }
+    for runtime in &mut current.runtimes {
+        if let Some(report) = attempt.report.instances.get(&runtime.name) {
+            runtime.cleanup_report = report.clone();
+            runtime.cleanup_complete = report.remaining.is_empty()
+                && !attempt
+                    .failures
+                    .iter()
+                    .any(|failure| failure.starts_with(&format!("{} (", runtime.name)));
+        }
+    }
+    write_stack_state(state_path, &current)
 }
 
 fn finish_runtime_cleanup_attempt(attempt: &SupervisedCleanupAttempt) -> Result<()> {
@@ -3399,17 +3407,20 @@ fn write_stack_state_observed(
     write_result
 }
 
-async fn persist_stack_state_before_runtime_start<F, T>(
+async fn persist_stack_state_before_runtime_start<I, F, T>(
     path: &Path,
     state: &PersistedStackState,
     observer: &dyn Fn(&'static str),
+    inspect: I,
     operation: F,
 ) -> Result<T>
 where
+    I: Future<Output = Result<()>>,
     F: Future<Output = T>,
 {
     write_stack_state_observed(path, state, Some(observer))?;
     observer("pre_start_inspection");
+    inspect.await?;
     Ok(operation.await)
 }
 
@@ -5092,7 +5103,9 @@ fn local_exec_recipes(
         .collect::<BTreeMap<_, _>>();
     let mut recipes = Vec::new();
     for resolved in table.bindings.iter().filter(|binding| {
-        binding.wire.kind == BindingKind::Code && binding.wire.mode == BindingMode::Local
+        binding.wire.kind == BindingKind::Code
+            && binding.wire.mode == BindingMode::Local
+            && table.reachability.contains(&binding.wire.name)
     }) {
         let config = context
             .config
@@ -6544,11 +6557,14 @@ pub(crate) async fn dispatch_with_workspace_branch(
                             crash_stack_coordinator_at("pending_journal");
                         }
                     },
+                    // P3-4A inspects again inside managed Compose start. This
+                    // future is the post-fsync, pre-Docker seam the tests hook.
+                    async { Ok::<(), RepoboxError>(()) },
                     supervisor.start_all(true, cancellation),
                 )
                 .await?;
                 if let Err(failure) = start {
-                    persist_runtime_cleanup_attempt(
+                    persist_runtime_cleanup_attempt_locked(
                         &state_path,
                         &invocation_identity,
                         &failure.rollback,
@@ -7026,8 +7042,20 @@ pub(crate) async fn dispatch_with_workspace_branch(
                     stop_persisted_processes(&state_path, &registered).await?;
                 }
                 with_stack_lock(&state_path, || {
-                    remove_stack_state_if_invocation_matches(&state_path, &invocation_identity)
-                        .map(|_| ())
+                    let current = read_stack_state(&state_path)?;
+                    if current.invocation_identity() != invocation_identity {
+                        return Ok(());
+                    }
+                    if current
+                        .runtimes
+                        .iter()
+                        .all(|runtime| runtime.cleanup_complete)
+                    {
+                        remove_stack_state_if_invocation_matches(&state_path, &invocation_identity)
+                            .map(|_| ())
+                    } else {
+                        Ok(())
+                    }
                 })?;
             }
             output.mutation(
@@ -9507,12 +9535,15 @@ services:
             &state_path,
             &state,
             &|stage| stages.lock().unwrap().push(stage),
+            async { Ok(()) },
             async {
                 stages.lock().unwrap().push("docker_start");
+                Ok::<(), repobox_core::RepoboxError>(())
             },
         )
         .await
-        .expect("persist cleanup authority");
+        .expect("persist cleanup authority")
+        .expect("start after durable inspect");
         assert_eq!(
             *stages.lock().unwrap(),
             [
@@ -9521,6 +9552,71 @@ services:
                 "directory_sync",
                 "pre_start_inspection",
                 "docker_start"
+            ]
+        );
+
+        let foreign_stages = Mutex::new(Vec::new());
+        let mut start_argv: Vec<Vec<String>> = Vec::new();
+        let foreign = super::persist_stack_state_before_runtime_start(
+            &state_path,
+            &state,
+            &|stage| foreign_stages.lock().unwrap().push(stage),
+            async {
+                Err(repobox_process::cleanup_identity_ambiguous(
+                    "same-project container `foreign` does not carry the complete durable ownership tuple",
+                ))
+            },
+            async {
+                start_argv.push(vec![
+                    "up".to_owned(),
+                    "--detach".to_owned(),
+                    "--remove-orphans".to_owned(),
+                ]);
+                Ok::<(), repobox_core::RepoboxError>(())
+            },
+        )
+        .await
+        .expect_err("foreign same-project orphan must block start");
+        assert_eq!(foreign.code, "compose_cleanup_identity_ambiguous");
+        assert!(start_argv.is_empty(), "foreign orphan invoked Docker start");
+        assert_eq!(
+            *foreign_stages.lock().unwrap(),
+            [
+                "file_sync",
+                "atomic_replace",
+                "directory_sync",
+                "pre_start_inspection",
+            ]
+        );
+
+        let resume_stages = Mutex::new(Vec::new());
+        super::persist_stack_state_before_runtime_start(
+            &state_path,
+            &state,
+            &|stage| resume_stages.lock().unwrap().push(stage),
+            async { Ok(()) },
+            async {
+                start_argv.push(vec!["up".to_owned(), "--detach".to_owned()]);
+                Ok::<(), repobox_core::RepoboxError>(())
+            },
+        )
+        .await
+        .expect("exact-identity resume")
+        .expect("authorized start");
+        assert_eq!(start_argv, [vec!["up".to_owned(), "--detach".to_owned()]]);
+        assert!(
+            start_argv
+                .iter()
+                .all(|argv| !argv.iter().any(|flag| flag.contains("remove-orphans"))),
+            "authorized resume requested orphan pruning"
+        );
+        assert_eq!(
+            *resume_stages.lock().unwrap(),
+            [
+                "file_sync",
+                "atomic_replace",
+                "directory_sync",
+                "pre_start_inspection",
             ]
         );
 
