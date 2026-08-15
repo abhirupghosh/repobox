@@ -3380,6 +3380,182 @@ fn remove_exact_native_endpoint(endpoint: &Path, device: u64, inode: u64) -> Res
         .map_err(|_| native_control_state_invalid("Native endpoint removal failed"))
 }
 
+#[cfg(unix)]
+const NATIVE_UNIX_SOCKET_PATH_MAX: usize = 104;
+
+#[cfg(unix)]
+static NATIVE_UNIX_CWD_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(unix)]
+struct RestoreNativeCwd(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for RestoreNativeCwd {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn validate_native_endpoint_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.contains('/') || name.contains('\0') || name == "." || name == ".." {
+        return Err(native_control_state_invalid(
+            "Native endpoint name is not a state-relative socket",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn unix_sockaddr_path_fits(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    path.as_os_str().as_bytes().len() < NATIVE_UNIX_SOCKET_PATH_MAX
+}
+
+#[cfg(unix)]
+struct NativeUnixSocketTarget {
+    _dir: Option<fs::File>,
+    path: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+fn native_unix_socket_target(parent: &Path, name: &str) -> Result<NativeUnixSocketTarget> {
+    validate_native_endpoint_name(name)?;
+    let absolute = parent.join(name);
+    if unix_sockaddr_path_fits(&absolute) {
+        return Ok(NativeUnixSocketTarget {
+            _dir: None,
+            path: absolute,
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd as _;
+        let dir = fs::File::open(parent).map_err(|_| {
+            native_control_state_invalid("Native endpoint parent could not be opened")
+        })?;
+        let path = std::path::PathBuf::from(format!("/proc/self/fd/{}/{}", dir.as_raw_fd(), name));
+        if unix_sockaddr_path_fits(&path) {
+            return Ok(NativeUnixSocketTarget {
+                _dir: Some(dir),
+                path,
+            });
+        }
+    }
+    Err(native_control_state_invalid(
+        "Native endpoint path exceeds the Unix socket address limit",
+    ))
+}
+
+#[cfg(unix)]
+fn connect_native_unix_endpoint_serialized(
+    parent: &Path,
+    name: &str,
+) -> Result<std::os::unix::net::UnixStream> {
+    validate_native_endpoint_name(name)?;
+    let _guard = NATIVE_UNIX_CWD_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let original = std::env::current_dir().map_err(|_| {
+        native_control_state_invalid("Native client current directory is unavailable")
+    })?;
+    let restore = RestoreNativeCwd(original);
+    std::env::set_current_dir(parent).map_err(|_| {
+        native_control_state_invalid("Native client could not enter its state directory")
+    })?;
+    let stream = std::os::unix::net::UnixStream::connect(name)
+        .map_err(|_| native_control_state_invalid("Native endpoint connection failed"));
+    drop(restore);
+    stream
+}
+
+#[cfg(unix)]
+async fn connect_native_unix_endpoint(parent: &Path, name: &str) -> Result<UnixStream> {
+    if let Ok(target) = native_unix_socket_target(parent, name) {
+        return tokio::time::timeout(
+            repobox_process::NATIVE_CONTROL_DEADLINE,
+            UnixStream::connect(&target.path),
+        )
+        .await
+        .map_err(|_| native_control_state_invalid("Native endpoint connect deadline expired"))?
+        .map_err(|_| native_control_state_invalid("Native endpoint connection failed"));
+    }
+    let std_stream = connect_native_unix_endpoint_serialized(parent, name)?;
+    std_stream
+        .set_nonblocking(true)
+        .map_err(|_| native_control_state_invalid("Native endpoint connection failed"))?;
+    UnixStream::from_std(std_stream)
+        .map_err(|_| native_control_state_invalid("Native endpoint connection failed"))
+}
+
+#[cfg(unix)]
+fn bind_native_unix_listener(parent: &Path, name: &str) -> Result<UnixListener> {
+    if let Ok(target) = native_unix_socket_target(parent, name) {
+        return UnixListener::bind(&target.path).map_err(|error| {
+            native_control_state_invalid(format!(
+                "private Native endpoint could not be bound: {error}"
+            ))
+        });
+    }
+    validate_native_endpoint_name(name)?;
+    let _guard = NATIVE_UNIX_CWD_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let original = std::env::current_dir().map_err(|_| {
+        native_control_state_invalid("Native supervisor current directory is unavailable")
+    })?;
+    let restore = RestoreNativeCwd(original);
+    std::env::set_current_dir(parent).map_err(|_| {
+        native_control_state_invalid("Native supervisor could not enter its state directory")
+    })?;
+    let listener = UnixListener::bind(name).map_err(|error| {
+        native_control_state_invalid(format!(
+            "private Native endpoint could not be bound: {error}"
+        ))
+    });
+    drop(restore);
+    listener
+}
+
+async fn cleanup_provisional_native_group(
+    child: &mut Option<tokio::process::Child>,
+    group_guard: &mut Option<tokio::process::Child>,
+    group_guard_identity: &mut Option<String>,
+    process_group: &mut Option<i32>,
+) -> Result<()> {
+    if let (Some(process_group), Some(guard), Some(identity)) = (
+        *process_group,
+        group_guard.as_ref(),
+        group_guard_identity.as_deref(),
+    ) {
+        let guard_pid = guard
+            .id()
+            .ok_or_else(|| native_control_state_invalid("Native group guard pid is absent"))?;
+        #[cfg(unix)]
+        stop_retained_native_process_group(
+            process_group,
+            guard_pid,
+            identity,
+            NativeGroupGrace::PendingReplacement,
+        )
+        .await?;
+    } else {
+        // Before the guard identity is available, only the freshly
+        // spawned, still-gated child handles authorize cleanup.
+        if let Some(owned) = child.as_mut() {
+            stop_exact_native_child(owned).await?;
+        }
+        if let Some(guard) = group_guard.as_mut() {
+            reap_native_group_guard(guard).await?;
+        }
+    }
+    *child = None;
+    *group_guard = None;
+    *group_guard_identity = None;
+    *process_group = None;
+    Ok(())
+}
+
 struct InitialNativeLaunch {
     child: Option<tokio::process::Child>,
     group_guard: Option<tokio::process::Child>,
@@ -3389,38 +3565,87 @@ struct InitialNativeLaunch {
 
 impl InitialNativeLaunch {
     async fn cleanup(&mut self) -> Result<()> {
-        if let (Some(process_group), Some(guard), Some(identity)) = (
-            self.process_group,
-            self.group_guard.as_ref(),
-            self.group_guard_identity.as_deref(),
-        ) {
-            let guard_pid = guard.id().ok_or_else(|| {
-                native_control_state_invalid("Initial Native group guard pid is absent")
-            })?;
-            #[cfg(unix)]
-            stop_retained_native_process_group(
-                process_group,
-                guard_pid,
-                identity,
-                NativeGroupGrace::PendingReplacement,
-            )
-            .await?;
-        } else {
-            // Before the guard identity is available, only the freshly
-            // spawned, still-gated child handles authorize cleanup.
-            if let Some(child) = self.child.as_mut() {
-                stop_exact_native_child(child).await?;
-            }
-            if let Some(guard) = self.group_guard.as_mut() {
-                reap_native_group_guard(guard).await?;
-            }
-        }
-        self.child = None;
-        self.group_guard = None;
-        self.group_guard_identity = None;
-        self.process_group = None;
-        Ok(())
+        cleanup_provisional_native_group(
+            &mut self.child,
+            &mut self.group_guard,
+            &mut self.group_guard_identity,
+            &mut self.process_group,
+        )
+        .await
     }
+}
+
+struct ProvisionalNativeRestart {
+    child: Option<tokio::process::Child>,
+    group_guard: Option<tokio::process::Child>,
+    group_guard_identity: Option<String>,
+    process_group: Option<i32>,
+    gate: Option<tokio::process::ChildStdin>,
+    pid: Option<u32>,
+    identity: Option<String>,
+    gate_handoff: Option<tokio::sync::oneshot::Receiver<Result<()>>>,
+}
+
+impl ProvisionalNativeRestart {
+    fn new() -> Self {
+        Self {
+            child: None,
+            group_guard: None,
+            group_guard_identity: None,
+            process_group: None,
+            gate: None,
+            pid: None,
+            identity: None,
+            gate_handoff: None,
+        }
+    }
+
+    async fn cleanup(&mut self) -> Result<()> {
+        self.gate = None;
+        self.gate_handoff = None;
+        self.pid = None;
+        self.identity = None;
+        cleanup_provisional_native_group(
+            &mut self.child,
+            &mut self.group_guard,
+            &mut self.group_guard_identity,
+            &mut self.process_group,
+        )
+        .await
+    }
+
+    fn into_pending(mut self) -> Result<PendingNativeRestart> {
+        Ok(PendingNativeRestart {
+            child: self.child.take().ok_or_else(|| {
+                native_control_state_invalid("gated Native replacement child is absent")
+            })?,
+            group_guard: self.group_guard.take().ok_or_else(|| {
+                native_control_state_invalid("Native replacement group guard is absent")
+            })?,
+            group_guard_identity: self.group_guard_identity.take().ok_or_else(|| {
+                native_control_state_invalid("Native replacement group guard identity is absent")
+            })?,
+            gate: self.gate.take(),
+            pid: self.pid.ok_or_else(|| {
+                native_control_state_invalid("gated Native replacement pid is absent")
+            })?,
+            identity: self.identity.take(),
+            gate_released: false,
+            gate_handoff: self.gate_handoff.take(),
+            gate_handed_off: false,
+        })
+    }
+}
+
+async fn fail_provisional_native_restart(
+    state: &mut NativeSupervisorState,
+    provisional: &mut ProvisionalNativeRestart,
+    generation: u64,
+    error: RepoboxError,
+) -> RepoboxError {
+    let _ = provisional.cleanup().await;
+    let _ = rollback_native_restart(state, generation);
+    error
 }
 
 async fn cleanup_failed_initial_native_launch(
@@ -3527,6 +3752,17 @@ enum NativeGroupGrace {
 }
 
 #[cfg(unix)]
+fn native_process_group_alive(process_group: i32) -> Result<bool> {
+    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(-process_group), None) {
+        Ok(()) | Err(nix::errno::Errno::EPERM) => Ok(true),
+        Err(nix::errno::Errno::ESRCH) => Ok(false),
+        Err(error) => Err(native_control_state_invalid(format!(
+            "Native workload group inspection failed: {error}"
+        ))),
+    }
+}
+
+#[cfg(unix)]
 async fn stop_retained_native_process_group(
     process_group: i32,
     guard_pid: u32,
@@ -3534,15 +3770,7 @@ async fn stop_retained_native_process_group(
     grace: NativeGroupGrace,
 ) -> Result<()> {
     let group = nix::unistd::Pid::from_raw(process_group);
-    let group_alive =
-        || match nix::sys::signal::kill(nix::unistd::Pid::from_raw(-process_group), None) {
-            Ok(()) | Err(nix::errno::Errno::EPERM) => Ok(true),
-            Err(nix::errno::Errno::ESRCH) => Ok(false),
-            Err(error) => Err(native_control_state_invalid(format!(
-                "Native workload group inspection failed: {error}"
-            ))),
-        };
-    if !group_alive()? {
+    if !native_process_group_alive(process_group)? {
         return Ok(());
     }
     verify_native_group_guard_identity(guard_pid, guard_identity)?;
@@ -3564,7 +3792,7 @@ async fn stop_retained_native_process_group(
         NativeGroupGrace::PendingReplacement => NATIVE_PENDING_REPLACEMENT_GRACE,
     };
     tokio::time::sleep(grace).await;
-    if group_alive()? {
+    if native_process_group_alive(process_group)? {
         verify_native_group_guard_identity(guard_pid, guard_identity)?;
         match nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL) {
             Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
@@ -3591,7 +3819,7 @@ async fn stop_retained_native_process_group(
                 Err(_) => break,
             }
         }
-        if !group_alive()? {
+        if !native_process_group_alive(process_group)? {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -3602,6 +3830,12 @@ async fn stop_retained_native_process_group(
 }
 
 fn refresh_native_terminal(state: &mut NativeSupervisorState) -> Result<()> {
+    if state.pending_restart.is_some() {
+        // An in-flight replacement owns the restart transaction. Leader
+        // exit is not a durable terminal state while old-group authority
+        // or a gated replacement still exists.
+        return Ok(());
+    }
     let Some(child) = state.child.as_mut() else {
         return Ok(());
     };
@@ -3819,18 +4053,50 @@ async fn recover_native_restart(state: &mut NativeSupervisorState) -> Result<()>
             rollback_native_restart(state, journal.generation)
         }
         "restart_gated" => {
-            let old_exited = if let Some(old) = state.child.as_mut() {
-                old.try_wait()
-                    .map_err(|_| native_control_state_invalid("Native old child status failed"))?
-                    .is_some()
-            } else {
-                true
-            };
-            if !old_exited {
-                stop_pending_native_restart(state).await?;
-                return rollback_native_restart(state, journal.generation);
+            if let Some(process_group) = state.workload_process_group {
+                let leader_running = if let Some(old) = state.child.as_mut() {
+                    old.try_wait()
+                        .map_err(|_| {
+                            native_control_state_invalid("Native old child status failed")
+                        })?
+                        .is_none()
+                } else {
+                    false
+                };
+                #[cfg(unix)]
+                let group_alive = native_process_group_alive(process_group)?;
+                #[cfg(not(unix))]
+                let group_alive = leader_running;
+                if group_alive && leader_running {
+                    stop_pending_native_restart(state).await?;
+                    return rollback_native_restart(state, journal.generation);
+                }
+                if group_alive {
+                    // Leader exit is not absence of descendants. Keep the
+                    // verified PGID + start identity + group guard until the
+                    // old group is proven gone. This is restart-transaction
+                    // recovery, not current-group Down, so the pending
+                    // replacement interval applies.
+                    let (guard_pid, guard_identity) = verify_native_group_guard(state)?;
+                    #[cfg(unix)]
+                    stop_retained_native_process_group(
+                        process_group,
+                        guard_pid,
+                        &guard_identity,
+                        NativeGroupGrace::PendingReplacement,
+                    )
+                    .await?;
+                    state.child = None;
+                    state.group_guard = None;
+                    state.group_guard_identity = None;
+                    state.workload_process_group = None;
+                } else {
+                    state.child = None;
+                    state.group_guard = None;
+                    state.group_guard_identity = None;
+                    state.workload_process_group = None;
+                }
             }
-            state.child = None;
             if let Err(error) = release_pending_native_gate(state).await {
                 let _ = stop_pending_native_restart(state).await;
                 let _ = crate::stack::abort_native_restart_to_exit(
@@ -3924,67 +4190,148 @@ async fn restart_native_supervisor(
     if native_restart_fault("before_gated_spawn", configured.as_deref()) {
         return Err(injected_native_restart_error("before_gated_spawn"));
     }
-    let (mut replacement, gate) = match spawn_native_command(&state.payload, true) {
+    let mut provisional = ProvisionalNativeRestart::new();
+    let (replacement, gate) = match spawn_native_command(&state.payload, true) {
         Ok(replacement) => replacement,
         Err(error) => {
             rollback_native_restart(state, generation)?;
             return Err(error);
         }
     };
-    let Some(replacement_pid) = replacement.id() else {
-        let _ = stop_exact_native_child(&mut replacement).await;
-        rollback_native_restart(state, generation)?;
-        return Err(native_control_state_invalid(
-            "gated Native replacement pid is absent",
-        ));
+    provisional.child = Some(replacement);
+    provisional.gate = gate;
+    let Some(replacement_pid) = provisional
+        .child
+        .as_ref()
+        .and_then(tokio::process::Child::id)
+    else {
+        return Err(fail_provisional_native_restart(
+            state,
+            &mut provisional,
+            generation,
+            native_control_state_invalid("gated Native replacement pid is absent"),
+        )
+        .await);
     };
-    let replacement_group = i32::try_from(replacement_pid)
-        .map_err(|_| native_control_state_invalid("Native pid exceeds platform range"))?;
-    let mut replacement_guard = match spawn_native_group_guard(&state.payload, replacement_group) {
-        Ok(guard) => guard,
+    let Ok(replacement_group) = i32::try_from(replacement_pid) else {
+        return Err(fail_provisional_native_restart(
+            state,
+            &mut provisional,
+            generation,
+            native_control_state_invalid("Native pid exceeds platform range"),
+        )
+        .await);
+    };
+    provisional.pid = Some(replacement_pid);
+    provisional.process_group = Some(replacement_group);
+    if await_initial_native_setup_test_barrier(&state.payload, "restart_group_guard_spawn_failure")
+        .await?
+    {
+        return Err(fail_provisional_native_restart(
+            state,
+            &mut provisional,
+            generation,
+            injected_native_restart_error("restart_group_guard_spawn_failure"),
+        )
+        .await);
+    }
+    match spawn_native_group_guard(&state.payload, replacement_group) {
+        Ok(guard) => provisional.group_guard = Some(guard),
         Err(error) => {
-            let _ = stop_exact_native_child(&mut replacement).await;
-            rollback_native_restart(state, generation)?;
-            return Err(error);
+            return Err(fail_provisional_native_restart(
+                state,
+                &mut provisional,
+                generation,
+                error,
+            )
+            .await);
         }
+    }
+    let Some(replacement_guard_pid) = provisional
+        .group_guard
+        .as_ref()
+        .and_then(tokio::process::Child::id)
+    else {
+        return Err(fail_provisional_native_restart(
+            state,
+            &mut provisional,
+            generation,
+            native_control_state_invalid("Native replacement group guard pid is absent"),
+        )
+        .await);
     };
-    let replacement_guard_pid = replacement_guard.id().ok_or_else(|| {
-        native_control_state_invalid("Native replacement group guard pid is absent")
-    })?;
-    let replacement_guard_identity =
-        match crate::stack::native_process_start_identity(replacement_guard_pid) {
-            Ok(identity) => identity,
-            Err(error) => {
-                let _ = stop_exact_native_child(&mut replacement).await;
-                let _ = reap_native_group_guard(&mut replacement_guard).await;
-                rollback_native_restart(state, generation)?;
-                return Err(error);
-            }
-        };
-    let gate_handoff = match attach_native_drainers(
-        &mut replacement,
+    if await_initial_native_setup_test_barrier(
+        &state.payload,
+        "restart_group_guard_identity_failure",
+    )
+    .await?
+    {
+        return Err(fail_provisional_native_restart(
+            state,
+            &mut provisional,
+            generation,
+            injected_native_restart_error("restart_group_guard_identity_failure"),
+        )
+        .await);
+    }
+    match crate::stack::native_process_start_identity(replacement_guard_pid) {
+        Ok(identity) => provisional.group_guard_identity = Some(identity),
+        Err(error) => {
+            return Err(fail_provisional_native_restart(
+                state,
+                &mut provisional,
+                generation,
+                error,
+            )
+            .await);
+        }
+    }
+    if await_initial_native_setup_test_barrier(&state.payload, "restart_drainer_attach_failure")
+        .await?
+    {
+        return Err(fail_provisional_native_restart(
+            state,
+            &mut provisional,
+            generation,
+            injected_native_restart_error("restart_drainer_attach_failure"),
+        )
+        .await);
+    }
+    let replacement = provisional
+        .child
+        .as_mut()
+        .ok_or_else(|| native_control_state_invalid("gated Native replacement child is absent"))?;
+    match attach_native_drainers(
+        replacement,
         &state.payload.variables,
         &state.ring,
         &state.notify,
     ) {
-        Ok(handoff) => handoff,
+        Ok(handoff) => provisional.gate_handoff = Some(handoff),
         Err(error) => {
-            let _ = stop_exact_native_child(&mut replacement).await;
-            rollback_native_restart(state, generation)?;
-            return Err(error);
+            return Err(fail_provisional_native_restart(
+                state,
+                &mut provisional,
+                generation,
+                error,
+            )
+            .await);
         }
-    };
-    state.pending_restart = Some(PendingNativeRestart {
-        child: replacement,
-        group_guard: replacement_guard,
-        group_guard_identity: replacement_guard_identity,
-        gate,
-        pid: replacement_pid,
-        identity: None,
-        gate_released: false,
-        gate_handoff: Some(gate_handoff),
-        gate_handed_off: false,
-    });
+    }
+    if provisional.child.is_none()
+        || provisional.group_guard.is_none()
+        || provisional.group_guard_identity.is_none()
+        || provisional.pid.is_none()
+    {
+        return Err(fail_provisional_native_restart(
+            state,
+            &mut provisional,
+            generation,
+            native_control_state_invalid("Native replacement ownership is incomplete"),
+        )
+        .await);
+    }
+    state.pending_restart = Some(provisional.into_pending()?);
     if native_restart_fault("after_gated_spawn", configured.as_deref())
         || native_restart_fault("before_identity_verification", configured.as_deref())
     {
@@ -4034,6 +4381,24 @@ async fn restart_native_supervisor(
             .as_deref()
             .expect("matched configured crash stage");
         return Err(injected_native_restart_error(injection_point));
+    }
+    if native_restart_fault("restart_gated_after_old_leader_exit", configured.as_deref()) {
+        if let Some(old) = state.child.as_mut() {
+            old.start_kill().map_err(|_| {
+                native_control_state_invalid("injected Native old leader kill failed")
+            })?;
+            tokio::time::timeout(Duration::from_secs(2), old.wait())
+                .await
+                .map_err(|_| {
+                    native_control_state_invalid("injected Native old leader exit timed out")
+                })?
+                .map_err(|_| {
+                    native_control_state_invalid("injected Native old leader reap failed")
+                })?;
+        }
+        return Err(injected_native_restart_error(
+            "restart_gated_after_old_leader_exit",
+        ));
     }
     if let Err(error) = stop_native_supervisor_group(state).await {
         recover_native_restart(state).await?;
@@ -4310,23 +4675,7 @@ async fn connect_native_control(
     let parent = state_path
         .parent()
         .ok_or_else(|| native_control_state_invalid("Native state path has no parent"))?;
-    let original = std::env::current_dir().map_err(|_| {
-        native_control_state_invalid("Native client current directory is unavailable")
-    })?;
-    std::env::set_current_dir(parent).map_err(|_| {
-        native_control_state_invalid("Native client could not enter its state directory")
-    })?;
-    let stream = tokio::time::timeout(
-        repobox_process::NATIVE_CONTROL_DEADLINE,
-        UnixStream::connect(&view.identity.endpoint_name),
-    )
-    .await
-    .map_err(|_| native_control_state_invalid("Native endpoint connect deadline expired"))?
-    .map_err(|_| native_control_state_invalid("Native endpoint connection failed"));
-    let restore = std::env::set_current_dir(original)
-        .map_err(|_| native_control_state_invalid("Native client directory restore failed"));
-    let mut stream = stream?;
-    restore?;
+    let mut stream = connect_native_unix_endpoint(parent, &view.identity.endpoint_name).await?;
     let mut frame = serde_json::to_vec(&NativeWireRequest {
         version: repobox_process::NATIVE_CONTROL_PROTOCOL_VERSION,
         identity: view.identity,
@@ -4475,41 +4824,21 @@ pub(crate) async fn run_private_stack_supervisor(state_path: &Path, binding: &st
             "Native endpoint path already exists; it was retained for inspection",
         ));
     }
-    let original = std::env::current_dir().map_err(|_| {
-        native_control_state_invalid("Native supervisor current directory is unavailable")
-    })?;
-    std::env::set_current_dir(parent).map_err(|_| {
-        native_control_state_invalid("Native supervisor could not enter its state directory")
-    })?;
-    let listener = match UnixListener::bind(&endpoint_name) {
+    let listener = match bind_native_unix_listener(parent, &endpoint_name) {
         Ok(listener) => listener,
         Err(error) => {
-            let _ = std::env::set_current_dir(&original);
             crate::stack::unregister_stack_supervisor(state_path, binding)?;
-            return Err(native_control_state_invalid(format!(
-                "private Native endpoint could not be bound: {error}"
-            )));
+            return Err(error);
         }
     };
-    // Capture the filesystem identity while the short-path cwd is still in
-    // force. The freshly-bound listener, the private 0700 directory, and the
-    // pre-bind absence check make this exact ownership authority even if a
-    // later cwd restoration step fails.
-    let Ok(metadata) = fs::symlink_metadata(&endpoint_name) else {
-        let _ = fs::remove_file(&endpoint_name);
-        let _ = std::env::set_current_dir(&original);
+    // Identity inspect uses the durable absolute path (stat is not subject
+    // to sockaddr length). On failure, retain the endpoint for inspection.
+    let Ok(metadata) = fs::symlink_metadata(&endpoint) else {
         crate::stack::unregister_stack_supervisor(state_path, binding)?;
         return Err(native_control_state_invalid(
-            "Native endpoint identity could not be inspected",
+            "Native endpoint identity could not be inspected; it was retained for inspection",
         ));
     };
-    if std::env::set_current_dir(&original).is_err() {
-        remove_exact_native_endpoint(Path::new(&endpoint_name), metadata.dev(), metadata.ino())?;
-        crate::stack::unregister_stack_supervisor(state_path, binding)?;
-        return Err(native_control_state_invalid(
-            "Native supervisor directory restore failed",
-        ));
-    }
     let ring = Arc::new(Mutex::new(NativeLogRing::default()));
     let notify = Arc::new(Notify::new());
     let mut launch = InitialNativeLaunch {
@@ -6057,5 +6386,38 @@ services:
         assert!(error.message.contains("compose_stop_failed"));
         assert!(error.message.contains("Docker daemon stopped responding"));
         assert_eq!(error.request_id.as_deref(), Some("stop-request"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_unix_connect_does_not_change_process_cwd() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = std::env::current_dir().unwrap();
+        let name = "native-cwd.sock";
+        let listener = super::bind_native_unix_listener(directory.path(), name).unwrap();
+        let accept = tokio::spawn(async move {
+            loop {
+                if listener.accept().await.is_err() {
+                    break;
+                }
+            }
+        });
+        let parent = directory.path().to_path_buf();
+        let mut joins = Vec::new();
+        for _ in 0..8 {
+            let parent = parent.clone();
+            joins.push(tokio::spawn(async move {
+                super::connect_native_unix_endpoint(&parent, name).await
+            }));
+        }
+        for join in joins {
+            join.await.unwrap().expect("concurrent native connect");
+        }
+        assert_eq!(
+            std::env::current_dir().unwrap(),
+            original,
+            "native connect mutated the process current directory"
+        );
+        accept.abort();
     }
 }
