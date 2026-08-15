@@ -3506,15 +3506,28 @@ pub(crate) async fn await_stack_launch_authorization(path: &Path, binding: &str)
     }
 }
 
+pub(crate) struct NativeWorkloadRecord {
+    pub(crate) workload_pid: u32,
+    pub(crate) endpoint_name: String,
+    pub(crate) socket_device: u64,
+    pub(crate) socket_inode: u64,
+    pub(crate) group_guard_pid: u32,
+    pub(crate) inject_write_failure: bool,
+}
+
 pub(crate) fn record_stack_workload(
     path: &Path,
     binding: &str,
-    workload_pid: u32,
-    endpoint_name: String,
-    socket_device: u64,
-    socket_inode: u64,
-    group_guard_pid: u32,
+    record: NativeWorkloadRecord,
 ) -> Result<()> {
+    let NativeWorkloadRecord {
+        workload_pid,
+        endpoint_name,
+        socket_device,
+        socket_inode,
+        group_guard_pid,
+        inject_write_failure,
+    } = record;
     with_stack_lock(path, || {
         let mut state = read_stack_state(path)?;
         let process = state
@@ -3548,6 +3561,11 @@ pub(crate) fn record_stack_workload(
             terminal_at_unix_ms: None,
             retention: repobox_process::NativeRetentionCounters::default(),
         });
+        if cfg!(debug_assertions) && inject_write_failure {
+            return Err(invalid_stack_state(
+                "injected Native workload record write failure",
+            ));
+        }
         write_stack_state(path, &state)
     })
 }
@@ -4140,7 +4158,7 @@ fn remove_stack_state_if_invocation_matches(
     Ok(true)
 }
 
-fn ensure_stack_state_absent(path: &Path) -> Result<()> {
+async fn ensure_stack_state_absent(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Ok(_) => {
@@ -4151,35 +4169,56 @@ fn ensure_stack_state_absent(path: &Path) -> Result<()> {
                     .iter()
                     .all(|process| process.phase == PersistedProcessPhase::Pending);
             let no_registered_processes = state.processes.is_empty();
-            let conclusively_gone = state
-                .processes
-                .iter()
-                .map(|process| -> Result<bool> {
-                    let supervisor_gone = match process.supervisor_pid {
-                        Some(pid) => observed_process_start_identity(pid)?.is_none(),
-                        None => true,
-                    };
-                    let group_gone = match process.process_group_id {
-                        Some(group) => !process_group_is_alive(group)?,
-                        None => true,
-                    };
-                    Ok(supervisor_gone && group_gone)
-                })
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .all(std::convert::identity);
             let runtimes_clean = state
                 .runtimes
                 .iter()
                 .all(|runtime| runtime.cleanup_complete);
-            if runtimes_clean && (intent_only || no_registered_processes || conclusively_gone) {
-                remove_stack_state(path)
-            } else {
-                Err(invalid_stack_state(format!(
+            if !runtimes_clean {
+                return Err(invalid_stack_state(format!(
                     "durable stack state already exists at {}; refusing to orphan its processes",
                     path.display()
-                )))
+                )));
             }
+            if intent_only || no_registered_processes {
+                return remove_stack_state(path);
+            }
+            let mut any_live_supervisor = false;
+            for process in &state.processes {
+                match observe_persisted_supervisor(process)? {
+                    PersistedSupervisorObservation::LiveExact => any_live_supervisor = true,
+                    PersistedSupervisorObservation::IdentityChanged { pid, group } => {
+                        return Err(invalid_stack_state(format!(
+                            "process {pid} identity changed; refusing to signal process group {group}"
+                        )));
+                    }
+                    PersistedSupervisorObservation::AlreadyGone { .. }
+                    | PersistedSupervisorObservation::NotRegistered => {}
+                }
+            }
+            if any_live_supervisor {
+                return Err(invalid_stack_state(format!(
+                    "durable stack state already exists at {}; refusing to orphan its processes",
+                    path.display()
+                )));
+            }
+            // Supervisors are already gone. Reap leftover owned descendants
+            // only with journaled group-guard / start-identity authority, then
+            // drop the journal once every owned group is absent.
+            reap_unsupervised_owned_descendants(path, &state).await?;
+            let leftovers_alive = state
+                .processes
+                .iter()
+                .map(owned_descendant_group_is_alive)
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .any(std::convert::identity);
+            if leftovers_alive {
+                return Err(invalid_stack_state(format!(
+                    "durable stack state already exists at {}; refusing to orphan its processes",
+                    path.display()
+                )));
+            }
+            remove_stack_state(path)
         }
         Err(error) => Err(invalid_stack_state(format!(
             "could not inspect durable stack state {}: {error}",
@@ -4215,7 +4254,9 @@ async fn cleanup_registered_supervisors(
         // Shutdown is permitted only after the durable PID/start-identity pair
         // has been re-read and verified. Unregistered supervisors observe the
         // missing journal and exit without ever starting their workload.
-        stop_persisted_processes(&registered).await?;
+        // An already-gone supervisor is treated as stopped; leftover descendants
+        // are reaped only with journaled group-guard / start-identity authority.
+        stop_persisted_processes(path, &registered).await?;
     }
     with_stack_lock(path, || {
         let Some(current) = read_stack_state_if_invocation_matches(path, expected)? else {
@@ -4339,13 +4380,20 @@ fn process_start_identity(pid: u32) -> Result<String> {
     })
 }
 
-fn verify_persisted_process_owner(process: &PersistedProcessState) -> Result<()> {
-    let pid = process.supervisor_pid.ok_or_else(|| {
-        invalid_stack_state(format!(
-            "binding {} has no registered supervisor",
-            process.binding
-        ))
-    })?;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PersistedSupervisorObservation {
+    NotRegistered,
+    LiveExact,
+    IdentityChanged { pid: u32, group: i32 },
+    AlreadyGone { pid: u32, group: i32 },
+}
+
+fn observe_persisted_supervisor(
+    process: &PersistedProcessState,
+) -> Result<PersistedSupervisorObservation> {
+    let Some(pid) = process.supervisor_pid else {
+        return Ok(PersistedSupervisorObservation::NotRegistered);
+    };
     let start_identity = process
         .supervisor_start_identity
         .as_deref()
@@ -4359,12 +4407,28 @@ fn verify_persisted_process_owner(process: &PersistedProcessState) -> Result<()>
         invalid_stack_state(format!("binding {} has no process group", process.binding))
     })?;
     match observed_process_start_identity(pid)? {
-        Some(identity) if identity == start_identity => Ok(()),
-        Some(_) => Err(invalid_stack_state(format!(
-            "process {pid} identity changed; refusing to signal process group {group}"
-        ))),
-        None => Err(invalid_stack_state(format!(
-            "process {pid} identity is unavailable; ownership of process group {group} cannot be proven, so it was not signalled"
+        Some(identity) if identity == start_identity => {
+            Ok(PersistedSupervisorObservation::LiveExact)
+        }
+        Some(_) => Ok(PersistedSupervisorObservation::IdentityChanged { pid, group }),
+        None => Ok(PersistedSupervisorObservation::AlreadyGone { pid, group }),
+    }
+}
+
+fn verify_persisted_process_owner(process: &PersistedProcessState) -> Result<()> {
+    match observe_persisted_supervisor(process)? {
+        PersistedSupervisorObservation::LiveExact => Ok(()),
+        PersistedSupervisorObservation::IdentityChanged { pid, group } => Err(invalid_stack_state(
+            format!("process {pid} identity changed; refusing to signal process group {group}"),
+        )),
+        PersistedSupervisorObservation::AlreadyGone { pid, group } => {
+            Err(invalid_stack_state(format!(
+                "process {pid} identity is unavailable; ownership of process group {group} cannot be proven, so it was not signalled"
+            )))
+        }
+        PersistedSupervisorObservation::NotRegistered => Err(invalid_stack_state(format!(
+            "binding {} has no registered supervisor",
+            process.binding
         ))),
     }
 }
@@ -4470,10 +4534,208 @@ fn process_group_is_alive(process_group_id: i32) -> Result<bool> {
     )))
 }
 
-async fn stop_persisted_processes(state: &PersistedStackState) -> Result<()> {
-    for process in &state.processes {
-        verify_persisted_process_owner(process)?;
+const UNSUPERVISED_GROUP_REAP_GRACE: Duration = Duration::from_millis(100);
+
+fn owned_native_group_authority(
+    process: &PersistedProcessState,
+) -> Result<Option<(i32, u32, String)>> {
+    let Some(native) = process.native_control.as_ref() else {
+        return Ok(None);
+    };
+    if native.phase == PersistedNativePhase::RestartGated {
+        let group = i32::try_from(
+            native
+                .replacement_pid
+                .ok_or_else(|| invalid_stack_state("Native replacement pid is absent"))?,
+        )
+        .map_err(|_| invalid_stack_state("Native replacement pid exceeds platform range"))?;
+        let guard_pid = native
+            .replacement_group_guard_pid
+            .ok_or_else(|| invalid_stack_state("Native replacement group guard pid is absent"))?;
+        let guard_identity = native
+            .replacement_group_guard_start_identity
+            .clone()
+            .ok_or_else(|| {
+                invalid_stack_state("Native replacement group guard identity is absent")
+            })?;
+        return Ok(Some((group, guard_pid, guard_identity)));
     }
+    let Some(workload_pid) = process.workload_pid else {
+        return Ok(None);
+    };
+    let group = i32::try_from(workload_pid)
+        .map_err(|_| invalid_stack_state("Native workload pid exceeds platform range"))?;
+    Ok(Some((
+        group,
+        native.group_guard_pid,
+        native.group_guard_start_identity.clone(),
+    )))
+}
+
+fn owned_descendant_group_is_alive(process: &PersistedProcessState) -> Result<bool> {
+    if let Some(group) = process.process_group_id
+        && process_group_is_alive(group)?
+    {
+        return Ok(true);
+    }
+    if let Some((group, _, _)) = owned_native_group_authority(process)?
+        && process_group_is_alive(group)?
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn remove_exact_journaled_native_endpoint(
+    path: &Path,
+    native: &PersistedNativeControl,
+) -> Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let endpoint = parent.join(&native.endpoint_name);
+    match fs::symlink_metadata(&endpoint) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(invalid_stack_state(format!(
+            "could not inspect durable Native endpoint {}: {error}",
+            endpoint.display()
+        ))),
+        Ok(metadata) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if metadata.dev() != native.socket_device || metadata.ino() != native.socket_inode {
+                    return Ok(());
+                }
+                match fs::remove_file(&endpoint) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(invalid_stack_state(format!(
+                        "could not remove exact Native endpoint {}: {error}",
+                        endpoint.display()
+                    ))),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = metadata;
+                Ok(())
+            }
+        }
+    }
+}
+
+async fn reap_unsupervised_owned_descendants(
+    path: &Path,
+    state: &PersistedStackState,
+) -> Result<()> {
+    for process in &state.processes {
+        reap_unsupervised_process_descendants(path, process).await?;
+    }
+    Ok(())
+}
+
+async fn reap_unsupervised_process_descendants(
+    path: &Path,
+    process: &PersistedProcessState,
+) -> Result<()> {
+    let Some((group, guard_pid, guard_identity)) = owned_native_group_authority(process)? else {
+        if let Some(group) = process.process_group_id
+            && process_group_is_alive(group)?
+        {
+            let pid = process.supervisor_pid.unwrap_or(0);
+            return Err(invalid_stack_state(format!(
+                "process {pid} identity is unavailable; ownership of process group {group} cannot be proven, so it was not signalled"
+            )));
+        }
+        return Ok(());
+    };
+    match observed_process_start_identity(guard_pid)? {
+        Some(observed) if observed == guard_identity => {
+            #[cfg(unix)]
+            {
+                signal_process_group(group, nix::sys::signal::Signal::SIGTERM)?;
+                tokio::time::sleep(UNSUPERVISED_GROUP_REAP_GRACE).await;
+                match observed_process_start_identity(guard_pid)? {
+                    Some(observed) if observed == guard_identity => {
+                        signal_process_group(group, nix::sys::signal::Signal::SIGKILL)?;
+                    }
+                    Some(_) => {
+                        return Err(invalid_stack_state(
+                            "Native group guard identity changed before process-group signal",
+                        ));
+                    }
+                    None => {}
+                }
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while process_group_is_alive(group)? {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(invalid_stack_state(format!(
+                            "owned process group {group} remained after verified unsupervised cleanup"
+                        )));
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = group;
+                return Err(invalid_stack_state(format!(
+                    "process-group signalling is unsupported for {group} on this platform"
+                )));
+            }
+        }
+        Some(_) => {
+            return Err(invalid_stack_state(
+                "Native group guard identity changed before process-group signal",
+            ));
+        }
+        None => {
+            if process_group_is_alive(group)? {
+                return Err(invalid_stack_state(format!(
+                    "Native group guard {guard_pid} identity is unavailable; ownership of process group {group} cannot be proven, so it was not signalled"
+                )));
+            }
+        }
+    }
+    if let Some(native) = process.native_control.as_ref() {
+        remove_exact_journaled_native_endpoint(path, native)?;
+    }
+    Ok(())
+}
+
+async fn stop_persisted_processes(path: &Path, state: &PersistedStackState) -> Result<()> {
+    let mut live = Vec::new();
+    for process in &state.processes {
+        match observe_persisted_supervisor(process)? {
+            PersistedSupervisorObservation::LiveExact => live.push(process),
+            PersistedSupervisorObservation::IdentityChanged { pid, group } => {
+                return Err(invalid_stack_state(format!(
+                    "process {pid} identity changed; refusing to signal process group {group}"
+                )));
+            }
+            PersistedSupervisorObservation::AlreadyGone { .. } => {
+                // Recovery/cleanup of an already-dead supervisor must not use
+                // live-process signaling. Reap leftover owned descendants only
+                // with journaled group-guard / start-identity authority.
+                reap_unsupervised_process_descendants(path, process).await?;
+            }
+            PersistedSupervisorObservation::NotRegistered => {
+                return Err(invalid_stack_state(format!(
+                    "binding {} has no registered supervisor",
+                    process.binding
+                )));
+            }
+        }
+    }
+    if live.is_empty() {
+        return Ok(());
+    }
+    let live_state = PersistedStackState {
+        processes: live.into_iter().cloned().collect(),
+        ..state.clone()
+    };
+    let state = &live_state;
     #[cfg(unix)]
     {
         for process in &state.processes {
@@ -6166,7 +6428,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
             ensure_process_lifecycle_supported()?;
             let _launch_reservation = StackLaunchReservation::acquire(&state_path)?;
             let mut state_reservation = StackStateReservation::acquire(&state_path)?;
-            ensure_stack_state_absent(&state_path)?;
+            ensure_stack_state_absent(&state_path).await?;
             let (base_bundle, backend_provenance, mut tooling_bundle, app_role_bundle) =
                 materialize_stack_bundles(&context.config, args.write, cancellation).await?;
             let cached_master =
@@ -6761,7 +7023,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
                     .await?;
                 }
                 if !registered.processes.is_empty() {
-                    stop_persisted_processes(&registered).await?;
+                    stop_persisted_processes(&state_path, &registered).await?;
                 }
                 with_stack_lock(&state_path, || {
                     remove_stack_state_if_invocation_matches(&state_path, &invocation_identity)
@@ -7117,7 +7379,11 @@ mod tests {
     use std::future::Future;
     use std::path::{Path, PathBuf};
     use std::pin::Pin;
+    #[cfg(unix)]
+    use std::process::{Child, Command};
     use std::sync::{Arc, Mutex};
+    #[cfg(unix)]
+    use std::time::{Duration, Instant};
 
     use async_trait::async_trait;
     use repobox_core::config::RepoboxConfig;
@@ -7144,6 +7410,300 @@ mod tests {
     use crate::environment::OperationCancellation;
     use crate::output::Output;
     use crate::stamp::{StampIdentity, StampRequest, StampRunner};
+
+    #[cfg(unix)]
+    const PROCESS_GROUP_TEST_DEADLINE: Duration = Duration::from_secs(5);
+
+    #[cfg(unix)]
+    struct TestProcessGroup {
+        leader: Option<TestProcessChild>,
+        descendant: Option<TestProcessChild>,
+        id: i32,
+    }
+
+    #[cfg(unix)]
+    struct TestProcessChild {
+        child: Child,
+        pid: u32,
+        start_identity: Option<String>,
+        description: &'static str,
+    }
+
+    #[cfg(unix)]
+    impl TestProcessGroup {
+        fn spawn(leader_ready_marker: &Path, descendant_ready_marker: &Path) -> Self {
+            use std::os::unix::process::CommandExt;
+
+            let mut leader_command = Command::new("sh");
+            leader_command
+                .arg("-c")
+                .arg("trap 'exit 0' TERM; : > \"$1\"; while :; do sleep 1; done")
+                .arg("sh")
+                .arg(leader_ready_marker)
+                .process_group(0);
+            let leader = leader_command
+                .spawn()
+                .expect("spawn isolated process-group leader");
+            let id = i32::try_from(leader.id()).expect("leader pid fits i32");
+            let mut group = Self {
+                leader: Some(TestProcessChild::unverified(leader, "process-group leader")),
+                descendant: None,
+                id,
+            };
+            group.capture_child_identity(true);
+
+            let mut descendant_command = Command::new("sh");
+            descendant_command
+                .arg("-c")
+                .arg("trap '' TERM; : > \"$1\"; while :; do sleep 1; done")
+                .arg("sh")
+                .arg(descendant_ready_marker)
+                .process_group(id);
+            let descendant = descendant_command
+                .spawn()
+                .expect("spawn descendant in isolated process group");
+            group.descendant = Some(TestProcessChild::unverified(
+                descendant,
+                "process-group descendant",
+            ));
+            group.capture_child_identity(false);
+            group
+        }
+
+        fn capture_child_identity(&mut self, leader: bool) {
+            let group_id = self.id;
+            let owned = if leader {
+                self.leader
+                    .as_mut()
+                    .expect("leader is guard-owned before inspection")
+            } else {
+                self.descendant
+                    .as_mut()
+                    .expect("descendant is guard-owned before inspection")
+            };
+            let observed_group = nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(
+                i32::try_from(owned.pid).expect("child pid fits i32"),
+            )))
+            .expect("inspect owned child process group")
+            .as_raw();
+            assert_eq!(
+                observed_group, group_id,
+                "{} joined another group",
+                owned.description
+            );
+            owned.start_identity = Some(
+                super::process_start_identity(owned.pid)
+                    .expect("capture owned child start identity"),
+            );
+        }
+
+        fn wait_until_ready(ready_marker: &Path, description: &str) {
+            let deadline = Instant::now() + PROCESS_GROUP_TEST_DEADLINE;
+            loop {
+                if ready_marker.exists() {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{description} did not install its signal disposition"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn signal_group(&self, signal: nix::sys::signal::Signal) {
+            self.assert_signal_authority();
+            super::signal_process_group(self.id, signal)
+                .expect("signal exact isolated process group");
+        }
+
+        fn signal_leader(&self, signal: nix::sys::signal::Signal) {
+            self.assert_child_identity(self.leader.as_ref().expect("leader remains owned"));
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(self.id), signal)
+                .expect("signal exact process-group leader");
+        }
+
+        fn wait_for_leader(&mut self) -> std::process::ExitStatus {
+            Self::wait_for_child(&mut self.leader, "process-group leader")
+        }
+
+        fn wait_for_descendant(&mut self) -> std::process::ExitStatus {
+            Self::wait_for_child(&mut self.descendant, "process-group descendant")
+        }
+
+        fn wait_for_child(
+            child: &mut Option<TestProcessChild>,
+            expected_description: &str,
+        ) -> std::process::ExitStatus {
+            let deadline = Instant::now() + PROCESS_GROUP_TEST_DEADLINE;
+            loop {
+                let owned = child
+                    .as_mut()
+                    .expect("process-group child has not been reaped");
+                assert_eq!(owned.description, expected_description);
+                let status = owned
+                    .child
+                    .try_wait()
+                    .unwrap_or_else(|error| panic!("inspect {}: {error}", owned.description));
+                if let Some(status) = status {
+                    *child = None;
+                    return status;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{expected_description} did not exit before deadline"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn assert_group_is_alive(&self) {
+            assert!(
+                super::process_group_is_alive(self.id).expect("inspect isolated process group"),
+                "missing leader was mistaken for an empty process group"
+            );
+        }
+
+        fn cleanup(&mut self) {
+            self.signal_group(nix::sys::signal::Signal::SIGKILL);
+
+            if self.leader.is_some() {
+                let _ = self.wait_for_leader();
+            }
+            if self.descendant.is_some() {
+                let _ = self.wait_for_descendant();
+            }
+            self.wait_for_group_absence();
+        }
+
+        fn assert_signal_authority(&self) {
+            let mut any_member = false;
+            for owned in [&self.leader, &self.descendant].into_iter().flatten() {
+                any_member = true;
+                self.assert_child_identity(owned);
+            }
+            assert!(
+                any_member,
+                "no owned process remains to authorize group signaling"
+            );
+        }
+
+        fn assert_child_identity(&self, owned: &TestProcessChild) {
+            let expected_identity = owned
+                .start_identity
+                .as_deref()
+                .expect("owned child identity was captured");
+            let observed_identity = super::observed_process_start_identity(owned.pid)
+                .expect("inspect owned child start identity");
+            assert_eq!(
+                observed_identity.as_deref(),
+                Some(expected_identity),
+                "{} identity changed before signaling",
+                owned.description
+            );
+            let observed_group = nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(
+                i32::try_from(owned.pid).expect("child pid fits i32"),
+            )))
+            .expect("inspect owned child process group")
+            .as_raw();
+            assert_eq!(
+                observed_group, self.id,
+                "{} left the isolated process group",
+                owned.description
+            );
+        }
+
+        fn can_signal_group_in_drop(&self) -> bool {
+            let mut owned_members = 0;
+            let identities_match =
+                [&self.leader, &self.descendant]
+                    .into_iter()
+                    .flatten()
+                    .all(|owned| {
+                        owned_members += 1;
+                        super::observed_process_start_identity(owned.pid)
+                            .ok()
+                            .flatten()
+                            .as_deref()
+                            == owned.start_identity.as_deref()
+                            && owned.start_identity.is_some()
+                            && nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(
+                                i32::try_from(owned.pid).expect("child pid fits i32"),
+                            )))
+                            .is_ok_and(|group| group.as_raw() == self.id)
+                    });
+            owned_members > 0 && identities_match
+        }
+
+        fn wait_for_group_absence(&self) {
+            let deadline = Instant::now() + PROCESS_GROUP_TEST_DEADLINE;
+            loop {
+                match nix::sys::signal::kill(nix::unistd::Pid::from_raw(-self.id), None) {
+                    Err(nix::errno::Errno::ESRCH) => break,
+                    Ok(()) | Err(nix::errno::Errno::EPERM) => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "isolated process group survived SIGKILL"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("inspect isolated process group during cleanup: {error}"),
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestProcessGroup {
+        fn drop(&mut self) {
+            if self.can_signal_group_in_drop() {
+                let _ = super::signal_process_group(self.id, nix::sys::signal::Signal::SIGKILL);
+            }
+
+            for owned in [&mut self.leader, &mut self.descendant]
+                .into_iter()
+                .flatten()
+            {
+                // `Child` retains exclusive wait ownership, so its PID cannot be
+                // recycled before this handle is reaped. This remains safe even
+                // when fresh identity inspection is unavailable during unwinding.
+                let _ = owned.child.kill();
+            }
+
+            for child in [&mut self.leader, &mut self.descendant] {
+                let deadline = Instant::now() + PROCESS_GROUP_TEST_DEADLINE;
+                while Instant::now() < deadline {
+                    match child.as_mut().map(|owned| owned.child.try_wait()) {
+                        None | Some(Ok(Some(_)) | Err(_)) => break,
+                        Some(Ok(None)) => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                }
+            }
+
+            let deadline = Instant::now() + PROCESS_GROUP_TEST_DEADLINE;
+            while Instant::now() < deadline {
+                match nix::sys::signal::kill(nix::unistd::Pid::from_raw(-self.id), None) {
+                    Err(nix::errno::Errno::ESRCH) => break,
+                    Ok(()) | Err(nix::errno::Errno::EPERM) => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return,
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl TestProcessChild {
+        fn unverified(child: Child, description: &'static str) -> Self {
+            Self {
+                pid: child.id(),
+                child,
+                start_identity: None,
+                description,
+            }
+        }
+    }
 
     #[derive(Default)]
     struct FakeProviderState {
@@ -8894,8 +9454,8 @@ services:
         }
     }
 
-    #[test]
-    fn cleanup_report_is_retained_until_exact_owned_resources_are_absent() {
+    #[tokio::test]
+    async fn cleanup_report_is_retained_until_exact_owned_resources_are_absent() {
         let directory = tempdir().expect("create temporary state directory");
         let state_path = directory.path().join("stack/state.json");
         let mut state = state_with_compose_cleanup_authority();
@@ -8919,6 +9479,7 @@ services:
             "incomplete cleanup removed its journal"
         );
         let error = super::ensure_stack_state_absent(&state_path)
+            .await
             .expect_err("incomplete exact-owned cleanup must retain state");
         assert_eq!(error.code, "stack_state_invalid");
         assert!(state_path.exists());
@@ -8927,6 +9488,7 @@ services:
         state.runtimes[0].cleanup_complete = true;
         super::write_stack_state(&state_path, &state).expect("persist complete cleanup report");
         super::ensure_stack_state_absent(&state_path)
+            .await
             .expect("fully absent exact-owned resources allow stale intent cleanup");
         assert!(!state_path.exists());
     }
@@ -9218,95 +9780,145 @@ services:
     #[cfg(unix)]
     #[test]
     fn leader_exit_does_not_hide_surviving_process_group_members() {
-        use std::os::unix::process::CommandExt;
-
         let directory = tempdir().expect("create descendant marker directory");
-        let marker = directory.path().join("descendant.pid");
-        let script = format!(
-            "(trap '' TERM; while :; do sleep 1; done) & echo $! > {}; trap 'exit 0' TERM; wait",
-            marker.display()
-        );
-        let mut child = std::process::Command::new("sh");
-        child.arg("-c").arg(script).process_group(0);
-        let child = child.spawn().expect("spawn isolated process group");
-        let leader_pid = i32::try_from(child.id()).expect("leader pid fits i32");
-        for _ in 0..100 {
-            if marker.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(marker.exists(), "descendant did not start");
-        super::signal_process_group(leader_pid, nix::sys::signal::Signal::SIGTERM)
-            .expect("signal process group");
-        let waiter = std::thread::spawn(move || {
-            let mut child = child;
-            child.wait().expect("reap process-group leader")
-        });
-        let _leader_status = waiter.join().expect("join leader waiter");
-        assert!(
-            super::process_group_is_alive(leader_pid).expect("inspect surviving group"),
-            "missing leader was mistaken for an empty process group"
-        );
-        super::signal_process_group(leader_pid, nix::sys::signal::Signal::SIGKILL)
-            .expect("clean surviving descendant");
+        let leader_ready = directory.path().join("leader.ready");
+        let descendant_ready = directory.path().join("descendant.ready");
+        let mut group = TestProcessGroup::spawn(&leader_ready, &descendant_ready);
+        TestProcessGroup::wait_until_ready(&leader_ready, "leader");
+        TestProcessGroup::wait_until_ready(&descendant_ready, "descendant");
+
+        group.signal_group(nix::sys::signal::Signal::SIGTERM);
+        assert!(group.wait_for_leader().success());
+        group.assert_group_is_alive();
+        group.cleanup();
     }
 
     #[cfg(unix)]
     #[test]
     fn missing_leader_never_authorizes_signalling_surviving_descendants() {
-        use std::os::unix::process::CommandExt;
-
         let directory = tempdir().expect("create descendant marker directory");
-        let marker = directory.path().join("descendant.pid");
-        let script = format!(
-            "(trap '' TERM; while :; do sleep 1; done) & echo $! > {}; trap 'exit 0' TERM; wait",
-            marker.display()
-        );
-        let mut child = std::process::Command::new("sh");
-        child.arg("-c").arg(script).process_group(0);
-        let mut child = child.spawn().expect("spawn isolated process group");
-        let leader_pid = i32::try_from(child.id()).expect("leader pid fits i32");
+        let leader_ready = directory.path().join("leader.ready");
+        let descendant_ready = directory.path().join("descendant.ready");
+        let mut group = TestProcessGroup::spawn(&leader_ready, &descendant_ready);
+        TestProcessGroup::wait_until_ready(&leader_ready, "leader");
+        TestProcessGroup::wait_until_ready(&descendant_ready, "descendant");
+        let leader_pid = group.id;
         let recorded = super::PersistedProcessState {
             binding: "api".to_owned(),
             launch_token_sha256: "0".repeat(64),
             phase: super::PersistedProcessPhase::Running,
-            supervisor_pid: Some(child.id()),
+            supervisor_pid: Some(u32::try_from(leader_pid).expect("positive leader pid")),
             process_group_id: Some(leader_pid),
             supervisor_start_identity: Some(
-                super::process_start_identity(child.id()).expect("record leader identity"),
+                super::process_start_identity(
+                    u32::try_from(leader_pid).expect("positive leader pid"),
+                )
+                .expect("record leader identity"),
             ),
-            workload_pid: Some(child.id()),
+            workload_pid: Some(u32::try_from(leader_pid).expect("positive leader pid")),
             workload_start_identity: Some(
-                super::process_start_identity(child.id()).expect("record workload identity"),
+                super::process_start_identity(
+                    u32::try_from(leader_pid).expect("positive leader pid"),
+                )
+                .expect("record workload identity"),
             ),
             started_at_unix_ms: Some(1),
             native_control: None,
         };
-        for _ in 0..100 {
-            if marker.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(marker.exists(), "descendant did not start");
-        nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(leader_pid),
-            nix::sys::signal::Signal::SIGTERM,
-        )
-        .expect("stop leader only");
-        let status = child.wait().expect("reap process-group leader");
-        assert!(status.success());
+
+        group.signal_leader(nix::sys::signal::Signal::SIGTERM);
+        assert!(group.wait_for_leader().success());
 
         let error = super::verify_persisted_process_owner(&recorded)
             .expect_err("missing recorded leader must fail closed");
         assert_eq!(error.code, "stack_state_invalid");
-        assert!(
-            super::process_group_is_alive(leader_pid).expect("inspect surviving group"),
-            "ownership failure unexpectedly signalled the descendant"
-        );
-        super::signal_process_group(leader_pid, nix::sys::signal::Signal::SIGKILL)
-            .expect("clean surviving descendant");
+        group.assert_group_is_alive();
+        group.cleanup();
+    }
+
+    #[cfg(unix)]
+    fn registered_test_process(leader_pid: i32) -> super::PersistedProcessState {
+        let pid = u32::try_from(leader_pid).expect("positive leader pid");
+        super::PersistedProcessState {
+            binding: "api".to_owned(),
+            launch_token_sha256: "0".repeat(64),
+            phase: super::PersistedProcessPhase::SupervisorRegistered,
+            supervisor_pid: Some(pid),
+            process_group_id: Some(leader_pid),
+            supervisor_start_identity: Some(
+                super::process_start_identity(pid).expect("record leader identity"),
+            ),
+            workload_pid: None,
+            workload_start_identity: None,
+            started_at_unix_ms: None,
+            native_control: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn persisted_test_state(
+        processes: Vec<super::PersistedProcessState>,
+    ) -> super::PersistedStackState {
+        super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-000000000099".to_owned(),
+            launch_complete: false,
+            status: StackStatus {
+                workspace: "test".to_owned(),
+                environment: "test".to_owned(),
+                bindings: Vec::new(),
+                isolation: IsolationPlan {
+                    namespace: "test".to_owned(),
+                    namespace_env: BTreeMap::new(),
+                },
+            },
+            processes,
+            runtimes: Vec::new(),
+            recorded_at_unix_ms: 1,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gone_supervisor_without_live_group_is_already_stopped() {
+        let directory = tempdir().expect("create descendant marker directory");
+        let leader_ready = directory.path().join("leader.ready");
+        let descendant_ready = directory.path().join("descendant.ready");
+        let mut group = TestProcessGroup::spawn(&leader_ready, &descendant_ready);
+        TestProcessGroup::wait_until_ready(&leader_ready, "leader");
+        TestProcessGroup::wait_until_ready(&descendant_ready, "descendant");
+        let recorded = registered_test_process(group.id);
+        group.cleanup();
+
+        super::verify_persisted_process_owner(&recorded)
+            .expect_err("signaling still requires a live supervisor identity");
+        let state = persisted_test_state(vec![recorded]);
+        super::stop_persisted_processes(directory.path(), &state)
+            .await
+            .expect("already-gone supervisor with no live group is stopped");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gone_supervisor_does_not_authorize_unproven_descendant_reap() {
+        let directory = tempdir().expect("create descendant marker directory");
+        let leader_ready = directory.path().join("leader.ready");
+        let descendant_ready = directory.path().join("descendant.ready");
+        let mut group = TestProcessGroup::spawn(&leader_ready, &descendant_ready);
+        TestProcessGroup::wait_until_ready(&leader_ready, "leader");
+        TestProcessGroup::wait_until_ready(&descendant_ready, "descendant");
+        let recorded = registered_test_process(group.id);
+
+        group.signal_leader(nix::sys::signal::Signal::SIGTERM);
+        assert!(group.wait_for_leader().success());
+
+        let state = persisted_test_state(vec![recorded]);
+        let error = super::stop_persisted_processes(directory.path(), &state)
+            .await
+            .expect_err("missing group-guard must not authorize descendant signals");
+        assert_eq!(error.code, "stack_state_invalid");
+        group.assert_group_is_alive();
+        group.cleanup();
     }
 
     #[test]
