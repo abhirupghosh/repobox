@@ -1083,27 +1083,41 @@ fn native_authorized_slow_follow_does_not_backpressure_producer() {
     // Do not drain the follow socket. A full receive buffer must make the
     // server write hit its per-write deadline and close independently.
     thread::sleep(repobox_process::NATIVE_CONTROL_DEADLINE + Duration::from_secs(1));
-    follower
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
     let mut closed = false;
-    let mut discarded = [0_u8; 4096];
-    let drain_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < drain_deadline {
-        match follower.read(&mut discarded) {
-            Ok(0) => {
-                closed = true;
-                break;
-            }
-            Ok(_) => {}
-            Err(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-                break;
-            }
-            Err(_) => {
-                closed = true;
-                break;
+    // On macOS, set_read_timeout on a socket the peer already closed can
+    // return EINVAL/InvalidInput; treat that as proof the follow is closed.
+    match follower.set_read_timeout(Some(Duration::from_secs(2))) {
+        Ok(()) => {
+            let mut discarded = [0_u8; 4096];
+            let drain_deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < drain_deadline {
+                match follower.read(&mut discarded) {
+                    Ok(0) => {
+                        closed = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+                    {
+                        break;
+                    }
+                    Err(_) => {
+                        closed = true;
+                        break;
+                    }
+                }
             }
         }
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::InvalidInput | ErrorKind::NotConnected
+            ) =>
+        {
+            closed = true;
+        }
+        Err(error) => panic!("set_read_timeout failed unexpectedly: {error}"),
     }
     assert!(
         closed,
