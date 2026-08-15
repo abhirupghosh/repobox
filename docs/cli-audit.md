@@ -50,14 +50,14 @@ The exact test count is expected to grow; CI treats any failure as blocking.
 |---|---|---|
 | Command grammar | yes | `cli.rs` exposes the documented `stack` subtree and its noun/verb groups, with at most one subject positional. |
 | Help and disclosure | yes | No args prints full help; every recursive page has examples; help topics and a recursive `agent-context` manifest ship. |
-| Output modes | yes | Immediate JSON, device-auth and long-operation JSONL, plus committed `stack_plan`/`stack_status` schemas and schema-drift tests. |
+| Output modes | yes | Immediate JSON, device-auth and long-operation JSONL, committed `stack_plan`/`stack_status` schemas, and additive per-instance stack status/log tags with schema-drift tests. |
 | Stdout and stderr | yes | Data uses stdout; diagnostics/errors/update notices use stderr; JSON Compose operations suppress child chatter. |
 | Exit codes | yes | One `ErrorKind` mapping defines stable exits 1–6 and the help topic documents them. |
 | Auth | yes | OAuth device login for humans, JSONL URL/code handoff for agents, environment service tokens for CI, revocation on logout, and unauthenticated status exit 4. |
 | TTY and interactivity | yes | Prompt gates use `IsTerminal`; `--no-input`, `--yes`, and `NO_COLOR` are global. |
 | Errors as UI | yes | Errors include kind, stable code, summary, suggestion, optional request ID/doc URL; stack guards use the catalogued code and mutations include undo metadata. |
 | Config cascade | yes | Project config is flag > env > project > user > default; stack modes are flag > env > guard > manifest; structured input is flag > pipe > prompt. |
-| Local dev loop | yes | Run/stop/status/logs, service filters, durable jobs, `latest --exit-status`, exact-ID mutation, and interrupt checkpoints. |
+| Local dev loop | yes | Run/stop/status/logs, multi-instance stack supervision, reverse exact-identity cleanup, service filters, durable jobs, `latest --exit-status`, and interrupt checkpoints. |
 | Extensibility | n/a | v0.1 exposes internal traits but no third-party extension ecosystem. A later ecosystem is constrained to executable-on-PATH. |
 | Versioning | yes | Plain and JSON version output; throttled/suppressible stderr update notices; no deprecated flags yet. |
 
