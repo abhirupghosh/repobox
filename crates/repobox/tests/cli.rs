@@ -1428,9 +1428,9 @@ fn stack_down_recovers_descendants_after_workload_exit() {
     let state = start_lifecycle_stack(repository.path());
     let supervisor = persisted_pid(&state);
     let workload = u32::try_from(state["processes"][0]["workload_pid"].as_u64().unwrap()).unwrap();
-    let descendant_path = repository.path().join("descendant.pid");
-    wait_for_path(&descendant_path);
-    let descendant = fs::read_to_string(descendant_path)
+    let descendant_pid_path = repository.path().join("descendant.pid");
+    wait_for_path(&descendant_pid_path);
+    let descendant = fs::read_to_string(descendant_pid_path)
         .unwrap()
         .trim()
         .parse::<u32>()
