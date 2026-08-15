@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io::{BufRead as _, Read as _, Write as _};
+use std::io::{BufRead as _, ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
@@ -350,19 +350,81 @@ fn wait_for_logs_containing(fixture: &Fixture, expected: &str) -> Output {
     }
 }
 
-fn raw_endpoint(fixture: &Fixture) -> StdUnixStream {
-    static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = CWD_LOCK.lock().unwrap();
+fn connect_state_endpoint(fixture: &Fixture) -> StdUnixStream {
     let state_path = fixture.state_path();
+    let parent = state_path.parent().unwrap();
     let state = fixture.state();
     let endpoint_name = state["processes"][0]["native_control"]["endpoint_name"]
         .as_str()
-        .unwrap();
-    let original = std::env::current_dir().unwrap();
-    std::env::set_current_dir(state_path.parent().unwrap()).unwrap();
-    let stream = StdUnixStream::connect(endpoint_name);
-    std::env::set_current_dir(original).unwrap();
-    stream.expect("connect raw private endpoint")
+        .expect("Native endpoint name");
+    let absolute = parent.join(endpoint_name);
+    if let Ok(stream) = StdUnixStream::connect(&absolute) {
+        return stream;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd as _;
+        let dir = fs::File::open(parent).expect("open Native endpoint parent");
+        let path = format!("/proc/self/fd/{}/{}", dir.as_raw_fd(), endpoint_name);
+        if let Ok(stream) = StdUnixStream::connect(&path) {
+            return stream;
+        }
+    }
+    panic!(
+        "could not connect to Native endpoint without changing process CWD: {}",
+        absolute.display()
+    )
+}
+
+fn raw_endpoint(fixture: &Fixture) -> StdUnixStream {
+    connect_state_endpoint(fixture)
+}
+
+fn control_identity(state: &Value) -> Value {
+    serde_json::json!({
+        "invocation_id": state["invocation_id"],
+        "instance": state["processes"][0]["binding"],
+        "endpoint_name": state["processes"][0]["native_control"]["endpoint_name"],
+        "socket_device": state["processes"][0]["native_control"]["socket_device"],
+        "socket_inode": state["processes"][0]["native_control"]["socket_inode"],
+        "pid": state["processes"][0]["workload_pid"],
+        "process_start_identity": state["processes"][0]["workload_start_identity"],
+    })
+}
+
+fn authorized_request(fixture: &Fixture, request: Value) -> StdUnixStream {
+    let state = fixture.state();
+    let mut stream = connect_state_endpoint(fixture);
+    let frame = serde_json::json!({
+        "version": 1,
+        "identity": control_identity(&state),
+        "request": request,
+    });
+    let mut bytes = serde_json::to_vec(&frame).expect("encode authorized Native request");
+    bytes.push(b'\n');
+    stream
+        .write_all(&bytes)
+        .expect("write authorized Native request");
+    stream
+}
+
+fn socket_identity(state: &Value) -> (u64, u64) {
+    let native = &state["processes"][0]["native_control"];
+    (
+        native["socket_device"].as_u64().expect("socket device"),
+        native["socket_inode"].as_u64().expect("socket inode"),
+    )
+}
+
+fn workload_start_identity(state: &Value) -> String {
+    state["processes"][0]["workload_start_identity"]
+        .as_str()
+        .expect("workload start identity")
+        .to_owned()
+}
+
+fn assert_socket_unchanged(state: &Value, expected: (u64, u64)) {
+    assert_eq!(socket_identity(state), expected);
 }
 
 #[test]
@@ -459,13 +521,15 @@ fn native_reconnect_uses_distinct_built_repobox_processes() {
     let process = &state["processes"][0];
     let supervisor_pid = process["supervisor_pid"].as_u64().expect("supervisor pid");
     let workload_pid = process["workload_pid"].as_u64().expect("workload pid");
+    let old_start_identity = workload_start_identity(&state);
+    let original_socket = socket_identity(&state);
     assert_ne!(supervisor_pid, workload_pid);
     let endpoint = fixture
         .state_path()
         .parent()
         .unwrap()
         .join(process["native_control"]["endpoint_name"].as_str().unwrap());
-    let endpoint_metadata = fs::symlink_metadata(endpoint).expect("inspect endpoint");
+    let endpoint_metadata = fs::symlink_metadata(&endpoint).expect("inspect endpoint");
     assert_eq!(endpoint_metadata.permissions().mode() & 0o777, 0o600);
     assert_eq!(
         fs::symlink_metadata(fixture.state_path().parent().unwrap())
@@ -479,6 +543,10 @@ fn native_reconnect_uses_distinct_built_repobox_processes() {
         endpoint_metadata.ino(),
         process["native_control"]["socket_inode"]
     );
+    assert_eq!(
+        endpoint_metadata.dev(),
+        process["native_control"]["socket_device"]
+    );
 
     let status = fixture.run(&[
         "stack",
@@ -489,10 +557,16 @@ fn native_reconnect_uses_distinct_built_repobox_processes() {
         "--no-input",
     ]);
     assert_success(&status, "fresh stack status");
+    let after_status = fixture.state();
+    assert_eq!(workload_start_identity(&after_status), old_start_identity);
+    assert_socket_unchanged(&after_status, original_socket);
     let logs = wait_for_logs_containing(&fixture, "[REDACTED]");
     let text = String::from_utf8_lossy(&logs.stdout);
     assert!(text.contains("[REDACTED]"));
     assert!(!text.contains(SECRET));
+    let after_tail = fixture.state();
+    assert_eq!(workload_start_identity(&after_tail), old_start_identity);
+    assert_socket_unchanged(&after_tail, original_socket);
 
     let mut follower = fixture.command();
     follower
@@ -552,12 +626,15 @@ fn native_reconnect_uses_distinct_built_repobox_processes() {
     let replacement = restarted_state["processes"][0]["workload_pid"]
         .as_u64()
         .expect("replacement workload pid");
+    let replacement_start = workload_start_identity(&restarted_state);
     let endpoint = fixture.state_path().parent().unwrap().join(
         restarted_state["processes"][0]["native_control"]["endpoint_name"]
             .as_str()
             .expect("Native endpoint name"),
     );
     assert_ne!(replacement, workload_pid);
+    assert_ne!(replacement_start, old_start_identity);
+    assert_socket_unchanged(&restarted_state, original_socket);
     assert!(!process_exists(workload_pid));
     let shutdown_started = Instant::now();
     fixture.down();
@@ -595,6 +672,8 @@ fn native_restart_is_transaction_atomic_at_every_fsync_gate_boundary() {
         let fixture = Fixture::new_with_stage("while :; do sleep 1; done", Some(stage));
         let state = fixture.start();
         let initial_pid = state["processes"][0]["workload_pid"].as_u64().unwrap();
+        let initial_start = workload_start_identity(&state);
+        let initial_socket = socket_identity(&state);
         let restarted = fixture.run(&[
             "stack",
             "restart",
@@ -646,11 +725,19 @@ fn native_restart_is_transaction_atomic_at_every_fsync_gate_boundary() {
             "stage {stage} was not recovered"
         );
         let current_pid = state["processes"][0]["workload_pid"].as_u64().unwrap();
+        let current_start = workload_start_identity(&state);
+        assert_socket_unchanged(&state, initial_socket);
         assert!(
             process_exists(current_pid),
             "stage {stage} lost the owned workload"
         );
-        if current_pid != initial_pid {
+        if current_pid == initial_pid {
+            assert_eq!(current_start, initial_start);
+        } else {
+            assert_ne!(
+                current_start, initial_start,
+                "stage {stage} reused the old process-start identity"
+            );
             assert!(
                 !process_exists(initial_pid),
                 "stage {stage} left the old workload alive"
@@ -917,5 +1004,274 @@ fn native_stream_limits_drain_over_pipe_capacity_and_redact_split_secrets() {
     drop(refused);
     drop(stalled);
     thread::sleep(Duration::from_millis(50));
+    fixture.down();
+}
+
+#[test]
+fn native_authorized_slow_follow_does_not_backpressure_producer() {
+    let command = "i=0; while :; do printf '%8192s\\n' x; i=$((i+1)); if [ $i -eq 16 ]; then : > producer-unblocked; fi; done";
+    let fixture = Fixture::new(command);
+    fixture.start();
+    let mut follower = authorized_request(&fixture, serde_json::json!({"operation": "follow"}));
+    wait_for_test_path(&fixture.root.path().join("producer-unblocked"));
+    let logs = fixture.run(&[
+        "stack",
+        "logs",
+        "app",
+        "--environment",
+        ENVIRONMENT,
+        "--tail",
+        "5",
+        "--json",
+        "--no-input",
+    ]);
+    assert_success(&logs, "tail while slow follow is stalled");
+    assert!(!String::from_utf8_lossy(&logs.stdout).contains(SECRET));
+
+    // Do not drain the follow socket. A full receive buffer must make the
+    // server write hit its per-write deadline and close independently.
+    thread::sleep(repobox_process::NATIVE_CONTROL_DEADLINE + Duration::from_secs(1));
+    follower
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut closed = false;
+    let mut discarded = [0_u8; 4096];
+    let drain_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < drain_deadline {
+        match follower.read(&mut discarded) {
+            Ok(0) => {
+                closed = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                break;
+            }
+            Err(_) => {
+                closed = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        closed,
+        "authorized slow follow did not close after the per-write deadline"
+    );
+    let later = fixture.run(&[
+        "stack",
+        "logs",
+        "app",
+        "--environment",
+        ENVIRONMENT,
+        "--tail",
+        "5",
+        "--json",
+        "--no-input",
+    ]);
+    assert_success(&later, "tail after slow follow closed");
+    fixture.down();
+}
+
+#[test]
+fn native_restart_recovery_reaps_descendants_after_old_leader_exit() {
+    let fixture = Fixture::new_with_stage(
+        "(trap '' TERM INT HUP; while :; do sleep 1; done) & echo $! > descendant.pid; while :; do sleep 1; done",
+        Some("restart_gated_after_old_leader_exit"),
+    );
+    let state = fixture.start();
+    let old_pid = state["processes"][0]["workload_pid"].as_u64().unwrap();
+    let old_start = workload_start_identity(&state);
+    let descendant_path = fixture.root.path().join("descendant.pid");
+    wait_for_test_path(&descendant_path);
+    let descendant = fs::read_to_string(&descendant_path)
+        .unwrap()
+        .trim()
+        .parse::<u64>()
+        .unwrap();
+    assert!(process_exists(old_pid));
+    assert!(process_exists(descendant));
+
+    let restarted = fixture.run(&[
+        "stack",
+        "restart",
+        "app",
+        "--environment",
+        ENVIRONMENT,
+        "--yes",
+        "--json",
+        "--no-input",
+    ]);
+    assert!(
+        !restarted.status.success(),
+        "leader-exit restart race did not abandon the transaction"
+    );
+    assert!(String::from_utf8_lossy(&restarted.stderr).contains("stack_state_invalid"));
+    assert_eq!(
+        fixture.state()["processes"][0]["native_control"]["phase"],
+        "restart_gated"
+    );
+    assert!(
+        !process_exists(old_pid),
+        "injected leader exit left the old leader running"
+    );
+    assert!(
+        process_exists(descendant),
+        "descendant did not survive old leader exit before recovery"
+    );
+
+    let status = fixture.run(&[
+        "stack",
+        "status",
+        "--environment",
+        ENVIRONMENT,
+        "--json",
+        "--no-input",
+    ]);
+    assert_success(&status, "fresh recovery after descendant-survival race");
+    let recovered = fixture.state();
+    assert_eq!(
+        recovered["processes"][0]["native_control"]["phase"],
+        "running"
+    );
+    let replacement = recovered["processes"][0]["workload_pid"]
+        .as_u64()
+        .expect("replacement workload pid");
+    let replacement_start = workload_start_identity(&recovered);
+    assert_ne!(replacement, old_pid);
+    assert_ne!(replacement_start, old_start);
+    assert!(process_exists(replacement));
+    assert!(
+        !process_exists(descendant),
+        "recovery committed the replacement while an old descendant survived"
+    );
+    fixture.down();
+    assert!(!process_exists(replacement));
+}
+
+#[test]
+fn native_restart_provisional_guard_failures_cleanup_exact_authority() {
+    const RESTART_ARGS: &[&str] = &[
+        "stack",
+        "restart",
+        "app",
+        "--environment",
+        ENVIRONMENT,
+        "--yes",
+        "--json",
+        "--no-input",
+    ];
+    for (stage, extra_children) in [
+        ("restart_group_guard_spawn_failure", 1),
+        ("restart_group_guard_identity_failure", 2),
+        ("restart_drainer_attach_failure", 2),
+    ] {
+        let fixture = Fixture::new_with_stage("while :; do sleep 1; done", Some(stage));
+        let state = fixture.start();
+        let old_pid = state["processes"][0]["workload_pid"].as_u64().unwrap();
+        let old_start = workload_start_identity(&state);
+        let supervisor_pid = state["processes"][0]["supervisor_pid"].as_u64().unwrap();
+        let ready = fixture.root.path().join(format!(".{stage}.ready"));
+        let release = fixture.root.path().join(format!(".{stage}.release"));
+        let mut restart = fixture.command();
+        restart
+            .args(RESTART_ARGS)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let restart = restart.spawn().expect("spawn injected restart failure");
+        wait_for_test_path(&ready);
+        let child_pids = direct_child_pids(supervisor_pid);
+        assert!(
+            child_pids.len() >= 2 + extra_children,
+            "stage {stage} did not reach its intended owned-child boundary: {child_pids:?}"
+        );
+        fs::write(&release, b"release").expect("release injected restart failure");
+        let output = restart
+            .wait_with_output()
+            .expect("wait for injected restart failure");
+        assert!(
+            !output.status.success(),
+            "stage {stage} unexpectedly succeeded"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("stack_state_invalid"),
+            "stage {stage} returned a non-catalog error: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let status = fixture.run(&[
+            "stack",
+            "status",
+            "--environment",
+            ENVIRONMENT,
+            "--json",
+            "--no-input",
+        ]);
+        assert_success(&status, &format!("fresh recovery after {stage}"));
+        let recovered = fixture.state();
+        assert_eq!(
+            recovered["processes"][0]["native_control"]["phase"], "running",
+            "stage {stage} was not recovered"
+        );
+        assert_eq!(
+            recovered["processes"][0]["workload_pid"].as_u64().unwrap(),
+            old_pid
+        );
+        assert_eq!(workload_start_identity(&recovered), old_start);
+        assert!(process_exists(old_pid));
+        let remaining = direct_child_pids(supervisor_pid);
+        assert_eq!(
+            remaining.len(),
+            2,
+            "stage {stage} left a replacement survivor: {remaining:?}"
+        );
+        fixture.down();
+    }
+}
+
+#[test]
+fn native_concurrent_reconnects_preserve_process_cwd() {
+    let fixture = Fixture::new("while :; do sleep 1; done");
+    fixture.start();
+    let original = std::env::current_dir().expect("capture process cwd");
+    thread::scope(|scope| {
+        let mut joins = Vec::new();
+        for _ in 0..4 {
+            joins.push(scope.spawn(|| {
+                let status = fixture.run(&[
+                    "stack",
+                    "status",
+                    "--environment",
+                    ENVIRONMENT,
+                    "--json",
+                    "--no-input",
+                ]);
+                assert_success(&status, "concurrent fresh stack status");
+            }));
+        }
+        for _ in 0..4 {
+            joins.push(scope.spawn(|| {
+                let mut stream =
+                    authorized_request(&fixture, serde_json::json!({"operation": "status"}));
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reply = Vec::new();
+                stream
+                    .read_to_end(&mut reply)
+                    .expect("read concurrent status");
+                assert!(
+                    !reply.is_empty(),
+                    "concurrent authorized status returned no frame"
+                );
+            }));
+        }
+        for join in joins {
+            join.join().expect("concurrent reconnect thread");
+        }
+    });
+    assert_eq!(
+        std::env::current_dir().expect("inspect process cwd"),
+        original,
+        "concurrent Native reconnect mutated the process current directory"
+    );
     fixture.down();
 }
