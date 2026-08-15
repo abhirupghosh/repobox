@@ -5879,21 +5879,16 @@ mod tests {
         fn drop(&mut self) {
             if self.can_signal_group_in_drop() {
                 let _ = super::signal_process_group(self.id, nix::sys::signal::Signal::SIGKILL);
-            } else {
-                for owned in [&mut self.leader, &mut self.descendant]
-                    .into_iter()
-                    .flatten()
-                {
-                    let identity_still_matches = owned.start_identity.is_none()
-                        || super::observed_process_start_identity(owned.pid)
-                            .ok()
-                            .flatten()
-                            .as_deref()
-                            == owned.start_identity.as_deref();
-                    if identity_still_matches {
-                        let _ = owned.child.kill();
-                    }
-                }
+            }
+
+            for owned in [&mut self.leader, &mut self.descendant]
+                .into_iter()
+                .flatten()
+            {
+                // `Child` retains exclusive wait ownership, so its PID cannot be
+                // recycled before this handle is reaped. This remains safe even
+                // when fresh identity inspection is unavailable during unwinding.
+                let _ = owned.child.kill();
             }
 
             for child in [&mut self.leader, &mut self.descendant] {
