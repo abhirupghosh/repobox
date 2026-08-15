@@ -75,7 +75,21 @@ fn json_lines(output: &[u8]) -> Vec<serde_json::Value> {
 struct XataStub {
     address: SocketAddr,
     stop: Arc<AtomicBool>,
+    state: Arc<Mutex<XataStubState>>,
     thread: Option<thread::JoinHandle<()>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct XataRequestRecord {
+    method: String,
+    path: String,
+}
+
+#[derive(Default)]
+struct XataStubState {
+    target_name: Option<String>,
+    completed_requests: Vec<XataRequestRecord>,
+    failures: Vec<String>,
 }
 
 impl XataStub {
@@ -86,24 +100,47 @@ impl XataStub {
     fn start_with_read_timeout(read_timeout: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
-        let target_name = Arc::new(Mutex::new(None::<String>));
+        let state = Arc::new(Mutex::new(XataStubState::default()));
+        let state_thread = state.clone();
         let thread = thread::spawn(move || {
-            while !stop_thread.load(Ordering::SeqCst) {
+            let mut workers = Vec::new();
+            loop {
                 match listener.accept() {
-                    Ok((stream, _)) => handle_xata(stream, &target_name, read_timeout),
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
+                    Ok((_stream, _)) if stop_thread.load(Ordering::SeqCst) => break,
+                    Ok((stream, _)) => {
+                        let state = state_thread.clone();
+                        workers.push(thread::spawn(move || {
+                            if let Err(error) = handle_xata(stream, &state, read_timeout) {
+                                state.lock().unwrap().failures.push(error);
+                            }
+                        }));
                     }
-                    Err(error) => panic!("Xata stub failed: {error}"),
+                    Err(error) => {
+                        state_thread
+                            .lock()
+                            .unwrap()
+                            .failures
+                            .push(format!("Xata stub failed to accept a connection: {error}"));
+                        break;
+                    }
+                }
+            }
+            for worker in workers {
+                if worker.join().is_err() {
+                    state_thread
+                        .lock()
+                        .unwrap()
+                        .failures
+                        .push("Xata stub worker panicked".to_owned());
                 }
             }
         });
         Self {
             address,
             stop,
+            state,
             thread: Some(thread),
         }
     }
@@ -111,15 +148,30 @@ impl XataStub {
     fn url(&self) -> String {
         format!("http://{}", self.address)
     }
-}
 
-impl Drop for XataStub {
-    fn drop(&mut self) {
+    fn finish(mut self) -> Vec<XataRequestRecord> {
+        self.stop_and_join();
+        let state = self.state.lock().unwrap();
+        assert!(
+            state.failures.is_empty(),
+            "Xata stub normal-response failure: {}",
+            state.failures.join("; ")
+        );
+        state.completed_requests.clone()
+    }
+
+    fn stop_and_join(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(self.address);
         if let Some(thread) = self.thread.take() {
             thread.join().unwrap();
         }
+    }
+}
+
+impl Drop for XataStub {
+    fn drop(&mut self) {
+        self.stop_and_join();
     }
 }
 
@@ -279,6 +331,50 @@ fn read_xata_response_allowing_peer_close(stream: &mut TcpStream) -> String {
     String::from_utf8(response).unwrap()
 }
 
+fn successful_xata_request(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> serde_json::Value {
+    let mut stream = TcpStream::connect(address).expect("connect to Xata stub");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set Xata stub response timeout");
+    stream
+        .write_all(
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {address}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .expect("write complete normal Xata request headers");
+    stream
+        .write_all(body)
+        .expect("write complete normal Xata request body");
+    stream
+        .shutdown(Shutdown::Write)
+        .expect("finish normal Xata request");
+
+    let response = read_xata_response_allowing_peer_close(&mut stream);
+    let (headers, body) = response
+        .split_once("\r\n\r\n")
+        .expect("normal Xata response must include complete headers");
+    assert!(
+        headers.starts_with("HTTP/1.1 200 OK\r\n"),
+        "normal Xata request must receive exactly a successful response: {response}"
+    );
+    serde_json::from_str(body).expect("normal Xata response must contain JSON")
+}
+
+fn count_requests(requests: &[XataRequestRecord], method: &str, path: &str) -> usize {
+    requests
+        .iter()
+        .filter(|request| request.method == method && request.path == path)
+        .count()
+}
+
 struct FailingWriter(IoErrorKind);
 
 impl Write for FailingWriter {
@@ -306,9 +402,9 @@ fn branch(name: &str, id: &str, parent: Option<&str>) -> serde_json::Value {
 
 fn handle_xata(
     mut stream: TcpStream,
-    target_name: &Arc<Mutex<Option<String>>>,
+    state: &Arc<Mutex<XataStubState>>,
     read_timeout: Duration,
-) {
+) -> Result<(), String> {
     stream.set_read_timeout(Some(read_timeout)).unwrap();
     let request = match read_xata_request(&mut stream) {
         Ok(request) => request,
@@ -318,7 +414,7 @@ fn handle_xata(
                 "400 Bad Request",
                 "request ended before completion",
             );
-            return;
+            return Ok(());
         }
         Err(XataRequestError::TimedOut) => {
             reject_xata_request(
@@ -326,7 +422,7 @@ fn handle_xata(
                 "408 Request Timeout",
                 "request timed out before completion",
             );
-            return;
+            return Ok(());
         }
         Err(XataRequestError::WouldBlock) => {
             reject_xata_request(
@@ -334,7 +430,7 @@ fn handle_xata(
                 "408 Request Timeout",
                 "request would block before completion",
             );
-            return;
+            return Ok(());
         }
         Err(XataRequestError::Io(error)) => {
             reject_xata_request(
@@ -342,12 +438,16 @@ fn handle_xata(
                 "500 Internal Server Error",
                 format!("request read failed: {error}"),
             );
-            return;
+            return Ok(());
         }
         Err(XataRequestError::Malformed(message)) => {
             reject_xata_request(&mut stream, "400 Bad Request", message);
-            return;
+            return Ok(());
         }
+    };
+    let record = XataRequestRecord {
+        method: request.method.clone(),
+        path: request.path.clone(),
     };
     let response = match (request.method.as_str(), request.path.as_str()) {
         ("POST", BRANCHES_PATH) => {
@@ -360,31 +460,37 @@ fn handle_xata(
                     "400 Bad Request",
                     "branch create body is invalid",
                 );
-                return;
+                return Ok(());
             };
-            *target_name.lock().unwrap() = Some(name.clone());
+            state.lock().unwrap().target_name = Some(name.clone());
             branch(&name, "br-target", Some("br-preprod"))
         }
         ("GET", BRANCHES_PATH) => {
             let mut branches = vec![branch("preprod", "br-preprod", None)];
-            if let Some(name) = target_name.lock().unwrap().clone() {
+            if let Some(name) = state.lock().unwrap().target_name.clone() {
                 branches.push(branch(&name, "br-target", Some("br-preprod")));
             }
             serde_json::json!({"branches": branches})
         }
         ("GET", TARGET_BRANCH_PATH) => {
-            let Some(name) = target_name.lock().unwrap().clone() else {
+            let Some(name) = state.lock().unwrap().target_name.clone() else {
                 reject_xata_request(&mut stream, "404 Not Found", "target branch is not created");
-                return;
+                return Ok(());
             };
             branch(&name, "br-target", Some("br-preprod"))
         }
         _ => {
             reject_xata_request(&mut stream, "404 Not Found", "unknown Xata stub route");
-            return;
+            return Ok(());
         }
     };
-    write_xata_response(&mut stream, "200 OK", &response).unwrap();
+    write_xata_response(&mut stream, "200 OK", &response)
+        .map_err(|error| format!("valid Xata response write failed: {error}"))?;
+    stream
+        .shutdown(Shutdown::Write)
+        .map_err(|error| format!("valid Xata response shutdown failed: {error}"))?;
+    state.lock().unwrap().completed_requests.push(record);
+    Ok(())
 }
 
 fn install_live_shims(repository: &Path, marker: &Path) {
@@ -679,6 +785,57 @@ fn xata_stub_rejects_conflicting_content_lengths_without_branch_success() {
 }
 
 #[test]
+fn xata_stub_completes_concurrent_normal_branch_requests() {
+    const REQUEST_SETS: usize = 100;
+
+    let xata = XataStub::start();
+    let mut clients = Vec::with_capacity(REQUEST_SETS);
+    for index in 0..REQUEST_SETS {
+        let address = xata.address;
+        clients.push(thread::spawn(move || {
+            let create = successful_xata_request(
+                address,
+                "POST",
+                BRANCHES_PATH,
+                format!(r#"{{"name":"rbx-stress-{index}"}}"#).as_bytes(),
+            );
+            assert_eq!(create["id"], "br-target");
+
+            let list = successful_xata_request(address, "GET", BRANCHES_PATH, b"");
+            assert!(
+                list["branches"].as_array().is_some_and(|branches| branches
+                    .iter()
+                    .any(|branch| branch["id"] == "br-target")),
+                "normal list response must include the created branch: {list}"
+            );
+
+            let get = successful_xata_request(address, "GET", TARGET_BRANCH_PATH, b"");
+            assert_eq!(get["id"], "br-target");
+        }));
+    }
+    for client in clients {
+        client.join().expect("normal Xata client panicked");
+    }
+
+    let requests = xata.finish();
+    assert_eq!(
+        count_requests(&requests, "POST", BRANCHES_PATH),
+        REQUEST_SETS,
+        "every normal branch-create request must complete"
+    );
+    assert_eq!(
+        count_requests(&requests, "GET", BRANCHES_PATH),
+        REQUEST_SETS,
+        "every normal branch-list request must complete"
+    );
+    assert_eq!(
+        count_requests(&requests, "GET", TARGET_BRANCH_PATH),
+        REQUEST_SETS,
+        "every normal branch-get request must complete"
+    );
+}
+
+#[test]
 fn stack_branch_up_and_exec_rerun_gates_before_each_handoff() {
     let repository = repository();
     let manifest_path = repository.path().join("repobox.workspace.yml");
@@ -821,4 +978,16 @@ fn stack_branch_up_and_exec_rerun_gates_before_each_handoff() {
         "{}",
         String::from_utf8_lossy(&down.stderr)
     );
+
+    let requests = xata.finish();
+    for (method, path) in [
+        ("POST", BRANCHES_PATH),
+        ("GET", BRANCHES_PATH),
+        ("GET", TARGET_BRANCH_PATH),
+    ] {
+        assert!(
+            count_requests(&requests, method, path) > 0,
+            "normal lifecycle did not complete expected {method} {path} request: {requests:?}"
+        );
+    }
 }
