@@ -1228,6 +1228,55 @@ fn native_restart_provisional_guard_failures_cleanup_exact_authority() {
 }
 
 #[test]
+fn native_crash_journal_recovers_after_dead_supervisor() {
+    const UP_ARGS: &[&str] = &[
+        "stack",
+        "up",
+        "--environment",
+        ENVIRONMENT,
+        "--local",
+        "app",
+        "--detach",
+        "--yes",
+        "--json",
+        "--no-input",
+    ];
+    for stage in [
+        "pending_journal",
+        "launch_complete_before_gate",
+        "supervisor_registered",
+        "supervisor_gate_released",
+        "workload_spawn_failure",
+        "workload_spawn_before_record",
+    ] {
+        let fixture = Fixture::new_with_stage(
+            "touch workload.started; trap 'exit 0' TERM INT; while :; do sleep 1; done",
+            Some(stage),
+        );
+        let crashed = fixture.run(UP_ARGS);
+        assert!(
+            !crashed.status.success(),
+            "crash stage {stage} succeeded: {}",
+            String::from_utf8_lossy(&crashed.stderr)
+        );
+        if let Some(path) = fixture.state_path_if_present()
+            && let Ok(bytes) = fs::read(&path)
+            && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+        {
+            for process in value["processes"].as_array().cloned().unwrap_or_default() {
+                if let Some(pid) = process["supervisor_pid"].as_u64() {
+                    wait_for_process_absence(pid);
+                }
+            }
+        }
+        let recovered = fixture.run_without_stage(UP_ARGS);
+        assert_success(&recovered, &format!("recovery stack up after {stage}"));
+        wait_for_test_path(&fixture.root.path().join("workload.started"));
+        fixture.down();
+    }
+}
+
+#[test]
 fn native_concurrent_reconnects_preserve_process_cwd() {
     let fixture = Fixture::new("while :; do sleep 1; done");
     fixture.start();
