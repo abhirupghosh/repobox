@@ -6,6 +6,7 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -350,6 +351,45 @@ fn wait_for_logs_containing(fixture: &Fixture, expected: &str) -> Output {
     }
 }
 
+const NATIVE_UNIX_SOCKET_PATH_MAX: usize = 104;
+static NATIVE_UNIX_CWD_LOCK: Mutex<()> = Mutex::new(());
+
+struct RestoreNativeCwd(PathBuf);
+
+impl Drop for RestoreNativeCwd {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
+fn unix_sockaddr_path_fits(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    path.as_os_str().as_bytes().len() < NATIVE_UNIX_SOCKET_PATH_MAX
+}
+
+fn assert_native_endpoint_name(name: &str) {
+    assert!(
+        !name.is_empty()
+            && !name.contains('/')
+            && !name.contains('\0')
+            && name != "."
+            && name != "..",
+        "Native endpoint name is not a state-relative socket: {name:?}"
+    );
+}
+
+fn connect_state_endpoint_serialized(parent: &Path, name: &str) -> std::io::Result<StdUnixStream> {
+    let _guard = NATIVE_UNIX_CWD_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let original = std::env::current_dir()?;
+    let restore = RestoreNativeCwd(original);
+    std::env::set_current_dir(parent)?;
+    let stream = StdUnixStream::connect(name);
+    drop(restore);
+    stream
+}
+
 fn connect_state_endpoint(fixture: &Fixture) -> StdUnixStream {
     let state_path = fixture.state_path();
     let parent = state_path.parent().unwrap();
@@ -357,23 +397,35 @@ fn connect_state_endpoint(fixture: &Fixture) -> StdUnixStream {
     let endpoint_name = state["processes"][0]["native_control"]["endpoint_name"]
         .as_str()
         .expect("Native endpoint name");
+    assert_native_endpoint_name(endpoint_name);
     let absolute = parent.join(endpoint_name);
-    if let Ok(stream) = StdUnixStream::connect(&absolute) {
+    if unix_sockaddr_path_fits(&absolute)
+        && let Ok(stream) = StdUnixStream::connect(&absolute)
+    {
         return stream;
     }
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd as _;
-        let dir = fs::File::open(parent).expect("open Native endpoint parent");
-        let path = format!("/proc/self/fd/{}/{}", dir.as_raw_fd(), endpoint_name);
-        if let Ok(stream) = StdUnixStream::connect(&path) {
-            return stream;
+        if let Ok(dir) = fs::File::open(parent) {
+            let path = PathBuf::from(format!(
+                "/proc/self/fd/{}/{}",
+                dir.as_raw_fd(),
+                endpoint_name
+            ));
+            if unix_sockaddr_path_fits(&path)
+                && let Ok(stream) = StdUnixStream::connect(&path)
+            {
+                return stream;
+            }
         }
     }
-    panic!(
-        "could not connect to Native endpoint without changing process CWD: {}",
-        absolute.display()
-    )
+    connect_state_endpoint_serialized(parent, endpoint_name).unwrap_or_else(|error| {
+        panic!(
+            "could not connect to Native endpoint {}: {error}",
+            absolute.display()
+        )
+    })
 }
 
 fn raw_endpoint(fixture: &Fixture) -> StdUnixStream {
