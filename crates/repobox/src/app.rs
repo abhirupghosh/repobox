@@ -3656,9 +3656,16 @@ async fn cleanup_failed_initial_native_launch(
     endpoint_inode: u64,
     launch: &mut InitialNativeLaunch,
 ) -> Result<()> {
-    launch.cleanup().await?;
-    remove_exact_native_endpoint(endpoint, endpoint_device, endpoint_inode)?;
-    crate::stack::unregister_stack_supervisor(state_path, binding)
+    let group_error = launch.cleanup().await.err();
+    let socket_error = match fs::symlink_metadata(endpoint) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        _ => remove_exact_native_endpoint(endpoint, endpoint_device, endpoint_inode).err(),
+    };
+    let unregister_error = crate::stack::unregister_stack_supervisor(state_path, binding).err();
+    if let Some(error) = group_error.or(socket_error).or(unregister_error) {
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn injected_initial_native_setup_error(stage: &str) -> RepoboxError {
