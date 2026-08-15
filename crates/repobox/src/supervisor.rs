@@ -128,7 +128,10 @@ impl RuntimeSupervisor {
     ) -> std::result::Result<(), SupervisedStartFailure> {
         for (started, instance) in self.instances.iter().enumerate() {
             if let Err(error) = instance.driver.start(&instance.environment, detach).await {
-                let rollback = self.cleanup_prefix_detailed(started, cancellation).await;
+                // Include the failed instance: start may have mutated resources before Err.
+                let rollback = self
+                    .cleanup_prefix_detailed(started + 1, cancellation)
+                    .await;
                 let error = if rollback.failures.is_empty() && rollback.report.is_complete() {
                     RepoboxError::new(
                         error.kind,
@@ -390,7 +393,10 @@ mod tests {
 
     use async_trait::async_trait;
     use repobox_core::runtime::{RuntimeDetection, RuntimeDriver};
-    use repobox_process::{RuntimeCleanupFailure, RuntimeLogStream, cleanup_identity_ambiguous};
+    use repobox_process::{
+        RuntimeCleanupFailure, RuntimeLogStream, RuntimeOwnedResource, RuntimeResourceDisposition,
+        RuntimeResourceKind, cleanup_identity_ambiguous,
+    };
 
     use super::*;
 
@@ -400,6 +406,7 @@ mod tests {
         calls: Arc<Mutex<Vec<String>>>,
         fail_start: bool,
         fail_cleanup: bool,
+        cleanup_remaining: Vec<RuntimeOwnedResource>,
         cleanup_identities: Arc<Mutex<Vec<RuntimeCleanupIdentity>>>,
         log_requests: Arc<Mutex<usize>>,
     }
@@ -411,6 +418,7 @@ mod tests {
                 calls,
                 fail_start: false,
                 fail_cleanup: false,
+                cleanup_remaining: Vec::new(),
                 cleanup_identities: Arc::new(Mutex::new(Vec::new())),
                 log_requests: Arc::new(Mutex::new(0)),
             }
@@ -518,13 +526,17 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(identity.clone());
+            let report = RuntimeCleanupReport {
+                remaining: self.cleanup_remaining.clone(),
+                ..RuntimeCleanupReport::default()
+            };
             if self.fail_cleanup {
                 Err(RuntimeCleanupFailure {
                     error: cleanup_identity_ambiguous("fake cleanup failed"),
-                    report: RuntimeCleanupReport::default(),
+                    report,
                 })
             } else {
-                Ok(RuntimeCleanupReport::default())
+                Ok(report)
             }
         }
     }
@@ -612,8 +624,46 @@ mod tests {
         assert!(failure.rollback.report.is_complete());
         assert_eq!(
             *calls.lock().unwrap(),
-            ["start:api", "start:worker", "cleanup:api"]
+            ["start:api", "start:worker", "cleanup:worker", "cleanup:api"]
         );
+    }
+
+    fn remaining_network(name: &str) -> RuntimeOwnedResource {
+        RuntimeOwnedResource {
+            kind: RuntimeResourceKind::Network,
+            engine_name: name.to_owned(),
+            immutable_id: Some(format!("{name}-id")),
+            disposition: RuntimeResourceDisposition::Owned,
+            reason: Some("exact-owned network remains".to_owned()),
+        }
+    }
+
+    #[tokio::test]
+    async fn supervisor_first_group_start_failure_cleans_that_group_and_retains_remaining() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut compose = FakeDriver::new("compose", calls.clone());
+        compose.fail_start = true;
+        compose.cleanup_remaining = vec![remaining_network("compose-net")];
+        let supervisor = RuntimeSupervisor::new(vec![
+            instance_with_kind(compose, RuntimeGroupKind::Compose),
+            instance_with_kind(
+                FakeDriver::new("api", calls.clone()),
+                RuntimeGroupKind::Native,
+            ),
+        ]);
+        let failure = supervisor
+            .start_all(false, &OperationCancellation::default())
+            .await
+            .unwrap_err();
+        assert_eq!(failure.error.code, "runtime_supervisor_cleanup_incomplete");
+        assert!(failure.rollback.failures.is_empty());
+        assert!(!failure.rollback.report.is_complete());
+        assert_eq!(
+            failure.rollback.report.instances["compose"].remaining,
+            [remaining_network("compose-net")]
+        );
+        assert!(!failure.rollback.report.instances.contains_key("api"));
+        assert_eq!(*calls.lock().unwrap(), ["start:compose", "cleanup:compose"]);
     }
 
     #[tokio::test]
