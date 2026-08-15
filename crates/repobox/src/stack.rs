@@ -5646,7 +5646,7 @@ mod tests {
     struct TestProcessChild {
         child: Child,
         pid: u32,
-        start_identity: String,
+        start_identity: Option<String>,
         description: &'static str,
     }
 
@@ -5666,7 +5666,12 @@ mod tests {
                 .spawn()
                 .expect("spawn isolated process-group leader");
             let id = i32::try_from(leader.id()).expect("leader pid fits i32");
-            let leader = Self::own_child(leader, id, "process-group leader");
+            let mut group = Self {
+                leader: Some(TestProcessChild::unverified(leader, "process-group leader")),
+                descendant: None,
+                id,
+            };
+            group.capture_child_identity(true);
 
             let mut descendant_command = Command::new("sh");
             descendant_command
@@ -5678,36 +5683,39 @@ mod tests {
             let descendant = descendant_command
                 .spawn()
                 .expect("spawn descendant in isolated process group");
-            let descendant = Self::own_child(descendant, id, "process-group descendant");
-            Self {
-                leader: Some(leader),
-                descendant: Some(descendant),
-                id,
-            }
+            group.descendant = Some(TestProcessChild::unverified(
+                descendant,
+                "process-group descendant",
+            ));
+            group.capture_child_identity(false);
+            group
         }
 
-        fn own_child(
-            child: Child,
-            expected_group: i32,
-            description: &'static str,
-        ) -> TestProcessChild {
-            let pid = child.id();
+        fn capture_child_identity(&mut self, leader: bool) {
+            let group_id = self.id;
+            let owned = if leader {
+                self.leader
+                    .as_mut()
+                    .expect("leader is guard-owned before inspection")
+            } else {
+                self.descendant
+                    .as_mut()
+                    .expect("descendant is guard-owned before inspection")
+            };
             let observed_group = nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(
-                i32::try_from(pid).expect("child pid fits i32"),
+                i32::try_from(owned.pid).expect("child pid fits i32"),
             )))
             .expect("inspect owned child process group")
             .as_raw();
             assert_eq!(
-                observed_group, expected_group,
-                "{description} joined another group"
+                observed_group, group_id,
+                "{} joined another group",
+                owned.description
             );
-            TestProcessChild {
-                start_identity: super::process_start_identity(pid)
+            owned.start_identity = Some(
+                super::process_start_identity(owned.pid)
                     .expect("capture owned child start identity"),
-                child,
-                pid,
-                description,
-            }
+            );
         }
 
         fn wait_until_ready(ready_marker: &Path, description: &str) {
@@ -5802,11 +5810,15 @@ mod tests {
         }
 
         fn assert_child_identity(&self, owned: &TestProcessChild) {
+            let expected_identity = owned
+                .start_identity
+                .as_deref()
+                .expect("owned child identity was captured");
             let observed_identity = super::observed_process_start_identity(owned.pid)
                 .expect("inspect owned child start identity");
             assert_eq!(
                 observed_identity.as_deref(),
-                Some(owned.start_identity.as_str()),
+                Some(expected_identity),
                 "{} identity changed before signaling",
                 owned.description
             );
@@ -5834,7 +5846,8 @@ mod tests {
                             .ok()
                             .flatten()
                             .as_deref()
-                            == Some(owned.start_identity.as_str())
+                            == owned.start_identity.as_deref()
+                            && owned.start_identity.is_some()
                             && nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(
                                 i32::try_from(owned.pid).expect("child pid fits i32"),
                             )))
@@ -5866,6 +5879,21 @@ mod tests {
         fn drop(&mut self) {
             if self.can_signal_group_in_drop() {
                 let _ = super::signal_process_group(self.id, nix::sys::signal::Signal::SIGKILL);
+            } else {
+                for owned in [&mut self.leader, &mut self.descendant]
+                    .into_iter()
+                    .flatten()
+                {
+                    let identity_still_matches = owned.start_identity.is_none()
+                        || super::observed_process_start_identity(owned.pid)
+                            .ok()
+                            .flatten()
+                            .as_deref()
+                            == owned.start_identity.as_deref();
+                    if identity_still_matches {
+                        let _ = owned.child.kill();
+                    }
+                }
             }
 
             for child in [&mut self.leader, &mut self.descendant] {
@@ -5887,6 +5915,18 @@ mod tests {
                     }
                     Err(_) => return,
                 }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl TestProcessChild {
+        fn unverified(child: Child, description: &'static str) -> Self {
+            Self {
+                pid: child.id(),
+                child,
+                start_identity: None,
+                description,
             }
         }
     }
