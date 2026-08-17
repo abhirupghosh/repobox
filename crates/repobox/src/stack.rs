@@ -5088,15 +5088,17 @@ fn observed_process_start_identity(pid: u32) -> Result<Option<String>> {
     let info = match libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid, 0) {
         Ok(info) => info,
         Err(error) => {
-            if matches!(
-                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
-                Err(nix::errno::Errno::ESRCH)
-            ) {
-                return Ok(None);
-            }
-            return Err(invalid_stack_state(format!(
-                "could not read process identity for pid {pid}: {error}"
-            )));
+            // `pidinfo` fails for an unreaped zombie, yet `kill(pid, None)` still
+            // succeeds against one, so a successful probe cannot prove the identity
+            // is readable. Both a successful probe and ESRCH therefore mean "gone",
+            // matching the Linux `Z` branch. Other errnos — EPERM for a live process
+            // owned by another user, say — stay fatal.
+            return match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) {
+                Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(None),
+                Err(_) => Err(invalid_stack_state(format!(
+                    "could not read process identity for pid {pid}: {error}"
+                ))),
+            };
         }
     };
     Ok(Some(format!(
@@ -10794,6 +10796,36 @@ services:
         assert_eq!(error.code, "stack_state_invalid");
         group.assert_group_is_alive();
         group.cleanup();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreaped_exited_child_has_no_readable_start_identity() {
+        // The child is deliberately never reaped, so it stays a zombie for the whole
+        // test: `kill(pid, None)` keeps succeeding against it, and only the platform
+        // identity probe can separate it from a live process. A natural exit must read
+        // as "gone" on every platform rather than as invalid stack state.
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .expect("spawn short-lived child");
+        let pid = child.id();
+
+        let deadline = Instant::now() + PROCESS_GROUP_TEST_DEADLINE;
+        loop {
+            let observed = super::observed_process_start_identity(pid);
+            if matches!(observed, Ok(None)) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the unreaped child kept a readable start identity: {observed:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        child.wait().expect("reap the short-lived child");
     }
 
     #[cfg(unix)]
