@@ -5081,6 +5081,25 @@ fn observed_process_start_identity(pid: u32) -> Result<Option<String>> {
     Ok(Some(format!("linux-starttime:{start_ticks}")))
 }
 
+/// Whether a `libproc` failure reports that the pid has no live process.
+///
+/// `pidinfo` surfaces its failure as an already-formatted string, shaped
+/// `return code = 0, errno = 3, message = 'No such process'`. The numeric errno is
+/// the only stable field to match on: the message comes from `strerror` and the
+/// return code varies between calls.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn libproc_error_is_no_such_process(error: &str) -> bool {
+    let Some((_, rest)) = error.split_once("errno = ") else {
+        return false;
+    };
+    let end = rest
+        .find(|character: char| !character.is_ascii_digit() && character != '-')
+        .unwrap_or(rest.len());
+    rest[..end]
+        .parse::<i32>()
+        .is_ok_and(|errno| errno == nix::errno::Errno::ESRCH as i32)
+}
+
 #[cfg(target_os = "macos")]
 fn observed_process_start_identity(pid: u32) -> Result<Option<String>> {
     let pid = i32::try_from(pid)
@@ -5088,15 +5107,25 @@ fn observed_process_start_identity(pid: u32) -> Result<Option<String>> {
     let info = match libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid, 0) {
         Ok(info) => info,
         Err(error) => {
-            if matches!(
-                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
-                Err(nix::errno::Errno::ESRCH)
-            ) {
-                return Ok(None);
+            // Only ESRCH from `pidinfo` itself proves no live process is behind the pid.
+            // Given that, an unreaped zombie still answers `kill(pid, None)` successfully
+            // — the pid stays allocated until it is waited on — so both a successful
+            // probe and ESRCH mean "gone", matching the Linux `Z` branch.
+            //
+            // Any other `pidinfo` failure leaves the process state unknown, and a live
+            // same-user process is signalable, so accepting a successful probe there
+            // would record a running workload as exited. Those stay fatal.
+            if !libproc_error_is_no_such_process(&error) {
+                return Err(invalid_stack_state(format!(
+                    "could not read process identity for pid {pid}: {error}"
+                )));
             }
-            return Err(invalid_stack_state(format!(
-                "could not read process identity for pid {pid}: {error}"
-            )));
+            return match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) {
+                Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(None),
+                Err(_) => Err(invalid_stack_state(format!(
+                    "could not read process identity for pid {pid}: {error}"
+                ))),
+            };
         }
     };
     Ok(Some(format!(
@@ -10794,6 +10823,62 @@ services:
         assert_eq!(error.code, "stack_state_invalid");
         group.assert_group_is_alive();
         group.cleanup();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreaped_exited_child_has_no_readable_start_identity() {
+        // The child is deliberately never reaped, so it stays a zombie for the whole
+        // test: `kill(pid, None)` keeps succeeding against it, and only the platform
+        // identity probe can separate it from a live process. A natural exit must read
+        // as "gone" on every platform rather than as invalid stack state.
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .expect("spawn short-lived child");
+        let pid = child.id();
+
+        let deadline = Instant::now() + PROCESS_GROUP_TEST_DEADLINE;
+        loop {
+            let observed = super::observed_process_start_identity(pid);
+            if matches!(observed, Ok(None)) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the unreaped child kept a readable start identity: {observed:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        child.wait().expect("reap the short-lived child");
+    }
+
+    #[test]
+    fn only_a_no_such_process_libproc_failure_reports_a_missing_process() {
+        // Guards the macOS identity contract at the level that can be tested anywhere:
+        // provoking a non-ESRCH `pidinfo` failure against a live pid is not something a
+        // test can arrange portably (or reliably at all), so the distinction is covered
+        // here on the failure string libproc actually produces.
+        assert!(super::libproc_error_is_no_such_process(
+            "return code = 0, errno = 3, message = 'No such process'"
+        ));
+
+        // Anything else leaves the process state unknown and must stay fatal, including
+        // an errno that merely starts with the ESRCH digits.
+        assert!(!super::libproc_error_is_no_such_process(
+            "return code = 0, errno = 1, message = 'Operation not permitted'"
+        ));
+        assert!(!super::libproc_error_is_no_such_process(
+            "return code = 0, errno = 35, message = 'Resource temporarily unavailable'"
+        ));
+        assert!(!super::libproc_error_is_no_such_process(
+            "return code = -1, errno = -1, message = 'Unknown error: -1'"
+        ));
+
+        // The message text alone must never be enough: it comes from `strerror`.
+        assert!(!super::libproc_error_is_no_such_process("No such process"));
     }
 
     #[cfg(unix)]
