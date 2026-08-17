@@ -507,6 +507,38 @@ fn install_live_shims(repository: &Path, marker: &Path) {
     )
     .unwrap();
     fs::set_permissions(&infisical, fs::Permissions::from_mode(0o700)).unwrap();
+    // P3-6 supervises a Compose group for every reachable local state, so the
+    // live path reaches `docker compose`. Shim it: hosted macOS runners have no
+    // Docker, and a hermetic suite must not start a real container anywhere.
+    let docker = bin.join("docker");
+    fs::write(
+        &docker,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+if [ "$1" = compose ]; then
+  case " $* " in
+    *" config "*)
+      printf '%s\n' '{{"name":"rbx-fixture","services":{{"temporal":{{"image":"temporalio/temporal:latest"}}}}}}'
+      exit 0
+      ;;
+  esac
+  previous=""
+  for argument in "$@"; do
+    if [ "$previous" = -f ] && [ "$argument" = - ]; then
+      cat >/dev/null
+      break
+    fi
+    previous="$argument"
+  done
+fi
+exit 0
+"#,
+            repository.join("docker-argv.log").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
 
     let checks = [
         "server_version",
@@ -896,6 +928,14 @@ fn stack_branch_up_and_exec_rerun_gates_before_each_handoff() {
         "{}\nevents: {}",
         String::from_utf8_lossy(&up.stderr),
         fs::read_to_string(&marker).unwrap_or_default()
+    );
+    let compose_argv = fs::read_to_string(repository.path().join("docker-argv.log"))
+        .expect("the live path must supervise a Compose group");
+    assert!(
+        compose_argv
+            .lines()
+            .any(|line| line.starts_with("compose") && line.contains(" up ")),
+        "the reachable local state must be started through Compose: {compose_argv}"
     );
 
     let exec = command(repository.path(), &repository.path().join("unexpected"))
