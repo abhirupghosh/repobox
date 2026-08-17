@@ -991,7 +991,9 @@ async fn unwind_started_image_launch(
     let cleanup = if stopped.is_ok() {
         cleanup_registered_supervisors(state_path, invocation_identity).await
     } else {
-        stop_registered_supervisors(state_path, invocation_identity).await
+        stop_registered_supervisors(state_path, invocation_identity)
+            .await
+            .map(|_| ())
     };
     (stopped, cleanup)
 }
@@ -4491,7 +4493,11 @@ async fn cleanup_registered_supervisors(
     path: &Path,
     expected: &StackInvocationIdentity,
 ) -> Result<()> {
-    stop_registered_supervisors(path, expected).await?;
+    if !stop_registered_supervisors(path, expected).await? {
+        // No state belongs to this invocation, so there is nothing to remove
+        // and nothing to re-read under the lock.
+        return Ok(());
+    }
     with_stack_lock(path, || {
         remove_stack_state_if_invocation_matches(path, expected).map(|_| ())
     })
@@ -4499,18 +4505,19 @@ async fn cleanup_registered_supervisors(
 
 /// Stop this invocation's registered supervisors and keep the durable state.
 ///
-/// Callers that still have something running which only the state can find
-/// again — an image container whose stop failed — use this instead of
+/// Returns whether state belonging to this invocation was found. Callers that
+/// still have something running which only the state can find again — an image
+/// container whose stop failed — use this instead of
 /// [`cleanup_registered_supervisors`].
 async fn stop_registered_supervisors(
     path: &Path,
     expected: &StackInvocationIdentity,
-) -> Result<()> {
+) -> Result<bool> {
     let Some(mut registered) = with_stack_lock(path, || {
         read_stack_state_if_invocation_matches(path, expected)
     })?
     else {
-        return Ok(());
+        return Ok(false);
     };
     registered
         .processes
@@ -4523,7 +4530,7 @@ async fn stop_registered_supervisors(
         // are reaped only with journaled group-guard / start-identity authority.
         stop_persisted_processes(path, &registered).await?;
     }
-    Ok(())
+    Ok(true)
 }
 
 fn registered_process_state(mut state: PersistedStackState) -> PersistedStackState {
