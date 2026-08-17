@@ -1505,3 +1505,183 @@ fn stack_url_json_reads_sanitized_snapshot() {
     assert_eq!(value["command"], "stack url");
     assert_eq!(value["data"]["urls"], serde_json::json!({}));
 }
+
+const IMAGE_DIGEST: &str =
+    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn image_workspace() -> tempfile::TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    let manifest = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/neura-workspace/repobox.workspace.yml"),
+    )
+    .unwrap()
+    .replacen(
+        "      health: /health\n    publishes:\n",
+        "      health: /health\n    image:\n      registry: ghcr.io\n      repository: platform/api\n      digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n    publishes:\n",
+        1,
+    );
+    fs::write(directory.path().join("repobox.workspace.yml"), manifest).unwrap();
+    directory
+}
+
+fn image_command(repository: &Path) -> Command {
+    let mut command = isolated_command(repository);
+    command
+        .env_remove("REPOBOX_LOCAL")
+        .env_remove("REPOBOX_BRANCH")
+        .env_remove("REPOBOX_IMAGE");
+    command
+}
+
+fn install_image_inspect_shim(repository: &Path, baked_env: &str) {
+    let bin = repository.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let docker = bin.join("docker");
+    fs::write(
+        &docker,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "buildx" ] && [ "$2" = "imagetools" ]; then
+  case " $* " in
+    *" --raw "*)
+      printf '%s\n' '{baked_env}'
+      exit 0
+      ;;
+  esac
+  printf '%s\n' '{IMAGE_DIGEST}'
+  exit 0
+fi
+exit 1
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn jsonl_events(stdout: &[u8]) -> Vec<serde_json::Value> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+#[test]
+fn image_mode_refused_for_stateful_bindings() {
+    let workspace = image_workspace();
+    let output = image_command(workspace.path())
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            "feature/image",
+            "--image",
+            "postgres",
+            "--dry-run",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "image_mode_illegal_for_state");
+}
+
+#[test]
+fn image_dry_run_plan_pins_a_digest() {
+    let workspace = image_workspace();
+    let output = image_command(workspace.path())
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            "feature/image",
+            "--image",
+            "api",
+            "--dry-run",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = jsonl_events(&output.stdout);
+    let plan = events
+        .iter()
+        .find(|event| event["event"] == "plan")
+        .expect("plan event");
+    let api = plan["data"]["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|binding| binding["name"] == "api")
+        .expect("api binding");
+    assert_eq!(api["mode"], "image");
+    assert_eq!(api["image_digest"], IMAGE_DIGEST);
+    assert!(!api["image_digest"].as_str().unwrap().contains(":preprod"));
+    let pull = plan["data"]["provider_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|call| call["provider"] == "registry" && call["action"] == "pull")
+        .expect("registry pull");
+    assert_eq!(
+        pull["resource"],
+        format!("ghcr.io/platform/api@{IMAGE_DIGEST}")
+    );
+    assert!(
+        pull["resource"].as_str().unwrap().contains("@sha256:"),
+        "plan must pin a digest, never a floating tag"
+    );
+}
+
+#[test]
+fn image_build_arg_mismatch_names_the_variable() {
+    let workspace = image_workspace();
+    let manifest_path = workspace.path().join("repobox.workspace.yml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap().replacen(
+        "    image:\n      registry: ghcr.io\n",
+        "    env:\n      NEXT_PUBLIC_APP_URL: { value: \"https://local.example\", build_arg: true }\n    image:\n      registry: ghcr.io\n",
+        1,
+    );
+    fs::write(&manifest_path, manifest).unwrap();
+    install_image_inspect_shim(
+        workspace.path(),
+        r#"{"config":{"Env":["NEXT_PUBLIC_APP_URL=https://baked.example"]}}"#,
+    );
+    let output = image_command(workspace.path())
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            "feature/image",
+            "--image",
+            "api",
+            "--dry-run",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "image_build_arg_mismatch");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("NEXT_PUBLIC_APP_URL"),
+        "mismatch must name the variable: {message}"
+    );
+}

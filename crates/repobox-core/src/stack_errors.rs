@@ -36,6 +36,11 @@ pub enum StackErrorCode {
     WorkspaceBranchIdentityUnverified,
     WorkspaceBranchPreflightRequired,
     WorkspaceBranchCleanupIncomplete,
+    ImageReferenceIncomplete,
+    ImageModeIllegalForState,
+    ImageDigestUnresolved,
+    ImageRegistryUnauthenticated,
+    ImageBuildArgMismatch,
 }
 
 impl StackErrorCode {
@@ -72,6 +77,11 @@ impl StackErrorCode {
         Self::WorkspaceBranchIdentityUnverified,
         Self::WorkspaceBranchPreflightRequired,
         Self::WorkspaceBranchCleanupIncomplete,
+        Self::ImageReferenceIncomplete,
+        Self::ImageModeIllegalForState,
+        Self::ImageDigestUnresolved,
+        Self::ImageRegistryUnauthenticated,
+        Self::ImageBuildArgMismatch,
     ];
 
     /// The stable `snake_case` value carried in a JSON error envelope.
@@ -108,6 +118,11 @@ impl StackErrorCode {
             Self::WorkspaceBranchIdentityUnverified => "workspace_branch_identity_unverified",
             Self::WorkspaceBranchPreflightRequired => "workspace_branch_preflight_required",
             Self::WorkspaceBranchCleanupIncomplete => "workspace_branch_cleanup_incomplete",
+            Self::ImageReferenceIncomplete => "image_reference_incomplete",
+            Self::ImageModeIllegalForState => "image_mode_illegal_for_state",
+            Self::ImageDigestUnresolved => "image_digest_unresolved",
+            Self::ImageRegistryUnauthenticated => "image_registry_unauthenticated",
+            Self::ImageBuildArgMismatch => "image_build_arg_mismatch",
         }
     }
 
@@ -117,7 +132,8 @@ impl StackErrorCode {
             Self::WorkspaceManifestNotFound
             | Self::UnknownBinding
             | Self::StackNotRunning
-            | Self::SecretSourceUnavailable => ErrorKind::NotFound,
+            | Self::SecretSourceUnavailable
+            | Self::ImageDigestUnresolved => ErrorKind::NotFound,
             Self::WorkspaceManifestInvalid
             | Self::IllegalModeForKind
             | Self::ConflictingModeFlags
@@ -128,7 +144,10 @@ impl StackErrorCode {
             | Self::ProviderOperationUnsupported
             | Self::WriteEscalationInvalidMode
             | Self::WorkspaceBranchXataInvalid
-            | Self::WorkspaceBranchConfirmationRequired => ErrorKind::Usage,
+            | Self::WorkspaceBranchConfirmationRequired
+            | Self::ImageReferenceIncomplete
+            | Self::ImageModeIllegalForState
+            | Self::ImageBuildArgMismatch => ErrorKind::Usage,
             Self::SharedTemporalRefused
             | Self::MigrationAgainstSharedDataRefused
             | Self::RedisNeverShared
@@ -144,7 +163,9 @@ impl StackErrorCode {
             Self::SecretsBundleUnavailable
             | Self::ProviderBranchListingUnavailable
             | Self::SecretBundleFailed => ErrorKind::Runtime,
-            Self::SecretSourceUnauthorized => ErrorKind::Authentication,
+            Self::SecretSourceUnauthorized | Self::ImageRegistryUnauthenticated => {
+                ErrorKind::Authentication
+            }
         }
     }
 
@@ -241,6 +262,21 @@ impl StackErrorCode {
             }
             Self::WorkspaceBranchCleanupIncomplete => {
                 "Inspect the durable lifecycle state and immutable provider ID; never infer a delete target from the branch name."
+            }
+            Self::ImageReferenceIncomplete => {
+                "Set `image.digest` (preferred) or `image.tag` plus `registry` and `repository` in `repobox.workspace.yml`."
+            }
+            Self::ImageModeIllegalForState => {
+                "Use `--shared`, `--local`, `--branch`, or `--off` for state; reserve `--image` for code bindings."
+            }
+            Self::ImageDigestUnresolved => {
+                "Pin `image.digest` in the manifest, or confirm the tag exists and is reachable."
+            }
+            Self::ImageRegistryUnauthenticated => {
+                "Re-authenticate with the registry, then retry `repobox stack up`."
+            }
+            Self::ImageBuildArgMismatch => {
+                "Rebuild and republish the image with the current build arguments, or select a digest whose baked values match."
             }
         }
     }

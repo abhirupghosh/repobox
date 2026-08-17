@@ -4,6 +4,7 @@
       {
         "guard": null,
         "health": "/health",
+        "image_digest": null,
         "kind": "code",
         "member": "backend",
         "mode": "shared",
@@ -16,6 +17,7 @@
       {
         "guard": null,
         "health": null,
+        "image_digest": null,
         "kind": "state",
         "member": null,
         "mode": "off",
@@ -28,6 +30,7 @@
       {
         "guard": null,
         "health": null,
+        "image_digest": null,
         "kind": "state",
         "member": null,
         "mode": "off",
@@ -40,6 +43,7 @@
       {
         "guard": null,
         "health": null,
+        "image_digest": null,
         "kind": "state",
         "member": null,
         "mode": "shared",
@@ -52,6 +56,7 @@
       {
         "guard": null,
         "health": null,
+        "image_digest": null,
         "kind": "state",
         "member": null,
         "mode": "local",
@@ -64,6 +69,7 @@
       {
         "guard": null,
         "health": null,
+        "image_digest": null,
         "kind": "state",
         "member": null,
         "mode": "shared",
@@ -76,6 +82,7 @@
       {
         "guard": null,
         "health": "/api/health",
+        "image_digest": null,
         "kind": "code",
         "member": "frontend",
         "mode": "local",
@@ -88,6 +95,7 @@
       {
         "guard": null,
         "health": null,
+        "image_digest": null,
         "kind": "code",
         "member": "backend",
         "mode": "shared",
