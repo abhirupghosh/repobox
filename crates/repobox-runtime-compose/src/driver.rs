@@ -165,31 +165,45 @@ impl ComposeRuntime {
         &self,
         global_environment: &BTreeMap<String, String>,
     ) -> Result<ComposeProject> {
-        let absolute_files: Vec<_> = self
-            .files
-            .iter()
-            .map(|path| {
-                if path.is_absolute() {
-                    path.clone()
-                } else {
-                    self.repository.join(path)
-                }
-            })
-            .collect();
         let mut interpolation_environment = self.global_environment.clone();
         interpolation_environment.extend(global_environment.clone());
-        let mut project = transform_project(
-            resolve_project(
-                &self.repository,
-                &absolute_files,
-                &self.profiles,
+        let mut project = if self.files.is_empty() {
+            if self.image_bindings.is_empty() {
+                return Err(RepoboxError::new(
+                    ErrorKind::Usage,
+                    "compose_config_failed",
+                    "Compose project has no files and no image bindings",
+                )
+                .with_suggestion(
+                    "Provide a Compose file or inject digest-pinned image bindings before start.",
+                ));
+            }
+            ComposeProject::default()
+        } else {
+            let absolute_files: Vec<_> = self
+                .files
+                .iter()
+                .map(|path| {
+                    if path.is_absolute() {
+                        path.clone()
+                    } else {
+                        self.repository.join(path)
+                    }
+                })
+                .collect();
+            transform_project(
+                resolve_project(
+                    &self.repository,
+                    &absolute_files,
+                    &self.profiles,
+                    &interpolation_environment,
+                )
+                .await?,
+                &self.remote_services,
+                &self.environment_by_service,
                 &interpolation_environment,
-            )
-            .await?,
-            &self.remote_services,
-            &self.environment_by_service,
-            &interpolation_environment,
-        )?;
+            )?
+        };
         apply_image_binding_services(&mut project, self.image_bindings.clone());
         Ok(project)
     }
@@ -2030,6 +2044,42 @@ mod tests {
             Some(&serde_json::json!(["3517:3517"]))
         );
         assert!(project.services["api"].extra.contains_key("build"));
+    }
+
+    #[tokio::test]
+    async fn with_image_bindings_starts_from_empty_files() {
+        let runtime = ComposeRuntime::new(
+            ".",
+            Vec::new(),
+            Vec::new(),
+            "rbx-image",
+            BTreeSet::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .with_image_bindings(vec![ImageBindingService {
+            name: "api".to_owned(),
+            registry: "ghcr.io".to_owned(),
+            repository: "platform/api".to_owned(),
+            digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_owned(),
+            environment: BTreeMap::from([("NODE_ENV".to_owned(), "production".to_owned())]),
+            published_port: Some(8000),
+        }]);
+        let yaml = runtime
+            .transformed_yaml(&BTreeMap::new(), UnresolvedInterpolation::Reject, false)
+            .await
+            .expect("image-only project");
+        assert!(
+            yaml.contains(
+                "ghcr.io/platform/api@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            ),
+            "start path must inject image@digest: {yaml}"
+        );
+        assert!(
+            !yaml.contains("build:"),
+            "image binding must not emit a build key: {yaml}"
+        );
     }
 
     #[test]

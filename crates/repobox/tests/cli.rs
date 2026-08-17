@@ -1545,6 +1545,10 @@ fn install_image_inspect_shim(repository: &Path, baked_env: &str) {
 if [ "$1" = "buildx" ] && [ "$2" = "imagetools" ]; then
   case " $* " in
     *" --raw "*)
+      printf '%s\n' '{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:deadbeef","size":1}},"layers":[]}}'
+      exit 0
+      ;;
+    *"{{{{json .Image}}}}"*)
       printf '%s\n' '{baked_env}'
       exit 0
       ;;
@@ -1683,5 +1687,204 @@ fn image_build_arg_mismatch_names_the_variable() {
     assert!(
         message.contains("NEXT_PUBLIC_APP_URL"),
         "mismatch must name the variable: {message}"
+    );
+    assert!(
+        message.contains("resolved to"),
+        "must compare resolved vs baked config, not skip or treat --raw as config: {message}"
+    );
+}
+
+#[test]
+fn image_build_arg_missing_baked_value_is_refused() {
+    let workspace = image_workspace();
+    let manifest_path = workspace.path().join("repobox.workspace.yml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap().replacen(
+        "    image:\n      registry: ghcr.io\n",
+        "    env:\n      NEXT_PUBLIC_APP_URL: { value: \"https://local.example\", build_arg: true }\n    image:\n      registry: ghcr.io\n",
+        1,
+    );
+    fs::write(&manifest_path, manifest).unwrap();
+    install_image_inspect_shim(
+        workspace.path(),
+        r#"{"architecture":"amd64","config":{"Env":["PATH=/usr/bin"],"Labels":{}}}"#,
+    );
+    let output = image_command(workspace.path())
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            "feature/image",
+            "--image",
+            "api",
+            "--dry-run",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "image_build_arg_mismatch");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("NEXT_PUBLIC_APP_URL"),
+        "missing baked value must name the variable: {message}"
+    );
+}
+
+fn image_start_workspace() -> tempfile::TempDir {
+    let repository = tempfile::tempdir().unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["-c", "init.defaultBranch=main", "init"])
+            .current_dir(repository.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args(["checkout", "-b", STACK_TEST_ENVIRONMENT])
+            .current_dir(repository.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::create_dir(repository.path().join("bin")).unwrap();
+    let infisical = repository.path().join("bin/infisical");
+    fs::write(
+        &infisical,
+        "#!/bin/sh\nprintf 'BUNDLE_VALUE=bundle-secret\\0'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&infisical, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        repository.path().join("repobox.workspace.yml"),
+        format!(
+            r#"version: 1
+workspace:
+  id: {STACK_TEST_WORKSPACE_ID}
+  name: image-start-test
+members:
+  - name: app
+    repo: abhirupghosh/image-start-test
+    path: .
+    git: {{ base_branch: main }}
+data:
+  base_environment: preprod
+bindings:
+  api:
+    member: app
+    role: http
+    local:
+      exec: [true]
+      url: "http://127.0.0.1:18080"
+      health: /health
+    image:
+      registry: ghcr.io
+      repository: platform/api
+      digest: {IMAGE_DIGEST}
+    publishes:
+      API_URL: "{{url}}"
+state: {{}}
+secrets:
+  source: infisical
+  paths: {{ backend: /api, frontend: /frontend, tooling: /repobox }}
+  generated_stable: []
+  overrides: {{}}
+"#
+        ),
+    )
+    .unwrap();
+    let docker = repository.path().join("bin/docker");
+    fs::write(
+        &docker,
+        format!(
+            r#"#!/bin/sh
+log="$PWD/docker-argv.log"
+printf '%s\n' "$*" >> "$log"
+if [ "$1" = "buildx" ] && [ "$2" = "imagetools" ]; then
+  case " $* " in
+    *" --raw "*)
+      printf '%s\n' '{{"schemaVersion":2,"config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:deadbeef","size":1}}}}'
+      exit 0
+      ;;
+    *"{{{{json .Image}}}}"*)
+      printf '%s\n' '{{"config":{{"Env":[]}}}}'
+      exit 0
+      ;;
+  esac
+  printf '%s\n' '{IMAGE_DIGEST}'
+  exit 0
+fi
+if [ "$1" = "compose" ]; then
+  previous=""
+  for argument in "$@"; do
+    if [ "$previous" = "-f" ] && [ "$argument" = "-" ]; then
+      cat > "$PWD/compose-stdin.yml"
+      break
+    fi
+    previous="$argument"
+  done
+  exit 0
+fi
+exit 1
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    repository
+}
+
+#[test]
+fn image_start_injects_digest_pinned_compose_service() {
+    let workspace = image_start_workspace();
+    let output = isolated_command(workspace.path())
+        .env("REPOBOX_ENV", STACK_TEST_ENVIRONMENT)
+        .env_remove("REPOBOX_LOCAL")
+        .env_remove("REPOBOX_BRANCH")
+        .env_remove("REPOBOX_IMAGE")
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--image",
+            "api",
+            "--detach",
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let argv = fs::read_to_string(workspace.path().join("docker-argv.log"))
+        .expect("start path must invoke docker compose");
+    assert!(
+        argv.lines()
+            .any(|line| line.contains("compose") && line.contains("up")),
+        "BindingMode::Image must start compose, not skip launch: {argv}"
+    );
+    let stdin = fs::read_to_string(workspace.path().join("compose-stdin.yml"))
+        .expect("compose start must receive a generated project");
+    assert!(
+        stdin.contains(&format!("ghcr.io/platform/api@{IMAGE_DIGEST}")),
+        "compose project must run image@digest: {stdin}"
+    );
+    assert!(
+        !stdin.contains("build:"),
+        "image binding must not emit a build key: {stdin}"
     );
 }
