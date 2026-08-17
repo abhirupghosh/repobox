@@ -2070,6 +2070,7 @@ async fn agent_context(output: &Output, repository: &Path, schemas: bool) -> Res
                 repobox_core::stack::BindingMode::Shared,
                 repobox_core::stack::BindingMode::Local,
                 repobox_core::stack::BindingMode::Hosted,
+                repobox_core::stack::BindingMode::Image,
                 repobox_core::stack::BindingMode::Off,
             ];
             let state_modes = [
@@ -2214,6 +2215,7 @@ async fn agent_context(output: &Output, repository: &Path, schemas: bool) -> Res
                 "legal_branch": state_names,
                 "legal_shared": all_names,
                 "legal_hosted": code_names,
+                "legal_image": code_names,
                 "legal_off": all_names,
                 "guards": guards,
                 "mode_precedence": [
@@ -2299,7 +2301,8 @@ async fn agent_context(output: &Output, repository: &Path, schemas: bool) -> Res
             {"name": "XDG_STATE_HOME", "secret": false, "purpose": "durable state and jobs root"},
             {"name": "XDG_CACHE_HOME", "secret": false, "purpose": "cache root"},
             {"name": "REPOBOX_LOCAL", "secret": false, "purpose": "comma-separated bindings to run from the working tree"},
-            {"name": "REPOBOX_BRANCH", "secret": false, "purpose": "comma-separated stateful services to branch"}
+            {"name": "REPOBOX_BRANCH", "secret": false, "purpose": "comma-separated stateful services to branch"},
+            {"name": "REPOBOX_IMAGE", "secret": false, "purpose": "comma-separated code bindings to run from a digest-pinned preprod image"}
         ],
         "mutations": ["init", "run (first environment)", "pull", "env create", "env delete", "env prune", "service restart", "config update", "stack up", "stack down", "stack prune"],
         "project": project,
@@ -2439,7 +2442,7 @@ fn help(output: &Output, args: &HelpArgs) -> Result<()> {
         ),
         "stack" => (
             "stack",
-            "`repobox.workspace.yml` is discovered upward from `--repo PATH`, must declare version 1, and is strict: remove unknown fields named by a validation error. Run `repobox config schema --workspace --json` for the committed workspace contract. Workspace bindings use shared, local, branch, hosted, or off mode: code bindings allow shared/local/hosted/off and default to shared, while state bindings allow shared/local/branch/off and declare their manifest fallback with `default_mode`. Resolution precedence is flag > env > guard > manifest; REPOBOX_LOCAL and REPOBOX_BRANCH supply env selections. `repobox stack status --json` reports each binding's mode_source and guard.code. Migrations are refused while postgres is shared. `repobox stack up --dry-run --json` emits the resolved plan and exits without mutation.",
+            "`repobox.workspace.yml` is discovered upward from `--repo PATH`, must declare version 1, and is strict: remove unknown fields named by a validation error. Run `repobox config schema --workspace --json` for the committed workspace contract. Workspace bindings use shared, local, branch, hosted, image, or off mode: code bindings allow shared/local/hosted/image/off and default to shared, while state bindings allow shared/local/branch/off and declare their manifest fallback with `default_mode`. Resolution precedence is flag > env > guard > manifest; REPOBOX_LOCAL, REPOBOX_BRANCH, and REPOBOX_IMAGE supply env selections. `repobox stack status --json` reports each binding's mode_source, guard.code, and image_digest when image mode is selected. Migrations are refused while postgres is shared. `repobox stack up --dry-run --json` emits the resolved plan and exits without mutation.",
         ),
         unknown => {
             return Err(RepoboxError::new(

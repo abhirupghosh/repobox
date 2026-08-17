@@ -1505,3 +1505,756 @@ fn stack_url_json_reads_sanitized_snapshot() {
     assert_eq!(value["command"], "stack url");
     assert_eq!(value["data"]["urls"], serde_json::json!({}));
 }
+
+const IMAGE_DIGEST: &str =
+    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn image_workspace() -> tempfile::TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    let manifest = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/neura-workspace/repobox.workspace.yml"),
+    )
+    .unwrap()
+    .replacen(
+        "      health: /health\n    publishes:\n",
+        "      health: /health\n    image:\n      registry: ghcr.io\n      repository: platform/api\n      digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n    publishes:\n",
+        1,
+    );
+    fs::write(directory.path().join("repobox.workspace.yml"), manifest).unwrap();
+    directory
+}
+
+fn image_command(repository: &Path) -> Command {
+    let mut command = isolated_command(repository);
+    command
+        .env_remove("REPOBOX_LOCAL")
+        .env_remove("REPOBOX_BRANCH")
+        .env_remove("REPOBOX_IMAGE");
+    command
+}
+
+fn install_image_inspect_shim(repository: &Path, baked_env: &str) {
+    let bin = repository.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let docker = bin.join("docker");
+    fs::write(
+        &docker,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "buildx" ] && [ "$2" = "imagetools" ]; then
+  case " $* " in
+    *" --raw "*)
+      printf '%s\n' '{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:deadbeef","size":1}},"layers":[]}}'
+      exit 0
+      ;;
+    *"{{{{json .Image}}}}"*)
+      printf '%s\n' '{baked_env}'
+      exit 0
+      ;;
+  esac
+  printf '%s\n' '{IMAGE_DIGEST}'
+  exit 0
+fi
+exit 1
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn jsonl_events(stdout: &[u8]) -> Vec<serde_json::Value> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+#[test]
+fn image_mode_refused_for_stateful_bindings() {
+    let workspace = image_workspace();
+    let output = image_command(workspace.path())
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            "feature/image",
+            "--image",
+            "postgres",
+            "--dry-run",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "image_mode_illegal_for_state");
+}
+
+#[test]
+fn image_dry_run_plan_pins_a_digest() {
+    let workspace = image_workspace();
+    let output = image_command(workspace.path())
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            "feature/image",
+            "--image",
+            "api",
+            "--dry-run",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = jsonl_events(&output.stdout);
+    let plan = events
+        .iter()
+        .find(|event| event["event"] == "plan")
+        .expect("plan event");
+    let api = plan["data"]["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|binding| binding["name"] == "api")
+        .expect("api binding");
+    assert_eq!(api["mode"], "image");
+    assert_eq!(api["image_digest"], IMAGE_DIGEST);
+    assert!(!api["image_digest"].as_str().unwrap().contains(":preprod"));
+    let pull = plan["data"]["provider_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|call| call["provider"] == "registry" && call["action"] == "pull")
+        .expect("registry pull");
+    assert_eq!(
+        pull["resource"],
+        format!("ghcr.io/platform/api@{IMAGE_DIGEST}")
+    );
+    assert!(
+        pull["resource"].as_str().unwrap().contains("@sha256:"),
+        "plan must pin a digest, never a floating tag"
+    );
+}
+
+#[test]
+fn image_build_arg_mismatch_names_the_variable() {
+    let workspace = image_workspace();
+    let manifest_path = workspace.path().join("repobox.workspace.yml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap().replacen(
+        "    image:\n      registry: ghcr.io\n",
+        "    env:\n      NEXT_PUBLIC_APP_URL: { value: \"https://local.example\", build_arg: true }\n    image:\n      registry: ghcr.io\n",
+        1,
+    );
+    fs::write(&manifest_path, manifest).unwrap();
+    install_image_inspect_shim(
+        workspace.path(),
+        r#"{"config":{"Env":["NEXT_PUBLIC_APP_URL=https://baked.example"]}}"#,
+    );
+    let output = image_command(workspace.path())
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            "feature/image",
+            "--image",
+            "api",
+            "--dry-run",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "image_build_arg_mismatch");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("NEXT_PUBLIC_APP_URL"),
+        "mismatch must name the variable: {message}"
+    );
+    assert!(
+        message.contains("resolved to"),
+        "must compare resolved vs baked config, not skip or treat --raw as config: {message}"
+    );
+}
+
+#[test]
+fn image_build_arg_missing_baked_value_is_refused() {
+    let workspace = image_workspace();
+    let manifest_path = workspace.path().join("repobox.workspace.yml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap().replacen(
+        "    image:\n      registry: ghcr.io\n",
+        "    env:\n      NEXT_PUBLIC_APP_URL: { value: \"https://local.example\", build_arg: true }\n    image:\n      registry: ghcr.io\n",
+        1,
+    );
+    fs::write(&manifest_path, manifest).unwrap();
+    install_image_inspect_shim(
+        workspace.path(),
+        r#"{"architecture":"amd64","config":{"Env":["PATH=/usr/bin"],"Labels":{}}}"#,
+    );
+    let output = image_command(workspace.path())
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            "feature/image",
+            "--image",
+            "api",
+            "--dry-run",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "image_build_arg_mismatch");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("NEXT_PUBLIC_APP_URL"),
+        "missing baked value must name the variable: {message}"
+    );
+}
+
+fn image_start_workspace() -> tempfile::TempDir {
+    image_start_workspace_with("", "", r#"{"config":{"Env":[]}}"#)
+}
+
+/// Build a real `stack up` workspace whose `api` binding is image-mode.
+///
+/// `api_env` is an already-indented YAML block appended under `api`,
+/// `extra_bindings` adds sibling bindings, and `baked_image_json` is what the
+/// `docker buildx imagetools inspect --format '{{json .Image}}'` shim returns.
+fn image_start_workspace_with(
+    api_env: &str,
+    extra_bindings: &str,
+    baked_image_json: &str,
+) -> tempfile::TempDir {
+    let repository = tempfile::tempdir().unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["-c", "init.defaultBranch=main", "init"])
+            .current_dir(repository.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args(["checkout", "-b", STACK_TEST_ENVIRONMENT])
+            .current_dir(repository.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::create_dir(repository.path().join("bin")).unwrap();
+    let infisical = repository.path().join("bin/infisical");
+    fs::write(
+        &infisical,
+        "#!/bin/sh\nprintf 'BUNDLE_VALUE=bundle-secret\\0'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&infisical, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        repository.path().join("repobox.workspace.yml"),
+        format!(
+            r#"version: 1
+workspace:
+  id: {STACK_TEST_WORKSPACE_ID}
+  name: image-start-test
+members:
+  - name: app
+    repo: abhirupghosh/image-start-test
+    path: .
+    git: {{ base_branch: main }}
+data:
+  base_environment: preprod
+bindings:
+  api:
+    member: app
+    role: http
+    local:
+      exec: [true]
+      url: "http://127.0.0.1:18080"
+      health: /health
+    image:
+      registry: ghcr.io
+      repository: platform/api
+      digest: {IMAGE_DIGEST}
+    publishes:
+      API_URL: "{{url}}"
+{api_env}{extra_bindings}state: {{}}
+secrets:
+  source: infisical
+  paths: {{ backend: /api, frontend: /frontend, tooling: /repobox }}
+  generated_stable: []
+  overrides: {{}}
+"#
+        ),
+    )
+    .unwrap();
+    let docker = repository.path().join("bin/docker");
+    fs::write(
+        &docker,
+        format!(
+            r#"#!/bin/sh
+log="$PWD/docker-argv.log"
+printf '%s\n' "$*" >> "$log"
+if [ "$1" = "buildx" ] && [ "$2" = "imagetools" ]; then
+  case " $* " in
+    *" --raw "*)
+      printf '%s\n' '{{"schemaVersion":2,"config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:deadbeef","size":1}}}}'
+      exit 0
+      ;;
+    *"{{{{json .Image}}}}"*)
+      printf '%s\n' '__BAKED_IMAGE_JSON__'
+      exit 0
+      ;;
+  esac
+  printf '%s\n' '{IMAGE_DIGEST}'
+  exit 0
+fi
+if [ "$1" = "compose" ]; then
+  previous=""
+  for argument in "$@"; do
+    if [ "$previous" = "-f" ] && [ "$argument" = "-" ]; then
+      cat > "$PWD/compose-stdin.yml"
+      break
+    fi
+    previous="$argument"
+  done
+  exit 0
+fi
+exit 1
+"#
+        )
+        .replace("__BAKED_IMAGE_JSON__", baked_image_json),
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    repository
+}
+
+#[test]
+fn image_start_injects_digest_pinned_compose_service() {
+    let workspace = image_start_workspace();
+    let output = isolated_command(workspace.path())
+        .env("REPOBOX_ENV", STACK_TEST_ENVIRONMENT)
+        .env_remove("REPOBOX_LOCAL")
+        .env_remove("REPOBOX_BRANCH")
+        .env_remove("REPOBOX_IMAGE")
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--image",
+            "api",
+            "--detach",
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let argv = fs::read_to_string(workspace.path().join("docker-argv.log"))
+        .expect("start path must invoke docker compose");
+    assert!(
+        argv.lines()
+            .any(|line| line.contains("compose") && line.contains("up")),
+        "BindingMode::Image must start compose, not skip launch: {argv}"
+    );
+    let stdin = fs::read_to_string(workspace.path().join("compose-stdin.yml"))
+        .expect("compose start must receive a generated project");
+    assert!(
+        stdin.contains(&format!("ghcr.io/platform/api@{IMAGE_DIGEST}")),
+        "compose project must run image@digest: {stdin}"
+    );
+    assert!(
+        !stdin.contains("build:"),
+        "image binding must not emit a build key: {stdin}"
+    );
+}
+
+/// The manifest-only audit runs before the workspace master key is fetched and
+/// before `{url}` templates are expanded, so it must not refuse a binding whose
+/// build args are generated or templated — the resolved audit compares those.
+#[test]
+fn image_dry_run_tolerates_generated_and_templated_build_args() {
+    let workspace = image_workspace();
+    let manifest_path = workspace.path().join("repobox.workspace.yml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap().replacen(
+        "    image:\n      registry: ghcr.io\n",
+        concat!(
+            "    env:\n",
+            "      TEMPLATED_URL: { value: \"{url}/callback\", build_arg: true }\n",
+            "      GENERATED_KEY: { generated: { stable_per_environment: true, bytes: 32 }, build_arg: true }\n",
+            "      UNSOURCED_FLAG: { build_arg: true }\n",
+            "    image:\n      registry: ghcr.io\n",
+        ),
+        1,
+    );
+    fs::write(&manifest_path, manifest).unwrap();
+    install_image_inspect_shim(
+        workspace.path(),
+        r#"{"config":{"Env":["TEMPLATED_URL=http://127.0.0.1:8000/callback","GENERATED_KEY=baked","UNSOURCED_FLAG=true"]}}"#,
+    );
+    let output = image_command(workspace.path())
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            "feature/image",
+            "--image",
+            "api",
+            "--dry-run",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "the manifest audit must not demand a master key or compare a raw template: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = jsonl_events(&output.stdout);
+    let plan = events
+        .iter()
+        .find(|event| event["event"] == "plan")
+        .expect("plan event");
+    let api = plan["data"]["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|binding| binding["name"] == "api")
+        .expect("api binding");
+    assert_eq!(api["image_digest"], IMAGE_DIGEST);
+}
+
+/// A declared `build_arg` that resolves to nothing cannot be proven equal to
+/// what the image baked, so the start path refuses instead of launching the
+/// pinned image unverified.
+#[test]
+fn image_start_refuses_a_build_arg_with_no_resolved_value() {
+    let workspace = image_start_workspace_with(
+        "    env:\n      UNSOURCED_FLAG: { build_arg: true }\n",
+        "",
+        r#"{"config":{"Env":["UNSOURCED_FLAG=true"]}}"#,
+    );
+    let output = isolated_command(workspace.path())
+        .env("REPOBOX_ENV", STACK_TEST_ENVIRONMENT)
+        .env_remove("REPOBOX_LOCAL")
+        .env_remove("REPOBOX_BRANCH")
+        .env_remove("REPOBOX_IMAGE")
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--image",
+            "api",
+            "--detach",
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    let error: serde_json::Value = serde_json::from_slice(
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .next_back()
+            .unwrap_or_default()
+            .as_bytes(),
+    )
+    .expect("json error envelope");
+    assert_eq!(error["error"]["code"], "image_build_arg_mismatch");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("UNSOURCED_FLAG"),
+        "refusal must name the variable: {error}"
+    );
+    let argv = fs::read_to_string(workspace.path().join("docker-argv.log")).unwrap_or_default();
+    assert!(
+        !argv
+            .lines()
+            .any(|line| line.contains("compose") && line.contains(" up")),
+        "an unverified build_arg must be refused before compose starts: {argv}"
+    );
+}
+
+fn start_detached_image_stack(workspace: &Path) {
+    let output = isolated_command(workspace)
+        .env("REPOBOX_ENV", STACK_TEST_ENVIRONMENT)
+        .env_remove("REPOBOX_LOCAL")
+        .env_remove("REPOBOX_BRANCH")
+        .env_remove("REPOBOX_IMAGE")
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--image",
+            "api",
+            "--detach",
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// `stack down` stops the detached image container recorded in the state.
+#[test]
+fn image_down_stops_the_detached_container() {
+    let workspace = image_start_workspace();
+    start_detached_image_stack(workspace.path());
+    fs::write(workspace.path().join("docker-argv.log"), "").unwrap();
+    let output = isolated_command(workspace.path())
+        .env("REPOBOX_ENV", STACK_TEST_ENVIRONMENT)
+        .args([
+            "stack",
+            "down",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let argv = fs::read_to_string(workspace.path().join("docker-argv.log")).unwrap_or_default();
+    assert!(
+        argv.lines()
+            .any(|line| line.contains("compose") && line.contains(" stop")),
+        "stack down must stop the pinned container: {argv}"
+    );
+    assert!(
+        !lifecycle_state_path(workspace.path()).exists(),
+        "a successful stack down clears the stack state"
+    );
+}
+
+/// An image-backed stack owns containers that no supervisor represents, so a
+/// second `stack up` must not treat "no registered processes" as "nothing is
+/// running" and drop the journal that is the container's only record.
+#[test]
+fn image_second_up_refuses_to_orphan_a_detached_container() {
+    let workspace = image_start_workspace();
+    start_detached_image_stack(workspace.path());
+    let state_path = lifecycle_state_path(workspace.path());
+    assert!(state_path.exists(), "detached start must journal its stack");
+
+    let output = isolated_command(workspace.path())
+        .env("REPOBOX_ENV", STACK_TEST_ENVIRONMENT)
+        .env_remove("REPOBOX_LOCAL")
+        .env_remove("REPOBOX_BRANCH")
+        .env_remove("REPOBOX_IMAGE")
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--image",
+            "api",
+            "--detach",
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "a second start must not silently orphan the running container"
+    );
+    let error: serde_json::Value = serde_json::from_slice(
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .next_back()
+            .unwrap_or_default()
+            .as_bytes(),
+    )
+    .expect("json error envelope");
+    assert_eq!(error["error"]["code"], "stack_state_invalid");
+    assert!(
+        state_path.exists(),
+        "the refusal must keep the journal that can still stop the container"
+    );
+
+    // The refusal is recoverable: `stack down` stops the container and clears
+    // the state, so the stack can be started again.
+    let down = isolated_command(workspace.path())
+        .env("REPOBOX_ENV", STACK_TEST_ENVIRONMENT)
+        .args([
+            "stack",
+            "down",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        down.status.success(),
+        "{}",
+        String::from_utf8_lossy(&down.stderr)
+    );
+    assert!(!state_path.exists());
+}
+
+/// If the manifest stops describing a running image binding, `stack down` must
+/// refuse rather than report success over a container it can no longer stop —
+/// and it must keep the stack state so a restored manifest can still stop it.
+#[test]
+fn image_down_refuses_when_the_manifest_drops_the_image_block() {
+    let workspace = image_start_workspace();
+    start_detached_image_stack(workspace.path());
+    let manifest_path = workspace.path().join("repobox.workspace.yml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    let drifted = manifest
+        .lines()
+        .filter(|line| {
+            !(line.trim_start().starts_with("image:")
+                || line.trim_start().starts_with("registry:")
+                || line.trim_start().starts_with("repository:")
+                || line.trim_start().starts_with("digest:"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&manifest_path, format!("{drifted}\n")).unwrap();
+    fs::write(workspace.path().join("docker-argv.log"), "").unwrap();
+    let output = isolated_command(workspace.path())
+        .env("REPOBOX_ENV", STACK_TEST_ENVIRONMENT)
+        .args([
+            "stack",
+            "down",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    let error: serde_json::Value = serde_json::from_slice(
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .next_back()
+            .unwrap_or_default()
+            .as_bytes(),
+    )
+    .expect("json error envelope");
+    assert_eq!(error["error"]["code"], "image_reference_incomplete");
+    assert!(
+        error["error"]["message"].as_str().unwrap().contains("api"),
+        "the refusal must name the binding: {error}"
+    );
+    assert!(
+        lifecycle_state_path(workspace.path()).exists(),
+        "the stack state must survive so the container can still be stopped"
+    );
+}
+
+/// A foreground `stack up` owns the image container it started: when the run
+/// ends, that exact Compose project is stopped rather than left behind.
+#[test]
+fn image_foreground_start_stops_the_container_it_started() {
+    let workspace = image_start_workspace();
+    let output = isolated_command(workspace.path())
+        .env("REPOBOX_ENV", STACK_TEST_ENVIRONMENT)
+        .env_remove("REPOBOX_LOCAL")
+        .env_remove("REPOBOX_BRANCH")
+        .env_remove("REPOBOX_IMAGE")
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--image",
+            "api",
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let argv = fs::read_to_string(workspace.path().join("docker-argv.log"))
+        .expect("start path must invoke docker compose");
+    let started = argv
+        .lines()
+        .find(|line| line.contains("compose") && line.contains(" up"))
+        .expect("the image container must start");
+    let stopped = argv
+        .lines()
+        .find(|line| line.contains("compose") && line.contains(" stop"))
+        .expect("the image container must be stopped by the same run");
+    let project = started
+        .split_whitespace()
+        .skip_while(|argument| *argument != "-p")
+        .nth(1)
+        .expect("compose project name");
+    assert!(
+        stopped.contains(project),
+        "the stop must target the started project `{project}`: {argv}"
+    );
+}

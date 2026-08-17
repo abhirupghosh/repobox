@@ -243,9 +243,53 @@ source environment: it describes the shared source, never the derived sandbox
 target.
 
 `bindings` describe code services. A binding has a `role`, can select shared,
-local, hosted, or off execution, and uses `publishes`/`consumes` to wire
+local, hosted, image, or off execution, and uses `publishes`/`consumes` to wire
 endpoints. `env` supports literal `value` or deterministic `generated` values;
 `build_arg: true` marks values that must be present during a build.
+
+An optional `image:` block lets a code binding that would otherwise be `shared`
+run locally from preprod's published artifact:
+
+```yaml
+image:
+  registry: ghcr.io
+  repository: platform/web
+  tag: preprod
+  digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+```
+
+`digest` wins over `tag`. When only `tag` is set, `stack up` resolves it to a
+digest once via `docker buildx imagetools inspect --format '{{.Manifest.Digest}}'`
+and records `image_digest` on the plan and status. A block with neither tag
+nor digest is refused as `image_reference_incomplete`. Image mode is illegal
+for stateful bindings (`image_mode_illegal_for_state`).
+
+Vars marked `build_arg: true` are compiled into the image. Repobox inspects
+the image *config* with
+`docker buildx imagetools inspect --format '{{json .Image}}'` — never the
+`--raw` OCI manifest — and compares the resolved value, including generated
+secrets, against `Config.Env` and `org.repobox.build_arg.*` labels. A
+`build_arg: true` entry with no baked config value and no explicit manifest
+expectation is refused. A differing baked value is refused with
+`image_build_arg_mismatch` (exit 2) naming the variable. Both values are
+redacted. This is not a warning: restarting the container cannot change a
+build-time constant. Image mode starts the digest-pinned service through
+Compose (`image: registry/repository@digest`, no `build` key), and a foreground
+`stack up` stops that same project when the run ends.
+
+A detached image binding owns a container that no supervisor represents, and
+the stack state is its only record. `stack down` stops it; a second `stack up`
+refuses rather than dropping that state, and refuses again if the manifest no
+longer describes a recorded image binding, since neither case can be recovered
+once the state is gone.
+
+The comparison runs twice. The first pass sees the manifest alone, before
+secrets are materialized and before `{binding.url}` templates are expanded, so
+it only refuses what it can already prove — a build arg the image does not bake
+at all. The second pass runs against the resolved child environment, where
+every declared `build_arg` must produce a value: one that resolves to nothing
+in this environment cannot be proven equal to the baked value and is refused
+rather than started unverified.
 
 `state` describes dependencies. `default_mode` selects its manifest fallback;
 the per-mode blocks define shared, branch, local, or off behavior. `env` maps
@@ -257,9 +301,9 @@ and supplies non-secret `overrides`.
 ### Stack resolution
 
 Stack mode precedence is `flag > environment > guard > manifest`. Explicit
-repeatable stack flags win over `REPOBOX_LOCAL` and `REPOBOX_BRANCH`; a guard
-can force a safe result and is reported as `mode_source: guard`, rather than
-silently changing the requested mode.
+repeatable stack flags win over `REPOBOX_LOCAL`, `REPOBOX_BRANCH`, and
+`REPOBOX_IMAGE`; a guard can force a safe result and is reported as
+`mode_source: guard`, rather than silently changing the requested mode.
 
 ### Generated workspace artifacts
 

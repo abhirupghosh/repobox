@@ -26,6 +26,7 @@
         "local",
         "branch",
         "hosted",
+        "image",
         "off"
       ],
       "type": "string"
@@ -136,6 +137,13 @@
         "health_state": {
           "$ref": "#/$defs/BindingHealth"
         },
+        "image_digest": {
+          "description": "Digest-pinned image selected for `BindingMode::Image`.\n\nAdditive optional field on the stable key set: explicit JSON `null`\nwhen the binding is not image-backed, `sha256:...` after image mode\nresolves.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "kind": {
           "$ref": "#/$defs/BindingKind"
         },
@@ -192,6 +200,7 @@
         "namespace",
         "guard",
         "publishes",
+        "image_digest",
         "health_state",
         "pid",
         "detail"

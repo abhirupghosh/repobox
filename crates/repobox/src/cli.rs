@@ -272,7 +272,7 @@ pub struct LogsArgs {
 pub enum StackCommand {
     /// Resolve bindings and start the sandbox stack.
     #[command(
-        after_long_help = "EXAMPLES:\n  repobox stack up\n  repobox stack up --local web --local api --branch postgres\n  repobox stack up --shared redis --share tailscale --detach --yes --json --no-input"
+        after_long_help = "EXAMPLES:\n  repobox stack up\n  repobox stack up --local web --local api --branch postgres\n  repobox stack up --image api --branch postgres --dry-run --json --no-input\n  repobox stack up --shared redis --share tailscale --detach --yes --json --no-input"
     )]
     Up(StackUpArgs),
     /// Stop the sandbox stack and release its bindings.
@@ -776,6 +776,10 @@ mod tests {
         assert_eq!(branch.get_env(), None);
         assert_eq!(branch.get_value_delimiter(), Some(','));
         assert!(matches!(branch.get_action(), ArgAction::Append));
+
+        let image = stack_up_arg("image");
+        assert_eq!(image.get_env(), None);
+        assert!(matches!(image.get_action(), ArgAction::Append));
     }
 
     #[test]
