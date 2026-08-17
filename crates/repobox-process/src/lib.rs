@@ -1,5 +1,6 @@
 //! Reusable child-process supervision and cooperative cancellation for Repobox runtimes.
 
+use std::collections::VecDeque;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::time::Duration;
@@ -129,6 +130,245 @@ impl RuntimeLogStream {
 #[async_trait]
 pub trait RuntimeLogDriver: RuntimeDriver {
     async fn take_log_stream(&self, options: &RuntimeLogOptions) -> Result<RuntimeLogStream>;
+}
+
+/// Version of the private, state-directory-scoped Native control protocol.
+pub const NATIVE_CONTROL_PROTOCOL_VERSION: u8 = 1;
+/// Maximum request or response frame accepted by the private Native endpoint.
+pub const NATIVE_CONTROL_MAX_FRAME_BYTES: usize = 64 * 1024;
+/// Maximum simultaneous clients served by one Native endpoint.
+pub const NATIVE_CONTROL_MAX_CONNECTIONS: usize = 8;
+/// Maximum records retained by one Native endpoint.
+pub const NATIVE_LOG_MAX_RECORDS: usize = 2_048;
+/// Maximum total redacted bytes retained by one Native endpoint.
+pub const NATIVE_LOG_MAX_BYTES: usize = 1024 * 1024;
+/// Maximum redacted bytes retained for one logical output line.
+pub const NATIVE_LOG_MAX_LINE_BYTES: usize = 16 * 1024;
+/// Deadline applied independently to endpoint reads, writes, and idle clients.
+pub const NATIVE_CONTROL_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Exact, secret-free authority for reconnecting to one Native workload.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeControlIdentity {
+    pub invocation_id: uuid::Uuid,
+    pub instance: String,
+    pub endpoint_name: String,
+    pub socket_device: u64,
+    pub socket_inode: u64,
+    pub pid: u32,
+    pub process_start_identity: String,
+}
+
+/// One redacted record retained by the process-owned bounded log ring.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeLogRecord {
+    pub sequence: u64,
+    pub stream: NativeLogStream,
+    pub line: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeLogStream {
+    Stdout,
+    Stderr,
+}
+
+/// Secret-free retention facts safe to place in lifecycle state and diagnostics.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeRetentionCounters {
+    pub retained_records: usize,
+    pub dropped_records: u64,
+    pub truncated_records: u64,
+}
+
+/// Process-owned bounded ring. Redaction is always applied before insertion.
+#[derive(Debug, Default)]
+pub struct NativeLogRing {
+    records: VecDeque<NativeLogRecord>,
+    retained_bytes: usize,
+    next_sequence: u64,
+    dropped_records: u64,
+    truncated_records: u64,
+}
+
+impl NativeLogRing {
+    pub fn push_redacted(
+        &mut self,
+        stream: NativeLogStream,
+        bytes: &[u8],
+        redactor: &repobox_core::redaction::SecretRedactor,
+        truncated: bool,
+    ) {
+        let mut line = if truncated || bytes.len() > NATIVE_LOG_MAX_LINE_BYTES {
+            self.truncated_records = self.truncated_records.saturating_add(1);
+            "[TRUNCATED]".to_owned()
+        } else {
+            redactor.redact(&String::from_utf8_lossy(bytes))
+        };
+        if line.len() > NATIVE_LOG_MAX_LINE_BYTES {
+            let mut boundary = NATIVE_LOG_MAX_LINE_BYTES;
+            while !line.is_char_boundary(boundary) {
+                boundary -= 1;
+            }
+            line.truncate(boundary);
+            self.truncated_records = self.truncated_records.saturating_add(1);
+        }
+        let record_bytes = line.len();
+        while !self.records.is_empty()
+            && (self.records.len() >= NATIVE_LOG_MAX_RECORDS
+                || self.retained_bytes.saturating_add(record_bytes) > NATIVE_LOG_MAX_BYTES)
+        {
+            if let Some(removed) = self.records.pop_front() {
+                self.retained_bytes = self.retained_bytes.saturating_sub(removed.line.len());
+                self.dropped_records = self.dropped_records.saturating_add(1);
+            }
+        }
+        if record_bytes > NATIVE_LOG_MAX_BYTES {
+            self.dropped_records = self.dropped_records.saturating_add(1);
+            return;
+        }
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.saturating_add(1);
+        self.retained_bytes = self.retained_bytes.saturating_add(record_bytes);
+        self.records.push_back(NativeLogRecord {
+            sequence,
+            stream,
+            line,
+        });
+    }
+
+    pub fn tail(&self, count: usize) -> Vec<NativeLogRecord> {
+        let count = count.min(NATIVE_LOG_MAX_RECORDS).min(self.records.len());
+        self.records
+            .iter()
+            .skip(self.records.len().saturating_sub(count))
+            .cloned()
+            .collect()
+    }
+
+    pub fn after(&self, sequence: Option<u64>) -> Vec<NativeLogRecord> {
+        self.records
+            .iter()
+            .filter(|record| sequence.is_none_or(|sequence| record.sequence > sequence))
+            .cloned()
+            .collect()
+    }
+
+    pub fn counters(&self) -> NativeRetentionCounters {
+        NativeRetentionCounters {
+            retained_records: self.records.len(),
+            dropped_records: self.dropped_records,
+            truncated_records: self.truncated_records,
+        }
+    }
+}
+
+/// Incremental newline assembler that stays bounded while always draining its
+/// producer. Overlong lines retain only their bounded prefix until newline.
+#[derive(Debug, Default)]
+pub struct NativeLogAssembler {
+    pending: Vec<u8>,
+    discarding_overlong: bool,
+}
+
+impl NativeLogAssembler {
+    pub fn ingest(
+        &mut self,
+        stream: NativeLogStream,
+        bytes: &[u8],
+        redactor: &repobox_core::redaction::SecretRedactor,
+        ring: &mut NativeLogRing,
+    ) {
+        for &byte in bytes {
+            if byte == b'\n' {
+                ring.push_redacted(stream, &self.pending, redactor, self.discarding_overlong);
+                self.pending.clear();
+                self.discarding_overlong = false;
+            } else if self.pending.len() < NATIVE_LOG_MAX_LINE_BYTES {
+                self.pending.push(byte);
+            } else {
+                // Once a logical line is overlong, discard its retained raw
+                // prefix as well. Emitting a fixed marker at newline/EOF keeps
+                // memory bounded and cannot reveal a secret spanning the cap.
+                self.pending.clear();
+                self.discarding_overlong = true;
+            }
+        }
+    }
+
+    pub fn finish(
+        &mut self,
+        stream: NativeLogStream,
+        redactor: &repobox_core::redaction::SecretRedactor,
+        ring: &mut NativeLogRing,
+    ) {
+        if !self.pending.is_empty() || self.discarding_overlong {
+            ring.push_redacted(stream, &self.pending, redactor, self.discarding_overlong);
+            self.pending.clear();
+            self.discarding_overlong = false;
+        }
+    }
+}
+
+/// Only operations admitted by the private Native endpoint.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "operation", deny_unknown_fields)]
+pub enum NativeControlRequest {
+    Status,
+    Tail { count: usize },
+    Follow,
+    Restart,
+    Down,
+    Reconcile,
+}
+
+/// A bounded response from one exact Native endpoint.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "result", deny_unknown_fields)]
+pub enum NativeControlResponse {
+    Status {
+        phase: String,
+        pid: Option<u32>,
+        process_start_identity: Option<String>,
+        retention: NativeRetentionCounters,
+    },
+    Logs {
+        records: Vec<NativeLogRecord>,
+        retention: NativeRetentionCounters,
+    },
+    Acknowledged {
+        phase: String,
+        pid: Option<u32>,
+        process_start_identity: Option<String>,
+    },
+}
+
+/// Object-safe process-owned extension used by Native runtime adapters and the
+/// durable private supervisor. Implementations must authenticate and verify
+/// `identity` before mutation; callers never receive a live child handle.
+#[async_trait]
+pub trait NativeControlDriver: RuntimeLogDriver {
+    async fn native_control(
+        &self,
+        identity: &NativeControlIdentity,
+        request: &NativeControlRequest,
+    ) -> Result<NativeControlResponse>;
+}
+
+/// Stable, non-secret refusal shared by every durable Native protocol failure.
+pub fn native_control_state_invalid(message: impl Into<String>) -> RepoboxError {
+    RepoboxError::new(
+        ErrorKind::Conflict,
+        "stack_state_invalid",
+        message,
+    )
+    .with_suggestion(
+        "Do not signal processes or delete state blindly; inspect repobox stack status --json and repair the reported state or process identity before retrying.",
+    )
 }
 
 /// Docker resource kinds that may participate in durable cleanup authority.
@@ -920,15 +1160,49 @@ mod tests {
     #[cfg(unix)]
     use super::stop_interrupted_runtime;
     use super::{
-        InterruptDelivery, ManagedRuntimeChild, OperationCancellation, RuntimeChildControl,
-        RuntimeCleanupDriver, RuntimeCleanupFailure, RuntimeCleanupIdentity, RuntimeCleanupReport,
-        RuntimeLogDriver, RuntimeLogOptions, RuntimeLogStream, native_child_control,
-        native_inherits_stdin, native_runtime_cleanup_io_error,
+        InterruptDelivery, ManagedRuntimeChild, NATIVE_LOG_MAX_LINE_BYTES, NativeControlDriver,
+        NativeControlIdentity, NativeControlRequest, NativeControlResponse, NativeLogAssembler,
+        NativeLogRing, NativeLogStream, NativeRetentionCounters, OperationCancellation,
+        RuntimeChildControl, RuntimeCleanupDriver, RuntimeCleanupFailure, RuntimeCleanupIdentity,
+        RuntimeCleanupReport, RuntimeLogDriver, RuntimeLogOptions, RuntimeLogStream,
+        native_child_control, native_inherits_stdin, native_runtime_cleanup_io_error,
     };
     #[cfg(target_os = "linux")]
     use super::{configure_native_process_group, wait_native_runtime_child};
     use repobox_core::runtime::{RuntimeDetection, RuntimeDriver, RuntimeStatus};
     use repobox_core::{ErrorKind, RepoboxError, Result};
+
+    #[test]
+    fn overlong_native_lines_discard_raw_prefix_before_redaction() {
+        let mut redactor = repobox_core::redaction::SecretRedactor::default();
+        redactor.add("split-secret-value");
+        let mut assembler = NativeLogAssembler::default();
+        let mut ring = NativeLogRing::default();
+        let mut line = vec![b'x'; NATIVE_LOG_MAX_LINE_BYTES - 6];
+        line.extend_from_slice(b"split-");
+        assembler.ingest(NativeLogStream::Stdout, &line, &redactor, &mut ring);
+        assembler.ingest(
+            NativeLogStream::Stdout,
+            b"secret-value\n",
+            &redactor,
+            &mut ring,
+        );
+        let retained = ring.tail(1);
+        assert_eq!(retained[0].line, "[TRUNCATED]");
+        assert_eq!(ring.counters().truncated_records, 1);
+    }
+
+    #[test]
+    fn redacted_native_line_truncation_uses_a_utf8_boundary() {
+        let mut redactor = repobox_core::redaction::SecretRedactor::default();
+        redactor.add("a");
+        let input = format!("{}{}💥", "a".repeat(1_600), "b".repeat(382));
+        let mut ring = NativeLogRing::default();
+        ring.push_redacted(NativeLogStream::Stdout, input.as_bytes(), &redactor, false);
+        let retained = ring.tail(1);
+        assert!(retained[0].line.len() <= NATIVE_LOG_MAX_LINE_BYTES);
+        assert!(retained[0].line.is_char_boundary(retained[0].line.len()));
+    }
 
     #[derive(Default)]
     struct FakeLogDriver;
@@ -991,6 +1265,22 @@ mod tests {
             _cancellation: &OperationCancellation,
         ) -> std::result::Result<RuntimeCleanupReport, RuntimeCleanupFailure> {
             Ok(RuntimeCleanupReport::default())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl NativeControlDriver for FakeLogDriver {
+        async fn native_control(
+            &self,
+            _identity: &NativeControlIdentity,
+            _request: &NativeControlRequest,
+        ) -> Result<NativeControlResponse> {
+            Ok(NativeControlResponse::Status {
+                phase: "exited".to_owned(),
+                pid: None,
+                process_start_identity: None,
+                retention: NativeRetentionCounters::default(),
+            })
         }
     }
 
@@ -1066,6 +1356,12 @@ mod tests {
     #[test]
     fn runtime_cleanup_extension_is_object_safe() {
         let driver: Box<dyn RuntimeCleanupDriver> = Box::new(FakeLogDriver);
+        assert_eq!(driver.instance(), "fake");
+    }
+
+    #[test]
+    fn native_control_extension_is_object_safe() {
+        let driver: Box<dyn NativeControlDriver> = Box::new(FakeLogDriver);
         assert_eq!(driver.instance(), "fake");
     }
 
