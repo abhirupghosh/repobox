@@ -274,7 +274,16 @@ expectation is refused. A differing baked value is refused with
 `image_build_arg_mismatch` (exit 2) naming the variable. Both values are
 redacted. This is not a warning: restarting the container cannot change a
 build-time constant. Image mode starts the digest-pinned service through
-Compose (`image: registry/repository@digest`, no `build` key).
+Compose (`image: registry/repository@digest`, no `build` key), and a foreground
+`stack up` stops that same project when the run ends.
+
+The comparison runs twice. The first pass sees the manifest alone, before
+secrets are materialized and before `{binding.url}` templates are expanded, so
+it only refuses what it can already prove — a build arg the image does not bake
+at all. The second pass runs against the resolved child environment, where
+every declared `build_arg` must produce a value: one that resolves to nothing
+in this environment cannot be proven equal to the baked value and is refused
+rather than started unverified.
 
 `state` describes dependencies. `default_mode` selects its manifest fallback;
 the per-mode blocks define shared, branch, local, or off behavior. `env` maps
