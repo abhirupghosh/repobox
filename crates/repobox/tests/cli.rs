@@ -1412,7 +1412,9 @@ state: {}",
     wait_for_process_exit(pid);
     assert!(
         !lifecycle_state_path(repository.path()).exists(),
-        "partial launch cleanup retained the failed invocation journal"
+        "partial launch cleanup retained the failed invocation journal\nstderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 

@@ -313,7 +313,10 @@ fn ordered_backend_paths_merge_with_required_keys_override_and_provenance() {
         fixture.calls(),
         ["/shared", "/api", "/frontend", "/repobox"]
     );
-    assert!(fixture.launched());
+    fixture.wait_for_path(
+        "workload-calls.log",
+        "the merged plan did not launch a workload",
+    );
     let events = json_events(&output);
     let plan = events
         .iter()
@@ -628,7 +631,10 @@ fn railway_backend_preserves_single_fetch_and_rejects_ordered_composition() {
             .count(),
         1
     );
-    assert!(fixture.launched());
+    fixture.wait_for_path(
+        "workload-calls.log",
+        "the Railway plan did not launch a workload",
+    );
     let events = json_events(&output);
     let plan = events
         .iter()
