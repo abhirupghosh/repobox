@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
+use std::future::Future;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,6 +23,10 @@ use repobox_core::workspace::{
     TierOverride, WorkspaceConfig,
 };
 use repobox_core::{ErrorKind, RepoboxError, Result};
+use repobox_process::{RuntimeCleanupIdentity, RuntimeCleanupReport, RuntimeLogOptions};
+use repobox_runtime_compose::{
+    ComposeRuntime, GeneratedComposeSpec, GeneratedService, ImageBindingService, generate_project,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -35,7 +40,9 @@ use crate::secrets::{
     materialize_bundle_cancellable, materialize_ordered_infisical,
 };
 use crate::stamp::{StampIdentity, StampRunner};
-use repobox_runtime_compose::{ComposeRuntime, ImageBindingService};
+use crate::supervisor::{
+    RuntimeGroupKind, RuntimeSupervisor, SupervisedCleanupAttempt, SupervisedInstance,
+};
 
 pub(crate) const SERVICE_CONFIG_SOURCE_FILE: &str = "neura.config.deploy.yaml";
 pub(crate) const SERVICE_CONFIG_OUTPUT_FILE: &str = "neura.config.yaml";
@@ -318,7 +325,22 @@ struct PersistedStackState {
     launch_complete: bool,
     status: StackStatus,
     processes: Vec<PersistedProcessState>,
+    #[serde(default)]
+    runtimes: Vec<PersistedRuntimeState>,
     recorded_at_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedRuntimeState {
+    name: String,
+    member: String,
+    driver: String,
+    cleanup_identity: RuntimeCleanupIdentity,
+    #[serde(default)]
+    cleanup_report: RuntimeCleanupReport,
+    #[serde(default)]
+    cleanup_complete: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -601,6 +623,74 @@ impl WorkspaceContext {
             paths: RepoboxPaths::discover()?,
         })
     }
+}
+
+pub(crate) async fn agent_runtime_instances(repository: &Path) -> Result<Vec<serde_json::Value>> {
+    if workspace::discover(repository).is_none() {
+        return Ok(Vec::new());
+    }
+    let context = WorkspaceContext::load(repository)?;
+    let explicit_environment = env::var("REPOBOX_ENV")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let environment = match explicit_environment {
+        Some(environment) => selected_environment(repository, Some(&environment), true).await?,
+        None => crate::git::current_environment(repository)
+            .await
+            .unwrap_or_else(|_| context.config.data.base_environment.clone()),
+    };
+    let selections = ModeSelections {
+        flags: BTreeMap::new(),
+        env: environment_mode_selections_from_os()?,
+    };
+    let table = resolve_modes(&context.config, &environment, &selections, false)?;
+    runtime_group_descriptors(&context, &table)
+}
+
+fn runtime_group_descriptors(
+    context: &WorkspaceContext,
+    table: &BindingTable,
+) -> Result<Vec<serde_json::Value>> {
+    let mut instances = Vec::new();
+    let compose_services = table
+        .bindings
+        .iter()
+        .filter(|binding| {
+            binding.wire.kind == BindingKind::State
+                && binding.wire.mode == BindingMode::Local
+                && table.reachability.local_states.contains(&binding.wire.name)
+        })
+        .map(|binding| binding.wire.name.clone())
+        .collect::<Vec<_>>();
+    if !compose_services.is_empty() {
+        instances.push(serde_json::json!({
+            "name": provider_branch_name(context.config.workspace.id, &table.environment)?,
+            "member": table.workspace,
+            "driver": "compose",
+            "services": compose_services,
+            "cleanup_authority": "prepared_and_fsynced_before_start",
+        }));
+    }
+    instances.extend(
+        table
+            .bindings
+            .iter()
+            .filter(|binding| {
+                binding.wire.kind == BindingKind::Code
+                    && binding.wire.mode == BindingMode::Local
+                    && table.reachability.contains(&binding.wire.name)
+            })
+            .map(|binding| {
+                serde_json::json!({
+                    "name": binding.wire.name,
+                    "member": binding.wire.member,
+                    "driver": "native",
+                    "services": [binding.wire.name.clone()],
+                    "cleanup_authority": "durable_native_endpoint",
+                })
+            }),
+    );
+    Ok(instances)
 }
 
 /// Validate only the five explicit mode vectors parsed by `stack up`.
@@ -936,12 +1026,26 @@ fn published_port_from_binding_url(url: &str) -> Option<u16> {
     url::Url::parse(url).ok().and_then(|parsed| parsed.port())
 }
 
+/// The Compose project that owns this workspace's image-binding containers.
+///
+/// Deliberately *not* `provider_branch_name`: the local-state supervisor owns a
+/// managed Compose project under that exact name, and an image-binding start is
+/// unmanaged, so it passes `--remove-orphans`. Sharing one project would make
+/// starting an image binding prune the local state containers — a service that
+/// project owns but this Compose file never declares.
+fn image_binding_project_name(context: &WorkspaceContext, environment: &str) -> Result<String> {
+    Ok(format!(
+        "{}-img",
+        provider_branch_name(context.config.workspace.id, environment)?
+    ))
+}
+
 fn compose_runtime_for_image_bindings(
     context: &WorkspaceContext,
     environment: &str,
     services: Vec<ImageBindingService>,
 ) -> Result<ComposeRuntime> {
-    let project_name = provider_branch_name(context.config.workspace.id, environment)?;
+    let project_name = image_binding_project_name(context, environment)?;
     Ok(ComposeRuntime::new(
         &context.workspace_root,
         Vec::new(),
@@ -975,32 +1079,41 @@ fn image_binding_runtime(
 
 /// Unwind a launch that failed once the image runtime was started.
 ///
-/// The container is stopped *before* `cleanup_registered_supervisors` removes
-/// the durable state that records it. If that stop fails the container is still
-/// running, so the supervisors are stopped without discarding the state — a
-/// later `repobox stack down` is then still able to reach the container.
+/// The container is stopped *before* the durable state that records it is
+/// removed. If that stop fails the container is still running, so the Native
+/// supervisors and the Compose group are reconciled without discarding the
+/// state — a later `repobox stack down` is then still able to reach the
+/// container.
 ///
-/// Returns the stop result and the supervisor-cleanup result separately so the
-/// caller keeps its existing cancel-then-drain ordering and error precedence.
+/// Returns the stop result and the rollback result separately so the caller
+/// keeps its existing cancel-then-drain ordering and error precedence.
 async fn unwind_started_image_launch(
     state_path: &Path,
     invocation_identity: &StackInvocationIdentity,
     image_runtime: Option<&ComposeRuntime>,
+    runtime: Option<&RuntimeSupervisor>,
+    cancellation: &OperationCancellation,
 ) -> (Result<()>, Result<()>) {
+    // The image runtime started last, so it unwinds first.
     let stopped = stop_started_image_runtime(image_runtime).await;
     let cleanup = if stopped.is_ok() {
-        cleanup_registered_supervisors(state_path, invocation_identity).await
+        cleanup_failed_stack_launch(state_path, invocation_identity, runtime, cancellation).await
     } else {
-        match stop_registered_supervisors(state_path, invocation_identity).await {
-            // The supervisors are stopped, so their journal records now
-            // describe processes that are gone — and `stack down` refuses to
-            // touch a journaled supervisor it cannot prove ownership of, which
-            // would block the very retry this state was kept for. Dropping the
-            // records leaves a state whose only live resource is the container.
-            Ok(true) => forget_registered_processes(state_path, invocation_identity),
-            Ok(false) => Ok(()),
-            Err(error) => Err(error),
-        }
+        let process_cleanup =
+            match stop_registered_supervisors(state_path, invocation_identity).await {
+                // The supervisors are stopped, so their journal records now
+                // describe processes that are gone — and `stack down` refuses to
+                // touch a journaled supervisor it cannot prove ownership of, which
+                // would block the very retry this state was kept for. Dropping the
+                // records leaves a state whose only live resource is the container.
+                Ok(true) => forget_registered_processes(state_path, invocation_identity),
+                Ok(false) => Ok(()),
+                Err(error) => Err(error),
+            };
+        let runtime_cleanup =
+            cleanup_runtime_supervisor(state_path, invocation_identity, runtime, cancellation)
+                .await;
+        combined_rollback_outcome(process_cleanup, runtime_cleanup)
     };
     (stopped, cleanup)
 }
@@ -3382,6 +3495,225 @@ fn stack_state_path(context: &WorkspaceContext, environment: &str) -> PathBuf {
         .join("state.json")
 }
 
+async fn prepare_compose_supervisor(
+    context: &WorkspaceContext,
+    table: &BindingTable,
+    _environment: &StackEnvironment,
+    invocation_id: &str,
+) -> Result<Option<(RuntimeSupervisor, PersistedRuntimeState)>> {
+    let local_states = table
+        .bindings
+        .iter()
+        .filter(|binding| {
+            binding.wire.kind == BindingKind::State
+                && binding.wire.mode == BindingMode::Local
+                && table.reachability.local_states.contains(&binding.wire.name)
+        })
+        .collect::<Vec<_>>();
+    if local_states.is_empty() {
+        return Ok(None);
+    }
+
+    let project_name = provider_branch_name(context.config.workspace.id, &table.environment)?;
+    let services = local_states
+        .iter()
+        .map(|binding| {
+            let local = binding
+                .state_local
+                .as_ref()
+                .expect("reachable local state was validated");
+            GeneratedService {
+                name: binding.wire.name.clone(),
+                member: binding.wire.name.clone(),
+                image: local.image.clone(),
+                build: None,
+                command: Some(local.command.clone()),
+                ports: vec![format!(
+                    "{}:{}",
+                    local.host_port.expect("reachable host port was validated"),
+                    local
+                        .container_port
+                        .expect("reachable container port was validated")
+                )],
+                // State attachment variables describe how code reaches this service; they are
+                // not inputs to the container itself. P3-7 accepts names only, and no resolver
+                // metadata currently declares a state-container environment input.
+                environment_keys: Vec::new(),
+                depends_on: binding
+                    .consumes
+                    .iter()
+                    .filter(|name| table.reachability.local_states.contains(*name))
+                    .cloned()
+                    .collect(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let generated = generate_project(&GeneratedComposeSpec {
+        project_name: project_name.clone(),
+        services,
+    })?;
+    let compose_environment = BTreeMap::new();
+    let generated_path = context
+        .paths
+        .workspace_state(context.config.workspace.id, &table.environment)
+        .join("compose.generated.yml");
+    write_generated_compose(&generated_path, generated.as_bytes())?;
+
+    let unbound = ComposeRuntime::new(
+        &context.workspace_root,
+        vec![generated_path],
+        Vec::new(),
+        &project_name,
+        BTreeSet::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+    );
+    let identity =
+        RuntimeCleanupIdentity::new(invocation_id, &project_name, "compose", &project_name, None)?;
+    let identity = unbound
+        .prepare_cleanup_identity(identity, &compose_environment)
+        .await?;
+    let driver = unbound.with_cleanup_identity(identity.clone())?;
+    let persisted = PersistedRuntimeState {
+        name: project_name.clone(),
+        member: table.workspace.clone(),
+        driver: "compose".to_owned(),
+        cleanup_identity: identity.clone(),
+        cleanup_report: RuntimeCleanupReport::default(),
+        cleanup_complete: false,
+    };
+    let supervised = SupervisedInstance {
+        name: project_name,
+        member: table.workspace.clone(),
+        driver: Box::new(driver),
+        environment: compose_environment,
+        cleanup_identity: identity,
+        kind: RuntimeGroupKind::Compose,
+    };
+    Ok(Some((RuntimeSupervisor::new(vec![supervised]), persisted)))
+}
+
+fn write_generated_compose(path: &Path, contents: &[u8]) -> Result<()> {
+    RepoboxPaths::ensure_parent(path)?;
+    let parent = path.parent().ok_or_else(|| {
+        invalid_stack_state(format!(
+            "generated Compose path {} has no parent",
+            path.display()
+        ))
+    })?;
+    let temporary = parent.join(format!(".compose-{}.tmp", Uuid::new_v4()));
+    let result = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn persisted_compose_supervisor(
+    context: &WorkspaceContext,
+    state: &PersistedStackState,
+) -> Result<Option<RuntimeSupervisor>> {
+    let generated_path = context
+        .paths
+        .workspace_state(context.config.workspace.id, &state.status.environment)
+        .join("compose.generated.yml");
+    let mut instances = Vec::new();
+    for runtime in &state.runtimes {
+        if runtime.driver != "compose" {
+            continue;
+        }
+        let project_name = runtime.cleanup_identity.driver_resource_id.clone();
+        let driver = ComposeRuntime::new(
+            &context.workspace_root,
+            vec![generated_path.clone()],
+            Vec::new(),
+            &project_name,
+            BTreeSet::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .with_cleanup_identity(runtime.cleanup_identity.clone())?;
+        instances.push(SupervisedInstance {
+            name: runtime.name.clone(),
+            member: runtime.member.clone(),
+            driver: Box::new(driver),
+            environment: BTreeMap::new(),
+            cleanup_identity: runtime.cleanup_identity.clone(),
+            kind: RuntimeGroupKind::Compose,
+        });
+    }
+    Ok((!instances.is_empty()).then(|| RuntimeSupervisor::new(instances)))
+}
+
+async fn cleanup_runtime_supervisor_and_persist(
+    state_path: &Path,
+    expected: &StackInvocationIdentity,
+    supervisor: &RuntimeSupervisor,
+    cancellation: &OperationCancellation,
+) -> Result<()> {
+    let attempt = supervisor.cleanup_all_detailed(cancellation).await;
+    persist_runtime_cleanup_attempt(state_path, expected, &attempt)?;
+    finish_runtime_cleanup_attempt(&attempt)
+}
+
+fn persist_runtime_cleanup_attempt(
+    state_path: &Path,
+    expected: &StackInvocationIdentity,
+    attempt: &SupervisedCleanupAttempt,
+) -> Result<()> {
+    with_stack_lock(state_path, || {
+        persist_runtime_cleanup_attempt_locked(state_path, expected, attempt)
+    })
+}
+
+fn persist_runtime_cleanup_attempt_locked(
+    state_path: &Path,
+    expected: &StackInvocationIdentity,
+    attempt: &SupervisedCleanupAttempt,
+) -> Result<()> {
+    let mut current = read_stack_state(state_path)?;
+    if current.invocation_identity() != *expected {
+        return Err(invalid_stack_state(
+            "runtime cleanup journal was replaced before report persistence",
+        ));
+    }
+    for runtime in &mut current.runtimes {
+        if let Some(report) = attempt.report.instances.get(&runtime.name) {
+            runtime.cleanup_report = report.clone();
+            runtime.cleanup_complete = report.remaining.is_empty()
+                && !attempt
+                    .failures
+                    .iter()
+                    .any(|failure| failure.starts_with(&format!("{} (", runtime.name)));
+        }
+    }
+    write_stack_state(state_path, &current)
+}
+
+fn finish_runtime_cleanup_attempt(attempt: &SupervisedCleanupAttempt) -> Result<()> {
+    if !attempt.failures.is_empty() {
+        return Err(StackErrorCode::RuntimeSupervisorStopFailed.error(format!(
+            "runtime cleanup failed for instance(s): {}",
+            attempt.failures.join(", ")
+        )));
+    }
+    if !attempt.report.is_complete() {
+        return Err(StackErrorCode::RuntimeSupervisorCleanupIncomplete
+            .error("exact-owned runtime resources remain after stack cleanup"));
+    }
+    Ok(())
+}
+
 fn sanitize_public_url(value: &str) -> Option<String> {
     let mut url = url::Url::parse(value).ok()?;
     if !matches!(url.scheme(), "http" | "https")
@@ -3596,6 +3928,31 @@ fn validate_persisted_state(state: &PersistedStackState) -> Result<()> {
             "stack launch gate is inconsistent with its process phases",
         ));
     }
+    let mut runtime_names = BTreeSet::new();
+    for runtime in &state.runtimes {
+        runtime.cleanup_identity.validate()?;
+        runtime.cleanup_report.validate()?;
+        if runtime.name.is_empty()
+            || runtime.member.is_empty()
+            || !matches!(runtime.driver.as_str(), "native" | "compose")
+            || runtime.driver != runtime.cleanup_identity.driver_kind
+            || !runtime_names.insert(runtime.name.as_str())
+        {
+            return Err(invalid_stack_state(
+                "stack state contains invalid or ambiguous runtime cleanup metadata",
+            ));
+        }
+        if runtime.driver == "compose" && runtime.cleanup_identity.authority.is_none() {
+            return Err(repobox_process::cleanup_identity_ambiguous(
+                "legacy Compose stack state is missing durable cleanup authority",
+            ));
+        }
+        if runtime.driver == "native" && runtime.cleanup_identity.authority.is_some() {
+            return Err(invalid_stack_state(
+                "native runtime state unexpectedly contains Compose cleanup authority",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -3626,6 +3983,14 @@ fn read_stack_state(path: &Path) -> Result<PersistedStackState> {
 }
 
 fn write_stack_state(path: &Path, state: &PersistedStackState) -> Result<()> {
+    write_stack_state_observed(path, state, None)
+}
+
+fn write_stack_state_observed(
+    path: &Path,
+    state: &PersistedStackState,
+    observer: Option<&dyn Fn(&'static str)>,
+) -> Result<()> {
     validate_persisted_state(state)?;
     let parent = path.parent().ok_or_else(|| {
         invalid_stack_state(format!("stack state path {} has no parent", path.display()))
@@ -3660,12 +4025,18 @@ fn write_stack_state(path: &Path, state: &PersistedStackState) -> Result<()> {
         file.sync_all().map_err(|error| {
             invalid_stack_state(format!("could not sync durable stack state: {error}"))
         })?;
+        if let Some(observer) = observer {
+            observer("file_sync");
+        }
         fs::rename(&temporary, path).map_err(|error| {
             invalid_stack_state(format!(
                 "could not atomically install stack state {}: {error}",
                 path.display()
             ))
         })?;
+        if let Some(observer) = observer {
+            observer("atomic_replace");
+        }
         fs::File::open(parent)
             .and_then(|directory| directory.sync_all())
             .map_err(|error| {
@@ -3674,12 +4045,32 @@ fn write_stack_state(path: &Path, state: &PersistedStackState) -> Result<()> {
                     parent.display()
                 ))
             })?;
+        if let Some(observer) = observer {
+            observer("directory_sync");
+        }
         Ok(())
     })();
     if write_result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
     write_result
+}
+
+async fn persist_stack_state_before_runtime_start<I, F, T>(
+    path: &Path,
+    state: &PersistedStackState,
+    observer: &dyn Fn(&'static str),
+    inspect: I,
+    operation: F,
+) -> Result<T>
+where
+    I: Future<Output = Result<()>>,
+    F: Future<Output = T>,
+{
+    write_stack_state_observed(path, state, Some(observer))?;
+    observer("pre_start_inspection");
+    inspect.await?;
+    Ok(operation.await)
 }
 
 fn launch_token_digest(token: &str) -> String {
@@ -4448,6 +4839,16 @@ async fn ensure_stack_state_absent(path: &Path) -> Result<()> {
                     .iter()
                     .all(|process| process.phase == PersistedProcessPhase::Pending);
             let no_registered_processes = state.processes.is_empty();
+            let runtimes_clean = state
+                .runtimes
+                .iter()
+                .all(|runtime| runtime.cleanup_complete);
+            if !runtimes_clean {
+                return Err(invalid_stack_state(format!(
+                    "durable stack state already exists at {}; refusing to orphan its processes",
+                    path.display()
+                )));
+            }
             if intent_only || no_registered_processes {
                 // "No supervisors" stopped meaning "nothing is running" when
                 // image mode arrived: an image-backed stack owns containers
@@ -4526,7 +4927,21 @@ async fn cleanup_registered_supervisors(
         return Ok(());
     }
     with_stack_lock(path, || {
-        remove_stack_state_if_invocation_matches(path, expected).map(|_| ())
+        let Some(current) = read_stack_state_if_invocation_matches(path, expected)? else {
+            return Ok(());
+        };
+        // A runtime whose cleanup is not yet proven still needs the journal to
+        // find its exact-owned resources again, so the state outlives the
+        // supervisors that have already stopped.
+        if current
+            .runtimes
+            .iter()
+            .all(|runtime| runtime.cleanup_complete)
+        {
+            remove_stack_state_if_invocation_matches(path, expected).map(|_| ())
+        } else {
+            Ok(())
+        }
     })
 }
 
@@ -4576,6 +4991,56 @@ async fn stop_registered_supervisors(
         stop_persisted_processes(path, &registered).await?;
     }
     Ok(true)
+}
+
+async fn cleanup_failed_stack_launch(
+    path: &Path,
+    expected: &StackInvocationIdentity,
+    runtime: Option<&RuntimeSupervisor>,
+    cancellation: &OperationCancellation,
+) -> Result<()> {
+    // Compose starts before the individual Native workloads, so rollback must first reconcile
+    // every registered Native supervisor and only then destructively clean the Compose group.
+    let process_cleanup = cleanup_registered_supervisors(path, expected).await;
+    let runtime_cleanup = cleanup_runtime_supervisor(path, expected, runtime, cancellation).await;
+    combined_rollback_outcome(process_cleanup, runtime_cleanup)?;
+    with_stack_lock(path, || {
+        remove_stack_state_if_invocation_matches(path, expected).map(|_| ())
+    })
+}
+
+async fn cleanup_runtime_supervisor(
+    path: &Path,
+    expected: &StackInvocationIdentity,
+    runtime: Option<&RuntimeSupervisor>,
+    cancellation: &OperationCancellation,
+) -> Result<()> {
+    match runtime {
+        Some(runtime) => {
+            cleanup_runtime_supervisor_and_persist(path, expected, runtime, cancellation).await
+        }
+        None => Ok(()),
+    }
+}
+
+/// Fold the Native and Compose rollback outcomes into one result.
+///
+/// A failure on either side is reported as-is; when both fail the combined
+/// refusal names both codes so neither rollback is silently lost.
+fn combined_rollback_outcome(
+    process_cleanup: Result<()>,
+    runtime_cleanup: Result<()>,
+) -> Result<()> {
+    match (process_cleanup, runtime_cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(native), Err(compose)) => {
+            Err(StackErrorCode::RuntimeSupervisorStopFailed.error(format!(
+                "Native rollback failed with `{}` and Compose rollback failed with `{}`",
+                native.code, compose.code
+            )))
+        }
+    }
 }
 
 fn registered_process_state(mut state: PersistedStackState) -> PersistedStackState {
@@ -5367,7 +5832,9 @@ fn local_exec_recipes(
         .collect::<BTreeMap<_, _>>();
     let mut recipes = Vec::new();
     for resolved in table.bindings.iter().filter(|binding| {
-        binding.wire.kind == BindingKind::Code && binding.wire.mode == BindingMode::Local
+        binding.wire.kind == BindingKind::Code
+            && binding.wire.mode == BindingMode::Local
+            && table.reachability.contains(&binding.wire.name)
     }) {
         let config = context
             .config
@@ -6682,6 +7149,13 @@ pub(crate) async fn dispatch_with_workspace_branch(
                     generated_config.as_ref(),
                 );
                 output.stream("plan", &plan)?;
+                output.stream(
+                    "runtime_groups",
+                    &serde_json::json!({
+                        "schema_version": 1,
+                        "instances": runtime_group_descriptors(&context, &table)?,
+                    }),
+                )?;
                 output.stream("secret_sources", &planned_secret_sources(&context.config))?;
                 return output.stream_mutation(
                     &plan,
@@ -6775,9 +7249,16 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 })
                 .collect::<Vec<_>>();
             let expected_processes = launches.len();
+            let invocation_id = Uuid::new_v4().to_string();
+            let compose_runtime =
+                prepare_compose_supervisor(&context, &table, &environment, &invocation_id).await?;
+            let persisted_runtimes = compose_runtime
+                .as_ref()
+                .map(|(_, runtime)| vec![runtime.clone()])
+                .unwrap_or_default();
             let pending_state = PersistedStackState {
                 state_version: STACK_STATE_VERSION,
-                invocation_id: Uuid::new_v4().to_string(),
+                invocation_id,
                 launch_complete: false,
                 status: sanitize_status(stack_status_from_table(&table, &BTreeMap::new())),
                 processes: launches
@@ -6795,11 +7276,37 @@ pub(crate) async fn dispatch_with_workspace_branch(
                         native_control: None,
                     })
                     .collect(),
+                runtimes: persisted_runtimes,
                 recorded_at_unix_ms,
             };
             let invocation_identity = pending_state.invocation_identity();
-            write_stack_state(&state_path, &pending_state)?;
-            crash_stack_coordinator_at("pending_journal");
+            if let Some((supervisor, _)) = &compose_runtime {
+                let start = persist_stack_state_before_runtime_start(
+                    &state_path,
+                    &pending_state,
+                    &|stage| {
+                        if stage == "pre_start_inspection" {
+                            crash_stack_coordinator_at("pending_journal");
+                        }
+                    },
+                    // P3-4A inspects again inside managed Compose start. This
+                    // future is the post-fsync, pre-Docker seam the tests hook.
+                    async { Ok::<(), RepoboxError>(()) },
+                    supervisor.start_all(true, cancellation),
+                )
+                .await?;
+                if let Err(failure) = start {
+                    persist_runtime_cleanup_attempt_locked(
+                        &state_path,
+                        &invocation_identity,
+                        &failure.rollback,
+                    )?;
+                    return Err(failure.error);
+                }
+            } else {
+                write_stack_state(&state_path, &pending_state)?;
+                crash_stack_coordinator_at("pending_journal");
+            }
             state_reservation.release();
             let mut processes = tokio::task::JoinSet::new();
             let mut spawned_receivers = Vec::new();
@@ -6914,8 +7421,13 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 launch_authorizations.push((binding, authorization));
             }
             if let Some(error) = spawn_error {
-                let cleanup =
-                    cleanup_registered_supervisors(&state_path, &invocation_identity).await;
+                let cleanup = cleanup_failed_stack_launch(
+                    &state_path,
+                    &invocation_identity,
+                    compose_runtime.as_ref().map(|(supervisor, _)| supervisor),
+                    cancellation,
+                )
+                .await;
                 cancellation.cancel();
                 while processes.join_next().await.is_some() {}
                 cleanup?;
@@ -6950,8 +7462,13 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 tokio::time::sleep(STACK_LOCK_BACKOFF).await;
             };
             if let Some(error) = spawn_error {
-                let cleanup =
-                    cleanup_registered_supervisors(&state_path, &invocation_identity).await;
+                let cleanup = cleanup_failed_stack_launch(
+                    &state_path,
+                    &invocation_identity,
+                    compose_runtime.as_ref().map(|(supervisor, _)| supervisor),
+                    cancellation,
+                )
+                .await;
                 cancellation.cancel();
                 while processes.join_next().await.is_some() {}
                 cleanup?;
@@ -6967,8 +7484,13 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 }
             }
             if let Some(error) = spawn_error {
-                let cleanup =
-                    cleanup_registered_supervisors(&state_path, &invocation_identity).await;
+                let cleanup = cleanup_failed_stack_launch(
+                    &state_path,
+                    &invocation_identity,
+                    compose_runtime.as_ref().map(|(supervisor, _)| supervisor),
+                    cancellation,
+                )
+                .await;
                 cancellation.cancel();
                 while processes.join_next().await.is_some() {}
                 cleanup?;
@@ -6991,8 +7513,13 @@ pub(crate) async fn dispatch_with_workspace_branch(
                     let error = invalid_stack_state(
                         "timed out waiting for supervised workloads to become durable",
                     );
-                    let cleanup =
-                        cleanup_registered_supervisors(&state_path, &invocation_identity).await;
+                    let cleanup = cleanup_failed_stack_launch(
+                        &state_path,
+                        &invocation_identity,
+                        compose_runtime.as_ref().map(|(supervisor, _)| supervisor),
+                        cancellation,
+                    )
+                    .await;
                     cancellation.cancel();
                     while processes.join_next().await.is_some() {}
                     cleanup?;
@@ -7008,8 +7535,13 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 match image_binding_runtime(&context, &table, &environment.variables) {
                     Ok(runtime) => runtime,
                     Err(error) => {
-                        let cleanup =
-                            cleanup_registered_supervisors(&state_path, &invocation_identity).await;
+                        let cleanup = cleanup_failed_stack_launch(
+                            &state_path,
+                            &invocation_identity,
+                            compose_runtime.as_ref().map(|(supervisor, _)| supervisor),
+                            cancellation,
+                        )
+                        .await;
                         cancellation.cancel();
                         while processes.join_next().await.is_some() {}
                         cleanup?;
@@ -7023,6 +7555,8 @@ pub(crate) async fn dispatch_with_workspace_branch(
                     &state_path,
                     &invocation_identity,
                     image_runtime.as_ref(),
+                    compose_runtime.as_ref().map(|(supervisor, _)| supervisor),
+                    cancellation,
                 )
                 .await;
                 cancellation.cancel();
@@ -7039,6 +7573,8 @@ pub(crate) async fn dispatch_with_workspace_branch(
                             &state_path,
                             &invocation_identity,
                             image_runtime.as_ref(),
+                            compose_runtime.as_ref().map(|(supervisor, _)| supervisor),
+                            cancellation,
                         )
                         .await;
                         cancellation.cancel();
@@ -7052,6 +7588,8 @@ pub(crate) async fn dispatch_with_workspace_branch(
                             &state_path,
                             &invocation_identity,
                             image_runtime.as_ref(),
+                            compose_runtime.as_ref().map(|(supervisor, _)| supervisor),
+                            cancellation,
                         )
                         .await;
                         cancellation.cancel();
@@ -7067,7 +7605,18 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 }
             }
             if !args.detach {
+                // Reverse start order: the image runtime came up after the
+                // Compose group, so it is stopped before that group's cleanup.
                 stop_started_image_runtime(image_runtime.as_ref()).await?;
+                if let Some((supervisor, _)) = &compose_runtime {
+                    cleanup_runtime_supervisor_and_persist(
+                        &state_path,
+                        &invocation_identity,
+                        supervisor,
+                        cancellation,
+                    )
+                    .await?;
+                }
                 with_stack_lock(&state_path, || {
                     remove_stack_state_if_invocation_matches(&state_path, &invocation_identity)
                         .map(|_| ())
@@ -7242,7 +7791,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 }
             }
             if !cli.dry_run {
-                for process in &registered.processes {
+                for process in registered.processes.iter().rev() {
                     if process.native_control.is_some() {
                         crate::app::native_control_request(
                             &state_path,
@@ -7252,13 +7801,34 @@ pub(crate) async fn dispatch_with_workspace_branch(
                         .await?;
                     }
                 }
+                if let Some(supervisor) = persisted_compose_supervisor(&context, &state)? {
+                    cleanup_runtime_supervisor_and_persist(
+                        &state_path,
+                        &invocation_identity,
+                        &supervisor,
+                        cancellation,
+                    )
+                    .await?;
+                }
                 if !registered.processes.is_empty() {
                     stop_persisted_processes(&state_path, &registered).await?;
                 }
                 stop_image_bindings_from_status(&context, &state.status).await?;
                 with_stack_lock(&state_path, || {
-                    remove_stack_state_if_invocation_matches(&state_path, &invocation_identity)
-                        .map(|_| ())
+                    let current = read_stack_state(&state_path)?;
+                    if current.invocation_identity() != invocation_identity {
+                        return Ok(());
+                    }
+                    if current
+                        .runtimes
+                        .iter()
+                        .all(|runtime| runtime.cleanup_complete)
+                    {
+                        remove_stack_state_if_invocation_matches(&state_path, &invocation_identity)
+                            .map(|_| ())
+                    } else {
+                        Ok(())
+                    }
                 })?;
             }
             output.mutation(
@@ -7285,6 +7855,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
             let state_path = stack_state_path(&context, &environment);
             let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
             let mut status = status_with_liveness(state.clone())?;
+            let mut native_instances = Vec::new();
             for process in state
                 .processes
                 .iter()
@@ -7320,9 +7891,43 @@ pub(crate) async fn dispatch_with_workspace_branch(
                     };
                     row.detail = (phase != "running")
                         .then(|| format!("Native workload is in terminal phase `{phase}`"));
+                    native_instances.push(serde_json::json!({
+                        "name": process.binding,
+                        "member": row.binding.member,
+                        "driver": "native",
+                        "services": [{
+                            "name": process.binding,
+                            "state": phase,
+                            "health": null,
+                            "instance": process.binding,
+                        }],
+                    }));
                 }
             }
-            output.data("stack status", &status)
+            let mut instances = Vec::new();
+            if let Some(supervisor) = persisted_compose_supervisor(&context, &state)? {
+                for ((name, runtime), instance) in supervisor
+                    .status_all()
+                    .await?
+                    .into_iter()
+                    .zip(supervisor.instances())
+                {
+                    instances.push(serde_json::json!({
+                        "name": name,
+                        "member": instance.member,
+                        "driver": instance.driver.name(),
+                        "services": runtime.services,
+                    }));
+                }
+            }
+            instances.extend(native_instances);
+            let mut data = serde_json::to_value(status).map_err(|error| {
+                invalid_stack_state(format!("could not serialize stack status: {error}"))
+            })?;
+            data.as_object_mut()
+                .expect("StackStatus serializes as an object")
+                .insert("instances".to_owned(), serde_json::Value::Array(instances));
+            output.data("stack status", &data)
         }
         StackCommand::Url(args) => {
             let environment = selected_environment(repository, None, false).await?;
@@ -7378,10 +7983,6 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 })
                 .map(|process| process.binding.clone())
                 .collect::<Vec<_>>();
-            if bindings.is_empty() {
-                return Err(StackErrorCode::UnknownBinding
-                    .error("no matching durable Native binding is present in stack state"));
-            }
             for binding in &bindings {
                 if let repobox_process::NativeControlResponse::Logs { records, .. } =
                     crate::app::native_control_request(
@@ -7404,15 +8005,57 @@ pub(crate) async fn dispatch_with_workspace_branch(
                     }
                 }
             }
-            if args.follow {
+            let native_exact = args.binding.is_some() && !bindings.is_empty();
+            let compose = if native_exact {
+                None
+            } else {
+                persisted_compose_supervisor(&context, &state)?
+            };
+            if let (Some(binding), Some(supervisor)) = (args.binding.as_deref(), compose.as_ref()) {
+                validate_compose_runtime_target(&state, supervisor, binding)?;
+            }
+            if args.follow && bindings.len() + usize::from(compose.is_some()) > 1 {
+                return Err(invalid_stack_state(
+                    "log follow requires one exact binding when several runtime groups are running",
+                ));
+            }
+            if args.follow && !bindings.is_empty() {
                 let [binding] = bindings.as_slice() else {
                     return Err(invalid_stack_state(
                         "Native follow requires one exact binding when several are running",
                     ));
                 };
                 crate::app::stream_native_control_logs(output, &state_path, binding).await
-            } else {
+            } else if let Some(supervisor) = compose {
+                let mut logs = supervisor
+                    .merged_logs(&RuntimeLogOptions {
+                        service: args.binding,
+                        follow: args.follow,
+                        tail: args.tail,
+                    })
+                    .await?;
+                loop {
+                    tokio::select! {
+                        line = logs.recv() => match line {
+                            Some(Ok(line)) => output.stream("log", &line)?,
+                            Some(Err(error)) => return Err(error),
+                            None => return Ok(()),
+                        },
+                        () = cancellation.cancelled() => {
+                            logs.cancel();
+                            return cancellation.check();
+                        },
+                    }
+                }
+            } else if !bindings.is_empty() {
                 Ok(())
+            } else {
+                Err(RepoboxError::new(
+                    ErrorKind::NotFound,
+                    "runtime_instance_not_found",
+                    "the persisted stack has no matching log-capable runtime instance",
+                )
+                .with_suggestion("Run `repobox stack status --json` to inspect instances."))
             }
         }
         StackCommand::Restart(args) => {
@@ -7420,28 +8063,67 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 selected_environment(repository, args.environment.environment.as_deref(), false)
                     .await?;
             let state_path = stack_state_path(&context, &environment);
-            let _ = native_journal_view(&state_path, &args.binding)?;
-            if cli.dry_run {
+            let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
+            if state
+                .processes
+                .iter()
+                .any(|process| process.binding == args.binding && process.native_control.is_some())
+            {
+                let _ = native_journal_view(&state_path, &args.binding)?;
+                if cli.dry_run {
+                    return output.mutation(
+                        "stack restart",
+                        &serde_json::json!({"binding": args.binding, "restarted": false}),
+                        "Native restart identity validated; no process was changed",
+                        None,
+                        None,
+                    );
+                }
+                let response = crate::app::native_control_request(
+                    &state_path,
+                    &args.binding,
+                    repobox_process::NativeControlRequest::Restart,
+                )
+                .await?;
                 return output.mutation(
                     "stack restart",
-                    &serde_json::json!({"binding": args.binding, "restarted": false}),
-                    "Native restart identity validated; no process was changed",
-                    None,
-                    None,
+                    &serde_json::json!({"binding": args.binding, "restarted": true, "runtime": response}),
+                    "Native workload restarted through its verified private endpoint",
+                    Some(format!("repobox stack restart {}", args.binding)),
+                    Some("restart the same exact Native binding".to_owned()),
                 );
             }
-            let response = crate::app::native_control_request(
-                &state_path,
-                &args.binding,
-                repobox_process::NativeControlRequest::Restart,
-            )
-            .await?;
+            let supervisor = persisted_compose_supervisor(&context, &state)?.ok_or_else(|| {
+                RepoboxError::new(
+                    ErrorKind::NotFound,
+                    "runtime_instance_not_found",
+                    "the persisted stack has no restartable Compose runtime instance",
+                )
+                .with_suggestion("Run `repobox stack status --json` to inspect instances.")
+            })?;
+            let instance = supervisor
+                .instances()
+                .first()
+                .ok_or_else(|| invalid_stack_state("runtime supervisor is empty"))?;
+            validate_compose_runtime_target(&state, &supervisor, &args.binding)?;
+            let service = (args.binding != instance.name).then_some(args.binding.as_str());
+            if !cli.dry_run {
+                supervisor.restart(&instance.name, service).await?;
+            }
             output.mutation(
                 "stack restart",
-                &serde_json::json!({"binding": args.binding, "restarted": true, "runtime": response}),
-                "Native workload restarted through its verified private endpoint",
+                &serde_json::json!({
+                    "instance": instance.name,
+                    "service": service,
+                    "restarted": !cli.dry_run,
+                }),
+                if cli.dry_run {
+                    "Compose restart validated; no process was changed"
+                } else {
+                    "runtime instance restarted"
+                },
                 Some(format!("repobox stack restart {}", args.binding)),
-                Some("restart the same exact Native binding".to_owned()),
+                Some("restart the same runtime instance again".to_owned()),
             )
         }
         other => {
@@ -7465,6 +8147,29 @@ pub(crate) async fn dispatch_with_workspace_branch(
             )
             .with_suggestion("Track the sandboxed-stacks rollout; lifecycle verbs land in P1B-9."))
         }
+    }
+}
+
+fn validate_compose_runtime_target(
+    state: &PersistedStackState,
+    supervisor: &RuntimeSupervisor,
+    target: &str,
+) -> Result<()> {
+    let group = supervisor
+        .instances()
+        .first()
+        .ok_or_else(|| invalid_stack_state("runtime supervisor is empty"))?;
+    let known_service = state.status.bindings.iter().any(|row| {
+        row.binding.name == target
+            && row.binding.kind == BindingKind::State
+            && row.binding.mode == BindingMode::Local
+    });
+    if target == group.name || known_service {
+        Ok(())
+    } else {
+        Err(StackErrorCode::RuntimeInstanceNotFound.error(format!(
+            "runtime instance or service `{target}` was not found"
+        )))
     }
 }
 
@@ -9481,6 +10186,7 @@ services:
                 started_at_unix_ms: Some(1),
                 native_control: None,
             }],
+            runtimes: Vec::new(),
             recorded_at_unix_ms: 2,
         };
         let value = serde_json::to_value(&state).expect("serialize persisted state");
@@ -9493,6 +10199,7 @@ services:
                 .collect::<BTreeSet<_>>(),
             BTreeSet::from([
                 "processes",
+                "runtimes",
                 "recorded_at_unix_ms",
                 "state_version",
                 "status",
@@ -9543,6 +10250,7 @@ services:
             launch_complete: true,
             status,
             processes: vec![stopped],
+            runtimes: Vec::new(),
             recorded_at_unix_ms: 1,
         };
         let identity = state.invocation_identity();
@@ -9577,6 +10285,241 @@ services:
         );
     }
 
+    /// The local-state supervisor owns the `provider_branch_name` Compose
+    /// project under a managed start. An image-binding start is unmanaged and
+    /// therefore passes `--remove-orphans`, so sharing that project would make
+    /// `stack up` with an image binding prune the local state containers the
+    /// image Compose file never declares.
+    #[test]
+    fn image_bindings_do_not_share_the_local_state_compose_project() {
+        let context = workspace();
+        let environment = "preprod";
+        let local_states = super::provider_branch_name(context.config.workspace.id, environment)
+            .expect("local-state Compose project");
+        let image = super::image_binding_project_name(&context, environment)
+            .expect("image-binding Compose project");
+        assert_ne!(
+            local_states, image,
+            "an unmanaged image start would orphan-prune the local state containers"
+        );
+        assert!(
+            image.starts_with(&local_states),
+            "image containers must stay inside this workspace and environment's namespace"
+        );
+    }
+
+    fn state_with_compose_cleanup_authority() -> super::PersistedStackState {
+        let status = super::sanitize_status(stack_status_from_table(
+            &status_table_with_private_metadata(),
+            &BTreeMap::new(),
+        ));
+        let authority = repobox_process::RuntimeCleanupAuthority {
+            schema_version: 1,
+            declared_externals: vec![repobox_process::RuntimeDeclaredExternal {
+                kind: repobox_process::RuntimeResourceKind::Network,
+                engine_name: "shared-network".to_owned(),
+            }],
+            ownership_projection_sha256: "a".repeat(64),
+        };
+        super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+            launch_complete: false,
+            status,
+            processes: Vec::new(),
+            runtimes: vec![super::PersistedRuntimeState {
+                name: "rbx-test".to_owned(),
+                member: "workspace".to_owned(),
+                driver: "compose".to_owned(),
+                cleanup_identity: repobox_process::RuntimeCleanupIdentity::new(
+                    "00000000-0000-4000-8000-000000000001",
+                    "rbx-test",
+                    "compose",
+                    "rbx-test",
+                    Some(authority),
+                )
+                .unwrap(),
+                cleanup_report: repobox_process::RuntimeCleanupReport::default(),
+                cleanup_complete: false,
+            }],
+            recorded_at_unix_ms: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_report_is_retained_until_exact_owned_resources_are_absent() {
+        let directory = tempdir().expect("create temporary state directory");
+        let state_path = directory.path().join("stack/state.json");
+        let mut state = state_with_compose_cleanup_authority();
+        state.runtimes[0]
+            .cleanup_report
+            .remaining
+            .push(repobox_process::RuntimeOwnedResource {
+                kind: repobox_process::RuntimeResourceKind::Volume,
+                engine_name: "rbx-test-data".to_owned(),
+                immutable_id: None,
+                disposition: repobox_process::RuntimeResourceDisposition::Owned,
+                reason: Some("exact-owned volume remains".to_owned()),
+            });
+        super::write_stack_state(&state_path, &state).expect("persist incomplete cleanup report");
+
+        let retained =
+            super::read_stack_state(&state_path).expect("reload retained cleanup report");
+        assert_eq!(retained.runtimes[0].cleanup_report.remaining.len(), 1);
+        assert!(
+            state_path.exists(),
+            "incomplete cleanup removed its journal"
+        );
+        let error = super::ensure_stack_state_absent(&state_path)
+            .await
+            .expect_err("incomplete exact-owned cleanup must retain state");
+        assert_eq!(error.code, "stack_state_invalid");
+        assert!(state_path.exists());
+
+        state.runtimes[0].cleanup_report.remaining.clear();
+        state.runtimes[0].cleanup_complete = true;
+        super::write_stack_state(&state_path, &state).expect("persist complete cleanup report");
+        super::ensure_stack_state_absent(&state_path)
+            .await
+            .expect("fully absent exact-owned resources allow stale intent cleanup");
+        assert!(!state_path.exists());
+    }
+
+    #[tokio::test]
+    async fn compose_cleanup_authority_is_fsynced_and_immutable_across_retry() {
+        let directory = tempdir().expect("create temporary state directory");
+        let state_path = directory.path().join("stack/state.json");
+        let manifest_path = directory.path().join("repobox.workspace.yml");
+        let generated_path = directory.path().join("compose.generated.yml");
+        fs::write(&manifest_path, "original manifest").unwrap();
+        fs::write(&generated_path, "original generated project").unwrap();
+        let state = state_with_compose_cleanup_authority();
+        let stages = Mutex::new(Vec::new());
+        super::persist_stack_state_before_runtime_start(
+            &state_path,
+            &state,
+            &|stage| stages.lock().unwrap().push(stage),
+            async { Ok(()) },
+            async {
+                stages.lock().unwrap().push("docker_start");
+                Ok::<(), repobox_core::RepoboxError>(())
+            },
+        )
+        .await
+        .expect("persist cleanup authority")
+        .expect("start after durable inspect");
+        assert_eq!(
+            *stages.lock().unwrap(),
+            [
+                "file_sync",
+                "atomic_replace",
+                "directory_sync",
+                "pre_start_inspection",
+                "docker_start"
+            ]
+        );
+
+        let foreign_stages = Mutex::new(Vec::new());
+        let mut start_argv: Vec<Vec<String>> = Vec::new();
+        let foreign = super::persist_stack_state_before_runtime_start(
+            &state_path,
+            &state,
+            &|stage| foreign_stages.lock().unwrap().push(stage),
+            async {
+                Err(repobox_process::cleanup_identity_ambiguous(
+                    "same-project container `foreign` does not carry the complete durable ownership tuple",
+                ))
+            },
+            async {
+                start_argv.push(vec![
+                    "up".to_owned(),
+                    "--detach".to_owned(),
+                    "--remove-orphans".to_owned(),
+                ]);
+                Ok::<(), repobox_core::RepoboxError>(())
+            },
+        )
+        .await
+        .expect_err("foreign same-project orphan must block start");
+        assert_eq!(foreign.code, "compose_cleanup_identity_ambiguous");
+        assert!(start_argv.is_empty(), "foreign orphan invoked Docker start");
+        assert_eq!(
+            *foreign_stages.lock().unwrap(),
+            [
+                "file_sync",
+                "atomic_replace",
+                "directory_sync",
+                "pre_start_inspection",
+            ]
+        );
+
+        let resume_stages = Mutex::new(Vec::new());
+        super::persist_stack_state_before_runtime_start(
+            &state_path,
+            &state,
+            &|stage| resume_stages.lock().unwrap().push(stage),
+            async { Ok(()) },
+            async {
+                start_argv.push(vec!["up".to_owned(), "--detach".to_owned()]);
+                Ok::<(), repobox_core::RepoboxError>(())
+            },
+        )
+        .await
+        .expect("exact-identity resume")
+        .expect("authorized start");
+        assert_eq!(start_argv, [vec!["up".to_owned(), "--detach".to_owned()]]);
+        assert!(
+            start_argv
+                .iter()
+                .all(|argv| !argv.iter().any(|flag| flag.contains("remove-orphans"))),
+            "authorized resume requested orphan pruning"
+        );
+        assert_eq!(
+            *resume_stages.lock().unwrap(),
+            [
+                "file_sync",
+                "atomic_replace",
+                "directory_sync",
+                "pre_start_inspection",
+            ]
+        );
+
+        let durable = super::read_stack_state(&state_path).unwrap().runtimes[0]
+            .cleanup_identity
+            .clone();
+        fs::write(&manifest_path, "renamed external and new exclusion").unwrap();
+        fs::write(&generated_path, "mutated generated project").unwrap();
+        let reloaded = super::read_stack_state(&state_path).unwrap().runtimes[0]
+            .cleanup_identity
+            .clone();
+        assert_eq!(
+            reloaded, durable,
+            "mutable inputs broadened durable authority"
+        );
+
+        let mut legacy = state.clone();
+        legacy.runtimes[0].cleanup_identity.authority = None;
+        fs::write(&state_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let error = super::read_stack_state(&state_path).unwrap_err();
+        assert_eq!(error.code, "compose_cleanup_identity_ambiguous");
+
+        let mut native = state.clone();
+        native.runtimes[0].name = "api".to_owned();
+        native.runtimes[0].member = "api".to_owned();
+        native.runtimes[0].driver = "native".to_owned();
+        native.runtimes[0].cleanup_identity = repobox_process::RuntimeCleanupIdentity::new(
+            &native.invocation_id,
+            "api",
+            "native",
+            "api",
+            None,
+        )
+        .unwrap();
+        super::validate_persisted_state(&native).expect("legacy-compatible Native state");
+        native.runtimes.clear();
+        super::validate_persisted_state(&native).expect("absent runtime state remains compatible");
+    }
+
     fn assert_old_cleanup_preserves_replacement_journal() {
         let directory = tempdir().expect("create temporary state directory");
         let state_path = directory.path().join("stack/state.json");
@@ -9601,6 +10544,7 @@ services:
                 started_at_unix_ms: None,
                 native_control: None,
             }],
+            runtimes: Vec::new(),
             recorded_at_unix_ms: 1,
         };
         let replacement = super::PersistedStackState {
@@ -9620,6 +10564,7 @@ services:
                 started_at_unix_ms: None,
                 native_control: None,
             }],
+            runtimes: Vec::new(),
             recorded_at_unix_ms: 2,
         };
         let old_identity = old.invocation_identity();
@@ -9704,6 +10649,7 @@ services:
             launch_complete: false,
             status: status.clone(),
             processes: Vec::new(),
+            runtimes: Vec::new(),
             recorded_at_unix_ms: 1,
         };
         let second = super::PersistedStackState {
@@ -9887,6 +10833,7 @@ services:
                 },
             },
             processes,
+            runtimes: Vec::new(),
             recorded_at_unix_ms: 1,
         }
     }
