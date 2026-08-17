@@ -1968,6 +1968,116 @@ mod tests {
         assert!(matches!(app.environment, ComposeEnvironment::Map(_)));
     }
 
+    #[test]
+    fn transformed_dependency_free_service_omits_null_depends_on_but_keeps_non_null_forms() {
+        let mut project = ComposeProject::default();
+        project
+            .services
+            .insert("dependency-free".to_owned(), ComposeService::default());
+        project.services.insert(
+            "array-dependencies".to_owned(),
+            ComposeService {
+                depends_on: serde_json::json!(["database"]),
+                ..ComposeService::default()
+            },
+        );
+        project.services.insert(
+            "object-dependencies".to_owned(),
+            ComposeService {
+                depends_on: serde_json::json!({"database": {"condition": "service_healthy"}}),
+                ..ComposeService::default()
+            },
+        );
+
+        let transformed = transform_project(
+            project,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let serialized = serde_json::to_value(transformed).unwrap();
+        let services = serialized["services"].as_object().unwrap();
+
+        assert!(services["dependency-free"].get("depends_on").is_none());
+        assert_eq!(
+            services["array-dependencies"]["depends_on"],
+            serde_json::json!(["database"])
+        );
+        assert_eq!(
+            services["object-dependencies"]["depends_on"],
+            serde_json::json!({"database": {"condition": "service_healthy"}})
+        );
+    }
+
+    #[test]
+    fn transformed_empty_environment_is_omitted_but_map_and_list_forms_remain() {
+        let mut project = ComposeProject::default();
+        project
+            .services
+            .insert("empty-environment".to_owned(), ComposeService::default());
+        project.services.insert(
+            "map-environment".to_owned(),
+            ComposeService {
+                environment: ComposeEnvironment::Map(
+                    [("FOO".to_owned(), Some("bar".to_owned()))]
+                        .into_iter()
+                        .collect(),
+                ),
+                ..ComposeService::default()
+            },
+        );
+        project.services.insert(
+            "list-environment".to_owned(),
+            ComposeService {
+                environment: ComposeEnvironment::List(vec!["FOO=bar".to_owned()]),
+                ..ComposeService::default()
+            },
+        );
+        project.services.insert(
+            "empty-map-environment".to_owned(),
+            ComposeService {
+                environment: ComposeEnvironment::Map(BTreeMap::new()),
+                ..ComposeService::default()
+            },
+        );
+        project.services.insert(
+            "empty-list-environment".to_owned(),
+            ComposeService {
+                environment: ComposeEnvironment::List(Vec::new()),
+                ..ComposeService::default()
+            },
+        );
+
+        let transformed = transform_project(
+            project,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let serialized = serde_json::to_value(transformed).unwrap();
+        let services = serialized["services"].as_object().unwrap();
+
+        assert!(services["empty-environment"].get("environment").is_none());
+        assert_eq!(
+            services["map-environment"]["environment"],
+            serde_json::json!({"FOO": "bar"})
+        );
+        assert_eq!(
+            services["list-environment"]["environment"],
+            serde_json::json!(["FOO=bar"])
+        );
+        assert_eq!(
+            services["empty-map-environment"]["environment"],
+            serde_json::json!({})
+        );
+        assert_eq!(
+            services["empty-list-environment"]["environment"],
+            serde_json::json!([])
+        );
+    }
+
     fn project_with_reference(field: &str, reference: serde_json::Value) -> ComposeProject {
         let mut project = ComposeProject::default();
         project
