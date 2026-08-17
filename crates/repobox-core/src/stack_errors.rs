@@ -39,6 +39,11 @@ pub enum StackErrorCode {
     RuntimeSupervisorCleanupIncomplete,
     RuntimeSupervisorStopFailed,
     RuntimeInstanceNotFound,
+    ImageReferenceIncomplete,
+    ImageModeIllegalForState,
+    ImageDigestUnresolved,
+    ImageRegistryUnauthenticated,
+    ImageBuildArgMismatch,
 }
 
 impl StackErrorCode {
@@ -78,6 +83,11 @@ impl StackErrorCode {
         Self::RuntimeSupervisorCleanupIncomplete,
         Self::RuntimeSupervisorStopFailed,
         Self::RuntimeInstanceNotFound,
+        Self::ImageReferenceIncomplete,
+        Self::ImageModeIllegalForState,
+        Self::ImageDigestUnresolved,
+        Self::ImageRegistryUnauthenticated,
+        Self::ImageBuildArgMismatch,
     ];
 
     /// The stable `snake_case` value carried in a JSON error envelope.
@@ -117,6 +127,11 @@ impl StackErrorCode {
             Self::RuntimeSupervisorCleanupIncomplete => "runtime_supervisor_cleanup_incomplete",
             Self::RuntimeSupervisorStopFailed => "runtime_supervisor_stop_failed",
             Self::RuntimeInstanceNotFound => "runtime_instance_not_found",
+            Self::ImageReferenceIncomplete => "image_reference_incomplete",
+            Self::ImageModeIllegalForState => "image_mode_illegal_for_state",
+            Self::ImageDigestUnresolved => "image_digest_unresolved",
+            Self::ImageRegistryUnauthenticated => "image_registry_unauthenticated",
+            Self::ImageBuildArgMismatch => "image_build_arg_mismatch",
         }
     }
 
@@ -127,7 +142,8 @@ impl StackErrorCode {
             | Self::UnknownBinding
             | Self::StackNotRunning
             | Self::SecretSourceUnavailable
-            | Self::RuntimeInstanceNotFound => ErrorKind::NotFound,
+            | Self::RuntimeInstanceNotFound
+            | Self::ImageDigestUnresolved => ErrorKind::NotFound,
             Self::WorkspaceManifestInvalid
             | Self::IllegalModeForKind
             | Self::ConflictingModeFlags
@@ -138,7 +154,10 @@ impl StackErrorCode {
             | Self::ProviderOperationUnsupported
             | Self::WriteEscalationInvalidMode
             | Self::WorkspaceBranchXataInvalid
-            | Self::WorkspaceBranchConfirmationRequired => ErrorKind::Usage,
+            | Self::WorkspaceBranchConfirmationRequired
+            | Self::ImageReferenceIncomplete
+            | Self::ImageModeIllegalForState
+            | Self::ImageBuildArgMismatch => ErrorKind::Usage,
             Self::SharedTemporalRefused
             | Self::MigrationAgainstSharedDataRefused
             | Self::RedisNeverShared
@@ -156,7 +175,9 @@ impl StackErrorCode {
             | Self::SecretBundleFailed
             | Self::RuntimeSupervisorCleanupIncomplete
             | Self::RuntimeSupervisorStopFailed => ErrorKind::Runtime,
-            Self::SecretSourceUnauthorized => ErrorKind::Authentication,
+            Self::SecretSourceUnauthorized | Self::ImageRegistryUnauthenticated => {
+                ErrorKind::Authentication
+            }
         }
     }
 
@@ -262,6 +283,21 @@ impl StackErrorCode {
             }
             Self::RuntimeInstanceNotFound => {
                 "Run `repobox stack status --json` and retry with a listed runtime instance or service."
+            }
+            Self::ImageReferenceIncomplete => {
+                "Set `image.digest` (preferred) or `image.tag` plus `registry` and `repository` in `repobox.workspace.yml`."
+            }
+            Self::ImageModeIllegalForState => {
+                "Use `--shared`, `--local`, `--branch`, or `--off` for state; reserve `--image` for code bindings."
+            }
+            Self::ImageDigestUnresolved => {
+                "Pin `image.digest` in the manifest, or confirm the tag exists and is reachable."
+            }
+            Self::ImageRegistryUnauthenticated => {
+                "Re-authenticate with the registry, then retry `repobox stack up`."
+            }
+            Self::ImageBuildArgMismatch => {
+                "Rebuild and republish the image with the current build arguments, or select a digest whose baked `Config.Env` / `org.repobox.build_arg.*` values match."
             }
         }
     }

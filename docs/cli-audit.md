@@ -56,7 +56,7 @@ The exact test count is expected to grow; CI treats any failure as blocking.
 | Auth | yes | OAuth device login for humans, JSONL URL/code handoff for agents, environment service tokens for CI, revocation on logout, and unauthenticated status exit 4. |
 | TTY and interactivity | yes | Prompt gates use `IsTerminal`; `--no-input`, `--yes`, and `NO_COLOR` are global. |
 | Errors as UI | yes | Errors include kind, stable code, summary, suggestion, optional request ID/doc URL; stack guards use the catalogued code and mutations include undo metadata. |
-| Config cascade | yes | Project config is flag > env > project > user > default; stack modes are flag > env > guard > manifest; structured input is flag > pipe > prompt. |
+| Config cascade | yes | Project config is flag > env > project > user > default; stack modes are flag > env > guard > manifest, including `--image` / `REPOBOX_IMAGE`; structured input is flag > pipe > prompt. |
 | Local dev loop | yes | Run/stop/status/logs, multi-instance stack supervision, reverse exact-identity cleanup, service filters, durable jobs, `latest --exit-status`, and interrupt checkpoints. |
 | Extensibility | n/a | v0.1 exposes internal traits but no third-party extension ecosystem. A later ecosystem is constrained to executable-on-PATH. |
 | Versioning | yes | Plain and JSON version output; throttled/suppressible stderr update notices; no deprecated flags yet. |
