@@ -991,9 +991,16 @@ async fn unwind_started_image_launch(
     let cleanup = if stopped.is_ok() {
         cleanup_registered_supervisors(state_path, invocation_identity).await
     } else {
-        stop_registered_supervisors(state_path, invocation_identity)
-            .await
-            .map(|_| ())
+        match stop_registered_supervisors(state_path, invocation_identity).await {
+            // The supervisors are stopped, so their journal records now
+            // describe processes that are gone — and `stack down` refuses to
+            // touch a journaled supervisor it cannot prove ownership of, which
+            // would block the very retry this state was kept for. Dropping the
+            // records leaves a state whose only live resource is the container.
+            Ok(true) => forget_registered_processes(state_path, invocation_identity),
+            Ok(false) => Ok(()),
+            Err(error) => Err(error),
+        }
     };
     (stopped, cleanup)
 }
@@ -4500,6 +4507,24 @@ async fn cleanup_registered_supervisors(
     }
     with_stack_lock(path, || {
         remove_stack_state_if_invocation_matches(path, expected).map(|_| ())
+    })
+}
+
+/// Drop this invocation's supervisor records while keeping the state itself.
+///
+/// Used after the supervisors are stopped but something the state still
+/// describes — an image container whose stop failed — is running. The records
+/// would otherwise make `stack down` refuse before it reaches that container:
+/// it proves ownership of every journaled supervisor first, and these are gone.
+/// Clearing them does not change the invocation identity, so the retained state
+/// is still removable by its owner.
+fn forget_registered_processes(path: &Path, expected: &StackInvocationIdentity) -> Result<()> {
+    with_stack_lock(path, || {
+        let Some(mut state) = read_stack_state_if_invocation_matches(path, expected)? else {
+            return Ok(());
+        };
+        state.processes.clear();
+        write_stack_state(path, &state)
     })
 }
 
@@ -9466,6 +9491,70 @@ services:
         ] {
             assert!(!serialized.contains(forbidden), "persisted {forbidden}");
         }
+    }
+
+    /// State kept because an image container is still running must be state
+    /// `stack down` can actually act on: `stack down` proves ownership of every
+    /// journaled supervisor before it reaches the container, and the
+    /// supervisors this invocation just stopped can no longer be proven.
+    #[test]
+    fn retained_state_after_a_failed_image_stop_is_actionable() {
+        let directory = tempdir().expect("create temporary state directory");
+        let state_path = directory.path().join("stack/state.json");
+        let status = super::sanitize_status(stack_status_from_table(
+            &status_table_with_private_metadata(),
+            &BTreeMap::new(),
+        ));
+        let stopped = super::PersistedProcessState {
+            binding: "api".to_owned(),
+            launch_token_sha256: "0".repeat(64),
+            phase: super::PersistedProcessPhase::Running,
+            supervisor_pid: Some(4242),
+            process_group_id: Some(4242),
+            supervisor_start_identity: Some("linux-starttime:123".to_owned()),
+            workload_pid: Some(4243),
+            workload_start_identity: Some("linux-starttime:124".to_owned()),
+            started_at_unix_ms: Some(3),
+            native_control: None,
+        };
+        let state = super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-000000000003".to_owned(),
+            launch_complete: true,
+            status,
+            processes: vec![stopped],
+            recorded_at_unix_ms: 1,
+        };
+        let identity = state.invocation_identity();
+        super::with_stack_lock(&state_path, || {
+            super::write_stack_state(&state_path, &state)
+        })
+        .expect("write launched invocation");
+
+        super::forget_registered_processes(&state_path, &identity)
+            .expect("forget stopped supervisor records");
+
+        let retained = super::with_stack_lock(&state_path, || super::read_stack_state(&state_path))
+            .expect("state survives so the container can still be stopped");
+        assert!(
+            retained.processes.is_empty(),
+            "a gone supervisor left in the journal makes `stack down` refuse before the container"
+        );
+        assert_eq!(
+            retained.invocation_identity(),
+            identity,
+            "forgetting supervisors must not orphan the state from its owner"
+        );
+        assert!(
+            !retained.status.bindings.is_empty(),
+            "the binding rows `stack down` stops image containers from must survive"
+        );
+        assert!(
+            super::with_stack_lock(&state_path, || {
+                super::remove_stack_state_if_invocation_matches(&state_path, &identity)
+            })
+            .expect("owner removes the retained state after a successful retry")
+        );
     }
 
     fn assert_old_cleanup_preserves_replacement_journal() {
