@@ -12,6 +12,7 @@ mod secrets;
 mod stack;
 mod stack_branch_lifecycle;
 mod stamp;
+mod supervisor;
 mod tui;
 
 use std::future::Future;

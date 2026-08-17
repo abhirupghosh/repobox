@@ -36,6 +36,9 @@ pub enum StackErrorCode {
     WorkspaceBranchIdentityUnverified,
     WorkspaceBranchPreflightRequired,
     WorkspaceBranchCleanupIncomplete,
+    RuntimeSupervisorCleanupIncomplete,
+    RuntimeSupervisorStopFailed,
+    RuntimeInstanceNotFound,
     ImageReferenceIncomplete,
     ImageModeIllegalForState,
     ImageDigestUnresolved,
@@ -77,6 +80,9 @@ impl StackErrorCode {
         Self::WorkspaceBranchIdentityUnverified,
         Self::WorkspaceBranchPreflightRequired,
         Self::WorkspaceBranchCleanupIncomplete,
+        Self::RuntimeSupervisorCleanupIncomplete,
+        Self::RuntimeSupervisorStopFailed,
+        Self::RuntimeInstanceNotFound,
         Self::ImageReferenceIncomplete,
         Self::ImageModeIllegalForState,
         Self::ImageDigestUnresolved,
@@ -118,6 +124,9 @@ impl StackErrorCode {
             Self::WorkspaceBranchIdentityUnverified => "workspace_branch_identity_unverified",
             Self::WorkspaceBranchPreflightRequired => "workspace_branch_preflight_required",
             Self::WorkspaceBranchCleanupIncomplete => "workspace_branch_cleanup_incomplete",
+            Self::RuntimeSupervisorCleanupIncomplete => "runtime_supervisor_cleanup_incomplete",
+            Self::RuntimeSupervisorStopFailed => "runtime_supervisor_stop_failed",
+            Self::RuntimeInstanceNotFound => "runtime_instance_not_found",
             Self::ImageReferenceIncomplete => "image_reference_incomplete",
             Self::ImageModeIllegalForState => "image_mode_illegal_for_state",
             Self::ImageDigestUnresolved => "image_digest_unresolved",
@@ -133,6 +142,7 @@ impl StackErrorCode {
             | Self::UnknownBinding
             | Self::StackNotRunning
             | Self::SecretSourceUnavailable
+            | Self::RuntimeInstanceNotFound
             | Self::ImageDigestUnresolved => ErrorKind::NotFound,
             Self::WorkspaceManifestInvalid
             | Self::IllegalModeForKind
@@ -162,7 +172,9 @@ impl StackErrorCode {
             | Self::WorkspaceBranchCleanupIncomplete => ErrorKind::Conflict,
             Self::SecretsBundleUnavailable
             | Self::ProviderBranchListingUnavailable
-            | Self::SecretBundleFailed => ErrorKind::Runtime,
+            | Self::SecretBundleFailed
+            | Self::RuntimeSupervisorCleanupIncomplete
+            | Self::RuntimeSupervisorStopFailed => ErrorKind::Runtime,
             Self::SecretSourceUnauthorized | Self::ImageRegistryUnauthenticated => {
                 ErrorKind::Authentication
             }
@@ -262,6 +274,15 @@ impl StackErrorCode {
             }
             Self::WorkspaceBranchCleanupIncomplete => {
                 "Inspect the durable lifecycle state and immutable provider ID; never infer a delete target from the branch name."
+            }
+            Self::RuntimeSupervisorCleanupIncomplete => {
+                "Retry `repobox stack down`; do not remove the durable lifecycle journal manually."
+            }
+            Self::RuntimeSupervisorStopFailed => {
+                "Retry `repobox stack down`; the durable cleanup identities and reports remain available."
+            }
+            Self::RuntimeInstanceNotFound => {
+                "Run `repobox stack status --json` and retry with a listed runtime instance or service."
             }
             Self::ImageReferenceIncomplete => {
                 "Set `image.digest` (preferred) or `image.tag` plus `registry` and `repository` in `repobox.workspace.yml`."
@@ -465,6 +486,36 @@ mod tests {
                 ErrorKind::Conflict,
                 "workspace_branch_cleanup_incomplete",
                 "Inspect the durable lifecycle state and immutable provider ID; never infer a delete target from the branch name.",
+            ),
+        ];
+
+        for (entry, kind, code, suggestion) in cases {
+            assert_eq!(entry.kind(), kind);
+            assert_eq!(entry.code(), code);
+            assert_eq!(entry.suggestion(), suggestion);
+        }
+    }
+
+    #[test]
+    fn supervisor_catalog_entries_are_stable() {
+        let cases = [
+            (
+                StackErrorCode::RuntimeSupervisorCleanupIncomplete,
+                ErrorKind::Runtime,
+                "runtime_supervisor_cleanup_incomplete",
+                "Retry `repobox stack down`; do not remove the durable lifecycle journal manually.",
+            ),
+            (
+                StackErrorCode::RuntimeSupervisorStopFailed,
+                ErrorKind::Runtime,
+                "runtime_supervisor_stop_failed",
+                "Retry `repobox stack down`; the durable cleanup identities and reports remain available.",
+            ),
+            (
+                StackErrorCode::RuntimeInstanceNotFound,
+                ErrorKind::NotFound,
+                "runtime_instance_not_found",
+                "Run `repobox stack status --json` and retry with a listed runtime instance or service.",
             ),
         ];
 

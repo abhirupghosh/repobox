@@ -2237,6 +2237,7 @@ async fn agent_context(output: &Output, repository: &Path, schemas: bool) -> Res
     if !workspace.is_null() {
         recommended_sequence.push("repobox stack up --dry-run --json --no-input");
     }
+    let runtime_instances = crate::stack::agent_runtime_instances(repository).await?;
     let data = serde_json::json!({
         "schema_version": 1,
         "tool": {"name": "repobox", "version": env!("CARGO_PKG_VERSION")},
@@ -2272,7 +2273,9 @@ async fn agent_context(output: &Output, repository: &Path, schemas: bool) -> Res
             "driver": runtime_driver,
             "detach_supported": detach_supported,
             "run_command": recommended_run,
-            "interrupt": "Ctrl-C requests bounded cleanup and waits for managed runtime shutdown"
+            "interrupt": "Ctrl-C requests bounded cleanup and waits for managed runtime shutdown",
+            "multi_instance": true,
+            "instances": runtime_instances
         },
         "database_connection": database_connection_guidance(context.as_ref().map(|context| &context.config)),
         "commands": command_manifest(&Cli::command()),
