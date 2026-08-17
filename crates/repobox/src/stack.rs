@@ -954,7 +954,10 @@ fn compose_runtime_for_image_bindings(
     .with_image_bindings(services))
 }
 
-async fn start_image_binding_runtime(
+/// Build the Compose runtime for this table's image bindings, before starting
+/// it, so the caller holds the handle that can stop whatever the start leaves
+/// behind.
+fn image_binding_runtime(
     context: &WorkspaceContext,
     table: &BindingTable,
     variables: &BTreeMap<String, String>,
@@ -963,9 +966,34 @@ async fn start_image_binding_runtime(
     if services.is_empty() {
         return Ok(None);
     }
-    let runtime = compose_runtime_for_image_bindings(context, &table.environment, services)?;
-    runtime.start_quiet(variables).await?;
-    Ok(Some(runtime))
+    Ok(Some(compose_runtime_for_image_bindings(
+        context,
+        &table.environment,
+        services,
+    )?))
+}
+
+/// Unwind a launch that failed once the image runtime was started.
+///
+/// The container is stopped *before* `cleanup_registered_supervisors` removes
+/// the durable state that records it. If that stop fails the container is still
+/// running, so the supervisors are stopped without discarding the state — a
+/// later `repobox stack down` is then still able to reach the container.
+///
+/// Returns the stop result and the supervisor-cleanup result separately so the
+/// caller keeps its existing cancel-then-drain ordering and error precedence.
+async fn unwind_started_image_launch(
+    state_path: &Path,
+    invocation_identity: &StackInvocationIdentity,
+    image_runtime: Option<&ComposeRuntime>,
+) -> (Result<()>, Result<()>) {
+    let stopped = stop_started_image_runtime(image_runtime).await;
+    let cleanup = if stopped.is_ok() {
+        cleanup_registered_supervisors(state_path, invocation_identity).await
+    } else {
+        stop_registered_supervisors(state_path, invocation_identity).await
+    };
+    (stopped, cleanup)
 }
 
 /// Stop exactly the image containers this invocation started.
@@ -4463,6 +4491,21 @@ async fn cleanup_registered_supervisors(
     path: &Path,
     expected: &StackInvocationIdentity,
 ) -> Result<()> {
+    stop_registered_supervisors(path, expected).await?;
+    with_stack_lock(path, || {
+        remove_stack_state_if_invocation_matches(path, expected).map(|_| ())
+    })
+}
+
+/// Stop this invocation's registered supervisors and keep the durable state.
+///
+/// Callers that still have something running which only the state can find
+/// again — an image container whose stop failed — use this instead of
+/// [`cleanup_registered_supervisors`].
+async fn stop_registered_supervisors(
+    path: &Path,
+    expected: &StackInvocationIdentity,
+) -> Result<()> {
     let Some(mut registered) = with_stack_lock(path, || {
         read_stack_state_if_invocation_matches(path, expected)
     })?
@@ -4480,9 +4523,7 @@ async fn cleanup_registered_supervisors(
         // are reaped only with journaled group-guard / start-identity authority.
         stop_persisted_processes(path, &registered).await?;
     }
-    with_stack_lock(path, || {
-        remove_stack_state_if_invocation_matches(path, expected).map(|_| ())
-    })
+    Ok(())
 }
 
 fn registered_process_state(mut state: PersistedStackState) -> PersistedStackState {
@@ -6908,8 +6949,11 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 tokio::time::sleep(STACK_LOCK_BACKOFF).await;
             }
             let _ = state;
+            // Built before it is started, so every later failure — including a
+            // partial `compose up` — unwinds through the same path that stops
+            // the image container before the state recording it is removed.
             let image_runtime =
-                match start_image_binding_runtime(&context, &table, &environment.variables).await {
+                match image_binding_runtime(&context, &table, &environment.variables) {
                     Ok(runtime) => runtime,
                     Err(error) => {
                         let cleanup =
@@ -6920,25 +6964,46 @@ pub(crate) async fn dispatch_with_workspace_branch(
                         return Err(error);
                     }
                 };
+            if let Some(runtime) = image_runtime.as_ref()
+                && let Err(error) = runtime.start_quiet(&environment.variables).await
+            {
+                let (stopped, cleanup) = unwind_started_image_launch(
+                    &state_path,
+                    &invocation_identity,
+                    image_runtime.as_ref(),
+                )
+                .await;
+                cancellation.cancel();
+                while processes.join_next().await.is_some() {}
+                cleanup?;
+                stopped?;
+                return Err(error);
+            }
             while let Some(result) = processes.join_next().await {
                 match result {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
-                        let cleanup =
-                            cleanup_registered_supervisors(&state_path, &invocation_identity).await;
+                        let (stopped, cleanup) = unwind_started_image_launch(
+                            &state_path,
+                            &invocation_identity,
+                            image_runtime.as_ref(),
+                        )
+                        .await;
                         cancellation.cancel();
                         while processes.join_next().await.is_some() {}
-                        let stopped = stop_started_image_runtime(image_runtime.as_ref()).await;
                         cleanup?;
                         stopped?;
                         return Err(error);
                     }
                     Err(error) => {
-                        let cleanup =
-                            cleanup_registered_supervisors(&state_path, &invocation_identity).await;
+                        let (stopped, cleanup) = unwind_started_image_launch(
+                            &state_path,
+                            &invocation_identity,
+                            image_runtime.as_ref(),
+                        )
+                        .await;
                         cancellation.cancel();
                         while processes.join_next().await.is_some() {}
-                        let stopped = stop_started_image_runtime(image_runtime.as_ref()).await;
                         cleanup?;
                         stopped?;
                         return Err(RepoboxError::new(
