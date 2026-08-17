@@ -998,7 +998,15 @@ async fn stop_image_bindings_from_status(
             .get(&binding.binding.name)
             .and_then(|config| config.image.as_ref())
         else {
-            continue;
+            // The stack state says this container is running, and the manifest
+            // that described it is gone. Skipping would report a clean
+            // `stack down` over a live container; refusing here leaves the
+            // stack state on disk so a restored manifest can still stop it.
+            return Err(StackErrorCode::ImageReferenceIncomplete.error(format!(
+                "image binding `{}` is recorded in the stack state but {} no longer describes its image; the stack state was kept so its container is not abandoned",
+                binding.binding.name,
+                workspace::WORKSPACE_FILE_NAME
+            )));
         };
         services.push(ImageBindingService {
             name: binding.binding.name.clone(),
