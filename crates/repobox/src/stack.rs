@@ -4427,6 +4427,16 @@ fn remove_stack_state_if_invocation_matches(
     Ok(true)
 }
 
+/// Whether this state records image bindings whose containers may be running.
+///
+/// The digest is what `stop_image_bindings_from_status` needs to reach them, so
+/// a binding without one was never started.
+fn state_records_started_image_bindings(state: &PersistedStackState) -> bool {
+    state.status.bindings.iter().any(|binding| {
+        binding.binding.mode == BindingMode::Image && binding.binding.image_digest.is_some()
+    })
+}
+
 async fn ensure_stack_state_absent(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -4439,6 +4449,16 @@ async fn ensure_stack_state_absent(path: &Path) -> Result<()> {
                     .all(|process| process.phase == PersistedProcessPhase::Pending);
             let no_registered_processes = state.processes.is_empty();
             if intent_only || no_registered_processes {
+                // "No supervisors" stopped meaning "nothing is running" when
+                // image mode arrived: an image-backed stack owns containers
+                // that no supervisor represents, and this journal is the only
+                // record of them. Dropping it would orphan them silently.
+                if state.launch_complete && state_records_started_image_bindings(&state) {
+                    return Err(invalid_stack_state(format!(
+                        "durable stack state at {} records digest-pinned image containers; run `repobox stack down` before starting this stack again",
+                        path.display()
+                    )));
+                }
                 return remove_stack_state(path);
             }
             let mut any_live_supervisor = false;

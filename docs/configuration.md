@@ -277,6 +277,12 @@ build-time constant. Image mode starts the digest-pinned service through
 Compose (`image: registry/repository@digest`, no `build` key), and a foreground
 `stack up` stops that same project when the run ends.
 
+A detached image binding owns a container that no supervisor represents, and
+the stack state is its only record. `stack down` stops it; a second `stack up`
+refuses rather than dropping that state, and refuses again if the manifest no
+longer describes a recorded image binding, since neither case can be recovered
+once the state is gone.
+
 The comparison runs twice. The first pass sees the manifest alone, before
 secrets are materialized and before `{binding.url}` templates are expanded, so
 it only refuses what it can already prove — a build arg the image does not bake

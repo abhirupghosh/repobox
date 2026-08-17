@@ -2082,6 +2082,75 @@ fn image_down_stops_the_detached_container() {
     );
 }
 
+/// An image-backed stack owns containers that no supervisor represents, so a
+/// second `stack up` must not treat "no registered processes" as "nothing is
+/// running" and drop the journal that is the container's only record.
+#[test]
+fn image_second_up_refuses_to_orphan_a_detached_container() {
+    let workspace = image_start_workspace();
+    start_detached_image_stack(workspace.path());
+    let state_path = lifecycle_state_path(workspace.path());
+    assert!(state_path.exists(), "detached start must journal its stack");
+
+    let output = isolated_command(workspace.path())
+        .env("REPOBOX_ENV", STACK_TEST_ENVIRONMENT)
+        .env_remove("REPOBOX_LOCAL")
+        .env_remove("REPOBOX_BRANCH")
+        .env_remove("REPOBOX_IMAGE")
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--image",
+            "api",
+            "--detach",
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "a second start must not silently orphan the running container"
+    );
+    let error: serde_json::Value = serde_json::from_slice(
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .next_back()
+            .unwrap_or_default()
+            .as_bytes(),
+    )
+    .expect("json error envelope");
+    assert_eq!(error["error"]["code"], "stack_state_invalid");
+    assert!(
+        state_path.exists(),
+        "the refusal must keep the journal that can still stop the container"
+    );
+
+    // The refusal is recoverable: `stack down` stops the container and clears
+    // the state, so the stack can be started again.
+    let down = isolated_command(workspace.path())
+        .env("REPOBOX_ENV", STACK_TEST_ENVIRONMENT)
+        .args([
+            "stack",
+            "down",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        down.status.success(),
+        "{}",
+        String::from_utf8_lossy(&down.stderr)
+    );
+    assert!(!state_path.exists());
+}
+
 /// If the manifest stops describing a running image binding, `stack down` must
 /// refuse rather than report success over a container it can no longer stop —
 /// and it must keep the stack state so a restored manifest can still stop it.
