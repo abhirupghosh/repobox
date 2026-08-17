@@ -2020,6 +2020,127 @@ fn image_start_refuses_a_build_arg_with_no_resolved_value() {
     );
 }
 
+fn start_detached_image_stack(workspace: &Path) {
+    let output = isolated_command(workspace)
+        .env("REPOBOX_ENV", STACK_TEST_ENVIRONMENT)
+        .env_remove("REPOBOX_LOCAL")
+        .env_remove("REPOBOX_BRANCH")
+        .env_remove("REPOBOX_IMAGE")
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--image",
+            "api",
+            "--detach",
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// `stack down` stops the detached image container recorded in the state.
+#[test]
+fn image_down_stops_the_detached_container() {
+    let workspace = image_start_workspace();
+    start_detached_image_stack(workspace.path());
+    fs::write(workspace.path().join("docker-argv.log"), "").unwrap();
+    let output = isolated_command(workspace.path())
+        .env("REPOBOX_ENV", STACK_TEST_ENVIRONMENT)
+        .args([
+            "stack",
+            "down",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let argv = fs::read_to_string(workspace.path().join("docker-argv.log")).unwrap_or_default();
+    assert!(
+        argv.lines()
+            .any(|line| line.contains("compose") && line.contains(" stop")),
+        "stack down must stop the pinned container: {argv}"
+    );
+    assert!(
+        !lifecycle_state_path(workspace.path()).exists(),
+        "a successful stack down clears the stack state"
+    );
+}
+
+/// If the manifest stops describing a running image binding, `stack down` must
+/// refuse rather than report success over a container it can no longer stop —
+/// and it must keep the stack state so a restored manifest can still stop it.
+#[test]
+fn image_down_refuses_when_the_manifest_drops_the_image_block() {
+    let workspace = image_start_workspace();
+    start_detached_image_stack(workspace.path());
+    let manifest_path = workspace.path().join("repobox.workspace.yml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    let drifted = manifest
+        .lines()
+        .filter(|line| {
+            !(line.trim_start().starts_with("image:")
+                || line.trim_start().starts_with("registry:")
+                || line.trim_start().starts_with("repository:")
+                || line.trim_start().starts_with("digest:"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&manifest_path, format!("{drifted}\n")).unwrap();
+    fs::write(workspace.path().join("docker-argv.log"), "").unwrap();
+    let output = isolated_command(workspace.path())
+        .env("REPOBOX_ENV", STACK_TEST_ENVIRONMENT)
+        .args([
+            "stack",
+            "down",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    let error: serde_json::Value = serde_json::from_slice(
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .next_back()
+            .unwrap_or_default()
+            .as_bytes(),
+    )
+    .expect("json error envelope");
+    assert_eq!(error["error"]["code"], "image_reference_incomplete");
+    assert!(
+        error["error"]["message"].as_str().unwrap().contains("api"),
+        "the refusal must name the binding: {error}"
+    );
+    assert!(
+        lifecycle_state_path(workspace.path()).exists(),
+        "the stack state must survive so the container can still be stopped"
+    );
+}
+
 /// A foreground `stack up` owns the image container it started: when the run
 /// ends, that exact Compose project is stopped rather than left behind.
 #[test]
