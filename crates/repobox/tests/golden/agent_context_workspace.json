@@ -8,6 +8,7 @@
         "shared",
         "local",
         "hosted",
+        "image",
         "off"
       ],
       "member": "backend",
@@ -101,6 +102,7 @@
         "shared",
         "local",
         "hosted",
+        "image",
         "off"
       ],
       "member": "frontend",
@@ -118,6 +120,7 @@
         "shared",
         "local",
         "hosted",
+        "image",
         "off"
       ],
       "member": "backend",
@@ -159,6 +162,11 @@
     "temporal"
   ],
   "legal_hosted": [
+    "api",
+    "web",
+    "worker"
+  ],
+  "legal_image": [
     "api",
     "web",
     "worker"

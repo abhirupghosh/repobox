@@ -243,9 +243,32 @@ source environment: it describes the shared source, never the derived sandbox
 target.
 
 `bindings` describe code services. A binding has a `role`, can select shared,
-local, hosted, or off execution, and uses `publishes`/`consumes` to wire
+local, hosted, image, or off execution, and uses `publishes`/`consumes` to wire
 endpoints. `env` supports literal `value` or deterministic `generated` values;
 `build_arg: true` marks values that must be present during a build.
+
+An optional `image:` block lets a code binding that would otherwise be `shared`
+run locally from preprod's published artifact:
+
+```yaml
+image:
+  registry: ghcr.io
+  repository: platform/web
+  tag: preprod
+  digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+```
+
+`digest` wins over `tag`. When only `tag` is set, `stack up` resolves it to a
+digest once via `docker buildx imagetools inspect` and records `image_digest`
+on the plan and status. A block with neither tag nor digest is refused as
+`image_reference_incomplete`. Image mode is illegal for stateful bindings
+(`image_mode_illegal_for_state`).
+
+Vars marked `build_arg: true` are compiled into the image. If the resolved
+value differs from the value baked into the pinned digest, Repobox refuses
+with `image_build_arg_mismatch` (exit 2) naming the variable. Both values are
+redacted. This is not a warning: restarting the container cannot change a
+build-time constant.
 
 `state` describes dependencies. `default_mode` selects its manifest fallback;
 the per-mode blocks define shared, branch, local, or off behavior. `env` maps
@@ -257,9 +280,9 @@ and supplies non-secret `overrides`.
 ### Stack resolution
 
 Stack mode precedence is `flag > environment > guard > manifest`. Explicit
-repeatable stack flags win over `REPOBOX_LOCAL` and `REPOBOX_BRANCH`; a guard
-can force a safe result and is reported as `mode_source: guard`, rather than
-silently changing the requested mode.
+repeatable stack flags win over `REPOBOX_LOCAL`, `REPOBOX_BRANCH`, and
+`REPOBOX_IMAGE`; a guard can force a safe result and is reported as
+`mode_source: guard`, rather than silently changing the requested mode.
 
 ### Generated workspace artifacts
 
