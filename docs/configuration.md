@@ -259,16 +259,22 @@ image:
 ```
 
 `digest` wins over `tag`. When only `tag` is set, `stack up` resolves it to a
-digest once via `docker buildx imagetools inspect` and records `image_digest`
-on the plan and status. A block with neither tag nor digest is refused as
-`image_reference_incomplete`. Image mode is illegal for stateful bindings
-(`image_mode_illegal_for_state`).
+digest once via `docker buildx imagetools inspect --format '{{.Manifest.Digest}}'`
+and records `image_digest` on the plan and status. A block with neither tag
+nor digest is refused as `image_reference_incomplete`. Image mode is illegal
+for stateful bindings (`image_mode_illegal_for_state`).
 
-Vars marked `build_arg: true` are compiled into the image. If the resolved
-value differs from the value baked into the pinned digest, Repobox refuses
-with `image_build_arg_mismatch` (exit 2) naming the variable. Both values are
+Vars marked `build_arg: true` are compiled into the image. Repobox inspects
+the image *config* with
+`docker buildx imagetools inspect --format '{{json .Image}}'` — never the
+`--raw` OCI manifest — and compares the resolved value, including generated
+secrets, against `Config.Env` and `org.repobox.build_arg.*` labels. A
+`build_arg: true` entry with no baked config value and no explicit manifest
+expectation is refused. A differing baked value is refused with
+`image_build_arg_mismatch` (exit 2) naming the variable. Both values are
 redacted. This is not a warning: restarting the container cannot change a
-build-time constant.
+build-time constant. Image mode starts the digest-pinned service through
+Compose (`image: registry/repository@digest`, no `build` key).
 
 `state` describes dependencies. `default_mode` selects its manifest fallback;
 the per-mode blocks define shared, branch, local, or off behavior. `env` maps
