@@ -75,6 +75,7 @@ pub enum BindingMode {
     Local,
     Branch,
     Hosted,
+    Image,
     Off,
 }
 
@@ -159,6 +160,13 @@ pub struct StackBinding {
     #[schemars(with = "RequiredNull<GuardApplication>")]
     pub guard: Option<GuardApplication>,
     pub publishes: BTreeMap<String, String>,
+    /// Digest-pinned image selected for `BindingMode::Image`.
+    ///
+    /// Additive optional field on the stable key set: explicit JSON `null`
+    /// when the binding is not image-backed, `sha256:...` after image mode
+    /// resolves.
+    #[schemars(with = "RequiredNull<String>")]
+    pub image_digest: Option<String>,
 }
 
 /// An environment variable assignment: names, layer, and provenance ONLY.
@@ -255,6 +263,7 @@ mod tests {
         assert_eq!(to_string(&BindingMode::Local), "local");
         assert_eq!(to_string(&BindingMode::Branch), "branch");
         assert_eq!(to_string(&BindingMode::Hosted), "hosted");
+        assert_eq!(to_string(&BindingMode::Image), "image");
         assert_eq!(to_string(&BindingMode::Off), "off");
     }
 
@@ -323,6 +332,7 @@ mod tests {
                     override_command: Some("repobox stack up --redis local".to_string()),
                 }),
                 publishes: BTreeMap::from([("API_URL".to_string(), "url".to_string())]),
+                image_digest: None,
             }],
             isolation: IsolationPlan {
                 namespace: "acme-branch".to_string(),
@@ -374,10 +384,18 @@ mod tests {
             namespace: None,
             guard: None,
             publishes: BTreeMap::new(),
+            image_digest: None,
         };
         let json = serde_json::to_value(&binding).unwrap();
         let object = json.as_object().unwrap();
-        for key in ["member", "url", "health", "namespace", "guard"] {
+        for key in [
+            "member",
+            "url",
+            "health",
+            "namespace",
+            "guard",
+            "image_digest",
+        ] {
             assert!(object.contains_key(key), "{key} must be present");
             assert!(object[key].is_null(), "{key} must serialize as null");
         }
@@ -409,13 +427,14 @@ mod tests {
             "namespace",
             "guard",
             "publishes",
+            "image_digest",
         ] {
             assert!(required.contains(&key), "{key} must be in `required`");
         }
 
         // The nullable scalars keep a `["string","null"]` type; `guard` keeps
         // its `anyOf` with a `null` branch — i.e. required does not strip null.
-        for key in ["member", "url", "health", "namespace"] {
+        for key in ["member", "url", "health", "namespace", "image_digest"] {
             let ty = &value["properties"][key]["type"];
             assert!(
                 ty.as_array().unwrap().iter().any(|v| v == "null"),
@@ -447,6 +466,7 @@ mod tests {
             "health",
             "namespace",
             "guard",
+            "image_digest",
             "health_state",
             "pid",
             "detail",
