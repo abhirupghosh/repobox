@@ -276,7 +276,7 @@ impl StackErrorCode {
                 "Re-authenticate with the registry, then retry `repobox stack up`."
             }
             Self::ImageBuildArgMismatch => {
-                "Rebuild and republish the image with the current build arguments, or select a digest whose baked values match."
+                "Rebuild and republish the image with the current build arguments, or select a digest whose baked `Config.Env` / `org.repobox.build_arg.*` values match."
             }
         }
     }

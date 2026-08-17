@@ -35,6 +35,7 @@ use crate::secrets::{
     materialize_bundle_cancellable, materialize_ordered_infisical,
 };
 use crate::stamp::{StampIdentity, StampRunner};
+use repobox_runtime_compose::{ComposeRuntime, ImageBindingService};
 
 pub(crate) const SERVICE_CONFIG_SOURCE_FILE: &str = "neura.config.deploy.yaml";
 pub(crate) const SERVICE_CONFIG_OUTPUT_FILE: &str = "neura.config.yaml";
@@ -757,10 +758,221 @@ fn pin_image_bindings(manifest: &WorkspaceConfig, table: &mut BindingTable) -> R
         })?;
         image.validate(&binding.wire.name)?;
         let digest = resolve_image_digest(image)?;
-        enforce_image_build_arg_match(config, image, &digest)?;
         binding.wire.image_digest = Some(digest);
     }
     Ok(())
+}
+
+fn enforce_pinned_image_build_args(
+    manifest: &WorkspaceConfig,
+    table: &BindingTable,
+    resolved_env: Option<&BTreeMap<String, String>>,
+    master_key: Option<&str>,
+) -> Result<()> {
+    for binding in &table.bindings {
+        if binding.wire.mode != BindingMode::Image {
+            continue;
+        }
+        let Some(digest) = binding.wire.image_digest.as_deref() else {
+            continue;
+        };
+        let Some(config) = manifest.bindings.get(&binding.wire.name) else {
+            continue;
+        };
+        let Some(image) = config.image.as_ref() else {
+            continue;
+        };
+        let resolved = resolve_image_build_arg_values(
+            config,
+            manifest,
+            &table.environment,
+            resolved_env,
+            master_key,
+        )?;
+        enforce_image_build_arg_match(config, image, digest, &resolved)?;
+    }
+    Ok(())
+}
+
+fn resolve_image_build_arg_values(
+    binding: &workspace::BindingConfig,
+    manifest: &WorkspaceConfig,
+    environment: &str,
+    resolved_env: Option<&BTreeMap<String, String>>,
+    master_key: Option<&str>,
+) -> Result<BTreeMap<String, String>> {
+    let mut values = BTreeMap::new();
+    for (name, config) in &binding.env {
+        if !config.build_arg {
+            continue;
+        }
+        if let Some(value) = resolved_env.and_then(|variables| variables.get(name)) {
+            values.insert(name.clone(), value.clone());
+            continue;
+        }
+        if let Some(value) = config.value.as_deref() {
+            values.insert(name.clone(), value.to_owned());
+            continue;
+        }
+        if config.generated.is_some() {
+            let master_key = master_key.filter(|value| !value.is_empty()).ok_or_else(|| {
+                RepoboxError::new(
+                    ErrorKind::Usage,
+                    "workspace_master_key_missing",
+                    "REPOBOX_WORKSPACE_MASTER_KEY is absent from preprod:/repobox and the local cache",
+                )
+                .with_suggestion(
+                    "Run `infisical run --env=preprod --path=/repobox -- repobox stack up --no-input` so the machine identity can supply the workspace master key.",
+                )
+            })?;
+            values.insert(
+                name.clone(),
+                derive_stable_secret(
+                    master_key.as_bytes(),
+                    manifest.workspace.id,
+                    environment,
+                    name,
+                ),
+            );
+        }
+    }
+    Ok(values)
+}
+
+fn image_binding_services(
+    manifest: &WorkspaceConfig,
+    table: &BindingTable,
+    variables: &BTreeMap<String, String>,
+) -> Result<Vec<ImageBindingService>> {
+    let mut services = Vec::new();
+    for binding in &table.bindings {
+        if binding.wire.mode != BindingMode::Image {
+            continue;
+        }
+        let digest = binding.wire.image_digest.as_deref().ok_or_else(|| {
+            StackErrorCode::ImageDigestUnresolved.error(format!(
+                "image binding `{}` has no pinned digest",
+                binding.wire.name
+            ))
+        })?;
+        let config = manifest.bindings.get(&binding.wire.name).ok_or_else(|| {
+            StackErrorCode::ImageReferenceIncomplete.error(format!(
+                "code binding `{}` has no image block in {}",
+                binding.wire.name,
+                workspace::WORKSPACE_FILE_NAME
+            ))
+        })?;
+        let image = config.image.as_ref().ok_or_else(|| {
+            StackErrorCode::ImageReferenceIncomplete.error(format!(
+                "code binding `{}` has no image block in {}",
+                binding.wire.name,
+                workspace::WORKSPACE_FILE_NAME
+            ))
+        })?;
+        services.push(ImageBindingService {
+            name: binding.wire.name.clone(),
+            registry: image.registry.trim().to_owned(),
+            repository: image.repository.trim().to_owned(),
+            digest: digest.to_owned(),
+            environment: variables.clone(),
+            published_port: binding
+                .wire
+                .url
+                .as_deref()
+                .and_then(published_port_from_binding_url),
+        });
+    }
+    Ok(services)
+}
+
+fn published_port_from_binding_url(url: &str) -> Option<u16> {
+    url::Url::parse(url).ok().and_then(|parsed| parsed.port())
+}
+
+fn compose_runtime_for_image_bindings(
+    context: &WorkspaceContext,
+    environment: &str,
+    services: Vec<ImageBindingService>,
+) -> Result<ComposeRuntime> {
+    let project_name = provider_branch_name(context.config.workspace.id, environment)?;
+    Ok(ComposeRuntime::new(
+        &context.workspace_root,
+        Vec::new(),
+        Vec::new(),
+        project_name,
+        BTreeSet::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .with_image_bindings(services))
+}
+
+async fn start_image_binding_runtime(
+    context: &WorkspaceContext,
+    table: &BindingTable,
+    variables: &BTreeMap<String, String>,
+) -> Result<Option<ComposeRuntime>> {
+    let services = image_binding_services(&context.config, table, variables)?;
+    if services.is_empty() {
+        return Ok(None);
+    }
+    let runtime = compose_runtime_for_image_bindings(context, &table.environment, services)?;
+    runtime.start_quiet(variables).await?;
+    Ok(Some(runtime))
+}
+
+async fn stop_image_binding_runtime(
+    context: &WorkspaceContext,
+    table: &BindingTable,
+) -> Result<()> {
+    let services = image_binding_services(&context.config, table, &BTreeMap::new())?;
+    if services.is_empty() {
+        return Ok(());
+    }
+    compose_runtime_for_image_bindings(context, &table.environment, services)?
+        .stop_quiet()
+        .await
+}
+
+async fn stop_image_bindings_from_status(
+    context: &WorkspaceContext,
+    status: &StackStatus,
+) -> Result<()> {
+    let mut services = Vec::new();
+    for binding in &status.bindings {
+        if binding.binding.mode != BindingMode::Image {
+            continue;
+        }
+        let Some(digest) = binding.binding.image_digest.as_deref() else {
+            continue;
+        };
+        let Some(image) = context
+            .config
+            .bindings
+            .get(&binding.binding.name)
+            .and_then(|config| config.image.as_ref())
+        else {
+            continue;
+        };
+        services.push(ImageBindingService {
+            name: binding.binding.name.clone(),
+            registry: image.registry.trim().to_owned(),
+            repository: image.repository.trim().to_owned(),
+            digest: digest.to_owned(),
+            environment: BTreeMap::new(),
+            published_port: binding
+                .binding
+                .url
+                .as_deref()
+                .and_then(published_port_from_binding_url),
+        });
+    }
+    if services.is_empty() {
+        return Ok(());
+    }
+    compose_runtime_for_image_bindings(context, &status.environment, services)?
+        .stop_quiet()
+        .await
 }
 
 fn resolve_image_digest(image: &workspace::ImageBindingConfig) -> Result<String> {
@@ -826,7 +1038,14 @@ fn inspect_image_build_args(
         digest
     );
     let output = std::process::Command::new("docker")
-        .args(["buildx", "imagetools", "inspect", &reference, "--raw"])
+        .args([
+            "buildx",
+            "imagetools",
+            "inspect",
+            &reference,
+            "--format",
+            "{{json .Image}}",
+        ])
         .output()
         .map_err(|error| image_digest_unresolved(&reference, error))?;
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -838,23 +1057,16 @@ fn inspect_image_build_args(
 
 fn parse_image_build_args(raw: &[u8]) -> BTreeMap<String, String> {
     let value: serde_json::Value = serde_json::from_slice(raw).unwrap_or(serde_json::Value::Null);
-    let mut baked = BTreeMap::new();
-    let config = value.get("config").or_else(|| value.get("Config"));
-    if let Some(labels) = config
-        .and_then(|config| config.get("Labels").or_else(|| config.get("labels")))
-        .and_then(serde_json::Value::as_object)
-    {
-        for (key, value) in labels {
-            let name = key
-                .strip_prefix("org.repobox.build_arg.")
-                .unwrap_or(key.as_str());
-            if let Some(value) = value.as_str() {
-                baked.insert(name.to_owned(), value.to_owned());
-            }
-        }
+    if image_inspect_is_raw_manifest(&value) {
+        return BTreeMap::new();
     }
+    let Some(config) = image_inspect_config(&value) else {
+        return BTreeMap::new();
+    };
+    let mut baked = BTreeMap::new();
     if let Some(env) = config
-        .and_then(|config| config.get("Env").or_else(|| config.get("env")))
+        .get("Env")
+        .or_else(|| config.get("env"))
         .and_then(serde_json::Value::as_array)
     {
         for entry in env {
@@ -862,19 +1074,66 @@ fn parse_image_build_args(raw: &[u8]) -> BTreeMap<String, String> {
                 continue;
             };
             if let Some((name, value)) = entry.split_once('=') {
-                baked
-                    .entry(name.to_owned())
-                    .or_insert_with(|| value.to_owned());
+                baked.insert(name.to_owned(), value.to_owned());
             }
         }
     }
+    if let Some(labels) = config
+        .get("Labels")
+        .or_else(|| config.get("labels"))
+        .and_then(serde_json::Value::as_object)
+    {
+        for (key, value) in labels {
+            let Some(name) = key.strip_prefix("org.repobox.build_arg.") else {
+                continue;
+            };
+            let Some(value) = value.as_str() else {
+                continue;
+            };
+            baked
+                .entry(name.to_owned())
+                .or_insert_with(|| value.to_owned());
+        }
+    }
     baked
+}
+
+fn image_inspect_is_raw_manifest(value: &serde_json::Value) -> bool {
+    let Some(config) = value.get("config").or_else(|| value.get("Config")) else {
+        return false;
+    };
+    config.get("mediaType").is_some()
+        && config.get("digest").is_some()
+        && config.get("Env").is_none()
+        && config.get("env").is_none()
+        && config.get("Labels").is_none()
+        && config.get("labels").is_none()
+}
+
+fn image_inspect_config(value: &serde_json::Value) -> Option<&serde_json::Value> {
+    if let Some(config) = value.get("config").or_else(|| value.get("Config"))
+        && (config.get("Env").is_some()
+            || config.get("env").is_some()
+            || config.get("Labels").is_some()
+            || config.get("labels").is_some())
+    {
+        return Some(config);
+    }
+    if value.get("Env").is_some()
+        || value.get("env").is_some()
+        || value.get("Labels").is_some()
+        || value.get("labels").is_some()
+    {
+        return Some(value);
+    }
+    None
 }
 
 fn enforce_image_build_arg_match(
     binding: &workspace::BindingConfig,
     image: &workspace::ImageBindingConfig,
     digest: &str,
+    resolved_values: &BTreeMap<String, String>,
 ) -> Result<()> {
     let build_args = binding
         .env
@@ -885,20 +1144,35 @@ fn enforce_image_build_arg_match(
         return Ok(());
     }
     let baked = inspect_image_build_args(image, digest)?;
+    compare_image_build_args(binding, &baked, resolved_values)
+}
+
+fn compare_image_build_args(
+    binding: &workspace::BindingConfig,
+    baked: &BTreeMap<String, String>,
+    resolved_values: &BTreeMap<String, String>,
+) -> Result<()> {
     let mut redactor = repobox_core::redaction::SecretRedactor::default();
-    for (name, config) in build_args {
-        let Some(resolved) = config.value.as_deref() else {
+    for (name, config) in binding.env.iter().filter(|(_, value)| value.build_arg) {
+        let resolved = resolved_values
+            .get(name)
+            .cloned()
+            .or_else(|| config.value.clone());
+        let expected = baked.get(name);
+        let Some(expected) = expected else {
+            return Err(StackErrorCode::ImageBuildArgMismatch.error(format!(
+                "build_arg `{name}` has no baked image config value and no explicit manifest expectation"
+            )));
+        };
+        let Some(resolved) = resolved else {
             continue;
         };
-        let Some(expected) = baked.get(name) else {
-            continue;
-        };
-        redactor.add(resolved);
+        redactor.add(&resolved);
         redactor.add(expected);
-        if resolved != expected {
+        if resolved != *expected {
             return Err(StackErrorCode::ImageBuildArgMismatch.error(format!(
                 "build_arg `{name}` resolved to `{}` but the pinned image baked `{}`",
-                redactor.redact(resolved),
+                redactor.redact(&resolved),
                 redactor.redact(expected)
             )));
         }
@@ -6235,6 +6509,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
             let (attachments, generated_config) =
                 prepare_stack_attachments(&context, &table, true)?;
             pin_image_bindings(&context.config, &mut table)?;
+            enforce_pinned_image_build_args(&context.config, &table, None, None)?;
 
             if cli.dry_run {
                 let plan = stack_plan(
@@ -6321,6 +6596,12 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 generated_config.as_ref(),
             );
             output.stream("plan", &plan)?;
+            enforce_pinned_image_build_args(
+                &context.config,
+                &table,
+                Some(&environment.variables),
+                cached_master.as_deref(),
+            )?;
 
             let recipes = local_exec_recipes(&context, &table)?;
             let recorded_at_unix_ms = unix_time_ms()?;
@@ -6558,6 +6839,16 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 tokio::time::sleep(STACK_LOCK_BACKOFF).await;
             }
             let _ = state;
+            if let Err(error) =
+                start_image_binding_runtime(&context, &table, &environment.variables).await
+            {
+                let cleanup =
+                    cleanup_registered_supervisors(&state_path, &invocation_identity).await;
+                cancellation.cancel();
+                while processes.join_next().await.is_some() {}
+                cleanup?;
+                return Err(error);
+            }
             while let Some(result) = processes.join_next().await {
                 match result {
                     Ok(Ok(())) => {}
@@ -6584,6 +6875,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 }
             }
             if !args.detach {
+                stop_image_binding_runtime(&context, &table).await?;
                 with_stack_lock(&state_path, || {
                     remove_stack_state_if_invocation_matches(&state_path, &invocation_identity)
                         .map(|_| ())
@@ -6771,6 +7063,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 if !registered.processes.is_empty() {
                     stop_persisted_processes(&state_path, &registered).await?;
                 }
+                stop_image_bindings_from_status(&context, &state.status).await?;
                 with_stack_lock(&state_path, || {
                     remove_stack_state_if_invocation_matches(&state_path, &invocation_identity)
                         .map(|_| ())
@@ -8500,11 +8793,12 @@ services:
         AttachmentConfig, BaseBundleRef, BindingObservation, BindingTable, GuardOutcome,
         GuardSeverity, ModeSelections, ResolutionActivityCounters, ResolvedBinding,
         SERVICE_CONFIG_ENV, SERVICE_CONFIG_OUTPUT_FILE, SERVICE_CONFIG_SOURCE_FILE,
-        StateReachability, WorkspaceContext, affirmative_response, environment_mode_selections,
-        expand_templates, explicit_mode_selections, generate_service_config,
+        StateReachability, WorkspaceContext, affirmative_response, compare_image_build_args,
+        environment_mode_selections, expand_templates, explicit_mode_selections,
+        generate_service_config, image_binding_services, image_inspect_is_raw_manifest,
         parse_image_build_args, pin_image_bindings, plan_service_config, planned_stack_environment,
-        prepare_service_config, reject_shared_migration, resolve_modes,
-        resolve_modes_with_activity_counters, resolve_stack_environment,
+        prepare_service_config, reject_shared_migration, resolve_image_build_arg_values,
+        resolve_modes, resolve_modes_with_activity_counters, resolve_stack_environment,
         resolved_environment_assignments, stack_plan, stack_status_from_table,
         validate_explicit_mode_flags, validate_write_escalation_mode,
     };
@@ -11395,9 +11689,9 @@ services:
     }
 
     #[test]
-    fn image_inspect_raw_exposes_baked_build_args() {
+    fn image_config_json_exposes_baked_build_args() {
         let baked = parse_image_build_args(
-            br#"{"config":{"Env":["NEXT_PUBLIC_APP_URL=https://baked.example"],"Labels":{"org.repobox.build_arg.HARNESS_REPO_TOKEN":"token-value"}}}"#,
+            br#"{"architecture":"amd64","os":"linux","config":{"Env":["NEXT_PUBLIC_APP_URL=https://baked.example"],"Labels":{"org.repobox.build_arg.HARNESS_REPO_TOKEN":"token-value","unrelated":"ignore-me"}}}"#,
         );
         assert_eq!(
             baked.get("NEXT_PUBLIC_APP_URL").map(String::as_str),
@@ -11406,6 +11700,152 @@ services:
         assert_eq!(
             baked.get("HARNESS_REPO_TOKEN").map(String::as_str),
             Some("token-value")
+        );
+        assert!(
+            !baked.contains_key("unrelated"),
+            "unrelated labels must not override baked env"
+        );
+    }
+
+    #[test]
+    fn raw_manifest_json_is_not_treated_as_image_config() {
+        let raw_manifest = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:deadbeef","size":1234},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":"sha256:aaa","size":1}]}"#;
+        let value = serde_json::from_slice::<serde_json::Value>(raw_manifest).unwrap();
+        assert!(image_inspect_is_raw_manifest(&value));
+        let baked = parse_image_build_args(raw_manifest);
+        assert!(
+            baked.is_empty(),
+            "OCI manifest --raw JSON must not be treated as image config: {baked:?}"
+        );
+        assert!(
+            !baked.contains_key("digest") && !baked.contains_key("mediaType"),
+            "manifest descriptor fields must not become baked build args"
+        );
+    }
+
+    #[test]
+    fn image_start_constructs_compose_image_binding_from_pinned_digest() {
+        let mut config = workspace_config();
+        let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        with_api_image(&mut config, digest);
+        let selections = ModeSelections {
+            flags: BTreeMap::from([("api".to_owned(), BindingMode::Image)]),
+            env: BTreeMap::new(),
+        };
+        let mut table = resolve_modes(&config, "feature/image-start", &selections, false)
+            .expect("resolve image mode");
+        pin_image_bindings(&config, &mut table).expect("pin explicit digest");
+        let services = image_binding_services(
+            &config,
+            &table,
+            &BTreeMap::from([("NODE_ENV".to_owned(), "production".to_owned())]),
+        )
+        .expect("image services");
+        assert_eq!(
+            services.len(),
+            1,
+            "image mode must produce a compose service"
+        );
+        assert_eq!(services[0].name, "api");
+        assert_eq!(
+            services[0].image_reference(),
+            format!("ghcr.io/platform/api@{digest}")
+        );
+        assert_eq!(services[0].published_port, Some(8000));
+        assert_eq!(
+            services[0].environment.get("NODE_ENV").map(String::as_str),
+            Some("production")
+        );
+    }
+
+    #[test]
+    fn generated_build_arg_is_compared_not_skipped() {
+        let mut config = workspace_config();
+        let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        with_api_image(&mut config, digest);
+        config.bindings.get_mut("api").expect("api").env.insert(
+            "NEXT_SERVER_ACTIONS_ENCRYPTION_KEY".to_owned(),
+            EnvValueConfig {
+                value: None,
+                generated: Some(GeneratedSecretConfig {
+                    stable_per_environment: true,
+                    bytes: 32,
+                }),
+                build_arg: true,
+            },
+        );
+        let selections = ModeSelections {
+            flags: BTreeMap::from([("api".to_owned(), BindingMode::Image)]),
+            env: BTreeMap::new(),
+        };
+        let mut table = resolve_modes(&config, "feature/image-generated", &selections, false)
+            .expect("resolve image mode");
+        pin_image_bindings(&config, &mut table).expect("pin explicit digest");
+        let generated = resolve_image_build_arg_values(
+            config.bindings.get("api").expect("api"),
+            &config,
+            "feature/image-generated",
+            None,
+            Some("test-master-key-32-bytes-padded!!"),
+        )
+        .expect("derive generated build arg");
+        assert_eq!(
+            generated
+                .get("NEXT_SERVER_ACTIONS_ENCRYPTION_KEY")
+                .map(String::as_str),
+            Some(
+                crate::credentials::derive_stable_secret(
+                    b"test-master-key-32-bytes-padded!!",
+                    config.workspace.id,
+                    "feature/image-generated",
+                    "NEXT_SERVER_ACTIONS_ENCRYPTION_KEY",
+                )
+                .as_str()
+            )
+        );
+        let error = compare_image_build_args(
+            config.bindings.get("api").expect("api"),
+            &BTreeMap::from([(
+                "NEXT_SERVER_ACTIONS_ENCRYPTION_KEY".to_owned(),
+                "other-baked-secret".to_owned(),
+            )]),
+            &generated,
+        )
+        .expect_err("generated secret must be compared");
+        assert_eq!(error.code, "image_build_arg_mismatch");
+        assert!(
+            error.message.contains("NEXT_SERVER_ACTIONS_ENCRYPTION_KEY"),
+            "mismatch must name the generated variable: {}",
+            error.message
+        );
+        let _ = table;
+    }
+
+    #[test]
+    fn missing_baked_build_arg_without_expectation_is_refused() {
+        let mut config = workspace_config();
+        config.bindings.get_mut("api").expect("api").env.insert(
+            "NEXT_PUBLIC_APP_URL".to_owned(),
+            EnvValueConfig {
+                value: Some("https://local.example".to_owned()),
+                generated: None,
+                build_arg: true,
+            },
+        );
+        let error = compare_image_build_args(
+            config.bindings.get("api").expect("api"),
+            &BTreeMap::new(),
+            &BTreeMap::from([(
+                "NEXT_PUBLIC_APP_URL".to_owned(),
+                "https://local.example".to_owned(),
+            )]),
+        )
+        .expect_err("missing baked value must refuse");
+        assert_eq!(error.code, "image_build_arg_mismatch");
+        assert!(
+            error.message.contains("NEXT_PUBLIC_APP_URL"),
+            "{}",
+            error.message
         );
     }
 
