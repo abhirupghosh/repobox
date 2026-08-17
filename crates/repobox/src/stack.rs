@@ -25,7 +25,7 @@ use repobox_core::workspace::{
 use repobox_core::{ErrorKind, RepoboxError, Result};
 use repobox_process::{RuntimeCleanupIdentity, RuntimeCleanupReport, RuntimeLogOptions};
 use repobox_runtime_compose::{
-    ComposeRuntime, GeneratedComposeSpec, GeneratedService, generate_project,
+    ComposeRuntime, GeneratedComposeSpec, GeneratedService, ImageBindingService, generate_project,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -639,11 +639,9 @@ pub(crate) async fn agent_runtime_instances(repository: &Path) -> Result<Vec<ser
             .await
             .unwrap_or_else(|_| context.config.data.base_environment.clone()),
     };
-    let local = env::var_os("REPOBOX_LOCAL").map(|value| value.to_string_lossy().into_owned());
-    let branch = env::var_os("REPOBOX_BRANCH").map(|value| value.to_string_lossy().into_owned());
     let selections = ModeSelections {
         flags: BTreeMap::new(),
-        env: environment_mode_selections(local.as_deref(), branch.as_deref())?,
+        env: environment_mode_selections_from_os()?,
     };
     let table = resolve_modes(&context.config, &environment, &selections, false)?;
     runtime_group_descriptors(&context, &table)
@@ -705,6 +703,7 @@ pub fn validate_explicit_mode_flags(config: &WorkspaceConfig, args: &StackUpArgs
         (BindingMode::Local, args.local.as_slice()),
         (BindingMode::Branch, args.branch.as_slice()),
         (BindingMode::Hosted, args.hosted.as_slice()),
+        (BindingMode::Image, args.image.as_slice()),
         (BindingMode::Off, args.off.as_slice()),
     ];
 
@@ -735,6 +734,9 @@ pub fn validate_explicit_mode_flags(config: &WorkspaceConfig, args: &StackUpArgs
     }
 
     for (name, mode) in selected {
+        if config.state.contains_key(name) && mode == BindingMode::Image {
+            return Err(image_mode_illegal_for_state(name));
+        }
         let illegal = (config.bindings.contains_key(name) && mode == BindingMode::Branch)
             || (config.state.contains_key(name) && mode == BindingMode::Hosted);
         if illegal {
@@ -759,8 +761,18 @@ const fn mode_name(mode: BindingMode) -> &'static str {
         BindingMode::Local => "local",
         BindingMode::Branch => "branch",
         BindingMode::Hosted => "hosted",
+        BindingMode::Image => "image",
         BindingMode::Off => "off",
     }
+}
+
+const fn is_local_workload(mode: BindingMode) -> bool {
+    matches!(mode, BindingMode::Local | BindingMode::Image)
+}
+
+fn image_mode_illegal_for_state(name: &str) -> RepoboxError {
+    StackErrorCode::ImageModeIllegalForState
+        .error(format!("state binding `{name}` cannot use mode `image`"))
 }
 
 fn explicit_mode_selections(args: &StackUpArgs) -> Result<BTreeMap<String, BindingMode>> {
@@ -770,6 +782,7 @@ fn explicit_mode_selections(args: &StackUpArgs) -> Result<BTreeMap<String, Bindi
         (BindingMode::Local, args.local.as_slice()),
         (BindingMode::Branch, args.branch.as_slice()),
         (BindingMode::Hosted, args.hosted.as_slice()),
+        (BindingMode::Image, args.image.as_slice()),
         (BindingMode::Off, args.off.as_slice()),
     ] {
         for name in names {
@@ -782,11 +795,13 @@ fn explicit_mode_selections(args: &StackUpArgs) -> Result<BTreeMap<String, Bindi
 fn environment_mode_selections(
     local: Option<&str>,
     branch: Option<&str>,
+    image: Option<&str>,
 ) -> Result<BTreeMap<String, BindingMode>> {
     let mut selections = BTreeMap::new();
     for (variable, mode, value) in [
         ("REPOBOX_LOCAL", BindingMode::Local, local),
         ("REPOBOX_BRANCH", BindingMode::Branch, branch),
+        ("REPOBOX_IMAGE", BindingMode::Image, image),
     ] {
         let Some(value) = value else {
             continue;
@@ -800,6 +815,609 @@ fn environment_mode_selections(
         }
     }
     Ok(selections)
+}
+
+fn environment_mode_selections_from_os() -> Result<BTreeMap<String, BindingMode>> {
+    let local = env::var_os("REPOBOX_LOCAL").map(|value| value.to_string_lossy().into_owned());
+    let branch = env::var_os("REPOBOX_BRANCH").map(|value| value.to_string_lossy().into_owned());
+    let image = env::var_os("REPOBOX_IMAGE").map(|value| value.to_string_lossy().into_owned());
+    environment_mode_selections(local.as_deref(), branch.as_deref(), image.as_deref())
+}
+
+fn pin_image_bindings(manifest: &WorkspaceConfig, table: &mut BindingTable) -> Result<()> {
+    for binding in &mut table.bindings {
+        if binding.wire.mode != BindingMode::Image {
+            continue;
+        }
+        if binding.wire.kind != BindingKind::Code {
+            return Err(image_mode_illegal_for_state(&binding.wire.name));
+        }
+        let config = manifest.bindings.get(&binding.wire.name).ok_or_else(|| {
+            StackErrorCode::ImageReferenceIncomplete.error(format!(
+                "code binding `{}` has no image block in {}",
+                binding.wire.name,
+                workspace::WORKSPACE_FILE_NAME
+            ))
+        })?;
+        let image = config.image.as_ref().ok_or_else(|| {
+            StackErrorCode::ImageReferenceIncomplete.error(format!(
+                "code binding `{}` has no image block in {}",
+                binding.wire.name,
+                workspace::WORKSPACE_FILE_NAME
+            ))
+        })?;
+        image.validate(&binding.wire.name)?;
+        let digest = resolve_image_digest(image)?;
+        binding.wire.image_digest = Some(digest);
+    }
+    Ok(())
+}
+
+/// How much of the child environment is known at a given build-argument audit.
+///
+/// `stack up` audits twice: once from the manifest alone (before secrets are
+/// materialized) and once against the resolved child environment. Only the
+/// second pass can tell "this `build_arg` has no value" apart from "this
+/// `build_arg` has no value *yet*", so only the second pass refuses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BuildArgAudit {
+    Manifest,
+    Resolved,
+}
+
+fn enforce_pinned_image_build_args(
+    manifest: &WorkspaceConfig,
+    table: &BindingTable,
+    resolved_env: Option<&BTreeMap<String, String>>,
+    master_key: Option<&str>,
+) -> Result<()> {
+    let audit = if resolved_env.is_some() {
+        BuildArgAudit::Resolved
+    } else {
+        BuildArgAudit::Manifest
+    };
+    for binding in &table.bindings {
+        if binding.wire.mode != BindingMode::Image {
+            continue;
+        }
+        let Some(digest) = binding.wire.image_digest.as_deref() else {
+            continue;
+        };
+        let Some(config) = manifest.bindings.get(&binding.wire.name) else {
+            continue;
+        };
+        let Some(image) = config.image.as_ref() else {
+            continue;
+        };
+        let resolved = resolve_image_build_arg_values(
+            config,
+            manifest,
+            &table.environment,
+            resolved_env,
+            master_key,
+            audit,
+        )?;
+        enforce_image_build_arg_match(config, image, digest, &resolved, audit)?;
+    }
+    Ok(())
+}
+
+fn resolve_image_build_arg_values(
+    binding: &workspace::BindingConfig,
+    manifest: &WorkspaceConfig,
+    environment: &str,
+    resolved_env: Option<&BTreeMap<String, String>>,
+    master_key: Option<&str>,
+    audit: BuildArgAudit,
+) -> Result<BTreeMap<String, String>> {
+    let mut values = BTreeMap::new();
+    for (name, config) in &binding.env {
+        if !config.build_arg {
+            continue;
+        }
+        if let Some(value) = resolved_env.and_then(|variables| variables.get(name)) {
+            values.insert(name.clone(), value.clone());
+            continue;
+        }
+        if let Some(value) = config.value.as_deref() {
+            // A `{binding.url}`-style value only becomes concrete once it is
+            // expanded against the resolved binding table. Comparing the raw
+            // template with the image's baked value would report a mismatch
+            // that says nothing about the image, so leave it to the resolved
+            // pass, which reads the expanded value out of the environment.
+            if !build_arg_value_is_unexpanded_template(value) {
+                values.insert(name.clone(), value.to_owned());
+            }
+            continue;
+        }
+        if config.generated.is_some() {
+            // The manifest pass runs before the master key is materialized, so
+            // a generated build_arg is simply not derivable yet; refusing here
+            // would fail every `--image` start that bakes a generated secret.
+            let Some(master_key) = master_key.filter(|value| !value.is_empty()) else {
+                if audit == BuildArgAudit::Manifest {
+                    continue;
+                }
+                return Err(RepoboxError::new(
+                    ErrorKind::Usage,
+                    "workspace_master_key_missing",
+                    "REPOBOX_WORKSPACE_MASTER_KEY is absent from preprod:/repobox and the local cache",
+                )
+                .with_suggestion(
+                    "Run `infisical run --env=preprod --path=/repobox -- repobox stack up --no-input` so the machine identity can supply the workspace master key.",
+                ));
+            };
+            values.insert(
+                name.clone(),
+                derive_stable_secret(
+                    master_key.as_bytes(),
+                    manifest.workspace.id,
+                    environment,
+                    name,
+                ),
+            );
+        }
+    }
+    Ok(values)
+}
+
+/// True when a manifest `value` still carries `{...}` template references, so
+/// its final form is unknowable until the binding table expands it.
+///
+/// A value that parses as a JSON literal is not a template, matching how
+/// [`expand_template_value`] classifies the same input.
+fn build_arg_value_is_unexpanded_template(value: &str) -> bool {
+    let trimmed = value.trim_start();
+    if matches!(trimmed.as_bytes().first(), Some(b'{' | b'['))
+        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+    {
+        return false;
+    }
+    value.contains('{')
+}
+
+fn image_binding_services(
+    manifest: &WorkspaceConfig,
+    table: &BindingTable,
+    variables: &BTreeMap<String, String>,
+) -> Result<Vec<ImageBindingService>> {
+    let mut services = Vec::new();
+    for binding in &table.bindings {
+        if binding.wire.mode != BindingMode::Image {
+            continue;
+        }
+        let digest = binding.wire.image_digest.as_deref().ok_or_else(|| {
+            StackErrorCode::ImageDigestUnresolved.error(format!(
+                "image binding `{}` has no pinned digest",
+                binding.wire.name
+            ))
+        })?;
+        let config = manifest.bindings.get(&binding.wire.name).ok_or_else(|| {
+            StackErrorCode::ImageReferenceIncomplete.error(format!(
+                "code binding `{}` has no image block in {}",
+                binding.wire.name,
+                workspace::WORKSPACE_FILE_NAME
+            ))
+        })?;
+        let image = config.image.as_ref().ok_or_else(|| {
+            StackErrorCode::ImageReferenceIncomplete.error(format!(
+                "code binding `{}` has no image block in {}",
+                binding.wire.name,
+                workspace::WORKSPACE_FILE_NAME
+            ))
+        })?;
+        services.push(ImageBindingService {
+            name: binding.wire.name.clone(),
+            registry: image.registry.trim().to_owned(),
+            repository: image.repository.trim().to_owned(),
+            digest: digest.to_owned(),
+            environment: variables.clone(),
+            published_port: binding
+                .wire
+                .url
+                .as_deref()
+                .and_then(published_port_from_binding_url),
+        });
+    }
+    Ok(services)
+}
+
+fn published_port_from_binding_url(url: &str) -> Option<u16> {
+    url::Url::parse(url).ok().and_then(|parsed| parsed.port())
+}
+
+/// The Compose project that owns this workspace's image-binding containers.
+///
+/// Deliberately *not* `provider_branch_name`: the local-state supervisor owns a
+/// managed Compose project under that exact name, and an image-binding start is
+/// unmanaged, so it passes `--remove-orphans`. Sharing one project would make
+/// starting an image binding prune the local state containers — a service that
+/// project owns but this Compose file never declares.
+fn image_binding_project_name(context: &WorkspaceContext, environment: &str) -> Result<String> {
+    Ok(format!(
+        "{}-img",
+        provider_branch_name(context.config.workspace.id, environment)?
+    ))
+}
+
+fn compose_runtime_for_image_bindings(
+    context: &WorkspaceContext,
+    environment: &str,
+    services: Vec<ImageBindingService>,
+) -> Result<ComposeRuntime> {
+    let project_name = image_binding_project_name(context, environment)?;
+    Ok(ComposeRuntime::new(
+        &context.workspace_root,
+        Vec::new(),
+        Vec::new(),
+        project_name,
+        BTreeSet::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .with_image_bindings(services))
+}
+
+/// Build the Compose runtime for this table's image bindings, before starting
+/// it, so the caller holds the handle that can stop whatever the start leaves
+/// behind.
+fn image_binding_runtime(
+    context: &WorkspaceContext,
+    table: &BindingTable,
+    variables: &BTreeMap<String, String>,
+) -> Result<Option<ComposeRuntime>> {
+    let services = image_binding_services(&context.config, table, variables)?;
+    if services.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(compose_runtime_for_image_bindings(
+        context,
+        &table.environment,
+        services,
+    )?))
+}
+
+/// Unwind a launch that failed once the image runtime was started.
+///
+/// The container is stopped *before* the durable state that records it is
+/// removed. If that stop fails the container is still running, so the Native
+/// supervisors and the Compose group are reconciled without discarding the
+/// state — a later `repobox stack down` is then still able to reach the
+/// container.
+///
+/// Returns the stop result and the rollback result separately so the caller
+/// keeps its existing cancel-then-drain ordering and error precedence.
+async fn unwind_started_image_launch(
+    state_path: &Path,
+    invocation_identity: &StackInvocationIdentity,
+    image_runtime: Option<&ComposeRuntime>,
+    runtime: Option<&RuntimeSupervisor>,
+    cancellation: &OperationCancellation,
+) -> (Result<()>, Result<()>) {
+    // The image runtime started last, so it unwinds first.
+    let stopped = stop_started_image_runtime(image_runtime).await;
+    let cleanup = if stopped.is_ok() {
+        cleanup_failed_stack_launch(state_path, invocation_identity, runtime, cancellation).await
+    } else {
+        let process_cleanup =
+            match stop_registered_supervisors(state_path, invocation_identity).await {
+                // The supervisors are stopped, so their journal records now
+                // describe processes that are gone — and `stack down` refuses to
+                // touch a journaled supervisor it cannot prove ownership of, which
+                // would block the very retry this state was kept for. Dropping the
+                // records leaves a state whose only live resource is the container.
+                Ok(true) => forget_registered_processes(state_path, invocation_identity),
+                Ok(false) => Ok(()),
+                Err(error) => Err(error),
+            };
+        let runtime_cleanup =
+            cleanup_runtime_supervisor(state_path, invocation_identity, runtime, cancellation)
+                .await;
+        combined_rollback_outcome(process_cleanup, runtime_cleanup)
+    };
+    (stopped, cleanup)
+}
+
+/// Stop exactly the image containers this invocation started.
+///
+/// A failed `stack up` cleans up its native supervisors; without this the
+/// digest-pinned Compose container started moments earlier would survive the
+/// failure and keep serving a stack that never came up.
+async fn stop_started_image_runtime(runtime: Option<&ComposeRuntime>) -> Result<()> {
+    match runtime {
+        Some(runtime) => runtime.stop_quiet().await,
+        None => Ok(()),
+    }
+}
+
+async fn stop_image_bindings_from_status(
+    context: &WorkspaceContext,
+    status: &StackStatus,
+) -> Result<()> {
+    let mut services = Vec::new();
+    for binding in &status.bindings {
+        if binding.binding.mode != BindingMode::Image {
+            continue;
+        }
+        let Some(digest) = binding.binding.image_digest.as_deref() else {
+            continue;
+        };
+        let Some(image) = context
+            .config
+            .bindings
+            .get(&binding.binding.name)
+            .and_then(|config| config.image.as_ref())
+        else {
+            // The stack state says this container is running, and the manifest
+            // that described it is gone. Skipping would report a clean
+            // `stack down` over a live container; refusing here leaves the
+            // stack state on disk so a restored manifest can still stop it.
+            return Err(StackErrorCode::ImageReferenceIncomplete.error(format!(
+                "image binding `{}` is recorded in the stack state but {} no longer describes its image; the stack state was kept so its container is not abandoned",
+                binding.binding.name,
+                workspace::WORKSPACE_FILE_NAME
+            )));
+        };
+        services.push(ImageBindingService {
+            name: binding.binding.name.clone(),
+            registry: image.registry.trim().to_owned(),
+            repository: image.repository.trim().to_owned(),
+            digest: digest.to_owned(),
+            environment: BTreeMap::new(),
+            published_port: binding
+                .binding
+                .url
+                .as_deref()
+                .and_then(published_port_from_binding_url),
+        });
+    }
+    if services.is_empty() {
+        return Ok(());
+    }
+    compose_runtime_for_image_bindings(context, &status.environment, services)?
+        .stop_quiet()
+        .await
+}
+
+fn resolve_image_digest(image: &workspace::ImageBindingConfig) -> Result<String> {
+    if let Some(digest) = image
+        .digest
+        .as_deref()
+        .map(str::trim)
+        .filter(|digest| !digest.is_empty())
+    {
+        return Ok(workspace::normalize_image_digest(digest));
+    }
+    let tag = image
+        .tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .ok_or_else(|| {
+            StackErrorCode::ImageReferenceIncomplete.error("image block requires a tag or digest")
+        })?;
+    let reference = format!(
+        "{}/{}:{tag}",
+        image.registry.trim(),
+        image.repository.trim()
+    );
+    inspect_image_digest(&reference)
+}
+
+fn inspect_image_digest(reference: &str) -> Result<String> {
+    let output = std::process::Command::new("docker")
+        .args([
+            "buildx",
+            "imagetools",
+            "inspect",
+            reference,
+            "--format",
+            "{{.Manifest.Digest}}",
+        ])
+        .output()
+        .map_err(|error| image_digest_unresolved(reference, error))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(classify_image_inspect_failure(reference, &stderr));
+    }
+    let digest = String::from_utf8_lossy(&output.stdout);
+    let digest = digest.trim();
+    if digest.is_empty() {
+        return Err(image_digest_unresolved(
+            reference,
+            "image inspect returned an empty digest",
+        ));
+    }
+    Ok(workspace::normalize_image_digest(digest))
+}
+
+fn inspect_image_build_args(
+    image: &workspace::ImageBindingConfig,
+    digest: &str,
+) -> Result<BTreeMap<String, String>> {
+    let reference = format!(
+        "{}/{}@{}",
+        image.registry.trim(),
+        image.repository.trim(),
+        digest
+    );
+    let output = std::process::Command::new("docker")
+        .args([
+            "buildx",
+            "imagetools",
+            "inspect",
+            &reference,
+            "--format",
+            "{{json .Image}}",
+        ])
+        .output()
+        .map_err(|error| image_digest_unresolved(&reference, error))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(classify_image_inspect_failure(&reference, &stderr));
+    }
+    Ok(parse_image_build_args(&output.stdout))
+}
+
+fn parse_image_build_args(raw: &[u8]) -> BTreeMap<String, String> {
+    let value: serde_json::Value = serde_json::from_slice(raw).unwrap_or(serde_json::Value::Null);
+    if image_inspect_is_raw_manifest(&value) {
+        return BTreeMap::new();
+    }
+    let Some(config) = image_inspect_config(&value) else {
+        return BTreeMap::new();
+    };
+    let mut baked = BTreeMap::new();
+    if let Some(env) = config
+        .get("Env")
+        .or_else(|| config.get("env"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for entry in env {
+            let Some(entry) = entry.as_str() else {
+                continue;
+            };
+            if let Some((name, value)) = entry.split_once('=') {
+                baked.insert(name.to_owned(), value.to_owned());
+            }
+        }
+    }
+    if let Some(labels) = config
+        .get("Labels")
+        .or_else(|| config.get("labels"))
+        .and_then(serde_json::Value::as_object)
+    {
+        for (key, value) in labels {
+            let Some(name) = key.strip_prefix("org.repobox.build_arg.") else {
+                continue;
+            };
+            let Some(value) = value.as_str() else {
+                continue;
+            };
+            baked
+                .entry(name.to_owned())
+                .or_insert_with(|| value.to_owned());
+        }
+    }
+    baked
+}
+
+fn image_inspect_is_raw_manifest(value: &serde_json::Value) -> bool {
+    let Some(config) = value.get("config").or_else(|| value.get("Config")) else {
+        return false;
+    };
+    config.get("mediaType").is_some()
+        && config.get("digest").is_some()
+        && config.get("Env").is_none()
+        && config.get("env").is_none()
+        && config.get("Labels").is_none()
+        && config.get("labels").is_none()
+}
+
+fn image_inspect_config(value: &serde_json::Value) -> Option<&serde_json::Value> {
+    if let Some(config) = value.get("config").or_else(|| value.get("Config"))
+        && (config.get("Env").is_some()
+            || config.get("env").is_some()
+            || config.get("Labels").is_some()
+            || config.get("labels").is_some())
+    {
+        return Some(config);
+    }
+    if value.get("Env").is_some()
+        || value.get("env").is_some()
+        || value.get("Labels").is_some()
+        || value.get("labels").is_some()
+    {
+        return Some(value);
+    }
+    None
+}
+
+fn enforce_image_build_arg_match(
+    binding: &workspace::BindingConfig,
+    image: &workspace::ImageBindingConfig,
+    digest: &str,
+    resolved_values: &BTreeMap<String, String>,
+    audit: BuildArgAudit,
+) -> Result<()> {
+    let build_args = binding
+        .env
+        .iter()
+        .filter(|(_, value)| value.build_arg)
+        .collect::<Vec<_>>();
+    if build_args.is_empty() {
+        return Ok(());
+    }
+    let baked = inspect_image_build_args(image, digest)?;
+    compare_image_build_args(binding, &baked, resolved_values, audit)
+}
+
+fn compare_image_build_args(
+    binding: &workspace::BindingConfig,
+    baked: &BTreeMap<String, String>,
+    resolved_values: &BTreeMap<String, String>,
+    audit: BuildArgAudit,
+) -> Result<()> {
+    let mut redactor = repobox_core::redaction::SecretRedactor::default();
+    for name in binding
+        .env
+        .iter()
+        .filter(|(_, value)| value.build_arg)
+        .map(|(name, _)| name)
+    {
+        // `resolve_image_build_arg_values` is the single source of truth for
+        // what this stack would actually pass; falling back to the raw manifest
+        // value here would compare an unexpanded template.
+        let resolved = resolved_values.get(name).cloned();
+        let expected = baked.get(name);
+        let Some(expected) = expected else {
+            return Err(StackErrorCode::ImageBuildArgMismatch.error(format!(
+                "build_arg `{name}` has no baked image config value and no explicit manifest expectation"
+            )));
+        };
+        let Some(resolved) = resolved else {
+            // Once the child environment is resolved, a declared build_arg with
+            // no value anywhere cannot be proven equal to what the image baked,
+            // so the pinned image is refused instead of started unverified.
+            if audit == BuildArgAudit::Manifest {
+                continue;
+            }
+            return Err(StackErrorCode::ImageBuildArgMismatch.error(format!(
+                "build_arg `{name}` resolves to no value in this environment but the pinned image baked one"
+            )));
+        };
+        redactor.add(&resolved);
+        redactor.add(expected);
+        if resolved != *expected {
+            return Err(StackErrorCode::ImageBuildArgMismatch.error(format!(
+                "build_arg `{name}` resolved to `{}` but the pinned image baked `{}`",
+                redactor.redact(&resolved),
+                redactor.redact(expected)
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn classify_image_inspect_failure(reference: &str, stderr: &str) -> RepoboxError {
+    let lowered = stderr.to_ascii_lowercase();
+    if lowered.contains("unauthorized")
+        || lowered.contains("authentication")
+        || lowered.contains("denied")
+        || lowered.contains("forbidden")
+        || lowered.contains("401")
+        || lowered.contains("403")
+    {
+        return StackErrorCode::ImageRegistryUnauthenticated
+            .error(format!("registry rejected credentials for `{reference}`"));
+    }
+    image_digest_unresolved(reference, stderr.trim())
+}
+
+fn image_digest_unresolved(reference: &str, detail: impl std::fmt::Display) -> RepoboxError {
+    StackErrorCode::ImageDigestUnresolved.error(format!(
+        "could not resolve a digest for `{reference}`: {detail}"
+    ))
 }
 
 fn insert_mode_selection(
@@ -860,7 +1478,7 @@ fn resolve_selected_modes(
                 .as_ref()
                 .map(|endpoint| (Some(endpoint.url.clone()), endpoint.health.clone()))
                 .unwrap_or_default(),
-            BindingMode::Local => binding
+            BindingMode::Local | BindingMode::Image => binding
                 .local
                 .as_ref()
                 .map(|recipe| (recipe.url.clone(), recipe.health.clone()))
@@ -891,6 +1509,7 @@ fn resolve_selected_modes(
                 namespace: None,
                 guard: None,
                 publishes: BTreeMap::new(),
+                image_digest: None,
             },
             role: Some(binding.role),
             consumes: binding.consumes.clone(),
@@ -927,6 +1546,7 @@ fn resolve_selected_modes(
                 namespace: binding.namespace_env.as_ref().map(|_| namespace.clone()),
                 guard: None,
                 publishes: BTreeMap::new(),
+                image_digest: None,
             },
             role: None,
             consumes: binding.consumes.clone(),
@@ -1035,7 +1655,7 @@ fn compute_state_reachability(table: &BindingTable) -> Result<StateReachability>
         .bindings
         .iter()
         .filter(|binding| {
-            binding.wire.kind == BindingKind::Code && binding.wire.mode == BindingMode::Local
+            binding.wire.kind == BindingKind::Code && is_local_workload(binding.wire.mode)
         })
         .map(|binding| binding.wire.name.clone())
         .collect::<BTreeSet<_>>();
@@ -1043,7 +1663,7 @@ fn compute_state_reachability(table: &BindingTable) -> Result<StateReachability>
         let binding = bindings
             .get(root.as_str())
             .expect("local root is present in binding index");
-        if !binding.local_exec_complete {
+        if binding.wire.mode == BindingMode::Local && !binding.local_exec_complete {
             return Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
                 "reachable local code binding `{root}` requires a non-empty local exec recipe"
             )));
@@ -1111,8 +1731,7 @@ fn apply_guards(
         .bindings
         .iter()
         .filter(|binding| {
-            binding.role == Some(BindingRole::QueueConsumer)
-                && binding.wire.mode == BindingMode::Local
+            binding.role == Some(BindingRole::QueueConsumer) && is_local_workload(binding.wire.mode)
         })
         .map(|binding| (binding.wire.name.clone(), binding.consumes.clone()))
         .collect::<Vec<_>>();
@@ -1210,7 +1829,7 @@ fn apply_guards(
         .bindings
         .iter()
         .filter(|binding| {
-            binding.wire.kind == BindingKind::Code && binding.wire.mode == BindingMode::Local
+            binding.wire.kind == BindingKind::Code && is_local_workload(binding.wire.mode)
         })
         .map(|binding| binding.wire.name.clone())
         .collect::<BTreeSet<_>>();
@@ -1369,6 +1988,9 @@ fn selected_mode(
 }
 
 fn validate_mode_for_kind(name: &str, kind: BindingKind, mode: BindingMode) -> Result<()> {
+    if kind == BindingKind::State && mode == BindingMode::Image {
+        return Err(image_mode_illegal_for_state(name));
+    }
     let legal = match kind {
         BindingKind::Code => mode != BindingMode::Branch,
         BindingKind::State => mode != BindingMode::Hosted,
@@ -1916,7 +2538,9 @@ fn apply_state_attachment_values(
                     })?;
                     insert_environment_value(variables, layers, name, url, LAYER_ATTACHMENT);
                 }
-                BindingMode::Hosted => unreachable!("hosted mode is illegal for state bindings"),
+                BindingMode::Hosted | BindingMode::Image => {
+                    unreachable!("hosted and image modes are illegal for state bindings")
+                }
             }
         }
     }
@@ -2748,7 +3372,7 @@ fn stack_plan(
             suggestion: None,
         })
         .collect();
-    let provider_calls = if table.bindings.iter().any(|binding| {
+    let mut provider_calls = if table.bindings.iter().any(|binding| {
         binding.wire.kind == repobox_core::stack::BindingKind::State
             && table.reachability.contains(&binding.wire.name)
             && binding.wire.mode == BindingMode::Branch
@@ -2770,6 +3394,31 @@ fn stack_plan(
     } else {
         Vec::new()
     };
+    for binding in &table.bindings {
+        if binding.wire.mode != BindingMode::Image {
+            continue;
+        }
+        let Some(digest) = binding.wire.image_digest.as_deref() else {
+            continue;
+        };
+        let Some(image) = context
+            .config
+            .bindings
+            .get(&binding.wire.name)
+            .and_then(|config| config.image.as_ref())
+        else {
+            continue;
+        };
+        provider_calls.push(PlannedCall {
+            provider: "registry".to_owned(),
+            action: "pull".to_owned(),
+            resource: format!(
+                "{}/{}@{digest}",
+                image.registry.trim(),
+                image.repository.trim()
+            ),
+        });
+    }
     StackPlan {
         operation: operation.to_owned(),
         workspace: table.workspace.clone(),
@@ -4169,6 +4818,16 @@ fn remove_stack_state_if_invocation_matches(
     Ok(true)
 }
 
+/// Whether this state records image bindings whose containers may be running.
+///
+/// The digest is what `stop_image_bindings_from_status` needs to reach them, so
+/// a binding without one was never started.
+fn state_records_started_image_bindings(state: &PersistedStackState) -> bool {
+    state.status.bindings.iter().any(|binding| {
+        binding.binding.mode == BindingMode::Image && binding.binding.image_digest.is_some()
+    })
+}
+
 async fn ensure_stack_state_absent(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -4191,6 +4850,16 @@ async fn ensure_stack_state_absent(path: &Path) -> Result<()> {
                 )));
             }
             if intent_only || no_registered_processes {
+                // "No supervisors" stopped meaning "nothing is running" when
+                // image mode arrived: an image-backed stack owns containers
+                // that no supervisor represents, and this journal is the only
+                // record of them. Dropping it would orphan them silently.
+                if state.launch_complete && state_records_started_image_bindings(&state) {
+                    return Err(invalid_stack_state(format!(
+                        "durable stack state at {} records digest-pinned image containers; run `repobox stack down` before starting this stack again",
+                        path.display()
+                    )));
+                }
                 return remove_stack_state(path);
             }
             let mut any_live_supervisor = false;
@@ -4252,27 +4921,18 @@ async fn cleanup_registered_supervisors(
     path: &Path,
     expected: &StackInvocationIdentity,
 ) -> Result<()> {
-    let Some(mut registered) = with_stack_lock(path, || {
-        read_stack_state_if_invocation_matches(path, expected)
-    })?
-    else {
+    if !stop_registered_supervisors(path, expected).await? {
+        // No state belongs to this invocation, so there is nothing to remove
+        // and nothing to re-read under the lock.
         return Ok(());
-    };
-    registered
-        .processes
-        .retain(|process| process.phase != PersistedProcessPhase::Pending);
-    if !registered.processes.is_empty() {
-        // Shutdown is permitted only after the durable PID/start-identity pair
-        // has been re-read and verified. Unregistered supervisors observe the
-        // missing journal and exit without ever starting their workload.
-        // An already-gone supervisor is treated as stopped; leftover descendants
-        // are reaped only with journaled group-guard / start-identity authority.
-        stop_persisted_processes(path, &registered).await?;
     }
     with_stack_lock(path, || {
         let Some(current) = read_stack_state_if_invocation_matches(path, expected)? else {
             return Ok(());
         };
+        // A runtime whose cleanup is not yet proven still needs the journal to
+        // find its exact-owned resources again, so the state outlives the
+        // supervisors that have already stopped.
         if current
             .runtimes
             .iter()
@@ -4285,6 +4945,54 @@ async fn cleanup_registered_supervisors(
     })
 }
 
+/// Drop this invocation's supervisor records while keeping the state itself.
+///
+/// Used after the supervisors are stopped but something the state still
+/// describes — an image container whose stop failed — is running. The records
+/// would otherwise make `stack down` refuse before it reaches that container:
+/// it proves ownership of every journaled supervisor first, and these are gone.
+/// Clearing them does not change the invocation identity, so the retained state
+/// is still removable by its owner.
+fn forget_registered_processes(path: &Path, expected: &StackInvocationIdentity) -> Result<()> {
+    with_stack_lock(path, || {
+        let Some(mut state) = read_stack_state_if_invocation_matches(path, expected)? else {
+            return Ok(());
+        };
+        state.processes.clear();
+        write_stack_state(path, &state)
+    })
+}
+
+/// Stop this invocation's registered supervisors and keep the durable state.
+///
+/// Returns whether state belonging to this invocation was found. Callers that
+/// still have something running which only the state can find again — an image
+/// container whose stop failed — use this instead of
+/// [`cleanup_registered_supervisors`].
+async fn stop_registered_supervisors(
+    path: &Path,
+    expected: &StackInvocationIdentity,
+) -> Result<bool> {
+    let Some(mut registered) = with_stack_lock(path, || {
+        read_stack_state_if_invocation_matches(path, expected)
+    })?
+    else {
+        return Ok(false);
+    };
+    registered
+        .processes
+        .retain(|process| process.phase != PersistedProcessPhase::Pending);
+    if !registered.processes.is_empty() {
+        // Shutdown is permitted only after the durable PID/start-identity pair
+        // has been re-read and verified. Unregistered supervisors observe the
+        // missing journal and exit without ever starting their workload.
+        // An already-gone supervisor is treated as stopped; leftover descendants
+        // are reaped only with journaled group-guard / start-identity authority.
+        stop_persisted_processes(path, &registered).await?;
+    }
+    Ok(true)
+}
+
 async fn cleanup_failed_stack_launch(
     path: &Path,
     expected: &StackInvocationIdentity,
@@ -4294,16 +5002,37 @@ async fn cleanup_failed_stack_launch(
     // Compose starts before the individual Native workloads, so rollback must first reconcile
     // every registered Native supervisor and only then destructively clean the Compose group.
     let process_cleanup = cleanup_registered_supervisors(path, expected).await;
-    let runtime_cleanup = match runtime {
+    let runtime_cleanup = cleanup_runtime_supervisor(path, expected, runtime, cancellation).await;
+    combined_rollback_outcome(process_cleanup, runtime_cleanup)?;
+    with_stack_lock(path, || {
+        remove_stack_state_if_invocation_matches(path, expected).map(|_| ())
+    })
+}
+
+async fn cleanup_runtime_supervisor(
+    path: &Path,
+    expected: &StackInvocationIdentity,
+    runtime: Option<&RuntimeSupervisor>,
+    cancellation: &OperationCancellation,
+) -> Result<()> {
+    match runtime {
         Some(runtime) => {
             cleanup_runtime_supervisor_and_persist(path, expected, runtime, cancellation).await
         }
         None => Ok(()),
-    };
+    }
+}
+
+/// Fold the Native and Compose rollback outcomes into one result.
+///
+/// A failure on either side is reported as-is; when both fail the combined
+/// refusal names both codes so neither rollback is silently lost.
+fn combined_rollback_outcome(
+    process_cleanup: Result<()>,
+    runtime_cleanup: Result<()>,
+) -> Result<()> {
     match (process_cleanup, runtime_cleanup) {
-        (Ok(()), Ok(())) => with_stack_lock(path, || {
-            remove_stack_state_if_invocation_matches(path, expected).map(|_| ())
-        }),
+        (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
         (Err(native), Err(compose)) => {
             Err(StackErrorCode::RuntimeSupervisorStopFailed.error(format!(
@@ -6394,13 +7123,8 @@ pub(crate) async fn dispatch_with_workspace_branch(
             )
             .await?;
             let flags = explicit_mode_selections(&args)?;
-            let local =
-                env::var_os("REPOBOX_LOCAL").map(|value| value.to_string_lossy().into_owned());
-            let branch =
-                env::var_os("REPOBOX_BRANCH").map(|value| value.to_string_lossy().into_owned());
-            let environment_selections =
-                environment_mode_selections(local.as_deref(), branch.as_deref())?;
-            let table = resolve_modes(
+            let environment_selections = environment_mode_selections_from_os()?;
+            let mut table = resolve_modes(
                 &context.config,
                 &environment,
                 &ModeSelections {
@@ -6413,6 +7137,8 @@ pub(crate) async fn dispatch_with_workspace_branch(
             require_write_escalation_approval(cli, args.write)?;
             let (attachments, generated_config) =
                 prepare_stack_attachments(&context, &table, true)?;
+            pin_image_bindings(&context.config, &mut table)?;
+            enforce_pinned_image_build_args(&context.config, &table, None, None)?;
 
             if cli.dry_run {
                 let plan = stack_plan(
@@ -6506,6 +7232,12 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 generated_config.as_ref(),
             );
             output.stream("plan", &plan)?;
+            enforce_pinned_image_build_args(
+                &context.config,
+                &table,
+                Some(&environment.variables),
+                cached_master.as_deref(),
+            )?;
 
             let recipes = local_exec_recipes(&context, &table)?;
             let recorded_at_unix_ms = unix_time_ms()?;
@@ -6796,10 +7528,13 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 tokio::time::sleep(STACK_LOCK_BACKOFF).await;
             }
             let _ = state;
-            while let Some(result) = processes.join_next().await {
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
+            // Built before it is started, so every later failure — including a
+            // partial `compose up` — unwinds through the same path that stops
+            // the image container before the state recording it is removed.
+            let image_runtime =
+                match image_binding_runtime(&context, &table, &environment.variables) {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
                         let cleanup = cleanup_failed_stack_launch(
                             &state_path,
                             &invocation_identity,
@@ -6812,10 +7547,32 @@ pub(crate) async fn dispatch_with_workspace_branch(
                         cleanup?;
                         return Err(error);
                     }
-                    Err(error) => {
-                        let cleanup = cleanup_failed_stack_launch(
+                };
+            if let Some(runtime) = image_runtime.as_ref()
+                && let Err(error) = runtime.start_quiet(&environment.variables).await
+            {
+                let (stopped, cleanup) = unwind_started_image_launch(
+                    &state_path,
+                    &invocation_identity,
+                    image_runtime.as_ref(),
+                    compose_runtime.as_ref().map(|(supervisor, _)| supervisor),
+                    cancellation,
+                )
+                .await;
+                cancellation.cancel();
+                while processes.join_next().await.is_some() {}
+                cleanup?;
+                stopped?;
+                return Err(error);
+            }
+            while let Some(result) = processes.join_next().await {
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        let (stopped, cleanup) = unwind_started_image_launch(
                             &state_path,
                             &invocation_identity,
+                            image_runtime.as_ref(),
                             compose_runtime.as_ref().map(|(supervisor, _)| supervisor),
                             cancellation,
                         )
@@ -6823,6 +7580,22 @@ pub(crate) async fn dispatch_with_workspace_branch(
                         cancellation.cancel();
                         while processes.join_next().await.is_some() {}
                         cleanup?;
+                        stopped?;
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        let (stopped, cleanup) = unwind_started_image_launch(
+                            &state_path,
+                            &invocation_identity,
+                            image_runtime.as_ref(),
+                            compose_runtime.as_ref().map(|(supervisor, _)| supervisor),
+                            cancellation,
+                        )
+                        .await;
+                        cancellation.cancel();
+                        while processes.join_next().await.is_some() {}
+                        cleanup?;
+                        stopped?;
                         return Err(RepoboxError::new(
                             ErrorKind::Runtime,
                             "native_runtime_failed",
@@ -6832,6 +7605,9 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 }
             }
             if !args.detach {
+                // Reverse start order: the image runtime came up after the
+                // Compose group, so it is stopped before that group's cleanup.
+                stop_started_image_runtime(image_runtime.as_ref()).await?;
                 if let Some((supervisor, _)) = &compose_runtime {
                     cleanup_runtime_supervisor_and_persist(
                         &state_path,
@@ -6867,16 +7643,12 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 cli.dry_run,
             )
             .await?;
-            let local =
-                env::var_os("REPOBOX_LOCAL").map(|value| value.to_string_lossy().into_owned());
-            let branch =
-                env::var_os("REPOBOX_BRANCH").map(|value| value.to_string_lossy().into_owned());
             let table = resolve_modes(
                 &context.config,
                 &environment,
                 &ModeSelections {
                     flags: BTreeMap::new(),
-                    env: environment_mode_selections(local.as_deref(), branch.as_deref())?,
+                    env: environment_mode_selections_from_os()?,
                 },
                 cli.yes,
             )?;
@@ -7041,6 +7813,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 if !registered.processes.is_empty() {
                     stop_persisted_processes(&state_path, &registered).await?;
                 }
+                stop_image_bindings_from_status(&context, &state.status).await?;
                 with_stack_lock(&state_path, || {
                     let current = read_stack_state(&state_path)?;
                     if current.invocation_identity() != invocation_identity {
@@ -7428,7 +8201,7 @@ mod tests {
     use repobox_core::stack_errors::StackErrorCode;
     use repobox_core::workspace::{
         BindingMode as WorkspaceBindingMode, BindingRole, EnvValueConfig, GeneratedSecretConfig,
-        StateEnvBinding, StateLocalConfig, WorkspaceConfig,
+        ImageBindingConfig, StateEnvBinding, StateLocalConfig, WorkspaceConfig,
     };
     use repobox_core::{ErrorKind, RepoboxError, Result};
     use tempfile::tempdir;
@@ -8914,13 +9687,15 @@ services:
     }
 
     use super::{
-        AttachmentConfig, BaseBundleRef, BindingObservation, BindingTable, GuardOutcome,
-        GuardSeverity, ModeSelections, ResolutionActivityCounters, ResolvedBinding,
+        AttachmentConfig, BaseBundleRef, BindingObservation, BindingTable, BuildArgAudit,
+        GuardOutcome, GuardSeverity, ModeSelections, ResolutionActivityCounters, ResolvedBinding,
         SERVICE_CONFIG_ENV, SERVICE_CONFIG_OUTPUT_FILE, SERVICE_CONFIG_SOURCE_FILE,
-        StateReachability, WorkspaceContext, affirmative_response, environment_mode_selections,
-        expand_templates, explicit_mode_selections, generate_service_config, plan_service_config,
-        planned_stack_environment, prepare_service_config, reject_shared_migration, resolve_modes,
-        resolve_modes_with_activity_counters, resolve_stack_environment,
+        StateReachability, WorkspaceContext, affirmative_response, compare_image_build_args,
+        environment_mode_selections, expand_templates, explicit_mode_selections,
+        generate_service_config, image_binding_services, image_inspect_is_raw_manifest,
+        parse_image_build_args, pin_image_bindings, plan_service_config, planned_stack_environment,
+        prepare_service_config, reject_shared_migration, resolve_image_build_arg_values,
+        resolve_modes, resolve_modes_with_activity_counters, resolve_stack_environment,
         resolved_environment_assignments, stack_plan, stack_status_from_table,
         validate_explicit_mode_flags, validate_write_escalation_mode,
     };
@@ -9238,6 +10013,7 @@ services:
                         override_command: None,
                     }),
                     publishes: BTreeMap::new(),
+                    image_digest: None,
                 },
                 role: Some(BindingRole::Http),
                 consumes: vec![STATUS_PRIVATE_SENTINEL.to_owned()],
@@ -9442,6 +10218,94 @@ services:
         ] {
             assert!(!serialized.contains(forbidden), "persisted {forbidden}");
         }
+    }
+
+    /// State kept because an image container is still running must be state
+    /// `stack down` can actually act on: `stack down` proves ownership of every
+    /// journaled supervisor before it reaches the container, and the
+    /// supervisors this invocation just stopped can no longer be proven.
+    #[test]
+    fn retained_state_after_a_failed_image_stop_is_actionable() {
+        let directory = tempdir().expect("create temporary state directory");
+        let state_path = directory.path().join("stack/state.json");
+        let status = super::sanitize_status(stack_status_from_table(
+            &status_table_with_private_metadata(),
+            &BTreeMap::new(),
+        ));
+        let stopped = super::PersistedProcessState {
+            binding: "api".to_owned(),
+            launch_token_sha256: "0".repeat(64),
+            phase: super::PersistedProcessPhase::Running,
+            supervisor_pid: Some(4242),
+            process_group_id: Some(4242),
+            supervisor_start_identity: Some("linux-starttime:123".to_owned()),
+            workload_pid: Some(4243),
+            workload_start_identity: Some("linux-starttime:124".to_owned()),
+            started_at_unix_ms: Some(3),
+            native_control: None,
+        };
+        let state = super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-000000000003".to_owned(),
+            launch_complete: true,
+            status,
+            processes: vec![stopped],
+            runtimes: Vec::new(),
+            recorded_at_unix_ms: 1,
+        };
+        let identity = state.invocation_identity();
+        super::with_stack_lock(&state_path, || {
+            super::write_stack_state(&state_path, &state)
+        })
+        .expect("write launched invocation");
+
+        super::forget_registered_processes(&state_path, &identity)
+            .expect("forget stopped supervisor records");
+
+        let retained = super::with_stack_lock(&state_path, || super::read_stack_state(&state_path))
+            .expect("state survives so the container can still be stopped");
+        assert!(
+            retained.processes.is_empty(),
+            "a gone supervisor left in the journal makes `stack down` refuse before the container"
+        );
+        assert_eq!(
+            retained.invocation_identity(),
+            identity,
+            "forgetting supervisors must not orphan the state from its owner"
+        );
+        assert!(
+            !retained.status.bindings.is_empty(),
+            "the binding rows `stack down` stops image containers from must survive"
+        );
+        assert!(
+            super::with_stack_lock(&state_path, || {
+                super::remove_stack_state_if_invocation_matches(&state_path, &identity)
+            })
+            .expect("owner removes the retained state after a successful retry")
+        );
+    }
+
+    /// The local-state supervisor owns the `provider_branch_name` Compose
+    /// project under a managed start. An image-binding start is unmanaged and
+    /// therefore passes `--remove-orphans`, so sharing that project would make
+    /// `stack up` with an image binding prune the local state containers the
+    /// image Compose file never declares.
+    #[test]
+    fn image_bindings_do_not_share_the_local_state_compose_project() {
+        let context = workspace();
+        let environment = "preprod";
+        let local_states = super::provider_branch_name(context.config.workspace.id, environment)
+            .expect("local-state Compose project");
+        let image = super::image_binding_project_name(&context, environment)
+            .expect("image-binding Compose project");
+        assert_ne!(
+            local_states, image,
+            "an unmanaged image start would orphan-prune the local state containers"
+        );
+        assert!(
+            image.starts_with(&local_states),
+            "image containers must stay inside this workspace and environment's namespace"
+        );
     }
 
     fn state_with_compose_cleanup_authority() -> super::PersistedStackState {
@@ -10968,7 +11832,7 @@ services:
         args.shared.push("api".to_owned());
 
         let flags = explicit_mode_selections(&args).expect("explicit selections");
-        let env = environment_mode_selections(Some("web, worker"), Some("postgres"))
+        let env = environment_mode_selections(Some("web, worker"), Some("postgres"), None)
             .expect("environment selections");
 
         assert_eq!(
@@ -11982,6 +12846,310 @@ services:
                 .iter()
                 .all(|outcome| outcome.guard != GuardCode::NatsRequiredForOutbox)
         );
+    }
+
+    fn with_api_image(config: &mut WorkspaceConfig, digest: &str) {
+        config.bindings.get_mut("api").expect("api fixture").image = Some(ImageBindingConfig {
+            registry: "ghcr.io".to_owned(),
+            repository: "platform/api".to_owned(),
+            tag: Some("preprod".to_owned()),
+            digest: Some(digest.to_owned()),
+        });
+    }
+
+    #[test]
+    fn explicit_flags_reject_image_for_stateful_bindings() {
+        let context = workspace();
+        let mut args = args();
+        args.image.push("postgres".to_owned());
+
+        let error = validate_explicit_mode_flags(&context.config, &args).unwrap_err();
+        assert_eq!(error.code, "image_mode_illegal_for_state");
+        assert_eq!(error.kind, ErrorKind::Usage);
+    }
+
+    #[test]
+    fn image_flag_resolves_code_binding_and_pins_explicit_digest() {
+        let mut config = workspace_config();
+        with_api_image(
+            &mut config,
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        );
+        let selections = ModeSelections {
+            flags: BTreeMap::from([("api".to_owned(), BindingMode::Image)]),
+            env: BTreeMap::new(),
+        };
+        let mut table = resolve_modes(&config, "feature/image-pin", &selections, false)
+            .expect("resolve image mode");
+        pin_image_bindings(&config, &mut table).expect("pin explicit digest");
+        let api = binding(&table, "api");
+        assert_eq!(api.wire.mode, BindingMode::Image);
+        assert_eq!(api.wire.mode_source, ModeSource::Flag);
+        assert_eq!(
+            api.wire.image_digest.as_deref(),
+            Some("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+    }
+
+    #[test]
+    fn image_config_json_exposes_baked_build_args() {
+        let baked = parse_image_build_args(
+            br#"{"architecture":"amd64","os":"linux","config":{"Env":["NEXT_PUBLIC_APP_URL=https://baked.example"],"Labels":{"org.repobox.build_arg.HARNESS_REPO_TOKEN":"token-value","unrelated":"ignore-me"}}}"#,
+        );
+        assert_eq!(
+            baked.get("NEXT_PUBLIC_APP_URL").map(String::as_str),
+            Some("https://baked.example")
+        );
+        assert_eq!(
+            baked.get("HARNESS_REPO_TOKEN").map(String::as_str),
+            Some("token-value")
+        );
+        assert!(
+            !baked.contains_key("unrelated"),
+            "unrelated labels must not override baked env"
+        );
+    }
+
+    #[test]
+    fn raw_manifest_json_is_not_treated_as_image_config() {
+        let raw_manifest = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:deadbeef","size":1234},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":"sha256:aaa","size":1}]}"#;
+        let value = serde_json::from_slice::<serde_json::Value>(raw_manifest).unwrap();
+        assert!(image_inspect_is_raw_manifest(&value));
+        let baked = parse_image_build_args(raw_manifest);
+        assert!(
+            baked.is_empty(),
+            "OCI manifest --raw JSON must not be treated as image config: {baked:?}"
+        );
+        assert!(
+            !baked.contains_key("digest") && !baked.contains_key("mediaType"),
+            "manifest descriptor fields must not become baked build args"
+        );
+    }
+
+    #[test]
+    fn image_start_constructs_compose_image_binding_from_pinned_digest() {
+        let mut config = workspace_config();
+        let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        with_api_image(&mut config, digest);
+        let selections = ModeSelections {
+            flags: BTreeMap::from([("api".to_owned(), BindingMode::Image)]),
+            env: BTreeMap::new(),
+        };
+        let mut table = resolve_modes(&config, "feature/image-start", &selections, false)
+            .expect("resolve image mode");
+        pin_image_bindings(&config, &mut table).expect("pin explicit digest");
+        let services = image_binding_services(
+            &config,
+            &table,
+            &BTreeMap::from([("NODE_ENV".to_owned(), "production".to_owned())]),
+        )
+        .expect("image services");
+        assert_eq!(
+            services.len(),
+            1,
+            "image mode must produce a compose service"
+        );
+        assert_eq!(services[0].name, "api");
+        assert_eq!(
+            services[0].image_reference(),
+            format!("ghcr.io/platform/api@{digest}")
+        );
+        assert_eq!(services[0].published_port, Some(8000));
+        assert_eq!(
+            services[0].environment.get("NODE_ENV").map(String::as_str),
+            Some("production")
+        );
+    }
+
+    #[test]
+    fn generated_build_arg_is_compared_not_skipped() {
+        let mut config = workspace_config();
+        let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        with_api_image(&mut config, digest);
+        config.bindings.get_mut("api").expect("api").env.insert(
+            "NEXT_SERVER_ACTIONS_ENCRYPTION_KEY".to_owned(),
+            EnvValueConfig {
+                value: None,
+                generated: Some(GeneratedSecretConfig {
+                    stable_per_environment: true,
+                    bytes: 32,
+                }),
+                build_arg: true,
+            },
+        );
+        let selections = ModeSelections {
+            flags: BTreeMap::from([("api".to_owned(), BindingMode::Image)]),
+            env: BTreeMap::new(),
+        };
+        let mut table = resolve_modes(&config, "feature/image-generated", &selections, false)
+            .expect("resolve image mode");
+        pin_image_bindings(&config, &mut table).expect("pin explicit digest");
+        let generated = resolve_image_build_arg_values(
+            config.bindings.get("api").expect("api"),
+            &config,
+            "feature/image-generated",
+            None,
+            Some("test-master-key-32-bytes-padded!!"),
+            BuildArgAudit::Resolved,
+        )
+        .expect("derive generated build arg");
+        assert_eq!(
+            generated
+                .get("NEXT_SERVER_ACTIONS_ENCRYPTION_KEY")
+                .map(String::as_str),
+            Some(
+                crate::credentials::derive_stable_secret(
+                    b"test-master-key-32-bytes-padded!!",
+                    config.workspace.id,
+                    "feature/image-generated",
+                    "NEXT_SERVER_ACTIONS_ENCRYPTION_KEY",
+                )
+                .as_str()
+            )
+        );
+        let error = compare_image_build_args(
+            config.bindings.get("api").expect("api"),
+            &BTreeMap::from([(
+                "NEXT_SERVER_ACTIONS_ENCRYPTION_KEY".to_owned(),
+                "other-baked-secret".to_owned(),
+            )]),
+            &generated,
+            BuildArgAudit::Resolved,
+        )
+        .expect_err("generated secret must be compared");
+        assert_eq!(error.code, "image_build_arg_mismatch");
+        assert!(
+            error.message.contains("NEXT_SERVER_ACTIONS_ENCRYPTION_KEY"),
+            "mismatch must name the generated variable: {}",
+            error.message
+        );
+        let _ = table;
+    }
+
+    #[test]
+    fn missing_baked_build_arg_without_expectation_is_refused() {
+        let mut config = workspace_config();
+        config.bindings.get_mut("api").expect("api").env.insert(
+            "NEXT_PUBLIC_APP_URL".to_owned(),
+            EnvValueConfig {
+                value: Some("https://local.example".to_owned()),
+                generated: None,
+                build_arg: true,
+            },
+        );
+        let error = compare_image_build_args(
+            config.bindings.get("api").expect("api"),
+            &BTreeMap::new(),
+            &BTreeMap::from([(
+                "NEXT_PUBLIC_APP_URL".to_owned(),
+                "https://local.example".to_owned(),
+            )]),
+            BuildArgAudit::Resolved,
+        )
+        .expect_err("missing baked value must refuse");
+        assert_eq!(error.code, "image_build_arg_mismatch");
+        assert!(
+            error.message.contains("NEXT_PUBLIC_APP_URL"),
+            "{}",
+            error.message
+        );
+    }
+
+    /// A `build_arg: true` entry with no `value`, no `generated`, and no source
+    /// in the resolved environment cannot be proven equal to the baked value,
+    /// so the resolved audit refuses instead of starting the pinned image.
+    #[test]
+    fn unresolved_build_arg_is_refused_against_a_baked_value() {
+        let mut config = workspace_config();
+        config.bindings.get_mut("api").expect("api").env.insert(
+            "NEXT_PUBLIC_GMAIL_WRITEBACK_ENABLED".to_owned(),
+            EnvValueConfig {
+                value: None,
+                generated: None,
+                build_arg: true,
+            },
+        );
+        let baked = BTreeMap::from([(
+            "NEXT_PUBLIC_GMAIL_WRITEBACK_ENABLED".to_owned(),
+            "true".to_owned(),
+        )]);
+        let error = compare_image_build_args(
+            config.bindings.get("api").expect("api"),
+            &baked,
+            &BTreeMap::new(),
+            BuildArgAudit::Resolved,
+        )
+        .expect_err("an unresolvable build_arg must not bypass validation");
+        assert_eq!(error.code, "image_build_arg_mismatch");
+        assert!(
+            error
+                .message
+                .contains("NEXT_PUBLIC_GMAIL_WRITEBACK_ENABLED"),
+            "refusal must name the variable: {}",
+            error.message
+        );
+
+        // The manifest-only pass runs before secrets are materialized, so it
+        // must stay quiet about values it cannot know yet.
+        compare_image_build_args(
+            config.bindings.get("api").expect("api"),
+            &baked,
+            &BTreeMap::new(),
+            BuildArgAudit::Manifest,
+        )
+        .expect("the manifest pass cannot know the resolved environment yet");
+
+        // Once the environment supplies the value, the comparison proceeds.
+        compare_image_build_args(
+            config.bindings.get("api").expect("api"),
+            &baked,
+            &BTreeMap::from([(
+                "NEXT_PUBLIC_GMAIL_WRITEBACK_ENABLED".to_owned(),
+                "true".to_owned(),
+            )]),
+            BuildArgAudit::Resolved,
+        )
+        .expect("a matching resolved value passes");
+    }
+
+    /// The manifest pass runs before the workspace master key is fetched, so a
+    /// generated `build_arg` must not abort `stack up --image` before the key is
+    /// even available.
+    #[test]
+    fn generated_build_arg_does_not_demand_a_master_key_in_the_manifest_pass() {
+        let mut config = workspace_config();
+        config.bindings.get_mut("api").expect("api").env.insert(
+            "NEXT_SERVER_ACTIONS_ENCRYPTION_KEY".to_owned(),
+            EnvValueConfig {
+                value: None,
+                generated: Some(GeneratedSecretConfig {
+                    stable_per_environment: true,
+                    bytes: 32,
+                }),
+                build_arg: true,
+            },
+        );
+        let values = resolve_image_build_arg_values(
+            config.bindings.get("api").expect("api"),
+            &config,
+            "feature/image-generated",
+            None,
+            None,
+            BuildArgAudit::Manifest,
+        )
+        .expect("the manifest pass must not require the master key");
+        assert!(!values.contains_key("NEXT_SERVER_ACTIONS_ENCRYPTION_KEY"));
+
+        let error = resolve_image_build_arg_values(
+            config.bindings.get("api").expect("api"),
+            &config,
+            "feature/image-generated",
+            Some(&BTreeMap::new()),
+            None,
+            BuildArgAudit::Resolved,
+        )
+        .expect_err("the resolved pass still requires the master key");
+        assert_eq!(error.code, "workspace_master_key_missing");
     }
 
     fn assert_catalog_error(error: repobox_core::RepoboxError, code: StackErrorCode) {

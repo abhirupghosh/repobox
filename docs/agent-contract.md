@@ -355,6 +355,11 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 | `workspace_branch_identity_unverified` | 5 | Durable lifecycle state and immutable provider observations do not prove one exact branch identity. | Inspect the durable lifecycle state and immutable provider ID; never retry or delete by branch name. |
 | `workspace_branch_preflight_required` | 5 | The locked workspace preflight did not pass immediately before credential handoff. | Inspect the durable lifecycle state and rerun the locked preflight after correcting its reported check; never bypass it. |
 | `workspace_branch_cleanup_incomplete` | 5 | Cleanup lacks compensating-delete authority or could not prove completion for the exact created ID. | Inspect the durable lifecycle state and immutable provider ID; never infer a delete target from the branch name. |
+| `image_reference_incomplete` | 2 | An image binding names neither a digest nor a tag, or omits registry/repository. | Set `image.digest` (preferred) or `image.tag` plus `registry` and `repository` in `repobox.workspace.yml`. |
+| `image_mode_illegal_for_state` | 2 | Image mode was selected for a stateful binding. | Use `--shared`, `--local`, `--branch`, or `--off` for state; reserve `--image` for code bindings. |
+| `image_digest_unresolved` | 3 | The image tag could not be resolved to a digest. | Pin `image.digest` in the manifest, or confirm the tag exists and is reachable. |
+| `image_registry_unauthenticated` | 4 | The registry rejected credentials while resolving or inspecting the image. | Re-authenticate with the registry, then retry `repobox stack up`. |
+| `image_build_arg_mismatch` | 2 | A `build_arg: true` value differs from the image config, or the image config has no baked value and the manifest declares no expectation. | Rebuild and republish the image with the current build arguments, or select a digest whose baked `Config.Env` / `org.repobox.build_arg.*` values match. |
 
 ## Compatibility
 

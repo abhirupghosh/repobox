@@ -57,6 +57,16 @@
           },
           "type": "object"
         },
+        "image": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImageBindingConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "local": {
           "anyOf": [
             {
@@ -170,6 +180,35 @@
           "type": "string"
         }
       },
+      "type": "object"
+    },
+    "ImageBindingConfig": {
+      "additionalProperties": false,
+      "description": "Published image a code binding may run instead of building from source.\n\nAn explicit `digest` wins over `tag`. Validation refuses a block that\nnames neither, so image mode can never resolve to a floating unpinned\nreference.",
+      "properties": {
+        "digest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "registry": {
+          "type": "string"
+        },
+        "repository": {
+          "type": "string"
+        },
+        "tag": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "registry",
+        "repository"
+      ],
       "type": "object"
     },
     "LocalRecipe": {

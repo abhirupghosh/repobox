@@ -83,6 +83,8 @@ pub struct BindingConfig {
     pub shared: Option<SharedEndpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local: Option<LocalRecipe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImageBindingConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub consumes: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -117,6 +119,62 @@ pub struct LocalRecipe {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<String>,
+}
+
+/// Published image a code binding may run instead of building from source.
+///
+/// An explicit `digest` wins over `tag`. Validation refuses a block that
+/// names neither, so image mode can never resolve to a floating unpinned
+/// reference.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageBindingConfig {
+    pub registry: String,
+    pub repository: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+}
+
+impl ImageBindingConfig {
+    /// Reject an image block that cannot produce a digest-pinned reference.
+    pub fn validate(&self, binding_name: &str) -> Result<()> {
+        if self.registry.trim().is_empty() || self.repository.trim().is_empty() {
+            return Err(incomplete_image_reference(format!(
+                "binding `{binding_name}` image block requires a non-empty registry and repository"
+            )));
+        }
+        if optional_text(self.tag.as_ref()).is_none()
+            && optional_text(self.digest.as_ref()).is_none()
+        {
+            return Err(incomplete_image_reference(format!(
+                "binding `{binding_name}` image block requires a tag or digest"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn optional_text(value: Option<&String>) -> Option<&str> {
+    value
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// Normalize a digest to the `sha256:` prefixed form used on the wire.
+pub fn normalize_image_digest(digest: &str) -> String {
+    let digest = digest.trim();
+    if digest.starts_with("sha256:") {
+        digest.to_owned()
+    } else {
+        format!("sha256:{digest}")
+    }
+}
+
+fn incomplete_image_reference(message: impl Into<String>) -> RepoboxError {
+    StackErrorCode::ImageReferenceIncomplete.error(message)
 }
 
 /// A single environment variable produced by a binding's `env` block.
@@ -582,6 +640,9 @@ impl WorkspaceConfig {
                     .with_suggestion("Publish each environment variable from exactly one binding."));
                 }
             }
+            if let Some(image) = &binding.image {
+                image.validate(name)?;
+            }
             for (env_name, value) in &binding.env {
                 config::validate_env_name(env_name)?;
                 if value.value.is_some() && value.generated.is_some() {
@@ -770,6 +831,20 @@ pub fn discover(start: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_block_requires_tag_or_digest() {
+        let error = ImageBindingConfig {
+            registry: "ghcr.io".to_owned(),
+            repository: "platform/api".to_owned(),
+            tag: None,
+            digest: None,
+        }
+        .validate("api")
+        .expect_err("incomplete image block");
+        assert_eq!(error.code, "image_reference_incomplete");
+        assert_eq!(error.kind, ErrorKind::Usage);
+    }
 
     #[test]
     fn legacy_scalar_backend_normalizes_and_vector_is_canonical() {

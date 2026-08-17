@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::detect::{detect_configuration, detect_repository, resolve_project};
-use crate::model::ComposeProject;
+use crate::model::{ComposeProject, ComposeService};
 
 #[derive(Clone, Copy)]
 enum ComposeStdio {
@@ -52,6 +52,7 @@ pub struct ComposeRuntime {
     active_log_streams: Arc<Mutex<BTreeSet<RuntimeLogOptions>>>,
     cleanup_identity: Option<Arc<RuntimeCleanupIdentity>>,
     docker_program: PathBuf,
+    image_bindings: Vec<ImageBindingService>,
 }
 
 struct LogStreamReservation {
@@ -129,7 +130,14 @@ impl ComposeRuntime {
             active_log_streams: Arc::new(Mutex::new(BTreeSet::new())),
             cleanup_identity: None,
             docker_program: PathBuf::from("docker"),
+            image_bindings: Vec::new(),
         }
+    }
+
+    /// Inject digest-pinned image services after the existing transform.
+    pub fn with_image_bindings(mut self, bindings: Vec<ImageBindingService>) -> Self {
+        self.image_bindings = bindings;
+        self
     }
 
     /// Supplies the durable identity+authority fsynced by the lifecycle owner.
@@ -157,31 +165,47 @@ impl ComposeRuntime {
         &self,
         global_environment: &BTreeMap<String, String>,
     ) -> Result<ComposeProject> {
-        let absolute_files: Vec<_> = self
-            .files
-            .iter()
-            .map(|path| {
-                if path.is_absolute() {
-                    path.clone()
-                } else {
-                    self.repository.join(path)
-                }
-            })
-            .collect();
         let mut interpolation_environment = self.global_environment.clone();
         interpolation_environment.extend(global_environment.clone());
-        transform_project(
-            resolve_project(
-                &self.repository,
-                &absolute_files,
-                &self.profiles,
+        let mut project = if self.files.is_empty() {
+            if self.image_bindings.is_empty() {
+                return Err(RepoboxError::new(
+                    ErrorKind::Usage,
+                    "compose_config_failed",
+                    "Compose project has no files and no image bindings",
+                )
+                .with_suggestion(
+                    "Provide a Compose file or inject digest-pinned image bindings before start.",
+                ));
+            }
+            ComposeProject::default()
+        } else {
+            let absolute_files: Vec<_> = self
+                .files
+                .iter()
+                .map(|path| {
+                    if path.is_absolute() {
+                        path.clone()
+                    } else {
+                        self.repository.join(path)
+                    }
+                })
+                .collect();
+            transform_project(
+                resolve_project(
+                    &self.repository,
+                    &absolute_files,
+                    &self.profiles,
+                    &interpolation_environment,
+                )
+                .await?,
+                &self.remote_services,
+                &self.environment_by_service,
                 &interpolation_environment,
-            )
-            .await?,
-            &self.remote_services,
-            &self.environment_by_service,
-            &interpolation_environment,
-        )
+            )?
+        };
+        apply_image_binding_services(&mut project, self.image_bindings.clone());
+        Ok(project)
     }
 
     async fn transformed_yaml(
@@ -1519,6 +1543,56 @@ fn escape_compose_interpolation(yaml: &str) -> String {
     escaped
 }
 
+/// A digest-pinned image binding injected alongside `transform_project`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImageBindingService {
+    pub name: String,
+    pub registry: String,
+    pub repository: String,
+    pub digest: String,
+    pub environment: BTreeMap<String, String>,
+    pub published_port: Option<u16>,
+}
+
+impl ImageBindingService {
+    /// Compose `image:` value with no `build:` key.
+    pub fn image_reference(&self) -> String {
+        format!(
+            "{}/{}@{}",
+            self.registry.trim(),
+            self.repository.trim(),
+            self.digest.trim()
+        )
+    }
+}
+
+/// Add image-mode services next to an already-transformed Compose project.
+///
+/// Existing `transform_project` remote/env semantics stay unchanged. Image
+/// services carry `image: registry/repository@digest` and never a `build` key.
+pub fn apply_image_binding_services(
+    project: &mut ComposeProject,
+    bindings: impl IntoIterator<Item = ImageBindingService>,
+) {
+    for binding in bindings {
+        let mut service = ComposeService {
+            image: Some(binding.image_reference()),
+            extra: BTreeMap::new(),
+            ..ComposeService::default()
+        };
+        for (key, value) in binding.environment {
+            service.environment.insert(key, value);
+        }
+        if let Some(port) = binding.published_port {
+            service.extra.insert(
+                "ports".to_owned(),
+                serde_json::json!([format!("{port}:{port}")]),
+            );
+        }
+        project.services.insert(binding.name, service);
+    }
+}
+
 fn transform_project(
     mut project: ComposeProject,
     remote_services: &BTreeSet<String>,
@@ -1927,6 +2001,85 @@ mod tests {
             BTreeMap::new(),
         );
         assert_eq!(runtime.instance(), "rbx-test");
+    }
+
+    #[test]
+    fn image_binding_emits_digest_pinned_service() {
+        let mut project = ComposeProject::default();
+        project.services.insert(
+            "api".to_owned(),
+            ComposeService {
+                image: Some("node:24".to_owned()),
+                extra: BTreeMap::from([("build".to_owned(), serde_json::json!({"context": "."}))]),
+                ..ComposeService::default()
+            },
+        );
+        apply_image_binding_services(
+            &mut project,
+            [ImageBindingService {
+                name: "web".to_owned(),
+                registry: "ghcr.io".to_owned(),
+                repository: "platform/web".to_owned(),
+                digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    .to_owned(),
+                environment: BTreeMap::from([("NODE_ENV".to_owned(), "production".to_owned())]),
+                published_port: Some(3517),
+            }],
+        );
+
+        let web = project.services.get("web").expect("image service");
+        assert_eq!(
+            web.image.as_deref(),
+            Some(
+                "ghcr.io/platform/web@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            )
+        );
+        assert!(!web.extra.contains_key("build"));
+        assert_eq!(
+            web.environment.as_map().get("NODE_ENV").map(String::as_str),
+            Some("production")
+        );
+        assert_eq!(
+            web.extra.get("ports"),
+            Some(&serde_json::json!(["3517:3517"]))
+        );
+        assert!(project.services["api"].extra.contains_key("build"));
+    }
+
+    #[tokio::test]
+    async fn with_image_bindings_starts_from_empty_files() {
+        let runtime = ComposeRuntime::new(
+            ".",
+            Vec::new(),
+            Vec::new(),
+            "rbx-image",
+            BTreeSet::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .with_image_bindings(vec![ImageBindingService {
+            name: "api".to_owned(),
+            registry: "ghcr.io".to_owned(),
+            repository: "platform/api".to_owned(),
+            digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_owned(),
+            environment: BTreeMap::from([("NODE_ENV".to_owned(), "production".to_owned())]),
+            published_port: Some(8000),
+        }]);
+        let yaml = runtime
+            .transformed_yaml(&BTreeMap::new(), UnresolvedInterpolation::Reject, false)
+            .await
+            .expect("image-only project");
+        assert!(
+            yaml.contains(
+                "ghcr.io/platform/api@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            ),
+            "start path must inject image@digest: {yaml}"
+        );
+        assert!(
+            !yaml.contains("build:"),
+            "image binding must not emit a build key: {yaml}"
+        );
     }
 
     #[test]
