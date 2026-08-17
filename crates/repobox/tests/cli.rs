@@ -1739,6 +1739,19 @@ fn image_build_arg_missing_baked_value_is_refused() {
 }
 
 fn image_start_workspace() -> tempfile::TempDir {
+    image_start_workspace_with("", "", r#"{"config":{"Env":[]}}"#)
+}
+
+/// Build a real `stack up` workspace whose `api` binding is image-mode.
+///
+/// `api_env` is an already-indented YAML block appended under `api`,
+/// `extra_bindings` adds sibling bindings, and `baked_image_json` is what the
+/// `docker buildx imagetools inspect --format '{{json .Image}}'` shim returns.
+fn image_start_workspace_with(
+    api_env: &str,
+    extra_bindings: &str,
+    baked_image_json: &str,
+) -> tempfile::TempDir {
     let repository = tempfile::tempdir().unwrap();
     assert!(
         std::process::Command::new("git")
@@ -1792,7 +1805,7 @@ bindings:
       digest: {IMAGE_DIGEST}
     publishes:
       API_URL: "{{url}}"
-state: {{}}
+{api_env}{extra_bindings}state: {{}}
 secrets:
   source: infisical
   paths: {{ backend: /api, frontend: /frontend, tooling: /repobox }}
@@ -1816,7 +1829,7 @@ if [ "$1" = "buildx" ] && [ "$2" = "imagetools" ]; then
       exit 0
       ;;
     *"{{{{json .Image}}}}"*)
-      printf '%s\n' '{{"config":{{"Env":[]}}}}'
+      printf '%s\n' '__BAKED_IMAGE_JSON__'
       exit 0
       ;;
   esac
@@ -1836,7 +1849,8 @@ if [ "$1" = "compose" ]; then
 fi
 exit 1
 "#
-        ),
+        )
+        .replace("__BAKED_IMAGE_JSON__", baked_image_json),
     )
     .unwrap();
     fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1886,5 +1900,171 @@ fn image_start_injects_digest_pinned_compose_service() {
     assert!(
         !stdin.contains("build:"),
         "image binding must not emit a build key: {stdin}"
+    );
+}
+
+/// The manifest-only audit runs before the workspace master key is fetched and
+/// before `{url}` templates are expanded, so it must not refuse a binding whose
+/// build args are generated or templated — the resolved audit compares those.
+#[test]
+fn image_dry_run_tolerates_generated_and_templated_build_args() {
+    let workspace = image_workspace();
+    let manifest_path = workspace.path().join("repobox.workspace.yml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap().replacen(
+        "    image:\n      registry: ghcr.io\n",
+        concat!(
+            "    env:\n",
+            "      TEMPLATED_URL: { value: \"{url}/callback\", build_arg: true }\n",
+            "      GENERATED_KEY: { generated: { stable_per_environment: true, bytes: 32 }, build_arg: true }\n",
+            "      UNSOURCED_FLAG: { build_arg: true }\n",
+            "    image:\n      registry: ghcr.io\n",
+        ),
+        1,
+    );
+    fs::write(&manifest_path, manifest).unwrap();
+    install_image_inspect_shim(
+        workspace.path(),
+        r#"{"config":{"Env":["TEMPLATED_URL=http://127.0.0.1:8000/callback","GENERATED_KEY=baked","UNSOURCED_FLAG=true"]}}"#,
+    );
+    let output = image_command(workspace.path())
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            "feature/image",
+            "--image",
+            "api",
+            "--dry-run",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "the manifest audit must not demand a master key or compare a raw template: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = jsonl_events(&output.stdout);
+    let plan = events
+        .iter()
+        .find(|event| event["event"] == "plan")
+        .expect("plan event");
+    let api = plan["data"]["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|binding| binding["name"] == "api")
+        .expect("api binding");
+    assert_eq!(api["image_digest"], IMAGE_DIGEST);
+}
+
+/// A declared `build_arg` that resolves to nothing cannot be proven equal to
+/// what the image baked, so the start path refuses instead of launching the
+/// pinned image unverified.
+#[test]
+fn image_start_refuses_a_build_arg_with_no_resolved_value() {
+    let workspace = image_start_workspace_with(
+        "    env:\n      UNSOURCED_FLAG: { build_arg: true }\n",
+        "",
+        r#"{"config":{"Env":["UNSOURCED_FLAG=true"]}}"#,
+    );
+    let output = isolated_command(workspace.path())
+        .env("REPOBOX_ENV", STACK_TEST_ENVIRONMENT)
+        .env_remove("REPOBOX_LOCAL")
+        .env_remove("REPOBOX_BRANCH")
+        .env_remove("REPOBOX_IMAGE")
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--image",
+            "api",
+            "--detach",
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    let error: serde_json::Value = serde_json::from_slice(
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .next_back()
+            .unwrap_or_default()
+            .as_bytes(),
+    )
+    .expect("json error envelope");
+    assert_eq!(error["error"]["code"], "image_build_arg_mismatch");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("UNSOURCED_FLAG"),
+        "refusal must name the variable: {error}"
+    );
+    let argv = fs::read_to_string(workspace.path().join("docker-argv.log")).unwrap_or_default();
+    assert!(
+        !argv
+            .lines()
+            .any(|line| line.contains("compose") && line.contains(" up")),
+        "an unverified build_arg must be refused before compose starts: {argv}"
+    );
+}
+
+/// A foreground `stack up` owns the image container it started: when the run
+/// ends, that exact Compose project is stopped rather than left behind.
+#[test]
+fn image_foreground_start_stops_the_container_it_started() {
+    let workspace = image_start_workspace();
+    let output = isolated_command(workspace.path())
+        .env("REPOBOX_ENV", STACK_TEST_ENVIRONMENT)
+        .env_remove("REPOBOX_LOCAL")
+        .env_remove("REPOBOX_BRANCH")
+        .env_remove("REPOBOX_IMAGE")
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            STACK_TEST_ENVIRONMENT,
+            "--image",
+            "api",
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let argv = fs::read_to_string(workspace.path().join("docker-argv.log"))
+        .expect("start path must invoke docker compose");
+    let started = argv
+        .lines()
+        .find(|line| line.contains("compose") && line.contains(" up"))
+        .expect("the image container must start");
+    let stopped = argv
+        .lines()
+        .find(|line| line.contains("compose") && line.contains(" stop"))
+        .expect("the image container must be stopped by the same run");
+    let project = started
+        .split_whitespace()
+        .skip_while(|argument| *argument != "-p")
+        .nth(1)
+        .expect("compose project name");
+    assert!(
+        stopped.contains(project),
+        "the stop must target the started project `{project}`: {argv}"
     );
 }

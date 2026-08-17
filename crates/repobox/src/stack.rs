@@ -763,12 +763,29 @@ fn pin_image_bindings(manifest: &WorkspaceConfig, table: &mut BindingTable) -> R
     Ok(())
 }
 
+/// How much of the child environment is known at a given build-argument audit.
+///
+/// `stack up` audits twice: once from the manifest alone (before secrets are
+/// materialized) and once against the resolved child environment. Only the
+/// second pass can tell "this `build_arg` has no value" apart from "this
+/// `build_arg` has no value *yet*", so only the second pass refuses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BuildArgAudit {
+    Manifest,
+    Resolved,
+}
+
 fn enforce_pinned_image_build_args(
     manifest: &WorkspaceConfig,
     table: &BindingTable,
     resolved_env: Option<&BTreeMap<String, String>>,
     master_key: Option<&str>,
 ) -> Result<()> {
+    let audit = if resolved_env.is_some() {
+        BuildArgAudit::Resolved
+    } else {
+        BuildArgAudit::Manifest
+    };
     for binding in &table.bindings {
         if binding.wire.mode != BindingMode::Image {
             continue;
@@ -788,8 +805,9 @@ fn enforce_pinned_image_build_args(
             &table.environment,
             resolved_env,
             master_key,
+            audit,
         )?;
-        enforce_image_build_arg_match(config, image, digest, &resolved)?;
+        enforce_image_build_arg_match(config, image, digest, &resolved, audit)?;
     }
     Ok(())
 }
@@ -800,6 +818,7 @@ fn resolve_image_build_arg_values(
     environment: &str,
     resolved_env: Option<&BTreeMap<String, String>>,
     master_key: Option<&str>,
+    audit: BuildArgAudit,
 ) -> Result<BTreeMap<String, String>> {
     let mut values = BTreeMap::new();
     for (name, config) in &binding.env {
@@ -811,20 +830,33 @@ fn resolve_image_build_arg_values(
             continue;
         }
         if let Some(value) = config.value.as_deref() {
-            values.insert(name.clone(), value.to_owned());
+            // A `{binding.url}`-style value only becomes concrete once it is
+            // expanded against the resolved binding table. Comparing the raw
+            // template with the image's baked value would report a mismatch
+            // that says nothing about the image, so leave it to the resolved
+            // pass, which reads the expanded value out of the environment.
+            if !build_arg_value_is_unexpanded_template(value) {
+                values.insert(name.clone(), value.to_owned());
+            }
             continue;
         }
         if config.generated.is_some() {
-            let master_key = master_key.filter(|value| !value.is_empty()).ok_or_else(|| {
-                RepoboxError::new(
+            // The manifest pass runs before the master key is materialized, so
+            // a generated build_arg is simply not derivable yet; refusing here
+            // would fail every `--image` start that bakes a generated secret.
+            let Some(master_key) = master_key.filter(|value| !value.is_empty()) else {
+                if audit == BuildArgAudit::Manifest {
+                    continue;
+                }
+                return Err(RepoboxError::new(
                     ErrorKind::Usage,
                     "workspace_master_key_missing",
                     "REPOBOX_WORKSPACE_MASTER_KEY is absent from preprod:/repobox and the local cache",
                 )
                 .with_suggestion(
                     "Run `infisical run --env=preprod --path=/repobox -- repobox stack up --no-input` so the machine identity can supply the workspace master key.",
-                )
-            })?;
+                ));
+            };
             values.insert(
                 name.clone(),
                 derive_stable_secret(
@@ -837,6 +869,21 @@ fn resolve_image_build_arg_values(
         }
     }
     Ok(values)
+}
+
+/// True when a manifest `value` still carries `{...}` template references, so
+/// its final form is unknowable until the binding table expands it.
+///
+/// A value that parses as a JSON literal is not a template, matching how
+/// [`expand_template_value`] classifies the same input.
+fn build_arg_value_is_unexpanded_template(value: &str) -> bool {
+    let trimmed = value.trim_start();
+    if matches!(trimmed.as_bytes().first(), Some(b'{' | b'['))
+        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+    {
+        return false;
+    }
+    value.contains('{')
 }
 
 fn image_binding_services(
@@ -921,17 +968,16 @@ async fn start_image_binding_runtime(
     Ok(Some(runtime))
 }
 
-async fn stop_image_binding_runtime(
-    context: &WorkspaceContext,
-    table: &BindingTable,
-) -> Result<()> {
-    let services = image_binding_services(&context.config, table, &BTreeMap::new())?;
-    if services.is_empty() {
-        return Ok(());
+/// Stop exactly the image containers this invocation started.
+///
+/// A failed `stack up` cleans up its native supervisors; without this the
+/// digest-pinned Compose container started moments earlier would survive the
+/// failure and keep serving a stack that never came up.
+async fn stop_started_image_runtime(runtime: Option<&ComposeRuntime>) -> Result<()> {
+    match runtime {
+        Some(runtime) => runtime.stop_quiet().await,
+        None => Ok(()),
     }
-    compose_runtime_for_image_bindings(context, &table.environment, services)?
-        .stop_quiet()
-        .await
 }
 
 async fn stop_image_bindings_from_status(
@@ -1134,6 +1180,7 @@ fn enforce_image_build_arg_match(
     image: &workspace::ImageBindingConfig,
     digest: &str,
     resolved_values: &BTreeMap<String, String>,
+    audit: BuildArgAudit,
 ) -> Result<()> {
     let build_args = binding
         .env
@@ -1144,20 +1191,26 @@ fn enforce_image_build_arg_match(
         return Ok(());
     }
     let baked = inspect_image_build_args(image, digest)?;
-    compare_image_build_args(binding, &baked, resolved_values)
+    compare_image_build_args(binding, &baked, resolved_values, audit)
 }
 
 fn compare_image_build_args(
     binding: &workspace::BindingConfig,
     baked: &BTreeMap<String, String>,
     resolved_values: &BTreeMap<String, String>,
+    audit: BuildArgAudit,
 ) -> Result<()> {
     let mut redactor = repobox_core::redaction::SecretRedactor::default();
-    for (name, config) in binding.env.iter().filter(|(_, value)| value.build_arg) {
-        let resolved = resolved_values
-            .get(name)
-            .cloned()
-            .or_else(|| config.value.clone());
+    for name in binding
+        .env
+        .iter()
+        .filter(|(_, value)| value.build_arg)
+        .map(|(name, _)| name)
+    {
+        // `resolve_image_build_arg_values` is the single source of truth for
+        // what this stack would actually pass; falling back to the raw manifest
+        // value here would compare an unexpanded template.
+        let resolved = resolved_values.get(name).cloned();
         let expected = baked.get(name);
         let Some(expected) = expected else {
             return Err(StackErrorCode::ImageBuildArgMismatch.error(format!(
@@ -1165,7 +1218,15 @@ fn compare_image_build_args(
             )));
         };
         let Some(resolved) = resolved else {
-            continue;
+            // Once the child environment is resolved, a declared build_arg with
+            // no value anywhere cannot be proven equal to what the image baked,
+            // so the pinned image is refused instead of started unverified.
+            if audit == BuildArgAudit::Manifest {
+                continue;
+            }
+            return Err(StackErrorCode::ImageBuildArgMismatch.error(format!(
+                "build_arg `{name}` resolves to no value in this environment but the pinned image baked one"
+            )));
         };
         redactor.add(&resolved);
         redactor.add(expected);
@@ -6839,16 +6900,18 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 tokio::time::sleep(STACK_LOCK_BACKOFF).await;
             }
             let _ = state;
-            if let Err(error) =
-                start_image_binding_runtime(&context, &table, &environment.variables).await
-            {
-                let cleanup =
-                    cleanup_registered_supervisors(&state_path, &invocation_identity).await;
-                cancellation.cancel();
-                while processes.join_next().await.is_some() {}
-                cleanup?;
-                return Err(error);
-            }
+            let image_runtime =
+                match start_image_binding_runtime(&context, &table, &environment.variables).await {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        let cleanup =
+                            cleanup_registered_supervisors(&state_path, &invocation_identity).await;
+                        cancellation.cancel();
+                        while processes.join_next().await.is_some() {}
+                        cleanup?;
+                        return Err(error);
+                    }
+                };
             while let Some(result) = processes.join_next().await {
                 match result {
                     Ok(Ok(())) => {}
@@ -6857,7 +6920,9 @@ pub(crate) async fn dispatch_with_workspace_branch(
                             cleanup_registered_supervisors(&state_path, &invocation_identity).await;
                         cancellation.cancel();
                         while processes.join_next().await.is_some() {}
+                        let stopped = stop_started_image_runtime(image_runtime.as_ref()).await;
                         cleanup?;
+                        stopped?;
                         return Err(error);
                     }
                     Err(error) => {
@@ -6865,7 +6930,9 @@ pub(crate) async fn dispatch_with_workspace_branch(
                             cleanup_registered_supervisors(&state_path, &invocation_identity).await;
                         cancellation.cancel();
                         while processes.join_next().await.is_some() {}
+                        let stopped = stop_started_image_runtime(image_runtime.as_ref()).await;
                         cleanup?;
+                        stopped?;
                         return Err(RepoboxError::new(
                             ErrorKind::Runtime,
                             "native_runtime_failed",
@@ -6875,7 +6942,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 }
             }
             if !args.detach {
-                stop_image_binding_runtime(&context, &table).await?;
+                stop_started_image_runtime(image_runtime.as_ref()).await?;
                 with_stack_lock(&state_path, || {
                     remove_stack_state_if_invocation_matches(&state_path, &invocation_identity)
                         .map(|_| ())
@@ -8790,8 +8857,8 @@ services:
     }
 
     use super::{
-        AttachmentConfig, BaseBundleRef, BindingObservation, BindingTable, GuardOutcome,
-        GuardSeverity, ModeSelections, ResolutionActivityCounters, ResolvedBinding,
+        AttachmentConfig, BaseBundleRef, BindingObservation, BindingTable, BuildArgAudit,
+        GuardOutcome, GuardSeverity, ModeSelections, ResolutionActivityCounters, ResolvedBinding,
         SERVICE_CONFIG_ENV, SERVICE_CONFIG_OUTPUT_FILE, SERVICE_CONFIG_SOURCE_FILE,
         StateReachability, WorkspaceContext, affirmative_response, compare_image_build_args,
         environment_mode_selections, expand_templates, explicit_mode_selections,
@@ -11787,6 +11854,7 @@ services:
             "feature/image-generated",
             None,
             Some("test-master-key-32-bytes-padded!!"),
+            BuildArgAudit::Resolved,
         )
         .expect("derive generated build arg");
         assert_eq!(
@@ -11810,6 +11878,7 @@ services:
                 "other-baked-secret".to_owned(),
             )]),
             &generated,
+            BuildArgAudit::Resolved,
         )
         .expect_err("generated secret must be compared");
         assert_eq!(error.code, "image_build_arg_mismatch");
@@ -11839,6 +11908,7 @@ services:
                 "NEXT_PUBLIC_APP_URL".to_owned(),
                 "https://local.example".to_owned(),
             )]),
+            BuildArgAudit::Resolved,
         )
         .expect_err("missing baked value must refuse");
         assert_eq!(error.code, "image_build_arg_mismatch");
@@ -11847,6 +11917,103 @@ services:
             "{}",
             error.message
         );
+    }
+
+    /// A `build_arg: true` entry with no `value`, no `generated`, and no source
+    /// in the resolved environment cannot be proven equal to the baked value,
+    /// so the resolved audit refuses instead of starting the pinned image.
+    #[test]
+    fn unresolved_build_arg_is_refused_against_a_baked_value() {
+        let mut config = workspace_config();
+        config.bindings.get_mut("api").expect("api").env.insert(
+            "NEXT_PUBLIC_GMAIL_WRITEBACK_ENABLED".to_owned(),
+            EnvValueConfig {
+                value: None,
+                generated: None,
+                build_arg: true,
+            },
+        );
+        let baked = BTreeMap::from([(
+            "NEXT_PUBLIC_GMAIL_WRITEBACK_ENABLED".to_owned(),
+            "true".to_owned(),
+        )]);
+        let error = compare_image_build_args(
+            config.bindings.get("api").expect("api"),
+            &baked,
+            &BTreeMap::new(),
+            BuildArgAudit::Resolved,
+        )
+        .expect_err("an unresolvable build_arg must not bypass validation");
+        assert_eq!(error.code, "image_build_arg_mismatch");
+        assert!(
+            error
+                .message
+                .contains("NEXT_PUBLIC_GMAIL_WRITEBACK_ENABLED"),
+            "refusal must name the variable: {}",
+            error.message
+        );
+
+        // The manifest-only pass runs before secrets are materialized, so it
+        // must stay quiet about values it cannot know yet.
+        compare_image_build_args(
+            config.bindings.get("api").expect("api"),
+            &baked,
+            &BTreeMap::new(),
+            BuildArgAudit::Manifest,
+        )
+        .expect("the manifest pass cannot know the resolved environment yet");
+
+        // Once the environment supplies the value, the comparison proceeds.
+        compare_image_build_args(
+            config.bindings.get("api").expect("api"),
+            &baked,
+            &BTreeMap::from([(
+                "NEXT_PUBLIC_GMAIL_WRITEBACK_ENABLED".to_owned(),
+                "true".to_owned(),
+            )]),
+            BuildArgAudit::Resolved,
+        )
+        .expect("a matching resolved value passes");
+    }
+
+    /// The manifest pass runs before the workspace master key is fetched, so a
+    /// generated `build_arg` must not abort `stack up --image` before the key is
+    /// even available.
+    #[test]
+    fn generated_build_arg_does_not_demand_a_master_key_in_the_manifest_pass() {
+        let mut config = workspace_config();
+        config.bindings.get_mut("api").expect("api").env.insert(
+            "NEXT_SERVER_ACTIONS_ENCRYPTION_KEY".to_owned(),
+            EnvValueConfig {
+                value: None,
+                generated: Some(GeneratedSecretConfig {
+                    stable_per_environment: true,
+                    bytes: 32,
+                }),
+                build_arg: true,
+            },
+        );
+        let values = resolve_image_build_arg_values(
+            config.bindings.get("api").expect("api"),
+            &config,
+            "feature/image-generated",
+            None,
+            None,
+            BuildArgAudit::Manifest,
+        )
+        .expect("the manifest pass must not require the master key");
+        assert!(!values.contains_key("NEXT_SERVER_ACTIONS_ENCRYPTION_KEY"));
+
+        let error = resolve_image_build_arg_values(
+            config.bindings.get("api").expect("api"),
+            &config,
+            "feature/image-generated",
+            Some(&BTreeMap::new()),
+            None,
+            BuildArgAudit::Resolved,
+        )
+        .expect_err("the resolved pass still requires the master key");
+        assert_eq!(error.code, "workspace_master_key_missing");
     }
 
     fn assert_catalog_error(error: repobox_core::RepoboxError, code: StackErrorCode) {
