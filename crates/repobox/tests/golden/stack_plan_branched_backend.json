@@ -193,6 +193,20 @@
       },
       {
         "build_arg": false,
+        "layer": "isolation",
+        "name": "REDIS_KEY_PREFIX",
+        "secret": false,
+        "source": "namespace_env"
+      },
+      {
+        "build_arg": false,
+        "layer": "attachment",
+        "name": "REDIS_URL",
+        "secret": false,
+        "source": "state:redis"
+      },
+      {
+        "build_arg": false,
         "layer": "attachment",
         "name": "NEURA_API_BASE_URL",
         "secret": false,
@@ -245,6 +259,7 @@
     "isolation": {
       "namespace": "rbx-0a6d2cb9-golden-test-4105d69a",
       "namespace_env": {
+        "REDIS_KEY_PREFIX": "<namespace>",
         "NEURA_TEMPORAL_NAMESPACE": "rbx-0a6d2cb9-golden-test-4105d69a"
       }
     },

@@ -55,14 +55,6 @@ fn manifest(repository: &Path) -> PathBuf {
 #[test]
 fn stack_write_refuses_invalid_mode_and_unapproved_noninteractive_use() {
     let workspace = workspace();
-    let manifest_path = manifest(workspace.path());
-    let manifest_contents = fs::read_to_string(&manifest_path).expect("read workspace manifest");
-    let manifest_contents = manifest_contents.replacen(
-        "      health: /health\n    publishes:\n",
-        "      health: /health\n    consumes: [postgres]\n    publishes:\n",
-        1,
-    );
-    fs::write(&manifest_path, manifest_contents).expect("write workspace manifest");
     let invalid = command(workspace.path())
         .args([
             "stack",
@@ -109,14 +101,6 @@ fn stack_write_refuses_invalid_mode_and_unapproved_noninteractive_use() {
 #[test]
 fn stack_write_dry_run_is_secret_free_and_offline() {
     let workspace = workspace();
-    let manifest_path = manifest(workspace.path());
-    let manifest_contents = fs::read_to_string(&manifest_path).expect("read workspace manifest");
-    let manifest_contents = manifest_contents.replacen(
-        "      health: /health\n    publishes:\n",
-        "      health: /health\n    consumes: [postgres]\n    publishes:\n",
-        1,
-    );
-    fs::write(&manifest_path, manifest_contents).expect("write workspace manifest");
     let original = fs::read(manifest(workspace.path())).expect("read manifest");
     let output = command(workspace.path())
         .env("PATH", "/path-with-no-infisical")
@@ -146,14 +130,6 @@ fn stack_write_dry_run_is_secret_free_and_offline() {
 #[test]
 fn stack_write_confirmation_is_one_invocation_only() {
     let workspace = workspace();
-    let manifest_path = manifest(workspace.path());
-    let manifest_contents = fs::read_to_string(&manifest_path).expect("read workspace manifest");
-    let manifest_contents = manifest_contents.replacen(
-        "      health: /health\n    publishes:\n",
-        "      health: /health\n    consumes: [postgres]\n    publishes:\n",
-        1,
-    );
-    fs::write(&manifest_path, manifest_contents).expect("write workspace manifest");
     let original = fs::read(manifest(workspace.path())).expect("read manifest");
     for _ in 0..2 {
         let output = command(workspace.path())
@@ -220,14 +196,6 @@ fn stack_write_confirmation_is_one_invocation_only() {
 #[test]
 fn stack_write_never_injects_alembic_or_leaks_credentials() {
     let workspace = workspace();
-    let manifest_path = manifest(workspace.path());
-    let manifest_contents = fs::read_to_string(&manifest_path).expect("read workspace manifest");
-    let manifest_contents = manifest_contents.replacen(
-        "      health: /health\n    publishes:\n",
-        "      health: /health\n    consumes: [postgres]\n    publishes:\n",
-        1,
-    );
-    fs::write(&manifest_path, manifest_contents).expect("write workspace manifest");
     let output = command(workspace.path())
         .env("ALEMBIC_DATABASE_URL", SECRET_SENTINEL)
         .env("XATA_PREPROD_APP_URL", SECRET_SENTINEL)
