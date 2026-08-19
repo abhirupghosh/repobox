@@ -519,10 +519,17 @@ pub(crate) struct StackEnvironment {
     pub(crate) base_sources: BTreeMap<String, String>,
 }
 
+/// Secret name -> (member receiving the frontend copy, that copy).
+type DivergentBundle = BTreeMap<String, (String, String)>;
+
 #[derive(Clone, Copy)]
 struct BaseBundleRef<'a> {
     variables: &'a BTreeMap<String, String>,
     sources: Option<&'a BTreeMap<String, String>>,
+    /// Copies the frontend bundle holds and the backend bundle does not, which
+    /// `variables` deliberately does not carry: they belong to one member each
+    /// rather than to the shared environment.
+    divergent: Option<&'a DivergentBundle>,
 }
 
 /// Ordered, secret-free source metadata emitted beside a dry-run plan.
@@ -544,16 +551,31 @@ impl<'a> BaseBundleRef<'a> {
         Self {
             variables,
             sources: None,
+            divergent: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_divergence(
+        variables: &'a BTreeMap<String, String>,
+        divergent: &'a DivergentBundle,
+    ) -> Self {
+        Self {
+            variables,
+            sources: None,
+            divergent: Some(divergent),
         }
     }
 
     fn with_sources(
         variables: &'a BTreeMap<String, String>,
         sources: &'a BTreeMap<String, String>,
+        divergent: &'a DivergentBundle,
     ) -> Self {
         Self {
             variables,
             sources: Some(sources),
+            divergent: Some(divergent),
         }
     }
 }
@@ -2114,7 +2136,6 @@ fn resolve_stack_environment(
     tooling_bundle: &BTreeMap<String, String>,
     app_role_bundle: Option<&BTreeMap<String, String>>,
     cached_master_key: Option<&str>,
-    divergent_bundle: &BTreeMap<String, (String, String)>,
 ) -> Result<StackEnvironment> {
     let workspace_branch_database_url = tooling_bundle
         .get(WORKSPACE_BRANCH_DATABASE_URL)
@@ -2298,7 +2319,7 @@ fn resolve_stack_environment(
     // definition not in it.  A name dropped from `variables` upstream (a
     // withheld direct-database credential, say) is not reinstated here.
     let mut member_overrides: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    for (name, (member, value)) in divergent_bundle {
+    for (name, (member, value)) in base_bundle.divergent.into_iter().flatten() {
         redactor.add(value);
         if !variables.contains_key(name) {
             continue;
@@ -5747,7 +5768,7 @@ fn merge_side_bundles(
     backend: BTreeMap<String, String>,
     frontend: BTreeMap<String, String>,
     divergence: &BTreeMap<String, String>,
-) -> Result<(BTreeMap<String, String>, BTreeMap<String, (String, String)>)> {
+) -> Result<(BTreeMap<String, String>, DivergentBundle)> {
     let mut base = backend;
     let mut divergent = BTreeMap::new();
     for (name, value) in frontend {
@@ -5777,8 +5798,7 @@ async fn materialize_stack_bundles(
     BTreeMap<String, String>,
     BTreeMap<String, String>,
     Option<BTreeMap<String, String>>,
-    // Name -> (member receiving the frontend copy, that copy).
-    BTreeMap<String, (String, String)>,
+    DivergentBundle,
 )> {
     let base_environment = &manifest.data.base_environment;
     let (backend_bundle, backend_provenance, frontend_bundle) = match manifest.secrets.source {
@@ -7315,11 +7335,10 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 &context.config,
                 &table,
                 &attachments,
-                BaseBundleRef::with_sources(&base_bundle, &backend_provenance),
+                BaseBundleRef::with_sources(&base_bundle, &backend_provenance, &divergent_bundle),
                 &tooling_bundle,
                 app_role_bundle.as_ref(),
                 cached_master.as_deref(),
-                &divergent_bundle,
             )?;
             cache_provisioned_workspace_master_key(&context, &tooling_bundle)?;
             let (attachments, generated_config) =
@@ -7836,11 +7855,10 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 &context.config,
                 &table,
                 &attachments,
-                BaseBundleRef::with_sources(&base_bundle, &backend_provenance),
+                BaseBundleRef::with_sources(&base_bundle, &backend_provenance, &divergent_bundle),
                 &tooling_bundle,
                 None,
                 cached_master.as_deref(),
-                &divergent_bundle,
             )?;
             cache_provisioned_workspace_master_key(&context, &tooling_bundle)?;
             let (attachments, generated_config) =
@@ -11090,7 +11108,6 @@ services:
             &tooling_bundle(),
             None,
             None,
-            &BTreeMap::new(),
         )
         .expect("resolve stack environment");
 
@@ -11201,11 +11218,10 @@ services:
             &config,
             &table,
             &attachments,
-            BaseBundleRef::plain(&base),
+            BaseBundleRef::with_divergence(&base, &divergent),
             &tooling_bundle(),
             None,
             None,
-            &divergent,
         )
         .expect("resolve stack environment");
 
@@ -11287,7 +11303,6 @@ services:
                 &tooling,
                 None,
                 Some("cached-master"),
-                &BTreeMap::new(),
             )
             .unwrap_err();
             assert_eq!(error.code, "shared_database_credential_unproven");
@@ -11305,7 +11320,6 @@ services:
             &tooling_bundle(),
             None,
             None,
-            &BTreeMap::new(),
         )
         .unwrap_err();
         assert_eq!(error.code, "shared_database_credential_unproven");
@@ -11318,7 +11332,6 @@ services:
             &tooling_bundle(),
             None,
             None,
-            &BTreeMap::new(),
         )
         .expect("proven tooling credential is accepted");
         assert_eq!(
@@ -11349,7 +11362,6 @@ services:
             &tooling_bundle(),
             None,
             None,
-            &BTreeMap::new(),
         )
         .unwrap_err();
         assert_eq!(error.code, "shared_database_credential_unproven");
@@ -11380,7 +11392,6 @@ services:
             &tooling_bundle(),
             Some(&app_bundle),
             None,
-            &BTreeMap::new(),
         )
         .expect("proven app-role credential is accepted");
         assert_eq!(resolved.variables["DATABASE_URL"], app_secret);
@@ -11409,7 +11420,6 @@ services:
                 &tooling_bundle(),
                 Some(&invalid_bundle),
                 None,
-                &BTreeMap::new(),
             )
             .unwrap_err();
             assert_eq!(error.code, "shared_database_credential_unproven");
@@ -11446,7 +11456,6 @@ services:
             &tooling_bundle(),
             None,
             None,
-            &BTreeMap::new(),
         )
         .expect("resolve stack environment");
         let plan = stack_plan(
@@ -11500,11 +11509,10 @@ services:
             &config,
             &table,
             &attachments,
-            BaseBundleRef::with_sources(&base, &sources),
+            BaseBundleRef::with_sources(&base, &sources, &BTreeMap::new()),
             &tooling_bundle(),
             None,
             None,
-            &BTreeMap::new(),
         )
         .expect("resolve stack environment");
         let plan = stack_plan(
