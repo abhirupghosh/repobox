@@ -50,7 +50,8 @@ pub(crate) const SERVICE_CONFIG_ENV: &str = "NEURA_CONFIG_PATH";
 
 /// A discovered, parsed workspace and the local paths used for its durable state.
 #[derive(Clone, Debug)]
-// The resolver packages consume all four fields; P1A-6 only needs `config` at dispatch time.
+// The resolver packages consume all four fields; only `manifest_path` has no
+// reader at dispatch time.
 #[allow(dead_code)]
 pub struct WorkspaceContext {
     pub workspace_root: PathBuf,
@@ -6106,7 +6107,12 @@ fn require_write_escalation_approval(cli: &Cli, requested: bool) -> Result<()> {
 /// provider and resolved any prune approval, keeping every local stack path
 /// free of credential-store and control-plane activity.
 pub(crate) struct RemoteStackDependencies<'a> {
-    pub config: &'a repobox_core::config::RepoboxConfig,
+    /// The identity anchor every sandbox stamp on these targets was written
+    /// with: `workspace.id` when the coordinates came from a workspace
+    /// manifest, and `project.id` when they came from a legacy `.repobox.yml`.
+    /// The reap gate compares it against `StampIdentity::project_id`, so it has
+    /// to be read from the same file the stamps are.
+    pub project_id: Uuid,
     pub repository: &'a Path,
     pub paths: &'a RepoboxPaths,
     pub provider: &'a dyn DatabaseProvider,
@@ -6225,11 +6231,9 @@ pub(crate) async fn dispatch_remote(
             let mut progress = PruneProgress::default();
             for target in &dependencies.targets {
                 if !cli.dry_run {
-                    let store =
-                        JobStore::new(dependencies.paths.jobs(dependencies.config.project.id));
+                    let store = JobStore::new(dependencies.paths.jobs(dependencies.project_id));
                     let scope = prune_scope(&target.organization, &target.database);
-                    if let Some(job) =
-                        resumable_prune_job(&store, dependencies.config.project.id, &scope)?
+                    if let Some(job) = resumable_prune_job(&store, dependencies.project_id, &scope)?
                     {
                         progress += resume_prune_job(
                             output,
@@ -6311,14 +6315,25 @@ pub(crate) async fn dispatch_remote(
 pub(crate) fn remote_xata_targets(
     config: &repobox_core::config::RepoboxConfig,
 ) -> Result<Vec<RemoteStackTarget>> {
+    xata_targets(config.services.values().map(|service| &service.remote))
+}
+
+/// Group remote service descriptors into the Xata organization/database pairs
+/// the registry walks.
+///
+/// A legacy project passes one descriptor per configured service; a workspace
+/// manifest passes the single `state.postgres.branch` descriptor.
+pub(crate) fn xata_targets<'a>(
+    remotes: impl IntoIterator<Item = &'a repobox_core::config::RemoteServiceConfig>,
+) -> Result<Vec<RemoteStackTarget>> {
     let mut grouped = BTreeMap::<(String, String), BTreeSet<String>>::new();
-    for service in config.services.values() {
+    for remote in remotes {
         let repobox_core::config::RemoteServiceConfig::Xata {
             organization,
             project,
             base_branch,
             ..
-        } = &service.remote
+        } = remote
         else {
             return Err(StackErrorCode::ProviderOperationUnsupported.error(
                 "stack remote listing and pruning require every database service to use Xata",
@@ -6594,11 +6609,9 @@ async fn inspect_identity(
         .stamp_runner
         .inspect(dependencies.repository, &direct_url, cancellation)
         .await?;
-    let expected_namespace =
-        namespace_prefix(dependencies.config.project.id, &identity.environment)?;
-    let expected_branch =
-        provider_branch_name(dependencies.config.project.id, &identity.environment)?;
-    let valid = identity.project_id == dependencies.config.project.id
+    let expected_namespace = namespace_prefix(dependencies.project_id, &identity.environment)?;
+    let expected_branch = provider_branch_name(dependencies.project_id, &identity.environment)?;
+    let valid = identity.project_id == dependencies.project_id
         && identity.project_id != Uuid::nil()
         && identity.provider == "xata"
         && identity.organization == organization
@@ -6635,11 +6648,11 @@ async fn prune_candidates(
     if candidates.is_empty() {
         return Ok(PruneProgress::default());
     }
-    let store = JobStore::new(dependencies.paths.jobs(dependencies.config.project.id));
+    let store = JobStore::new(dependencies.paths.jobs(dependencies.project_id));
     let scope = prune_scope(organization, database);
     let mut job = JobRecord::new(
         JobKind::EnvironmentPrune,
-        dependencies.config.project.id,
+        dependencies.project_id,
         &scope,
         candidates
             .iter()
@@ -8857,7 +8870,7 @@ services:
         });
         let valid = super::select_prune_candidates(
             &super::RemoteStackDependencies {
-                config: &config,
+                project_id: config.project.id,
                 repository: temp.path(),
                 paths: &paths,
                 provider: &valid_provider,
@@ -8920,7 +8933,7 @@ services:
             };
             let selection = super::select_prune_candidates(
                 &super::RemoteStackDependencies {
-                    config: &config,
+                    project_id: config.project.id,
                     repository: temp.path(),
                     paths: &paths,
                     provider: &provider,
@@ -8957,7 +8970,7 @@ services:
             };
             let selection = super::select_prune_candidates(
                 &super::RemoteStackDependencies {
-                    config: &config,
+                    project_id: config.project.id,
                     repository: temp.path(),
                     paths: &paths,
                     provider: &provider,
@@ -8987,7 +9000,7 @@ services:
             });
             let selection = super::select_prune_candidates(
                 &super::RemoteStackDependencies {
-                    config: &config,
+                    project_id: config.project.id,
                     repository: temp.path(),
                     paths: &paths,
                     provider: &provider,
@@ -9014,7 +9027,7 @@ services:
         });
         let base_selection = super::select_prune_candidates(
             &super::RemoteStackDependencies {
-                config: &base_config,
+                project_id: base_config.project.id,
                 repository: temp.path(),
                 paths: &base_paths,
                 provider: &base_provider,
@@ -9054,7 +9067,7 @@ services:
             }),
             &OperationCancellation::default(),
             super::RemoteStackDependencies {
-                config: &config,
+                project_id: config.project.id,
                 repository: temp.path(),
                 paths: &paths,
                 provider: &provider,
@@ -9089,7 +9102,7 @@ services:
             }),
             &OperationCancellation::default(),
             super::RemoteStackDependencies {
-                config: &config,
+                project_id: config.project.id,
                 repository: temp.path(),
                 paths: &paths,
                 provider: &provider,
@@ -9127,7 +9140,7 @@ services:
             }),
             &OperationCancellation::default(),
             super::RemoteStackDependencies {
-                config: &config,
+                project_id: config.project.id,
                 repository: temp.path(),
                 paths: &paths,
                 provider: &provider,
@@ -9160,7 +9173,7 @@ services:
             }),
             &OperationCancellation::default(),
             super::RemoteStackDependencies {
-                config: &config,
+                project_id: config.project.id,
                 repository: temp.path(),
                 paths: &paths,
                 provider: &provider,
@@ -9209,7 +9222,7 @@ services:
         let scope = super::prune_scope("acme", "prj_demo");
         let target = super::remote_xata_targets(&config).unwrap().remove(0);
         let dependencies = super::RemoteStackDependencies {
-            config: &config,
+            project_id: config.project.id,
             repository: temp.path(),
             paths: &paths,
             provider: &provider,
@@ -9491,7 +9504,7 @@ services:
         let error = super::resume_prune_job(
             &Output::new(false, ColorChoice::Never),
             &super::RemoteStackDependencies {
-                config: &config,
+                project_id: config.project.id,
                 repository: temp.path(),
                 paths: &paths,
                 provider: &provider,
@@ -9624,7 +9637,7 @@ services:
         let error = super::resume_prune_job(
             &Output::new(false, ColorChoice::Never),
             &super::RemoteStackDependencies {
-                config: &config,
+                project_id: config.project.id,
                 repository: temp.path(),
                 paths: &paths,
                 provider: &provider,

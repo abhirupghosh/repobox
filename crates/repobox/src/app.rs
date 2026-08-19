@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -127,14 +127,94 @@ async fn stack_command(
     .await
 }
 
+/// Where `stack list --remote` and `stack prune` read their Xata coordinates.
+///
+/// These two commands never resolve a workspace environment, so unlike the rest
+/// of `stack` they still accept a legacy `.repobox.yml` project. When a
+/// `repobox.workspace.yml` is discoverable at or above the working directory the
+/// workspace manifest wins, no matter how much closer a `.repobox.yml` sits:
+/// sandbox branches on those targets are stamped with `workspace.id`, so the
+/// reap identity gate can only match when its anchor is read from the same file
+/// the stamps were written from.
+enum RemoteRegistryContext {
+    Project(ProjectContext),
+    Workspace(WorkspaceRegistryContext),
+}
+
+/// The workspace manifest reduced to what the remote registry needs: one
+/// secret-free Xata descriptor and the workspace identity anchor.
+struct WorkspaceRegistryContext {
+    workspace_root: PathBuf,
+    paths: RepoboxPaths,
+    workspace_id: Uuid,
+    remote: RemoteServiceConfig,
+}
+
+impl RemoteRegistryContext {
+    fn load(repository: &Path) -> Result<Self> {
+        if repobox_core::workspace::discover(repository).is_none() {
+            return ProjectContext::load(repository).map(Self::Project);
+        }
+        // Past this point a manifest exists, so every failure has to name the
+        // manifest. Falling back to `.repobox.yml` here would report
+        // `config_not_found` for a workspace that is merely malformed.
+        let workspace = crate::stack::WorkspaceContext::load(repository)?;
+        let descriptor = workspace
+            .config
+            .state
+            .get("postgres")
+            .and_then(|state| state.branch.as_ref())
+            .ok_or_else(|| {
+                StackErrorCode::WorkspaceBranchXataInvalid.error(
+                    "remote sandbox listing and pruning require a strict Xata descriptor at `state.postgres.branch`",
+                )
+            })?;
+        Ok(Self::Workspace(WorkspaceRegistryContext {
+            remote: descriptor.xata_remote()?,
+            workspace_id: workspace.config.workspace.id,
+            workspace_root: workspace.workspace_root,
+            paths: workspace.paths,
+        }))
+    }
+
+    fn repository(&self) -> &Path {
+        match self {
+            Self::Project(project) => &project.repository,
+            Self::Workspace(workspace) => &workspace.workspace_root,
+        }
+    }
+
+    fn paths(&self) -> &RepoboxPaths {
+        match self {
+            Self::Project(project) => &project.paths,
+            Self::Workspace(workspace) => &workspace.paths,
+        }
+    }
+
+    /// The anchor the reap identity gate compares stamps against.
+    fn project_id(&self) -> Uuid {
+        match self {
+            Self::Project(project) => project.config.project.id,
+            Self::Workspace(workspace) => workspace.workspace_id,
+        }
+    }
+
+    fn targets(&self) -> Result<Vec<crate::stack::RemoteStackTarget>> {
+        match self {
+            Self::Project(project) => crate::stack::remote_xata_targets(&project.config),
+            Self::Workspace(workspace) => crate::stack::xata_targets([&workspace.remote]),
+        }
+    }
+}
+
 trait RemoteStackFactory: Send + Sync {
     fn confirm_prune(&self, cli: &Cli) -> Result<()>;
 
-    fn provider(&self, context: &ProjectContext) -> Result<Box<dyn DatabaseProvider>>;
+    fn provider(&self, context: &RemoteRegistryContext) -> Result<Box<dyn DatabaseProvider>>;
 
     fn stamp_runner(&self) -> &dyn crate::stamp::StampRunner;
 
-    fn paths(&self, context: &ProjectContext) -> RepoboxPaths;
+    fn paths(&self, context: &RemoteRegistryContext) -> RepoboxPaths;
 }
 
 struct ProductionRemoteStackFactory;
@@ -147,17 +227,26 @@ impl RemoteStackFactory for ProductionRemoteStackFactory {
         )
     }
 
-    fn provider(&self, context: &ProjectContext) -> Result<Box<dyn DatabaseProvider>> {
-        let store = credential_store(&context.paths);
-        provider(&context.config, &store)
+    fn provider(&self, context: &RemoteRegistryContext) -> Result<Box<dyn DatabaseProvider>> {
+        let store = credential_store(context.paths());
+        match context {
+            // A workspace manifest carries no credential, so the registry reads
+            // the same store `.repobox.yml` projects do rather than the
+            // Infisical bundle `stack up --branch` materializes.
+            RemoteRegistryContext::Workspace(workspace) => {
+                let (credentials, _) = store.xata_credentials()?;
+                construct_xata_client(&workspace.remote, credentials)
+            }
+            RemoteRegistryContext::Project(project) => provider(&project.config, &store),
+        }
     }
 
     fn stamp_runner(&self) -> &dyn crate::stamp::StampRunner {
         &crate::stamp::MANAGED_STAMP_RUNNER
     }
 
-    fn paths(&self, context: &ProjectContext) -> RepoboxPaths {
-        context.paths.clone()
+    fn paths(&self, context: &RemoteRegistryContext) -> RepoboxPaths {
+        context.paths().clone()
     }
 }
 
@@ -246,8 +335,8 @@ async fn stack_command_with_factory(
     // This provider gate is deliberately before CredentialStore construction:
     // local stack commands and unsupported remote configurations must not load
     // a secret or authenticate just because a user asked for registry help.
-    let context = ProjectContext::load(repository)?;
-    let targets = crate::stack::remote_xata_targets(&context.config)?;
+    let context = RemoteRegistryContext::load(repository)?;
+    let targets = context.targets()?;
     let provider = factory.provider(&context)?;
     let paths = factory.paths(&context);
     crate::stack::dispatch_remote(
@@ -256,8 +345,8 @@ async fn stack_command_with_factory(
         command,
         cancellation,
         crate::stack::RemoteStackDependencies {
-            config: &context.config,
-            repository: &context.repository,
+            project_id: context.project_id(),
+            repository: context.repository(),
             paths: &paths,
             provider: provider.as_ref(),
             stamp_runner: factory.stamp_runner(),
@@ -5396,8 +5485,8 @@ mod tests {
     use std::future::Future;
     use std::path::Path;
     use std::pin::Pin;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use async_trait::async_trait;
@@ -5413,6 +5502,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::PathBuf;
+    use uuid::Uuid;
 
     use super::{
         AuthPending, FreshWorkspaceXataCredential, OperationCancellation, RemoteStackFactory,
@@ -5519,6 +5609,8 @@ mod tests {
         present: Arc<AtomicBool>,
         network_reads: Arc<AtomicUsize>,
         deletes: Arc<AtomicUsize>,
+        /// Every `organization/database` pair the registry walked, in order.
+        listed_targets: Arc<Mutex<Vec<String>>>,
     }
 
     #[async_trait]
@@ -5580,10 +5672,14 @@ mod tests {
 
         async fn list_observed_branches(
             &self,
-            _organization: &str,
-            _database: &str,
+            organization: &str,
+            database: &str,
         ) -> repobox_core::Result<ObservedBranchListing> {
             self.network_reads.fetch_add(1, Ordering::SeqCst);
+            self.listed_targets
+                .lock()
+                .unwrap()
+                .push(format!("{organization}/{database}"));
             Ok(ObservedBranchListing {
                 branches: vec![self.branch.branch.clone()],
                 observed_at: self.branch.observed_at,
@@ -5693,11 +5789,41 @@ mod tests {
         interactive: bool,
         response: &'static str,
         paths: RepoboxPaths,
+        listed_targets: Arc<Mutex<Vec<String>>>,
+    }
+
+    /// The stamped sandbox the fake provider serves, so a test can pin the
+    /// identity anchor and the Xata coordinates it expects the registry to
+    /// resolve.
+    struct RemoteSandboxFixture {
+        project_id: Uuid,
+        organization: &'static str,
+        database: &'static str,
     }
 
     impl CountingRemoteFactory {
         fn new(interactive: bool, response: &'static str) -> Self {
-            let project_id = uuid::Uuid::parse_str("018f2c9a-1234-7123-8123-123456789abc").unwrap();
+            Self::with_sandbox(
+                interactive,
+                response,
+                RemoteSandboxFixture {
+                    project_id: Uuid::parse_str("018f2c9a-1234-7123-8123-123456789abc").unwrap(),
+                    organization: "acme",
+                    database: "prj_demo",
+                },
+            )
+        }
+
+        fn with_sandbox(
+            interactive: bool,
+            response: &'static str,
+            sandbox: RemoteSandboxFixture,
+        ) -> Self {
+            let RemoteSandboxFixture {
+                project_id,
+                organization,
+                database,
+            } = sandbox;
             let environment = "feature-app-routing";
             let name = provider_branch_name(project_id, environment).unwrap();
             let created_at = chrono::Utc::now() - chrono::Duration::hours(100);
@@ -5715,6 +5841,7 @@ mod tests {
             let network_reads = Arc::new(AtomicUsize::new(0));
             let deletes = Arc::new(AtomicUsize::new(0));
             let stamp_reads = Arc::new(AtomicUsize::new(0));
+            let listed_targets = Arc::new(Mutex::new(Vec::new()));
             let root = tempfile::tempdir().unwrap().keep();
             Self {
                 credential_loads: Arc::new(AtomicUsize::new(0)),
@@ -5722,19 +5849,21 @@ mod tests {
                 network_reads: Arc::clone(&network_reads),
                 deletes: Arc::clone(&deletes),
                 stamp_reads: Arc::clone(&stamp_reads),
+                listed_targets: Arc::clone(&listed_targets),
                 provider: AppFakeProvider {
                     branch,
                     present: Arc::new(AtomicBool::new(true)),
                     network_reads,
                     deletes,
+                    listed_targets,
                 },
                 stamp: AppFakeStamp {
                     identity: StampIdentity {
                         project_id,
                         environment: environment.to_owned(),
                         provider: "xata".to_owned(),
-                        organization: "acme".to_owned(),
-                        database_name: "prj_demo".to_owned(),
+                        organization: organization.to_owned(),
+                        database_name: database.to_owned(),
                         branch: name,
                         namespace: namespace_prefix(project_id, environment).unwrap(),
                         source_branch: environment.to_owned(),
@@ -5761,7 +5890,7 @@ mod tests {
 
         fn provider(
             &self,
-            _context: &crate::context::ProjectContext,
+            _context: &super::RemoteRegistryContext,
         ) -> repobox_core::Result<Box<dyn DatabaseProvider>> {
             self.credential_loads.fetch_add(1, Ordering::SeqCst);
             self.provider_calls.fetch_add(1, Ordering::SeqCst);
@@ -5772,7 +5901,7 @@ mod tests {
             &self.stamp
         }
 
-        fn paths(&self, _context: &crate::context::ProjectContext) -> RepoboxPaths {
+        fn paths(&self, _context: &super::RemoteRegistryContext) -> RepoboxPaths {
             self.paths.clone()
         }
     }
@@ -6273,6 +6402,249 @@ services:
                 assert_eq!(routed.deletes.load(Ordering::SeqCst), usize::from(!dry_run));
             }
         }
+    }
+
+    const WORKSPACE_FIXTURE: &str =
+        include_str!("../tests/fixtures/neura-workspace/repobox.workspace.yml");
+    const FIXTURE_WORKSPACE_ID: &str = "0a6d2cb9-23ea-4b7f-a74f-70855a32e680";
+    const FIXTURE_ORGANIZATION: &str = "4pki1d";
+    const FIXTURE_DATABASE: &str = "prj_oqn12ctbsl58t7ovdg9l5ajomk";
+
+    /// A legacy project whose Xata coordinates and identity anchor differ from
+    /// the workspace fixture's in every field, so a precedence assertion cannot
+    /// pass by accident.
+    const LEGACY_PROJECT_CONFIG: &str = r#"
+version: 1
+project: { id: 018f2c9a-1234-7123-8123-123456789abc, name: demo }
+runtime: { driver: native, native: { command: ["true"] } }
+services:
+  db:
+    kind: postgres
+    primary: true
+    local: {}
+    remote: { provider: xata, organization: acme, project: prj_demo, base_branch: preprod }
+    env: { pooled: DATABASE_URL, direct: DIRECT_DATABASE_URL }
+"#;
+
+    fn workspace_only_checkout() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(
+            directory
+                .path()
+                .join(repobox_core::workspace::WORKSPACE_FILE_NAME),
+            WORKSPACE_FIXTURE,
+        )
+        .unwrap();
+        directory
+    }
+
+    fn write_legacy_config(repository: &Path) {
+        fs::write(
+            repository.join(repobox_core::config::CONFIG_FILE_NAME),
+            LEGACY_PROJECT_CONFIG,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn remote_registry_reads_targets_and_the_identity_anchor_from_the_workspace_manifest() {
+        let repository = workspace_only_checkout();
+        let context = super::RemoteRegistryContext::load(repository.path()).unwrap();
+
+        assert_eq!(
+            context.project_id(),
+            Uuid::parse_str(FIXTURE_WORKSPACE_ID).unwrap()
+        );
+        let targets = context.targets().unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].organization, FIXTURE_ORGANIZATION);
+        assert_eq!(targets[0].database, FIXTURE_DATABASE);
+        assert_eq!(targets[0].base_branches, ["preprod"]);
+    }
+
+    #[test]
+    fn remote_registry_falls_back_to_the_legacy_project_when_no_workspace_manifest_exists() {
+        let repository = tempfile::tempdir().unwrap();
+        assert_eq!(
+            super::RemoteRegistryContext::load(repository.path())
+                .err()
+                .unwrap()
+                .code,
+            "config_not_found"
+        );
+
+        write_legacy_config(repository.path());
+        let context = super::RemoteRegistryContext::load(repository.path()).unwrap();
+        assert_eq!(
+            context.project_id(),
+            Uuid::parse_str("018f2c9a-1234-7123-8123-123456789abc").unwrap()
+        );
+        let targets = context.targets().unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].organization, "acme");
+        assert_eq!(targets[0].database, "prj_demo");
+    }
+
+    #[test]
+    fn the_workspace_manifest_outranks_a_legacy_project_config_beside_it() {
+        let repository = workspace_only_checkout();
+        write_legacy_config(repository.path());
+
+        let context = super::RemoteRegistryContext::load(repository.path()).unwrap();
+        assert_eq!(
+            context.project_id(),
+            Uuid::parse_str(FIXTURE_WORKSPACE_ID).unwrap()
+        );
+        let targets = context.targets().unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].organization, FIXTURE_ORGANIZATION);
+        assert_eq!(targets[0].database, FIXTURE_DATABASE);
+    }
+
+    #[test]
+    fn a_broken_workspace_manifest_never_degrades_into_a_missing_project_config() {
+        for (label, manifest) in [
+            ("unparseable", "version: 1\nworkspace: {\n".to_owned()),
+            (
+                "non_xata_branch_descriptor",
+                WORKSPACE_FIXTURE.replace(
+                    "    branch:\n      provider: xata\n",
+                    "    branch:\n      provider: planetscale\n",
+                ),
+            ),
+            (
+                "branch_descriptor_missing_a_required_field",
+                WORKSPACE_FIXTURE.replace("    branch:\n      provider: xata\n", "    branch:\n"),
+            ),
+        ] {
+            let repository = tempfile::tempdir().unwrap();
+            fs::write(
+                repository
+                    .path()
+                    .join(repobox_core::workspace::WORKSPACE_FILE_NAME),
+                &manifest,
+            )
+            .unwrap();
+            // A usable legacy project sits beside the broken manifest: the
+            // error has to name the manifest rather than quietly reaping the
+            // wrong Xata database.
+            write_legacy_config(repository.path());
+            assert_eq!(
+                super::RemoteRegistryContext::load(repository.path())
+                    .err()
+                    .unwrap()
+                    .code,
+                "workspace_manifest_invalid",
+                "manifest {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_workspace_manifest_without_a_branch_descriptor_names_the_missing_descriptor() {
+        let repository = tempfile::tempdir().unwrap();
+        let start = WORKSPACE_FIXTURE
+            .find("    branch:\n      provider: xata\n")
+            .unwrap();
+        let end = WORKSPACE_FIXTURE
+            .find("    local: { image: \"pgvector")
+            .unwrap();
+        let mut manifest = WORKSPACE_FIXTURE.to_owned();
+        manifest.replace_range(start..end, "");
+        fs::write(
+            repository
+                .path()
+                .join(repobox_core::workspace::WORKSPACE_FILE_NAME),
+            &manifest,
+        )
+        .unwrap();
+        write_legacy_config(repository.path());
+
+        assert_eq!(
+            super::RemoteRegistryContext::load(repository.path())
+                .err()
+                .unwrap()
+                .code,
+            "workspace_branch_xata_invalid"
+        );
+    }
+
+    async fn prune_workspace_checkout(
+        repository: &Path,
+        dry_run: bool,
+        factory: &CountingRemoteFactory,
+    ) -> repobox_core::Result<()> {
+        stack_command_with_factory(
+            &Cli {
+                dry_run,
+                json: false,
+                yes: true,
+                no_input: true,
+                repo: None,
+                color: ColorChoice::Never,
+                command: None,
+            },
+            &Output::new(false, ColorChoice::Never),
+            repository,
+            StackCommand::Prune(StackPruneArgs {
+                older_than: Some("72h".to_owned()),
+            }),
+            &OperationCancellation::default(),
+            factory,
+        )
+        .await
+    }
+
+    fn workspace_sandbox_factory(project_id: &str) -> CountingRemoteFactory {
+        CountingRemoteFactory::with_sandbox(
+            false,
+            "",
+            RemoteSandboxFixture {
+                project_id: Uuid::parse_str(project_id).unwrap(),
+                organization: FIXTURE_ORGANIZATION,
+                database: FIXTURE_DATABASE,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn prune_walks_the_workspace_manifest_target_without_any_project_config() {
+        let repository = workspace_only_checkout();
+
+        for dry_run in [true, false] {
+            let factory = workspace_sandbox_factory(FIXTURE_WORKSPACE_ID);
+            prune_workspace_checkout(repository.path(), dry_run, &factory)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                *factory.listed_targets.lock().unwrap(),
+                [format!("{FIXTURE_ORGANIZATION}/{FIXTURE_DATABASE}")],
+                "dry_run {dry_run}"
+            );
+            assert_eq!(factory.provider_calls.load(Ordering::SeqCst), 1);
+            assert!(factory.stamp_reads.load(Ordering::SeqCst) > 0);
+            assert_eq!(
+                factory.deletes.load(Ordering::SeqCst),
+                usize::from(!dry_run)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_workspace_sandbox_stamped_with_a_foreign_project_is_never_reaped() {
+        let repository = workspace_only_checkout();
+        // Coordinates and age still qualify; only the anchor the stamp carries
+        // differs, which is what anchoring on a `.repobox.yml` project id
+        // instead of `workspace.id` would produce.
+        let factory = workspace_sandbox_factory("018f2c9a-1234-7123-8123-123456789abc");
+
+        prune_workspace_checkout(repository.path(), false, &factory)
+            .await
+            .unwrap();
+
+        assert!(factory.stamp_reads.load(Ordering::SeqCst) > 0);
+        assert_eq!(factory.deletes.load(Ordering::SeqCst), 0);
     }
 
     #[test]
