@@ -522,6 +522,28 @@ pub(crate) struct StackEnvironment {
 /// Secret name -> (member receiving the frontend copy, that copy).
 type DivergentBundle = BTreeMap<String, (String, String)>;
 
+/// The exact environment one member's workloads receive.
+///
+/// The shared bundle carries the backend copy of a divergent secret, so a
+/// member entitled to a different copy only gets it by resolving through here.
+/// Every launch path must: a path that reads `StackEnvironment::variables`
+/// directly hands that member the wrong credential, silently and without an
+/// error. Taking the whole `StackEnvironment` rather than a bare map is
+/// deliberate — it makes that mistake harder for a future path to make.
+fn environment_for_member(
+    environment: &StackEnvironment,
+    member: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut variables = environment.variables.clone();
+    let Some(overrides) = member.and_then(|member| environment.member_overrides.get(member)) else {
+        return variables;
+    };
+    for (name, value) in overrides {
+        variables.insert(name.clone(), value.clone());
+    }
+    variables
+}
+
 #[derive(Clone, Copy)]
 struct BaseBundleRef<'a> {
     variables: &'a BTreeMap<String, String>,
@@ -1006,7 +1028,7 @@ fn build_arg_value_is_unexpanded_template(value: &str) -> bool {
 fn image_binding_services(
     manifest: &WorkspaceConfig,
     table: &BindingTable,
-    variables: &BTreeMap<String, String>,
+    environment: &StackEnvironment,
 ) -> Result<Vec<ImageBindingService>> {
     let mut services = Vec::new();
     for binding in &table.bindings {
@@ -1038,7 +1060,9 @@ fn image_binding_services(
             registry: image.registry.trim().to_owned(),
             repository: image.repository.trim().to_owned(),
             digest: digest.to_owned(),
-            environment: variables.clone(),
+            // Container workloads are member-scoped exactly like local execs,
+            // so they resolve their environment the same way.
+            environment: environment_for_member(environment, binding.wire.member.as_deref()),
             published_port: binding
                 .wire
                 .url
@@ -1091,9 +1115,9 @@ fn compose_runtime_for_image_bindings(
 fn image_binding_runtime(
     context: &WorkspaceContext,
     table: &BindingTable,
-    variables: &BTreeMap<String, String>,
+    environment: &StackEnvironment,
 ) -> Result<Option<ComposeRuntime>> {
-    let services = image_binding_services(&context.config, table, variables)?;
+    let services = image_binding_services(&context.config, table, environment)?;
     if services.is_empty() {
         return Ok(None);
     }
@@ -7466,22 +7490,13 @@ pub(crate) async fn dispatch_with_workspace_branch(
             {
                 let recorded_binding = binding.clone();
                 let process_output = output.clone();
-                let mut variables = environment.variables.clone();
-                let mut redactor = environment.redactor.clone();
-                // Swap in this member's own copy of any divergent secret. The
-                // shared bundle carries the backend copy, so a member with no
-                // entry is already correct.
-                if let Some(member) = table
+                let launch_member = table
                     .bindings
                     .iter()
                     .find(|candidate| candidate.wire.name == binding)
-                    .and_then(|candidate| candidate.wire.member.as_ref())
-                    && let Some(overrides) = environment.member_overrides.get(member)
-                {
-                    for (name, value) in overrides {
-                        variables.insert(name.clone(), value.clone());
-                    }
-                }
+                    .and_then(|candidate| candidate.wire.member.as_deref());
+                let mut variables = environment_for_member(&environment, launch_member);
+                let mut redactor = environment.redactor.clone();
                 if let Some(runtime) = runtime {
                     apply_workspace_branch_url(&context.config, &mut variables, &runtime);
                     redactor.add(runtime.as_str());
@@ -7669,23 +7684,22 @@ pub(crate) async fn dispatch_with_workspace_branch(
             // Built before it is started, so every later failure — including a
             // partial `compose up` — unwinds through the same path that stops
             // the image container before the state recording it is removed.
-            let image_runtime =
-                match image_binding_runtime(&context, &table, &environment.variables) {
-                    Ok(runtime) => runtime,
-                    Err(error) => {
-                        let cleanup = cleanup_failed_stack_launch(
-                            &state_path,
-                            &invocation_identity,
-                            compose_runtime.as_ref().map(|(supervisor, _)| supervisor),
-                            cancellation,
-                        )
-                        .await;
-                        cancellation.cancel();
-                        while processes.join_next().await.is_some() {}
-                        cleanup?;
-                        return Err(error);
-                    }
-                };
+            let image_runtime = match image_binding_runtime(&context, &table, &environment) {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let cleanup = cleanup_failed_stack_launch(
+                        &state_path,
+                        &invocation_identity,
+                        compose_runtime.as_ref().map(|(supervisor, _)| supervisor),
+                        cancellation,
+                    )
+                    .await;
+                    cancellation.cancel();
+                    while processes.join_next().await.is_some() {}
+                    cleanup?;
+                    return Err(error);
+                }
+            };
             if let Some(runtime) = image_runtime.as_ref()
                 && let Err(error) = runtime.start_quiet(&environment.variables).await
             {
@@ -9831,14 +9845,15 @@ services:
         AttachmentConfig, BaseBundleRef, BindingObservation, BindingTable, BuildArgAudit,
         GuardOutcome, GuardSeverity, ModeSelections, ResolutionActivityCounters, ResolvedBinding,
         SERVICE_CONFIG_ENV, SERVICE_CONFIG_OUTPUT_FILE, SERVICE_CONFIG_SOURCE_FILE,
-        StateReachability, WorkspaceContext, affirmative_response, compare_image_build_args,
-        environment_mode_selections, expand_templates, explicit_mode_selections,
-        generate_service_config, image_binding_services, image_inspect_is_raw_manifest,
-        merge_side_bundles, parse_image_build_args, pin_image_bindings, plan_service_config,
-        planned_stack_environment, prepare_service_config, reject_shared_migration,
-        resolve_image_build_arg_values, resolve_modes, resolve_modes_with_activity_counters,
-        resolve_stack_environment, resolved_environment_assignments, stack_plan,
-        stack_status_from_table, validate_explicit_mode_flags, validate_write_escalation_mode,
+        StackEnvironment, StateReachability, WorkspaceContext, affirmative_response,
+        compare_image_build_args, environment_for_member, environment_mode_selections,
+        expand_templates, explicit_mode_selections, generate_service_config,
+        image_binding_services, image_inspect_is_raw_manifest, merge_side_bundles,
+        parse_image_build_args, pin_image_bindings, plan_service_config, planned_stack_environment,
+        prepare_service_config, reject_shared_migration, resolve_image_build_arg_values,
+        resolve_modes, resolve_modes_with_activity_counters, resolve_stack_environment,
+        resolved_environment_assignments, stack_plan, stack_status_from_table,
+        validate_explicit_mode_flags, validate_write_escalation_mode,
     };
     use crate::cli::{EnvironmentSelector, StackUpArgs};
 
@@ -11146,6 +11161,20 @@ services:
         assert_eq!(child_line, "child printed [REDACTED]");
     }
 
+    fn stack_environment_with(
+        variables: BTreeMap<String, String>,
+        member_overrides: BTreeMap<String, BTreeMap<String, String>>,
+    ) -> StackEnvironment {
+        StackEnvironment {
+            variables,
+            build_args: BTreeMap::new(),
+            redactor: repobox_core::redaction::SecretRedactor::default(),
+            layers: BTreeMap::new(),
+            member_overrides,
+            base_sources: BTreeMap::new(),
+        }
+    }
+
     fn side(pairs: [(&str, &str); 1]) -> BTreeMap<String, String> {
         pairs
             .into_iter()
@@ -11244,6 +11273,66 @@ services:
             "child printed frontend-workos-secret",
         );
         assert_eq!(line, "child printed [REDACTED]");
+    }
+
+    /// The env every launch path hands a workload has to be member-resolved.
+    /// The local path and the image path build their environments in different
+    /// places, so both are pinned here: an image container that read the shared
+    /// map directly would silently start with the backend's credential.
+    #[test]
+    fn every_launch_path_resolves_env_through_the_member() {
+        let environment = stack_environment_with(
+            BTreeMap::from([
+                ("WORKOS_API_KEY".to_owned(), "backend-key".to_owned()),
+                ("SHARED_ONLY".to_owned(), "shared".to_owned()),
+            ]),
+            BTreeMap::from([(
+                "frontend".to_owned(),
+                BTreeMap::from([("WORKOS_API_KEY".to_owned(), "frontend-key".to_owned())]),
+            )]),
+        );
+
+        // The helper both paths call.
+        let entitled = environment_for_member(&environment, Some("frontend"));
+        assert_eq!(entitled["WORKOS_API_KEY"], "frontend-key");
+        assert_eq!(entitled["SHARED_ONLY"], "shared");
+        for other in [Some("backend"), None] {
+            let shared = environment_for_member(&environment, other);
+            assert_eq!(
+                shared["WORKOS_API_KEY"], "backend-key",
+                "a member with no entry keeps the shared copy"
+            );
+        }
+
+        // The image path, end to end: the container's own environment map.
+        let mut config = workspace_config();
+        let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        with_api_image(&mut config, digest);
+        // `api` belongs to the backend member; entitle that member instead so
+        // the assertion runs against the binding this fixture can build.
+        let backend_entitled = stack_environment_with(
+            environment.variables.clone(),
+            BTreeMap::from([(
+                config.bindings["api"].member.clone(),
+                BTreeMap::from([("WORKOS_API_KEY".to_owned(), "member-key".to_owned())]),
+            )]),
+        );
+        let selections = ModeSelections {
+            flags: BTreeMap::from([("api".to_owned(), BindingMode::Image)]),
+            env: BTreeMap::new(),
+        };
+        let mut table = resolve_modes(&config, "feature/image-divergence", &selections, false)
+            .expect("resolve image mode");
+        pin_image_bindings(&config, &mut table).expect("pin explicit digest");
+        let services =
+            image_binding_services(&config, &table, &backend_entitled).expect("image services");
+
+        assert_eq!(services.len(), 1);
+        assert_eq!(
+            services[0].environment["WORKOS_API_KEY"], "member-key",
+            "an image container must receive its member's copy, not the shared one"
+        );
+        assert_eq!(services[0].environment["SHARED_ONLY"], "shared");
     }
 
     #[test]
@@ -13238,7 +13327,10 @@ services:
         let services = image_binding_services(
             &config,
             &table,
-            &BTreeMap::from([("NODE_ENV".to_owned(), "production".to_owned())]),
+            &stack_environment_with(
+                BTreeMap::from([("NODE_ENV".to_owned(), "production".to_owned())]),
+                BTreeMap::new(),
+            ),
         )
         .expect("image services");
         assert_eq!(
