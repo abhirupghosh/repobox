@@ -2527,7 +2527,7 @@ fn help(output: &Output, args: &HelpArgs) -> Result<()> {
         ),
         "exit-codes" => (
             "exit-codes",
-            "1 runtime, 2 usage, 3 not found, 4 authentication, 5 conflict, 6 permission. JSON errors use `{schema_version,error:{kind,code,message,suggestion}}`.",
+            "1 runtime, 2 usage, 3 not found, 4 authentication, 5 conflict, 6 permission. A caller-supplied name that resolves to nothing when looked up is not found (3) — a mode flag or command naming no binding, an unknown runtime instance, an undiscoverable manifest — including when the name arrived as a flag value such as `--local NAME`. Names the manifest declares about itself are a different case: an undeclared consumes target or template reference makes the manifest itself invalid, and manifest validation failures are usage (2), as are invocations malformed on their own terms such as an illegal mode for a binding's kind or conflicting mode flags. JSON errors use `{schema_version,error:{kind,code,message,suggestion}}`.",
         ),
         "stack" => (
             "stack",
