@@ -509,20 +509,6 @@ fn golden_stack_plan_frontend_only() {
 #[test]
 fn golden_stack_plan_branched_backend() {
     let repository = golden_repository();
-    let manifest_path = repository.path().join("repobox.workspace.yml");
-    let manifest_contents = fs::read_to_string(&manifest_path).expect("read workspace manifest");
-    let manifest_contents = manifest_contents
-        .replacen(
-            "      health: /health\n    publishes:\n",
-            "      health: /health\n    consumes: [postgres]\n    publishes:\n",
-            1,
-        )
-        .replacen(
-            "    role: queue_consumer                      # drives the temporal guard\n    local:",
-            "    role: queue_consumer                      # drives the temporal guard\n    consumes: [temporal]\n    local:",
-            1,
-        );
-    fs::write(&manifest_path, manifest_contents).expect("write workspace manifest");
     let plan = normalized_plan(
         repository.path(),
         &[
@@ -648,14 +634,6 @@ fn golden_agent_context_workspace() {
 #[test]
 fn golden_error_migration_refused() {
     let repository = golden_repository();
-    let manifest_path = repository.path().join("repobox.workspace.yml");
-    let manifest_contents = fs::read_to_string(&manifest_path).expect("read workspace manifest");
-    let manifest_contents = manifest_contents.replacen(
-        "      health: /health\n    publishes:\n",
-        "      health: /health\n    consumes: [postgres]\n    publishes:\n",
-        1,
-    );
-    fs::write(&manifest_path, manifest_contents).expect("write workspace manifest");
     let output = isolated_command(repository.path())
         .env("REPOBOX_LOCAL", "api")
         .args([
@@ -720,14 +698,6 @@ fn goldens_are_deterministic() {
 #[test]
 fn stack_up_dry_run_makes_zero_provider_calls() {
     let repository = golden_repository();
-    let manifest_path = repository.path().join("repobox.workspace.yml");
-    let manifest_contents = fs::read_to_string(&manifest_path).expect("read workspace manifest");
-    let manifest_contents = manifest_contents.replacen(
-        "      health: /health\n    publishes:\n",
-        "      health: /health\n    consumes: [postgres]\n    publishes:\n",
-        1,
-    );
-    fs::write(&manifest_path, manifest_contents).expect("write workspace manifest");
     let marker = install_fail_fast_network_shims(repository.path());
     let before = repository_snapshot(repository.path());
     let output = isolated_command(repository.path())
