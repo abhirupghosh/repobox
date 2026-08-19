@@ -30,6 +30,16 @@ pub const WORKSPACE_FILE_NAME: &str = "repobox.workspace.yml";
 pub const WORKSPACE_VERSION: u32 = 1;
 const INFISICAL_WRAPPER_CONTROL_NAME: &str = "INFISICAL_VAULT_FILE_PASSPHRASE";
 
+/// Whether `name` is a bare environment-variable name.
+///
+/// The Compose generator and the manifest validator share this rule, so a
+/// manifest can never declare a name the generated project would then refuse.
+pub fn valid_environment_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
 /// Top-level `repobox.workspace.yml` document.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -342,6 +352,17 @@ pub struct StateLocalConfig {
     pub container_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
+    /// Literal container inputs this image needs to boot, keyed by bare
+    /// environment-variable name.
+    ///
+    /// These are not application secrets and never come from the secret
+    /// bundle: they configure a throwaway container published on loopback,
+    /// and the value is the same for every developer who runs this manifest.
+    /// The generated Compose file carries only the names; the values reach
+    /// the container through Compose's own process environment, so no value
+    /// is ever written to disk.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub environment: BTreeMap<String, String>,
 }
 
 /// The off-mode configuration for a stateful dependency.
@@ -879,6 +900,35 @@ pub fn discover(start: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_environment_names_exclude_every_form_that_smuggles_a_value() {
+        for accepted in [
+            "DATABASE_URL",
+            "_PRIVATE",
+            "a1",
+            "POSTGRES_HOST_AUTH_METHOD",
+        ] {
+            assert!(valid_environment_name(accepted), "{accepted}");
+        }
+        for rejected in ["", "1TOKEN", "API TOKEN", "API-TOKEN", "TÖKEN", "KEY=value"] {
+            assert!(!valid_environment_name(rejected), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn a_local_state_recipe_without_an_environment_block_parses_and_stays_empty() {
+        let local: StateLocalConfig = serde_yaml_ng::from_str(
+            "image: redis:8-alpine\nhost_port: 16379\ncontainer_port: 6379\ncommand: [redis-server]\n",
+        )
+        .expect("a recipe that predates the environment block must parse");
+        assert!(local.environment.is_empty());
+        assert!(
+            !serde_yaml_ng::to_string(&local)
+                .expect("serialize recipe")
+                .contains("environment")
+        );
+    }
 
     #[test]
     fn image_block_requires_tag_or_digest() {
