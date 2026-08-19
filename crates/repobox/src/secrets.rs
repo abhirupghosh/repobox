@@ -1074,6 +1074,7 @@ mod tests {
             build_args: BTreeMap::new(),
             redactor: redactor.clone(),
             layers: BTreeMap::from([("API_REQUIRED".to_owned(), "base")]),
+            member_overrides: BTreeMap::new(),
             base_sources: provenance.clone(),
         };
         assert_eq!(launches.load(Ordering::SeqCst), 0);
