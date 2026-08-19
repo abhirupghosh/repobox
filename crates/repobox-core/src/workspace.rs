@@ -403,6 +403,13 @@ pub struct SecretsConfig {
     pub generated_stable: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub overrides: BTreeMap<String, String>,
+    /// Secrets the backend and frontend bundles are allowed to disagree on,
+    /// mapped to the member whose processes receive the *frontend* bundle's
+    /// copy.  Every other member keeps the backend copy, so a divergent name
+    /// never resolves to one shared value.  Names absent from this map still
+    /// fail closed on any disagreement.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bundle_divergence: BTreeMap<String, String>,
 }
 
 /// The secret store a workspace pulls from.
@@ -687,8 +694,49 @@ impl WorkspaceConfig {
             }
         }
         validate_backend_secret_paths(&self.secrets)?;
+        validate_bundle_divergence(&self.secrets, &self.members)?;
         Ok(())
     }
+}
+
+/// A divergent secret is handed to exactly one member, so the member has to
+/// exist: a typo would otherwise resolve to "nobody", silently leaving that
+/// member on the backend copy — the same wrong-key outcome the allow-list is
+/// there to prevent.
+fn validate_bundle_divergence(secrets: &SecretsConfig, members: &[MemberConfig]) -> Result<()> {
+    if secrets.bundle_divergence.is_empty() {
+        return Ok(());
+    }
+    let names = secrets
+        .bundle_divergence
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    validate_secret_key_list(&names, "bundle_divergence")?;
+    if names
+        .iter()
+        .any(|name| name == INFISICAL_WRAPPER_CONTROL_NAME)
+    {
+        return Err(invalid_backend_secret_path(
+            "a reserved secret-source control variable cannot be declared in workspace secrets",
+        ));
+    }
+    if secrets.source == SecretSource::Railway {
+        return Err(invalid_backend_secret_path(
+            "bundle_divergence requires the Infisical secret source",
+        ));
+    }
+    for (name, member) in &secrets.bundle_divergence {
+        if !members.iter().any(|declared| &declared.name == member) {
+            return Err(RepoboxError::new(
+                ErrorKind::Usage,
+                "unknown_member_reference",
+                format!("secrets.bundle_divergence `{name}` names unknown member `{member}`"),
+            )
+            .with_suggestion("Reference a member declared in members[] by name."));
+        }
+    }
+    Ok(())
 }
 
 fn validate_backend_secret_paths(secrets: &SecretsConfig) -> Result<()> {
@@ -843,6 +891,56 @@ mod tests {
         .validate("api")
         .expect_err("incomplete image block");
         assert_eq!(error.code, "image_reference_incomplete");
+        assert_eq!(error.kind, ErrorKind::Usage);
+    }
+
+    fn secrets_with_divergence(entries: &[(&str, &str)]) -> SecretsConfig {
+        SecretsConfig {
+            source: SecretSource::Infisical,
+            paths: SecretPaths {
+                backend: serde_yaml_ng::from_str("/shared").unwrap(),
+                frontend: "/frontend".to_owned(),
+                tooling: "/repobox".to_owned(),
+            },
+            generated_stable: Vec::new(),
+            overrides: BTreeMap::new(),
+            bundle_divergence: entries
+                .iter()
+                .map(|(name, member)| ((*name).to_owned(), (*member).to_owned()))
+                .collect(),
+        }
+    }
+
+    fn member(name: &str) -> MemberConfig {
+        MemberConfig {
+            name: name.to_owned(),
+            repo: "abhirupghosh/example".to_owned(),
+            path: std::path::PathBuf::from("."),
+            git: GitConfig::default(),
+        }
+    }
+
+    #[test]
+    fn bundle_divergence_defaults_empty_so_existing_manifests_parse() {
+        // No `bundle_divergence:` key at all — the field is additive, so every
+        // manifest written before it existed must still deserialize.
+        let secrets: SecretsConfig = serde_yaml_ng::from_str(
+            "source: infisical\npaths:\n  backend: /shared\n  frontend: /frontend\n  tooling: /repobox\n",
+        )
+        .expect("a manifest without bundle_divergence still parses");
+        assert!(secrets.bundle_divergence.is_empty());
+        validate_bundle_divergence(&secrets, &[]).expect("an empty map needs no members");
+    }
+
+    #[test]
+    fn bundle_divergence_must_name_a_declared_member() {
+        let secrets = secrets_with_divergence(&[("WORKOS_API_KEY", "frontend")]);
+        validate_bundle_divergence(&secrets, &[member("backend"), member("frontend")])
+            .expect("a declared member resolves");
+
+        let error = validate_bundle_divergence(&secrets, &[member("backend")])
+            .expect_err("a member that does not exist must be rejected");
+        assert_eq!(error.code, "unknown_member_reference");
         assert_eq!(error.kind, ErrorKind::Usage);
     }
 
