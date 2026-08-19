@@ -26,6 +26,19 @@ pub struct GeneratedService {
     pub ports: Vec<String>,
     pub environment_keys: Vec<String>,
     pub depends_on: Vec<String>,
+    pub healthcheck: Option<GeneratedHealthcheck>,
+}
+
+/// A Compose healthcheck, which is what turns `up --wait` from "the container
+/// is running" into "the service is ready".
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GeneratedHealthcheck {
+    /// Compose's `test` argv. Its order is semantic, like `command`.
+    pub test: Vec<String>,
+    pub interval_seconds: Option<u32>,
+    pub timeout_seconds: Option<u32>,
+    pub retries: Option<u32>,
+    pub start_period_seconds: Option<u32>,
 }
 
 /// A Compose build whose context is absolute because the generated file lives in XDG state.
@@ -56,6 +69,21 @@ struct SerializableService {
     environment: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     depends_on: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    healthcheck: Option<SerializableHealthcheck>,
+}
+
+#[derive(Serialize)]
+struct SerializableHealthcheck {
+    test: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interval: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retries: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_period: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -162,6 +190,21 @@ pub fn generate_project(spec: &GeneratedComposeSpec) -> Result<String> {
             }
         }
         validate_keys(generated, "environment", &generated.environment_keys)?;
+        if let Some(healthcheck) = &generated.healthcheck
+            && (healthcheck.test.len() < 2
+                || healthcheck.test.iter().any(|part| part.trim().is_empty()))
+        {
+            // Compose would reject this at parse time, which is the late,
+            // hard-to-attribute failure a generated project exists to prevent.
+            return Err(topology_error(
+                "compose_generate_invalid_healthcheck",
+                format!(
+                    "generated Compose service `{}` has an incomplete healthcheck test",
+                    generated.name
+                ),
+                "Give every generated healthcheck a CMD or CMD-SHELL form followed by a non-empty command.",
+            ));
+        }
         if let Some(build) = &generated.build {
             if !build.context.is_absolute() {
                 return Err(RepoboxError::new(
@@ -189,6 +232,7 @@ pub fn generate_project(spec: &GeneratedComposeSpec) -> Result<String> {
                 ports: sorted_values(&generated.ports),
                 environment,
                 depends_on,
+                healthcheck: generated.healthcheck.as_ref().map(serializable_healthcheck),
             },
         );
     }
@@ -294,6 +338,18 @@ fn sorted_values(values: &[String]) -> Vec<String> {
     values
 }
 
+fn serializable_healthcheck(healthcheck: &GeneratedHealthcheck) -> SerializableHealthcheck {
+    let seconds = |value: Option<u32>| value.map(|value| format!("{value}s"));
+    SerializableHealthcheck {
+        // Test is argv, not a set. Its caller-provided order is semantic.
+        test: healthcheck.test.clone(),
+        interval: seconds(healthcheck.interval_seconds),
+        timeout: seconds(healthcheck.timeout_seconds),
+        retries: healthcheck.retries,
+        start_period: seconds(healthcheck.start_period_seconds),
+    }
+}
+
 fn serializable_build(build: &GeneratedBuild) -> SerializableBuild {
     SerializableBuild {
         context: build.context.display().to_string(),
@@ -313,7 +369,10 @@ mod tests {
 
     use repobox_core::ErrorKind;
 
-    use super::{GeneratedBuild, GeneratedComposeSpec, GeneratedService, generate_project};
+    use super::{
+        GeneratedBuild, GeneratedComposeSpec, GeneratedHealthcheck, GeneratedService,
+        generate_project,
+    };
 
     fn fixture() -> GeneratedComposeSpec {
         GeneratedComposeSpec {
@@ -332,6 +391,7 @@ mod tests {
                     ports: vec!["3517:3517".to_owned(), "3000:3000".to_owned()],
                     environment_keys: vec!["NODE_ENV".to_owned(), "API_URL".to_owned()],
                     depends_on: vec!["api".to_owned()],
+                    healthcheck: None,
                 },
                 GeneratedService {
                     name: "api".to_owned(),
@@ -342,6 +402,13 @@ mod tests {
                     ports: vec![],
                     environment_keys: vec!["DATABASE_URL".to_owned()],
                     depends_on: vec![],
+                    healthcheck: Some(GeneratedHealthcheck {
+                        test: vec!["CMD-SHELL".to_owned(), "pg_isready -U postgres".to_owned()],
+                        interval_seconds: Some(2),
+                        timeout_seconds: Some(3),
+                        retries: Some(15),
+                        start_period_seconds: None,
+                    }),
                 },
             ],
         }
@@ -353,7 +420,7 @@ mod tests {
 
         assert_eq!(
             yaml,
-            "name: rbx-workspace\nservices:\n  api:\n    image: example/api@sha256:deadbeef\n    environment:\n    - DATABASE_URL\n  web:\n    build:\n      context: /workspace/frontend\n      dockerfile: Dockerfile\n      args:\n      - API_TOKEN\n      - NEXT_PUBLIC_URL\n    command:\n    - bun\n    - run\n    - serve\n    ports:\n    - 3000:3000\n    - 3517:3517\n    environment:\n    - API_URL\n    - NODE_ENV\n    depends_on:\n    - api\n"
+            "name: rbx-workspace\nservices:\n  api:\n    image: example/api@sha256:deadbeef\n    environment:\n    - DATABASE_URL\n    healthcheck:\n      test:\n      - CMD-SHELL\n      - pg_isready -U postgres\n      interval: 2s\n      timeout: 3s\n      retries: 15\n  web:\n    build:\n      context: /workspace/frontend\n      dockerfile: Dockerfile\n      args:\n      - API_TOKEN\n      - NEXT_PUBLIC_URL\n    command:\n    - bun\n    - run\n    - serve\n    ports:\n    - 3000:3000\n    - 3517:3517\n    environment:\n    - API_URL\n    - NODE_ENV\n    depends_on:\n    - api\n"
         );
         assert!(!yaml.contains(": null"));
         let document: serde_yaml_ng::Value =
@@ -361,6 +428,14 @@ mod tests {
         assert!(document["services"]["api"].get("build").is_none());
         assert!(document["services"]["api"].get("depends_on").is_none());
         assert!(document["services"]["web"].get("image").is_none());
+        // An undeclared healthcheck must stay absent rather than serialize as
+        // an empty block Compose would then have to interpret.
+        assert!(document["services"]["web"].get("healthcheck").is_none());
+        assert!(
+            document["services"]["api"]["healthcheck"]
+                .get("start_period")
+                .is_none()
+        );
     }
 
     #[test]
