@@ -16,10 +16,16 @@
 # workspace.id            — freshly minted UUIDv4; no prior manifest existed
 #                            to reuse one from.
 #
-# members[backend].git.base_branch = pre-prod
-#   platform/apps/api/railway.toml:11        "Branch: main (prod env) / pre-prod (preprod env)"
-#   platform/apps/worker/railway.toml:16      (same comment)
+# members[backend].git.base_branch = pre-prod   *** CORRECTION vs prior citation ***
+#   platform/SETUP.md:999                     "Feature PRs target the `pre-prod`
+#                                              branch. ... `main` is branch-protected
+#                                              so only `pre-prod` writes to it."
+#   platform/apps/worker/railway.toml:16      "Branch: main (prod env) / pre-prod (preprod env)"
 #   platform/.github/workflows/deploy-preprod.yml:3-5   `on: push: branches: [pre-prod]`
+#   (apps/api/railway.toml carries no such comment — a prior header draft
+#   mis-cited apps/api/railway.toml:11 for this value; that file's line 11 is
+#   unrelated startCommand/preDeployCommand prose. Corrected to the citations
+#   above, which do say this.)
 #
 # members[frontend].git.base_branch = main   *** CORRECTION vs design draft ***
 #   The design doc's §3.4 draft copied `base_branch: preprod`, but
@@ -81,7 +87,19 @@
 #
 # state.postgres
 #   image/ports/command (pgvector/pgvector:pg18, 16432:5432, postgres)
-#     — platform/docker/CLAUDE.md:17,29; apps/cli-admin/src/cli_admin/commands/setup.py:23-31
+#     — platform/apps/cli-admin/src/cli_admin/commands/setup.py:23-32 (`DOCKER_SERVICES`
+#       `port_map: "16432:5432"`), platform/apps/cli-admin/CLAUDE.md:212
+#     (`docker/CLAUDE.md`, cited by an earlier header draft, was deleted in 4dce53c3;
+#      cli-admin is now the live source for every container image/port below.)
+#   branch descriptor  *** strict schema — repobox deny_unknown_fields ***
+#     repobox-core `StateBranchConfig` (crates/repobox-core/src/workspace.rs:185-195)
+#     requires all nine fields and rejects the loose P0-6 `database` key. Values
+#     mirror the Xata create call the spike already makes in
+#     platform/scripts/repobox-stack.sh (`--instance-type`/`--region`/
+#     `--postgres-version`/`--replicas`) and the `--role pepper_app` handoff to
+#     scripts/xata_runtime_role.py. `postgres_version` MUST stay quoted: the field
+#     deserializes as a String, and a bare YAML 18 is an integer.
+#     tests/governance/test_repobox_workspace_manifest.py pins the shape.
 #   env vars (DATABASE_URL, ALEMBIC_DATABASE_URL, NEURA_DB_URL)
 #                                                   — platform/neura.config.deploy.yaml:19 provider block
 #   preflight                                      — *** CORRECTION vs design draft ***
@@ -96,7 +114,8 @@
 # state.redis
 #   image/ports/command (redis:8-alpine, 16379:6379,
 #     redis-server --maxmemory-policy allkeys-lru)
-#     — platform/docker/CLAUDE.md:18,30; docs/features/sandboxed-stacks.md:166
+#                                        — platform/apps/cli-admin/src/cli_admin/commands/setup.py:33-40,
+#                                          platform/apps/cli-admin/CLAUDE.md:213
 #   the app rejects `noeviction` at boot — platform/apps/api/src/app/core/rate_limit.py:77-78,286-386
 #     (`validate_maxmemory_policy` raises on an unsafe policy; comment at
 #     line 77-78: "`noeviction` is unsafe — under memory pressure the cache
@@ -104,7 +123,7 @@
 #
 # state.blob
 #   image/ports/command (cgr.dev/chainguard/minio:latest, 16900:9000, server /data)
-#     — platform/docker/CLAUDE.md:19,31; apps/cli-admin/src/cli_admin/commands/setup.py:41-52
+#     — platform/apps/cli-admin/src/cli_admin/commands/setup.py:41-60, apps/cli-admin/CLAUDE.md:214
 #   off.tier_override.storage = platform                 — platform/packages/neura-config/src/neura_config/schema.py:11
 #     (`class Tier(str, Enum)`: customer | docker | platform)
 #   S3_KEY_PREFIX default                                — platform/neura.config.deploy.yaml:87
@@ -127,26 +146,33 @@
 # state.temporal
 #   image/ports/command (temporalio/temporal:latest, 17233:7233,
 #     server start-dev --ip 0.0.0.0 --namespace default)
-#     — platform/docker/CLAUDE.md:20,32; apps/cli-admin/src/cli_admin/commands/setup.py:62-76
+#     — platform/apps/cli-admin/src/cli_admin/commands/setup.py:61-77, apps/cli-admin/CLAUDE.md:215
 #   env vars (NEURA_TEMPORAL_HOST/_NAMESPACE/_API_KEY)
 #                                                      — platform/neura.config.deploy.yaml:106-108
 #
 # state.nats
 #   image/ports/command (nats:2.12-alpine, 16222:4222, --jetstream)
-#     — platform/docker/CLAUDE.md:21,33; apps/cli-admin/src/cli_admin/commands/setup.py:78-84
+#     — platform/apps/cli-admin/src/cli_admin/commands/setup.py:78-85, apps/cli-admin/CLAUDE.md:216
 #   NEURA_NATS_URL                      — platform/neura.config.deploy.yaml:116
 #
 # secrets
 #   source: infisical, project slug neura-k-evu
 #                              — neura-frontend/scripts/serve.sh:237
-#   paths.backend  = /api      — platform/docs/runbooks/db-provider-cutover.md:158,
-#                                platform/docs/projects/022-gmail-session-handoff.md:80
+#   paths.backend  = [/shared, /api] — platform/docs/runbooks/infisical-railway-secret-sync.md
+#     `/shared` declares the backend-wide WorkOS/session inputs, then `/api`
+#     supplies service-specific inputs. P1B-11's shipped strict descriptor
+#     contract requires this order, the exact shared required-key set below,
+#     and an explicit empty override list for each descriptor.
 #   paths.frontend = /frontend — neura-frontend/scripts/serve.sh:239 `--path=/frontend`
 #   paths.tooling  = /repobox  — platform/docs/runbooks/xata-sandbox-credentials.md:71
 #     (dedicated folder, deliberately not /api, provisioned + verified 2026-08-10
 #     per P0-1; holds XATA_ORG_API_KEY, XATA_PREPROD_RO_URL, REPOBOX_WORKSPACE_MASTER_KEY)
+#   P1B-11 shipped the ordered descriptor schema consumed below. This manifest
+#     is the real workspace adoption: `/shared` is loaded before `/api`; each
+#     layer may not override the other at this boundary.
 #   overrides.BILLING_PROVIDER, overrides.NOTIFICATIONS_PROVIDER
-#                              — platform/neura.config.deploy.yaml:138,143
+#                              — platform/neura.config.deploy.yaml:143,138
+#                                (billing block then notifications block, in file order)
 #
 # Requires PyYAML to parse/validate (see acceptance commands in
 # docs/features/sandboxed-stacks-packages.json, package P0-6) — already a
@@ -182,11 +208,19 @@ bindings:
     publishes:
       PEPPER_API_URL:        "{url}"
       NEURA_API_BASE_URL: "{url}"
+    # State reachability — and therefore every state guard and every state env
+    # var — propagates along `consumes`. Temporal is deliberately absent: the
+    # API only starts workflows when `NEURA_TEMPORAL_HOST` is set and
+    # explicitly supports an empty host (main.py:555-563), so declaring it
+    # would wire a local API to shared preprod task queues without tripping the
+    # queue-consumer guard, which only covers `role: queue_consumer`.
+    consumes: [postgres, redis]
 
   worker:
     member: backend
     role: queue_consumer                      # drives the temporal guard
     local: { exec: [uv, run, neura-temporal-worker] }
+    consumes: [postgres, redis, temporal]
 
   web:
     member: frontend
@@ -219,7 +253,7 @@ state:
       postgres_version: "18"
       replicas: 1
       runtime_role: pepper_app
-    local: { image: "pgvector/pgvector:pg18", host_port: 16432, container_port: 5432, command: [postgres] }
+    local:  { image: "pgvector/pgvector:pg18", host_port: 16432, container_port: 5432, command: [postgres] }
     env:
       DATABASE_URL:         pooled
       ALEMBIC_DATABASE_URL: { direct: true, refuse_when_shared: true }
@@ -236,7 +270,7 @@ state:
     default_mode: "off"                                  # quoted — see header note; YAML 1.1 (PyYAML) coerces bare off→False
     "off":  { tier_override: { storage: platform } }      # skips S3 validation at boot
     shared: { }                                            # preprod bucket, prefixed writes
-    local: { image: "cgr.dev/chainguard/minio:latest", host_port: 16900, container_port: 9000, command: [server, /data] }
+    local:  { image: "cgr.dev/chainguard/minio:latest", host_port: 16900, container_port: 9000, command: [server, /data] }
     env: { S3_ENDPOINT_URL: endpoint, KB_STORAGE_PRESIGN_ENDPOINT: endpoint }
     namespace_env: S3_KEY_PREFIX
 
@@ -253,7 +287,16 @@ state:
 
 secrets:
   source: infisical                # or railway
-  paths:  { backend: /api, frontend: /frontend, tooling: /repobox }
+  paths:
+    backend:
+      - path: /shared
+        required_keys: [SESSION_COOKIE_PASSWORD, WORKOS_API_KEY, WORKOS_CLIENT_ID]
+        allow_overrides: []
+      - path: /api
+        required_keys: []
+        allow_overrides: []
+    frontend: /frontend
+    tooling: /repobox
   generated_stable:                # HKDF(workspace_master_key, environment_name)
     - BILLING_DEK_MASTER_KEY
     - SESSION_COOKIE_PASSWORD

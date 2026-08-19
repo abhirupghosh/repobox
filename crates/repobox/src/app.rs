@@ -6543,12 +6543,17 @@ services:
     #[test]
     fn a_workspace_manifest_without_a_branch_descriptor_names_the_missing_descriptor() {
         let repository = tempfile::tempdir().unwrap();
+        // Anchored on structure, not on the fixture's cosmetic spacing: the
+        // fixture tracks platform's committed manifest, whose alignment inside
+        // `state.postgres` is free to change without touching this contract.
         let start = WORKSPACE_FIXTURE
             .find("    branch:\n      provider: xata\n")
-            .unwrap();
-        let end = WORKSPACE_FIXTURE
-            .find("    local: { image: \"pgvector")
-            .unwrap();
+            .expect("fixture declares a Xata branch descriptor");
+        let end = start
+            + WORKSPACE_FIXTURE[start..]
+                .find("\n    local:")
+                .expect("a local descriptor follows the branch descriptor")
+            + 1;
         let mut manifest = WORKSPACE_FIXTURE.to_owned();
         manifest.replace_range(start..end, "");
         fs::write(
