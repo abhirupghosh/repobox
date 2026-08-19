@@ -501,9 +501,26 @@ fn install_live_shims(repository: &Path, marker: &Path) {
     fs::write(&git, "#!/bin/sh\nprintf 'rbx-live\\n'\n").unwrap();
     fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
     let infisical = bin.join("infisical");
+    // The workspace fixture declares ordered backend descriptors, so `/shared`
+    // is fetched before `/api` and must satisfy its own required-key set. Every
+    // other path keeps the tooling payload; the two layers never overlap, which
+    // is what `allow_overrides: []` demands.
     fs::write(
         &infisical,
-        "#!/bin/sh\nprintf 'XATA_ORG_API_KEY=fixture-key\\000REPOBOX_WORKSPACE_MASTER_KEY=fixture-master-key-with-32-bytes-minimum\\000DUMMY=fixture\\000'\n",
+        r#"#!/bin/sh
+path=''
+for argument in "$@"; do
+  case "$argument" in --path=*) path=${argument#--path=} ;; esac
+done
+case "$path" in
+  /shared)
+    printf 'SESSION_COOKIE_PASSWORD=fixture-session-cookie-password\000WORKOS_API_KEY=fixture-workos-api-key\000WORKOS_CLIENT_ID=fixture-workos-client-id\000'
+    ;;
+  *)
+    printf 'XATA_ORG_API_KEY=fixture-key\000REPOBOX_WORKSPACE_MASTER_KEY=fixture-master-key-with-32-bytes-minimum\000DUMMY=fixture\000'
+    ;;
+esac
+"#,
     )
     .unwrap();
     fs::set_permissions(&infisical, fs::Permissions::from_mode(0o700)).unwrap();
@@ -592,14 +609,6 @@ exit 0
 #[test]
 fn stack_branch_refusal_and_dry_run_have_zero_external_activity() {
     let repository = repository();
-    let manifest_path = repository.path().join("repobox.workspace.yml");
-    let manifest_contents = fs::read_to_string(&manifest_path).expect("read workspace manifest");
-    let manifest_contents = manifest_contents.replacen(
-        "      health: /health\n    publishes:\n",
-        "      health: /health\n    consumes: [postgres]\n    publishes:\n",
-        1,
-    );
-    fs::write(&manifest_path, manifest_contents).expect("write workspace manifest");
     let marker = repository.path().join("external-activity");
     let refused = command(repository.path(), &marker)
         .args([
@@ -870,20 +879,6 @@ fn xata_stub_completes_concurrent_normal_branch_requests() {
 #[test]
 fn stack_branch_up_and_exec_rerun_gates_before_each_handoff() {
     let repository = repository();
-    let manifest_path = repository.path().join("repobox.workspace.yml");
-    let manifest_contents = fs::read_to_string(&manifest_path).expect("read workspace manifest");
-    let manifest_contents = manifest_contents
-        .replacen(
-            "      health: /health\n    publishes:\n",
-            "      health: /health\n    consumes: [postgres]\n    publishes:\n",
-            1,
-        )
-        .replacen(
-            "    role: queue_consumer                      # drives the temporal guard\n    local:",
-            "    role: queue_consumer                      # drives the temporal guard\n    consumes: [temporal]\n    local:",
-            1,
-        );
-    fs::write(&manifest_path, manifest_contents).expect("write workspace manifest");
     let isolated = tempfile::tempdir().unwrap();
     let isolated_root = isolated.path().canonicalize().unwrap();
     let marker = repository.path().join("lifecycle-order");

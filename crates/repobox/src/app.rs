@@ -2527,7 +2527,7 @@ fn help(output: &Output, args: &HelpArgs) -> Result<()> {
         ),
         "exit-codes" => (
             "exit-codes",
-            "1 runtime, 2 usage, 3 not found, 4 authentication, 5 conflict, 6 permission. JSON errors use `{schema_version,error:{kind,code,message,suggestion}}`.",
+            "1 runtime, 2 usage, 3 not found, 4 authentication, 5 conflict, 6 permission. A caller-supplied name that resolves to nothing when looked up is not found (3) — a mode flag or command naming no binding, an unknown runtime instance, an undiscoverable manifest — including when the name arrived as a flag value such as `--local NAME`. Names the manifest declares about itself are a different case: an undeclared consumes target or template reference makes the manifest itself invalid, and manifest validation failures are usage (2), as are invocations malformed on their own terms such as an illegal mode for a binding's kind or conflicting mode flags. JSON errors use `{schema_version,error:{kind,code,message,suggestion}}`.",
         ),
         "stack" => (
             "stack",
@@ -6543,12 +6543,17 @@ services:
     #[test]
     fn a_workspace_manifest_without_a_branch_descriptor_names_the_missing_descriptor() {
         let repository = tempfile::tempdir().unwrap();
+        // Anchored on structure, not on the fixture's cosmetic spacing: the
+        // fixture tracks platform's committed manifest, whose alignment inside
+        // `state.postgres` is free to change without touching this contract.
         let start = WORKSPACE_FIXTURE
             .find("    branch:\n      provider: xata\n")
-            .unwrap();
-        let end = WORKSPACE_FIXTURE
-            .find("    local: { image: \"pgvector")
-            .unwrap();
+            .expect("fixture declares a Xata branch descriptor");
+        let end = start
+            + WORKSPACE_FIXTURE[start..]
+                .find("\n    local:")
+                .expect("a local descriptor follows the branch descriptor")
+            + 1;
         let mut manifest = WORKSPACE_FIXTURE.to_owned();
         manifest.replace_range(start..end, "");
         fs::write(
