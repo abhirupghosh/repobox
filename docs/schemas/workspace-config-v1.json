@@ -527,6 +527,17 @@
           "description": "Literal container inputs this image needs to boot, keyed by bare\nenvironment-variable name.\n\nThese are not application secrets and never come from the secret\nbundle: they configure a throwaway container published on loopback,\nand the value is the same for every developer who runs this manifest.\nThe generated Compose file carries only the names; the values reach\nthe container through Compose's own process environment, so no value\nis ever written to disk.",
           "type": "object"
         },
+        "healthcheck": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StateLocalHealthcheck"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How this image reports that it is ready to serve, not merely running.\n\nDeclaring one makes `stack up` wait for *healthy* instead of *started*.\nRepobox never supplies a default: a readiness command is knowledge about\nthe image, and the manifest is where image knowledge belongs."
+        },
         "host_port": {
           "format": "uint16",
           "maximum": 65535,
@@ -543,6 +554,55 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "StateLocalHealthcheck": {
+      "additionalProperties": false,
+      "description": "A container healthcheck, declared per local state and passed through to\nCompose.\n\nDurations are whole seconds rather than Compose's Go duration strings so an\nunparsable value is a manifest error the resolver reports, never a Compose\nparse failure discovered at start. Every field except `test` is optional and\nfalls through to Compose's own default when omitted.",
+      "properties": {
+        "interval_seconds": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "retries": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "start_period_seconds": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "test": {
+          "description": "Compose's `test` argv, which must start with `CMD` or `CMD-SHELL`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "timeout_seconds": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "test"
+      ],
       "type": "object"
     },
     "StateOffConfig": {

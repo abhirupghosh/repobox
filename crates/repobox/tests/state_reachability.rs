@@ -291,6 +291,42 @@ fn a_container_input_with_an_empty_value_is_refused() {
     );
 }
 
+/// A healthcheck Compose would accept but that can never report healthy is
+/// worse than none: `up --wait` then blocks on it until the wait timeout.
+#[test]
+fn a_healthcheck_that_could_never_report_healthy_is_refused() {
+    for (declared, expected) in [
+        (
+            "test: [\"pg_isready\"]",
+            "healthcheck test must start with CMD or CMD-SHELL",
+        ),
+        (
+            "test: [CMD-SHELL]",
+            "healthcheck test needs a non-empty command",
+        ),
+        (
+            "test: [CMD-SHELL, \"  \"]",
+            "healthcheck test needs a non-empty command",
+        ),
+        (
+            "test: [CMD-SHELL, \"redis-cli ping\"], retries: 0",
+            "healthcheck `retries` must be greater than zero",
+        ),
+        (
+            "test: [CMD-SHELL, \"redis-cli ping\"], interval_seconds: 0",
+            "healthcheck `interval_seconds` must be greater than zero",
+        ),
+    ] {
+        let envelope = refused_redis_local(&format!(
+            "{{ {COMPLETE_REDIS}, healthcheck: {{ {declared} }} }}"
+        ));
+        assert_eq!(envelope["error"]["code"], "workspace_manifest_invalid");
+        let message = envelope["error"]["message"].as_str().expect("message");
+        assert!(message.contains(expected), "{declared}: {message}");
+        assert!(message.contains("`redis`"), "{declared}: {message}");
+    }
+}
+
 /// Compose resolves a bare name from one process environment shared by the
 /// whole project, so two local states cannot each win the same name.
 #[test]
