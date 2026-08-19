@@ -295,12 +295,12 @@ pub enum StackCommand {
     Exec(StackExecArgs),
     /// List sandboxes known to this workspace.
     #[command(
-        after_long_help = "EXAMPLES:\n  repobox stack list\n  repobox stack list --remote --json"
+        after_long_help = "EXAMPLES:\n  repobox stack list\n  repobox stack list --remote --json\n\nREMOTE TARGETS:\n  `--remote` resolves its Xata organization and database from\n  `repobox.workspace.yml` (`state.postgres.branch`) whenever one is\n  discoverable at or above the working directory, and from `.repobox.yml`\n  otherwise. When both exist the workspace manifest wins, because sandbox\n  branches on those targets are stamped with its `workspace.id`."
     )]
     List(StackListArgs),
     /// Delete stale sandboxes.
     #[command(
-        after_long_help = "EXAMPLES:\n  repobox stack prune --dry-run --json\n  repobox stack prune --older-than 168h --yes"
+        after_long_help = "EXAMPLES:\n  repobox stack prune --dry-run --json\n  repobox stack prune --older-than 168h --yes\n\nREMOTE TARGETS:\n  Resolved from `repobox.workspace.yml` (`state.postgres.branch`) whenever one\n  is discoverable at or above the working directory, and from `.repobox.yml`\n  otherwise. When both exist the workspace manifest wins, because sandbox\n  branches on those targets are stamped with its `workspace.id` and only that\n  anchor can satisfy the identity gate."
     )]
     Prune(StackPruneArgs),
     /// Stream logs for sandbox members.
