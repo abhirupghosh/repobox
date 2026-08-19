@@ -20,7 +20,7 @@ use repobox_core::stack::{
 use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::workspace::{
     self, BindingRole, EnvValueConfig, SecretSource, StateEnvBinding, StateLocalConfig,
-    TierOverride, WorkspaceConfig,
+    TierOverride, WorkspaceConfig, valid_environment_name,
 };
 use repobox_core::{ErrorKind, RepoboxError, Result};
 use repobox_process::{RuntimeCleanupIdentity, RuntimeCleanupReport, RuntimeLogOptions};
@@ -1745,6 +1745,13 @@ fn compute_state_reachability(table: &BindingTable) -> Result<StateReachability>
             }
         }
     }
+    // Refuse an unsatisfiable container environment here rather than at start,
+    // so `stack plan` and `--dry-run` report it without touching Docker.
+    local_state_compose_environment(reachable.local_states.iter().map(|name| {
+        *bindings
+            .get(name.as_str())
+            .expect("reachable local state is present in binding index")
+    }))?;
     Ok(reachable)
 }
 
@@ -1765,7 +1772,60 @@ fn validate_local_state_recipe(binding: &ResolvedBinding) -> Result<()> {
             binding.wire.name
         )));
     }
+    let local = binding
+        .state_local
+        .as_ref()
+        .expect("a complete local recipe was just validated");
+    for (name, value) in &local.environment {
+        if !valid_environment_name(name) {
+            // The offending text stays out of the message: a `KEY=value` name
+            // would put the value in the error and in every log that carries it.
+            return Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
+                "local state binding `{}` declares a container input that is not a bare environment-variable name",
+                binding.wire.name
+            )));
+        }
+        if value.trim().is_empty() {
+            return Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
+                "local state binding `{}` declares container input `{name}` with an empty value",
+                binding.wire.name
+            )));
+        }
+    }
     Ok(())
+}
+
+/// Merge every reachable local state's container inputs into the single
+/// process environment Compose is invoked with.
+///
+/// Compose resolves a bare name in the generated file from its own process
+/// environment, and that environment is shared by the whole project. Two
+/// services asking for one name with different values cannot both be honoured,
+/// so the disagreement is a manifest error rather than a silent last writer.
+fn local_state_compose_environment<'a>(
+    locals: impl IntoIterator<Item = &'a ResolvedBinding>,
+) -> Result<BTreeMap<String, String>> {
+    let mut merged = BTreeMap::<String, (&str, &str)>::new();
+    for binding in locals {
+        let Some(local) = binding.state_local.as_ref() else {
+            continue;
+        };
+        for (name, value) in &local.environment {
+            if let Some((owner, existing)) = merged.get(name)
+                && existing != value
+            {
+                return Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
+                    "local state bindings `{owner}` and `{}` declare different values for container input `{name}`",
+                    binding.wire.name
+                )));
+            }
+            merged.insert(name.clone(), (&binding.wire.name, value));
+        }
+    }
+    Ok(merged
+        .into_iter()
+        .map(|(name, (_, value))| (name, value.to_owned()))
+        .collect())
 }
 
 /// Apply the role- and dependency-derived guard layer after mode selection.
@@ -3609,10 +3669,11 @@ async fn prepare_compose_supervisor(
                         .container_port
                         .expect("reachable container port was validated")
                 )],
-                // State attachment variables describe how code reaches this service; they are
-                // not inputs to the container itself. P3-7 accepts names only, and no resolver
-                // metadata currently declares a state-container environment input.
-                environment_keys: Vec::new(),
+                // State attachment variables describe how code reaches this service and are
+                // deliberately absent here; these are the container's own declared inputs.
+                // Only the names are written to the generated file — the values travel in
+                // Compose's process environment, so no value reaches disk.
+                environment_keys: local.environment.keys().cloned().collect(),
                 depends_on: binding
                     .consumes
                     .iter()
@@ -3626,7 +3687,7 @@ async fn prepare_compose_supervisor(
         project_name: project_name.clone(),
         services,
     })?;
-    let compose_environment = BTreeMap::new();
+    let compose_environment = local_state_compose_environment(local_states.iter().copied())?;
     let generated_path = context
         .paths
         .workspace_state(context.config.workspace.id, &table.environment)
@@ -9957,6 +10018,7 @@ services:
             host_port: None,
             container_port: None,
             command: Vec::new(),
+            environment: BTreeMap::new(),
         });
         let mut selections = ModeSelections::default();
         selections
@@ -10038,6 +10100,7 @@ services:
             host_port: None,
             container_port: None,
             command: Vec::new(),
+            environment: BTreeMap::new(),
         });
         let reparsed = WorkspaceConfig::from_yaml(
             &config.to_yaml().expect("serialize incomplete state recipe"),
