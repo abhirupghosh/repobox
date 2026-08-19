@@ -314,6 +314,53 @@ detached child's cleanup. It must trap Repobox's graceful interrupt and wait for
 the child before exiting; agents should verify expected listening ports after
 stopping such a runtime.
 
+## Divergent secrets across the backend and frontend bundles
+
+`stack up` materializes a backend bundle and a frontend bundle and folds them
+into the single environment every local process receives. A name the two sides
+disagree on therefore fails closed with `secret_bundle_failed`: merging it would
+hand one side the other's credential.
+
+When the two values are meant to differ — separately issued API keys for the same
+provider, say — name the secret in `secrets.bundle_divergence` and map it to the
+member entitled to the frontend copy:
+
+```yaml
+secrets:
+  bundle_divergence:
+    WORKOS_API_KEY: frontend    # a member declared in members[]
+```
+
+The two copies then stay separate rather than one winning:
+
+- the **shared environment keeps the backend copy**, so every member not named
+  here is unaffected;
+- the named member's processes receive the **frontend copy**, applied per
+  process at launch;
+- `stack exec` belongs to no member, so it runs with the backend copy.
+
+Both copies are registered with the log redactor, and every launch path — local
+processes and image-mode containers alike — resolves its environment per member,
+so a container never falls back to the shared copy.
+
+Divergence chooses between two *bundle* copies, so it sits at the bundle layer
+and never outranks a layer above it. If the same name is also resolved by
+namespace isolation, a binding attachment, `generated_stable`, or
+`secrets.overrides`, that value wins for **every** member, the entitled one
+included — declaring a divergence must not quietly demote a higher-precedence
+value back to a bundle one. The unused copy is still redacted either way.
+
+Names absent from the map keep the existing fail-closed behaviour exactly, and a
+name mapped to a member that `members[]` does not declare is rejected as
+`unknown_member_reference` — a typo must not silently leave that member on the
+wrong key. A listed name the two bundles happen to agree on, or that one of them
+does not define, is simply not a divergence and is left alone; listing a name is
+permission for it to differ, never a requirement that it does.
+
+The field is optional and defaults to empty, so manifests that predate it parse
+unchanged. Because the manifest schema is `deny_unknown_fields`, a manifest that
+*uses* the field requires a Repobox build that understands it.
+
 ## Stack error codes
 
 Every stack error carries a non-empty `suggestion` with a concrete recovery command or flag.
