@@ -412,6 +412,86 @@ fn stack_requires_workspace_manifest() {
     );
 }
 
+/// A checkout that carries only `repobox.workspace.yml`, exactly like the repo
+/// root the P2-8 nightly reaper runs `stack prune` from.
+fn workspace_only_checkout() -> tempfile::TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    fs::copy(
+        workspace_fixture().join("repobox.workspace.yml"),
+        directory.path().join("repobox.workspace.yml"),
+    )
+    .unwrap();
+    assert!(
+        !directory
+            .path()
+            .join(repobox_core::config::CONFIG_FILE_NAME)
+            .exists()
+    );
+    directory
+}
+
+/// Pin the Xata credential lookup to "absent" without consulting the host
+/// keyring, so the boundary a test reaches is the same on every machine.
+fn without_xata_credentials(repository: &Path) -> Command {
+    let paths = isolated_paths(repository);
+    fs::create_dir_all(&paths.config_dir).unwrap();
+    fs::write(
+        paths.credentials_file(),
+        r#"{"schema_version":3,"items":{},"removed_items":["provider.xata"]}"#,
+    )
+    .unwrap();
+    let mut command = isolated_command(repository);
+    command
+        .env_remove("REPOBOX_XATA_API_KEY")
+        .env_remove("XATA_API_KEY");
+    command
+}
+
+#[test]
+fn remote_registry_commands_resolve_a_workspace_only_checkout_up_to_the_credential_boundary() {
+    let repository = workspace_only_checkout();
+
+    for arguments in [
+        vec![
+            "stack",
+            "prune",
+            "--older-than",
+            "72h",
+            "--yes",
+            "--json",
+            "--no-input",
+            "--dry-run",
+        ],
+        vec!["stack", "list", "--remote", "--json", "--no-input"],
+    ] {
+        let output = without_xata_credentials(repository.path())
+            .args(&arguments)
+            .output()
+            .unwrap();
+        assert!(output.stdout.is_empty(), "{arguments:?}");
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        // Configuration resolved from the manifest alone; the run stops where
+        // the credential is read, not at `.repobox.yml` discovery.
+        assert_eq!(
+            error["error"]["code"], "xata_api_key_missing",
+            "{arguments:?}"
+        );
+        assert_eq!(output.status.code(), Some(4), "{arguments:?}");
+    }
+}
+
+#[test]
+fn remote_registry_commands_still_report_a_missing_project_config_without_a_manifest() {
+    let repository = tempfile::tempdir().unwrap();
+    let output = without_xata_credentials(repository.path())
+        .args(["stack", "list", "--remote", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(output.stdout.is_empty());
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "config_not_found");
+}
+
 #[test]
 fn stack_rejects_unknown_binding() {
     let (status, error) = stack_up_error(&workspace_fixture(), "--local", "missing");
