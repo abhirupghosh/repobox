@@ -339,10 +339,16 @@ The two copies then stay separate rather than one winning:
   process at launch;
 - `stack exec` belongs to no member, so it runs with the backend copy.
 
-Both copies are registered with the log redactor. Names absent from the map keep
-the existing fail-closed behaviour exactly, and a name mapped to a member that
-`members[]` does not declare is rejected as `unknown_member_reference` — a typo
-must not silently leave that member on the wrong key.
+Both copies are registered with the log redactor, and every launch path — local
+processes and image-mode containers alike — resolves its environment per member,
+so a container never falls back to the shared copy.
+
+Names absent from the map keep the existing fail-closed behaviour exactly, and a
+name mapped to a member that `members[]` does not declare is rejected as
+`unknown_member_reference` — a typo must not silently leave that member on the
+wrong key. A listed name the two bundles happen to agree on, or that one of them
+does not define, is simply not a divergence and is left alone; listing a name is
+permission for it to differ, never a requirement that it does.
 
 The field is optional and defaults to empty, so manifests that predate it parse
 unchanged. Because the manifest schema is `deny_unknown_fields`, a manifest that
