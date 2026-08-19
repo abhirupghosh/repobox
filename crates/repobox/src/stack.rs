@@ -510,6 +510,10 @@ pub(crate) struct StackEnvironment {
     pub(crate) build_args: BTreeMap<String, String>,
     pub(crate) redactor: SecretRedactor,
     pub(crate) layers: BTreeMap<String, &'static str>,
+    /// Member name -> the names and values that member takes instead of the
+    /// shared `variables` entry.  Applied at launch, so a divergent secret
+    /// reaches only the member entitled to it.
+    pub(crate) member_overrides: BTreeMap<String, BTreeMap<String, String>>,
     /// Non-secret source descriptors for ordered backend values.  Other base
     /// values deliberately retain the existing generic `base` provenance.
     pub(crate) base_sources: BTreeMap<String, String>,
@@ -2110,6 +2114,7 @@ fn resolve_stack_environment(
     tooling_bundle: &BTreeMap<String, String>,
     app_role_bundle: Option<&BTreeMap<String, String>>,
     cached_master_key: Option<&str>,
+    divergent_bundle: &BTreeMap<String, (String, String)>,
 ) -> Result<StackEnvironment> {
     let workspace_branch_database_url = tooling_bundle
         .get(WORKSPACE_BRANCH_DATABASE_URL)
@@ -2288,11 +2293,27 @@ fn resolve_stack_environment(
         })
         .collect();
     reject_wrapper_control_before_launch(&variables)?;
+    // Register the divergent copies before they can reach a child process: the
+    // redactor is built from the shared bundle only, and these values are by
+    // definition not in it.  A name dropped from `variables` upstream (a
+    // withheld direct-database credential, say) is not reinstated here.
+    let mut member_overrides: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for (name, (member, value)) in divergent_bundle {
+        redactor.add(value);
+        if !variables.contains_key(name) {
+            continue;
+        }
+        member_overrides
+            .entry(member.clone())
+            .or_default()
+            .insert(name.clone(), value.clone());
+    }
     Ok(StackEnvironment {
         variables,
         build_args,
         redactor,
         layers,
+        member_overrides,
         base_sources: base_bundle.sources.cloned().unwrap_or_default(),
     })
 }
@@ -5714,6 +5735,39 @@ fn prepare_stack_attachments(
     Ok((attachments, Some(plan)))
 }
 
+/// Fold the frontend bundle into the backend one.
+///
+/// The result is the single environment every local process receives, so a name
+/// the two sides disagree on cannot just be merged: last write would hand one
+/// side the other's credential. A name listed in `secrets.bundle_divergence`
+/// keeps the backend copy in the shared bundle and carries the frontend copy
+/// out separately, for the declared member alone. Every other disagreement
+/// still fails closed.
+fn merge_side_bundles(
+    backend: BTreeMap<String, String>,
+    frontend: BTreeMap<String, String>,
+    divergence: &BTreeMap<String, String>,
+) -> Result<(BTreeMap<String, String>, BTreeMap<String, (String, String)>)> {
+    let mut base = backend;
+    let mut divergent = BTreeMap::new();
+    for (name, value) in frontend {
+        let Some(previous) = base.insert(name.clone(), value.clone()) else {
+            continue;
+        };
+        if previous == value {
+            continue;
+        }
+        let Some(member) = divergence.get(&name) else {
+            return Err(StackErrorCode::SecretBundleFailed.error(format!(
+                "backend and frontend secret bundles disagree on `{name}`"
+            )));
+        };
+        base.insert(name.clone(), previous);
+        divergent.insert(name, (member.clone(), value));
+    }
+    Ok((base, divergent))
+}
+
 async fn materialize_stack_bundles(
     manifest: &WorkspaceConfig,
     write_escalation: bool,
@@ -5723,6 +5777,8 @@ async fn materialize_stack_bundles(
     BTreeMap<String, String>,
     BTreeMap<String, String>,
     Option<BTreeMap<String, String>>,
+    // Name -> (member receiving the frontend copy, that copy).
+    BTreeMap<String, (String, String)>,
 )> {
     let base_environment = &manifest.data.base_environment;
     let (backend_bundle, backend_provenance, frontend_bundle) = match manifest.secrets.source {
@@ -5768,17 +5824,17 @@ async fn materialize_stack_bundles(
             (backend, provenance, frontend)
         }
     };
-    let mut base_bundle = backend_bundle;
-    for (name, value) in frontend_bundle {
-        if base_bundle
-            .insert(name.clone(), value.clone())
-            .is_some_and(|previous| previous != value)
-        {
-            return Err(StackErrorCode::SecretBundleFailed.error(format!(
-                "backend and frontend secret bundles disagree on `{name}`"
-            )));
-        }
-    }
+    // The shared bundle is what every local process receives, so a name the two
+    // sides disagree on cannot simply be merged: last write would hand one side
+    // the other's credential. Names listed in `secrets.bundle_divergence` keep
+    // the backend copy here and carry the frontend copy separately, to be
+    // applied to exactly the declared member. Everything else still fails
+    // closed.
+    let (base_bundle, divergent) = merge_side_bundles(
+        backend_bundle,
+        frontend_bundle,
+        &manifest.secrets.bundle_divergence,
+    )?;
     // The shared-database proof and D4 master key are provisioned at this
     // exact Infisical location independently of the application's L1 source.
     let tooling_bundle = materialize_bundle_cancellable(
@@ -5808,6 +5864,7 @@ async fn materialize_stack_bundles(
         backend_provenance,
         tooling_bundle,
         app_role_bundle,
+        divergent,
     ))
 }
 
@@ -7210,8 +7267,13 @@ pub(crate) async fn dispatch_with_workspace_branch(
             let _launch_reservation = StackLaunchReservation::acquire(&state_path)?;
             let mut state_reservation = StackStateReservation::acquire(&state_path)?;
             ensure_stack_state_absent(&state_path).await?;
-            let (base_bundle, backend_provenance, mut tooling_bundle, app_role_bundle) =
-                materialize_stack_bundles(&context.config, args.write, cancellation).await?;
+            let (
+                base_bundle,
+                backend_provenance,
+                mut tooling_bundle,
+                app_role_bundle,
+                divergent_bundle,
+            ) = materialize_stack_bundles(&context.config, args.write, cancellation).await?;
             let cached_master =
                 cached_workspace_master_key(&context, &tooling_bundle, cli.no_input)?;
             let workspace_branch_password = if workspace_branch_request(
@@ -7257,6 +7319,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 &tooling_bundle,
                 app_role_bundle.as_ref(),
                 cached_master.as_deref(),
+                &divergent_bundle,
             )?;
             cache_provisioned_workspace_master_key(&context, &tooling_bundle)?;
             let (attachments, generated_config) =
@@ -7386,6 +7449,20 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 let process_output = output.clone();
                 let mut variables = environment.variables.clone();
                 let mut redactor = environment.redactor.clone();
+                // Swap in this member's own copy of any divergent secret. The
+                // shared bundle carries the backend copy, so a member with no
+                // entry is already correct.
+                if let Some(member) = table
+                    .bindings
+                    .iter()
+                    .find(|candidate| candidate.wire.name == binding)
+                    .and_then(|candidate| candidate.wire.member.as_ref())
+                    && let Some(overrides) = environment.member_overrides.get(member)
+                {
+                    for (name, value) in overrides {
+                        variables.insert(name.clone(), value.clone());
+                    }
+                }
                 if let Some(runtime) = runtime {
                     apply_workspace_branch_url(&context.config, &mut variables, &runtime);
                     redactor.add(runtime.as_str());
@@ -7713,7 +7790,10 @@ pub(crate) async fn dispatch_with_workspace_branch(
                     Some("stop any processes started for this stack".to_owned()),
                 );
             }
-            let (base_bundle, backend_provenance, mut tooling_bundle, _) =
+            // `stack exec` runs one command that belongs to no member, so it
+            // takes the shared bundle as-is: divergent names stay on the
+            // backend copy.
+            let (base_bundle, backend_provenance, mut tooling_bundle, _, divergent_bundle) =
                 materialize_stack_bundles(&context.config, false, cancellation).await?;
             let cached_master =
                 cached_workspace_master_key(&context, &tooling_bundle, cli.no_input)?;
@@ -7760,6 +7840,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 &tooling_bundle,
                 None,
                 cached_master.as_deref(),
+                &divergent_bundle,
             )?;
             cache_provisioned_workspace_master_key(&context, &tooling_bundle)?;
             let (attachments, generated_config) =
@@ -9735,11 +9816,11 @@ services:
         StateReachability, WorkspaceContext, affirmative_response, compare_image_build_args,
         environment_mode_selections, expand_templates, explicit_mode_selections,
         generate_service_config, image_binding_services, image_inspect_is_raw_manifest,
-        parse_image_build_args, pin_image_bindings, plan_service_config, planned_stack_environment,
-        prepare_service_config, reject_shared_migration, resolve_image_build_arg_values,
-        resolve_modes, resolve_modes_with_activity_counters, resolve_stack_environment,
-        resolved_environment_assignments, stack_plan, stack_status_from_table,
-        validate_explicit_mode_flags, validate_write_escalation_mode,
+        merge_side_bundles, parse_image_build_args, pin_image_bindings, plan_service_config,
+        planned_stack_environment, prepare_service_config, reject_shared_migration,
+        resolve_image_build_arg_values, resolve_modes, resolve_modes_with_activity_counters,
+        resolve_stack_environment, resolved_environment_assignments, stack_plan,
+        stack_status_from_table, validate_explicit_mode_flags, validate_write_escalation_mode,
     };
     use crate::cli::{EnvironmentSelector, StackUpArgs};
 
@@ -11009,6 +11090,7 @@ services:
             &tooling_bundle(),
             None,
             None,
+            &BTreeMap::new(),
         )
         .expect("resolve stack environment");
 
@@ -11045,6 +11127,107 @@ services:
             &format!("child printed {override_secret}"),
         );
         assert_eq!(child_line, "child printed [REDACTED]");
+    }
+
+    fn side(pairs: [(&str, &str); 1]) -> BTreeMap<String, String> {
+        pairs
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn undeclared_bundle_disagreement_still_fails_closed() {
+        let error = merge_side_bundles(
+            side([("WORKOS_API_KEY", "backend-key")]),
+            side([("WORKOS_API_KEY", "frontend-key")]),
+            &BTreeMap::new(),
+        )
+        .expect_err("an undeclared disagreement must refuse the stack");
+
+        assert_eq!(error.code, "secret_bundle_failed");
+        assert!(error.to_string().contains("WORKOS_API_KEY"));
+        // Names-only diagnostics: neither value may reach the message.
+        assert!(!error.to_string().contains("backend-key"));
+        assert!(!error.to_string().contains("frontend-key"));
+    }
+
+    #[test]
+    fn declared_divergence_keeps_each_side_its_own_value() {
+        let (base, divergent) = merge_side_bundles(
+            side([("WORKOS_API_KEY", "backend-key")]),
+            side([("WORKOS_API_KEY", "frontend-key")]),
+            &BTreeMap::from([("WORKOS_API_KEY".to_owned(), "frontend".to_owned())]),
+        )
+        .expect("a declared divergence is permitted");
+
+        // The shared bundle keeps the backend copy; the frontend copy travels
+        // separately, addressed to one member.
+        assert_eq!(base["WORKOS_API_KEY"], "backend-key");
+        assert_eq!(
+            divergent["WORKOS_API_KEY"],
+            ("frontend".to_owned(), "frontend-key".to_owned())
+        );
+    }
+
+    #[test]
+    fn declared_divergence_that_agrees_records_nothing() {
+        let (base, divergent) = merge_side_bundles(
+            side([("WORKOS_API_KEY", "same-key")]),
+            side([("WORKOS_API_KEY", "same-key")]),
+            &BTreeMap::from([("WORKOS_API_KEY".to_owned(), "frontend".to_owned())]),
+        )
+        .expect("equal values are never a disagreement");
+
+        assert_eq!(base["WORKOS_API_KEY"], "same-key");
+        assert!(divergent.is_empty());
+    }
+
+    #[test]
+    fn divergent_value_reaches_only_its_member_and_is_redacted() {
+        let config = workspace_config();
+        let table = resolved_default_table(&config);
+        let attachments = expand_templates(&table).expect("expand attachments");
+        let base = BTreeMap::from([(
+            "WORKOS_API_KEY".to_owned(),
+            "backend-workos-secret".to_owned(),
+        )]);
+        let divergent = BTreeMap::from([(
+            "WORKOS_API_KEY".to_owned(),
+            ("frontend".to_owned(), "frontend-workos-secret".to_owned()),
+        )]);
+
+        let resolved = resolve_stack_environment(
+            &config,
+            &table,
+            &attachments,
+            BaseBundleRef::plain(&base),
+            &tooling_bundle(),
+            None,
+            None,
+            &divergent,
+        )
+        .expect("resolve stack environment");
+
+        // The shared environment — what every other member gets — keeps the
+        // backend copy.
+        assert_eq!(
+            resolved.variables["WORKOS_API_KEY"],
+            "backend-workos-secret"
+        );
+        // Only the declared member is handed the frontend copy.
+        assert_eq!(
+            resolved.member_overrides["frontend"]["WORKOS_API_KEY"],
+            "frontend-workos-secret"
+        );
+        assert!(!resolved.member_overrides.contains_key("backend"));
+        // The redactor is built from the shared bundle, so the divergent copy
+        // has to be registered explicitly or it would print in child logs.
+        let line = crate::app::redact_runtime_log_line(
+            &resolved.redactor,
+            "child printed frontend-workos-secret",
+        );
+        assert_eq!(line, "child printed [REDACTED]");
     }
 
     #[test]
@@ -11104,6 +11287,7 @@ services:
                 &tooling,
                 None,
                 Some("cached-master"),
+                &BTreeMap::new(),
             )
             .unwrap_err();
             assert_eq!(error.code, "shared_database_credential_unproven");
@@ -11121,6 +11305,7 @@ services:
             &tooling_bundle(),
             None,
             None,
+            &BTreeMap::new(),
         )
         .unwrap_err();
         assert_eq!(error.code, "shared_database_credential_unproven");
@@ -11133,6 +11318,7 @@ services:
             &tooling_bundle(),
             None,
             None,
+            &BTreeMap::new(),
         )
         .expect("proven tooling credential is accepted");
         assert_eq!(
@@ -11163,6 +11349,7 @@ services:
             &tooling_bundle(),
             None,
             None,
+            &BTreeMap::new(),
         )
         .unwrap_err();
         assert_eq!(error.code, "shared_database_credential_unproven");
@@ -11193,6 +11380,7 @@ services:
             &tooling_bundle(),
             Some(&app_bundle),
             None,
+            &BTreeMap::new(),
         )
         .expect("proven app-role credential is accepted");
         assert_eq!(resolved.variables["DATABASE_URL"], app_secret);
@@ -11221,6 +11409,7 @@ services:
                 &tooling_bundle(),
                 Some(&invalid_bundle),
                 None,
+                &BTreeMap::new(),
             )
             .unwrap_err();
             assert_eq!(error.code, "shared_database_credential_unproven");
@@ -11257,6 +11446,7 @@ services:
             &tooling_bundle(),
             None,
             None,
+            &BTreeMap::new(),
         )
         .expect("resolve stack environment");
         let plan = stack_plan(
@@ -11314,6 +11504,7 @@ services:
             &tooling_bundle(),
             None,
             None,
+            &BTreeMap::new(),
         )
         .expect("resolve stack environment");
         let plan = stack_plan(
