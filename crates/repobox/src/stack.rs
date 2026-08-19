@@ -2340,12 +2340,19 @@ fn resolve_stack_environment(
     reject_wrapper_control_before_launch(&variables)?;
     // Register the divergent copies before they can reach a child process: the
     // redactor is built from the shared bundle only, and these values are by
-    // definition not in it.  A name dropped from `variables` upstream (a
-    // withheld direct-database credential, say) is not reinstated here.
+    // definition not in it.  Registration is unconditional even when the copy is
+    // not handed to anyone, because it was still materialized from the store.
+    //
+    // Re-routing is not.  Divergence says which of two *bundle* copies a member
+    // reads, so it only applies where the bundle actually won: a name the
+    // isolation, attachment, generated or manifest-override layers resolved
+    // outranks it, and swapping there would demote a higher-precedence value to
+    // a bundle one.  A name dropped from `variables` upstream (a withheld
+    // direct-database credential, say) is likewise never reinstated.
     let mut member_overrides: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (name, (member, value)) in base_bundle.divergent.into_iter().flatten() {
         redactor.add(value);
-        if !variables.contains_key(name) {
+        if layers.get(name.as_str()) != Some(&LAYER_BASE) {
             continue;
         }
         member_overrides
@@ -9843,17 +9850,17 @@ services:
 
     use super::{
         AttachmentConfig, BaseBundleRef, BindingObservation, BindingTable, BuildArgAudit,
-        GuardOutcome, GuardSeverity, ModeSelections, ResolutionActivityCounters, ResolvedBinding,
-        SERVICE_CONFIG_ENV, SERVICE_CONFIG_OUTPUT_FILE, SERVICE_CONFIG_SOURCE_FILE,
-        StackEnvironment, StateReachability, WorkspaceContext, affirmative_response,
-        compare_image_build_args, environment_for_member, environment_mode_selections,
-        expand_templates, explicit_mode_selections, generate_service_config,
-        image_binding_services, image_inspect_is_raw_manifest, merge_side_bundles,
-        parse_image_build_args, pin_image_bindings, plan_service_config, planned_stack_environment,
-        prepare_service_config, reject_shared_migration, resolve_image_build_arg_values,
-        resolve_modes, resolve_modes_with_activity_counters, resolve_stack_environment,
-        resolved_environment_assignments, stack_plan, stack_status_from_table,
-        validate_explicit_mode_flags, validate_write_escalation_mode,
+        GuardOutcome, GuardSeverity, LAYER_ATTACHMENT, ModeSelections, ResolutionActivityCounters,
+        ResolvedBinding, SERVICE_CONFIG_ENV, SERVICE_CONFIG_OUTPUT_FILE,
+        SERVICE_CONFIG_SOURCE_FILE, StackEnvironment, StateReachability, WorkspaceContext,
+        affirmative_response, compare_image_build_args, environment_for_member,
+        environment_mode_selections, expand_templates, explicit_mode_selections,
+        generate_service_config, image_binding_services, image_inspect_is_raw_manifest,
+        merge_side_bundles, parse_image_build_args, pin_image_bindings, plan_service_config,
+        planned_stack_environment, prepare_service_config, reject_shared_migration,
+        resolve_image_build_arg_values, resolve_modes, resolve_modes_with_activity_counters,
+        resolve_stack_environment, resolved_environment_assignments, stack_plan,
+        stack_status_from_table, validate_explicit_mode_flags, validate_write_escalation_mode,
     };
     use crate::cli::{EnvironmentSelector, StackUpArgs};
 
@@ -11272,6 +11279,54 @@ services:
             &resolved.redactor,
             "child printed frontend-workos-secret",
         );
+        assert_eq!(line, "child printed [REDACTED]");
+    }
+
+    /// Divergence chooses between two *bundle* copies, so it must not outrank a
+    /// layer that already beat the bundle. A name `secrets.overrides` resolves
+    /// wins for everyone, the entitled member included — otherwise declaring a
+    /// divergence would silently demote an override back to a bundle value.
+    #[test]
+    fn a_higher_layer_outranks_divergence_for_every_member() {
+        let mut config = workspace_config();
+        config
+            .secrets
+            .overrides
+            .insert("WORKOS_API_KEY".to_owned(), "override-wins".to_owned());
+        let table = resolved_default_table(&config);
+        let attachments = expand_templates(&table).expect("expand attachments");
+        let base = BTreeMap::from([("WORKOS_API_KEY".to_owned(), "backend-key".to_owned())]);
+        let divergent = BTreeMap::from([(
+            "WORKOS_API_KEY".to_owned(),
+            ("frontend".to_owned(), "frontend-key".to_owned()),
+        )]);
+
+        let resolved = resolve_stack_environment(
+            &config,
+            &table,
+            &attachments,
+            BaseBundleRef::with_divergence(&base, &divergent),
+            &tooling_bundle(),
+            None,
+            None,
+        )
+        .expect("resolve stack environment");
+
+        assert_eq!(resolved.variables["WORKOS_API_KEY"], "override-wins");
+        assert_eq!(resolved.layers["WORKOS_API_KEY"], LAYER_ATTACHMENT);
+        assert!(
+            resolved.member_overrides.is_empty(),
+            "no member may be re-routed onto a bundle copy the override already beat"
+        );
+        assert_eq!(
+            environment_for_member(&resolved, Some("frontend"))["WORKOS_API_KEY"],
+            "override-wins",
+            "the entitled member reads the override, not the frontend bundle copy"
+        );
+        // The unused copy is still redacted: it was materialized from the store
+        // whether or not anyone is handed it.
+        let line =
+            crate::app::redact_runtime_log_line(&resolved.redactor, "child printed frontend-key");
         assert_eq!(line, "child printed [REDACTED]");
     }
 

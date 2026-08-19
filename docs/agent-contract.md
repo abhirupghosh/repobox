@@ -343,6 +343,13 @@ Both copies are registered with the log redactor, and every launch path — loca
 processes and image-mode containers alike — resolves its environment per member,
 so a container never falls back to the shared copy.
 
+Divergence chooses between two *bundle* copies, so it sits at the bundle layer
+and never outranks a layer above it. If the same name is also resolved by
+namespace isolation, a binding attachment, `generated_stable`, or
+`secrets.overrides`, that value wins for **every** member, the entitled one
+included — declaring a divergence must not quietly demote a higher-precedence
+value back to a bundle one. The unused copy is still redacted either way.
+
 Names absent from the map keep the existing fail-closed behaviour exactly, and a
 name mapped to a member that `members[]` does not declare is rejected as
 `unknown_member_reference` — a typo must not silently leave that member on the

@@ -300,6 +300,13 @@
       "additionalProperties": false,
       "description": "The workspace secrets block: where to fetch from and what to override.",
       "properties": {
+        "bundle_divergence": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Secrets the backend and frontend bundles are allowed to disagree on,\nmapped to the member whose processes receive the *frontend* bundle's\ncopy.  Every other member keeps the backend copy, so a divergent name\nnever resolves to one shared value.  Names absent from this map still\nfail closed on any disagreement.",
+          "type": "object"
+        },
         "generated_stable": {
           "items": {
             "type": "string"
