@@ -176,6 +176,15 @@ FROM pg_roles WHERE rolname = $1
 # string. The OID separates them, so `public_grant` is reported on its own and
 # every name in `grantees` is a real role that gets quoted.
 #
+# Some authority carries no ACL entry at all. A superuser writes every table,
+# and a member of the predefined pg_write_all_data role writes every table's
+# rows -- verified live: both forge the stamp through SET ROLE with zero ACL
+# entries and no ownership. Those are checked as role properties, since there is
+# nothing in the ACL to read. pg_write_all_data does not confer TRUNCATE, also
+# verified, so it is asked per privilege rather than as a blanket. It does not
+# exist before PostgreSQL 14, where the OID lookup yields NULL and the whole
+# test is NULL, which `IS TRUE` reads as false.
+#
 # A NULL relacl means owner-default privileges and no explicit grants at all;
 # aclexplode yields nothing for it, which is the right answer, because ownership
 # is reported separately.
@@ -202,6 +211,10 @@ SELECT w.privilege,
        has_table_privilege($1, 'public._repobox_identity', w.privilege) AS granted,
        (SELECT t.relowner = (SELECT r.oid FROM pg_roles r WHERE r.rolname = $1) FROM target t) AS owns,
        EXISTS (SELECT 1 FROM acl a WHERE a.privilege = w.privilege AND a.grantee = 0) AS public_grant,
+       (SELECT r.rolsuper FROM pg_roles r WHERE r.rolname = $1) AS self_superuser,
+       (w.privilege <> 'TRUNCATE'
+        AND pg_has_role($1, (SELECT wa.oid FROM pg_roles wa WHERE wa.rolname = 'pg_write_all_data'),
+                        'USAGE') IS TRUE) AS self_write_all,
        COALESCE((SELECT array_agg(DISTINCT pg_get_userbyid(a.grantee) ORDER BY pg_get_userbyid(a.grantee))
                  FROM acl a
                  WHERE a.privilege = w.privilege AND a.grantee <> 0
@@ -211,6 +224,11 @@ SELECT w.privilege,
                  WHERE r.rolname <> $1
                    AND pg_has_role($1, r.oid, q.mode)
                    AND (r.oid = t.relowner
+                        OR r.rolsuper
+                        OR (w.privilege <> 'TRUNCATE'
+                            AND pg_has_role(r.oid, (SELECT wa.oid FROM pg_roles wa
+                                                    WHERE wa.rolname = 'pg_write_all_data'),
+                                            'USAGE') IS TRUE)
                         OR EXISTS (SELECT 1 FROM acl a
                                    WHERE a.privilege = w.privilege AND a.grantee <> 0
                                      AND pg_has_role(r.oid, a.grantee, 'USAGE')))), ARRAY[]::text[]) AS settable,
@@ -221,6 +239,11 @@ SELECT w.privilege,
                    AND EXISTS (SELECT 1 FROM pg_roles r
                                WHERE pg_has_role(d.oid, r.oid, q.mode)
                                  AND (r.oid = t.relowner
+                                      OR r.rolsuper
+                                      OR (w.privilege <> 'TRUNCATE'
+                                          AND pg_has_role(r.oid, (SELECT wa.oid FROM pg_roles wa
+                                                                  WHERE wa.rolname = 'pg_write_all_data'),
+                                                          'USAGE') IS TRUE)
                                       OR EXISTS (SELECT 1 FROM acl a
                                                  WHERE a.privilege = w.privilege AND a.grantee <> 0
                                                    AND pg_has_role(r.oid, a.grantee, 'USAGE'))))), ARRAY[]::text[]) AS revoke_membership
@@ -320,6 +343,8 @@ async def runtime_role(connection, role, password):
             'privilege': row['privilege'],
             'owns': bool(row['owns']),
             'public_grant': bool(row['public_grant']),
+            'self_superuser': bool(row['self_superuser']),
+            'self_write_all': bool(row['self_write_all']),
             'grantees': list(row['grantees'] or []),
             'settable': settable,
             'revoke_membership': list(row['revoke_membership'] or []),
@@ -445,6 +470,15 @@ struct RetainedPrivilege {
     /// thing from a role that happens to be named `PUBLIC`.
     #[serde(default)]
     public_grant: bool,
+    /// The runtime role is a superuser, which writes every table with no ACL
+    /// entry to point at. The role post-check refuses this earlier, so reaching
+    /// here means something changed it since.
+    #[serde(default)]
+    self_superuser: bool,
+    /// The runtime role belongs to `pg_write_all_data`, which writes every
+    /// table's rows and likewise appears in no ACL.
+    #[serde(default)]
+    self_write_all: bool,
     /// Real roles whose grant the runtime role inherits. Never the pseudo
     /// grantee, so every name here is quoted when a statement is built.
     ///
@@ -471,6 +505,12 @@ impl RetainedPrivilege {
         }
         if self.public_grant {
             sources.push("a grant to PUBLIC".to_owned());
+        }
+        if self.self_superuser {
+            sources.push("being a superuser".to_owned());
+        }
+        if self.self_write_all {
+            sources.push("membership of pg_write_all_data".to_owned());
         }
         if !self.grantees.is_empty() {
             sources.push(format!("a grant to {}", name_list(&self.grantees)));
@@ -614,6 +654,7 @@ fn refuse_writable_stamp(role: &str, result: &RunnerResponse) -> Result<()> {
     // operator can paste, not a description of one.
     let mut by_grantee = std::collections::BTreeMap::<&str, Vec<&str>>::new();
     let mut public_privileges = Vec::<&str>::new();
+    let mut superuser = false;
     let mut memberships = std::collections::BTreeSet::<&str>::new();
     let mut owned = false;
     for retained in &result.retained {
@@ -622,6 +663,9 @@ fn refuse_writable_stamp(role: &str, result: &RunnerResponse) -> Result<()> {
         }
         if retained.public_grant {
             public_privileges.push(&retained.privilege);
+        }
+        if retained.self_superuser {
+            superuser = true;
         }
         for grantee in &retained.grantees {
             by_grantee
@@ -662,6 +706,19 @@ fn refuse_writable_stamp(role: &str, result: &RunnerResponse) -> Result<()> {
         remedies.push(format!(
             "ALTER TABLE public._repobox_identity OWNER TO a role other than `{role}`;"
         ));
+    }
+    if superuser {
+        remedies.push(format!("ALTER ROLE {} NOSUPERUSER;", quote_role(role)));
+    }
+    if remedies.is_empty() {
+        // Refusing without a remedy leaves an operator with nowhere to go, so
+        // say that plainly rather than emitting an empty instruction.
+        remedies.push(
+            "inspect the role's privileges on public._repobox_identity directly; \
+             Repobox could not attribute this access to a grant, a membership, \
+             or ownership."
+                .to_owned(),
+        );
     }
 
     Err(stamp_error(
@@ -1425,6 +1482,29 @@ mod tests {
             !program.contains("has_table_privilege(r.oid"),
             "attribution must read the ACL, never probe a candidate role"
         );
+        // Authority that writes every table leaves no ACL entry to read, so it
+        // is checked as a property of the role instead.
+        // Each site is asserted separately: implicit authority has to be asked of
+        // reachable roles *and* of the runtime role itself, and a check present
+        // at one site says nothing about the other.
+        assert_eq!(
+            program.matches("r.rolsuper").count(),
+            3,
+            "superuser must be tested for both reachable-role predicates and the role itself"
+        );
+        assert_eq!(
+            program.matches("'pg_write_all_data'").count(),
+            3,
+            "pg_write_all_data must be tested for both reachable-role predicates and the role itself"
+        );
+        assert!(
+            program.contains("AS self_write_all"),
+            "the runtime role's own pg_write_all_data membership must be reported"
+        );
+        assert!(
+            program.contains("w.privilege <> 'TRUNCATE'"),
+            "pg_write_all_data does not confer TRUNCATE, so it must be asked per privilege"
+        );
         assert!(
             program.contains("a.grantee = 0") && program.contains("AS public_grant"),
             "the PUBLIC pseudo-grantee must be identified by OID, not by name"
@@ -1685,6 +1765,75 @@ mod tests {
         );
     }
 
+    /// Superuser and `pg_write_all_data` write every table with no ACL entry and
+    /// no ownership, so an oracle that reads only the ACL sees nothing and lets
+    /// the handoff through. The role post-check already refuses those flags on
+    /// the runtime role itself; the same standard has to cover what it can
+    /// become.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn authority_that_leaves_no_acl_entry_is_still_write_access() {
+        let (temp, root, bin) = runner_fixture();
+        let direct_url = Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap();
+
+        for (mode, expected) in [
+            ("role-self-superuser", "being a superuser"),
+            ("role-write-all", "membership of pg_write_all_data"),
+        ] {
+            let response = run_with_settings(
+                &root,
+                &direct_url,
+                &request(),
+                Operation::RuntimeRole,
+                Some(("pepper_app", "runtime-secret")),
+                &OperationCancellation::default(),
+                &test_settings(temp.path(), &bin, mode),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status, "runtime_role_writable", "{mode}");
+
+            let error =
+                refuse_writable_stamp("pepper_app", &response).expect_err("must refuse: {mode}");
+            assert_eq!(error.code, "identity_stamp_runtime_role_writable");
+            assert!(error.message.contains(expected), "{}", error.message);
+
+            // Detected but unattributed would refuse with nothing to act on.
+            let suggestion = error.suggestion.as_deref().expect("suggestion");
+            assert!(
+                !suggestion.contains("Run:  then"),
+                "the remedy must not be empty: {suggestion}"
+            );
+        }
+    }
+
+    /// A refusal that cannot say what to do is only half a refusal.
+    #[test]
+    fn a_finding_with_no_attribution_still_yields_something_to_act_on() {
+        let unattributed = RunnerResponse {
+            status: "runtime_role_writable".to_owned(),
+            identity: None,
+            retained: vec![RetainedPrivilege {
+                privilege: "UPDATE".to_owned(),
+                owns: false,
+                public_grant: false,
+                self_superuser: false,
+                self_write_all: false,
+                grantees: Vec::new(),
+                settable: Vec::new(),
+                revoke_membership: Vec::new(),
+            }],
+        };
+
+        let error = refuse_writable_stamp("pepper_app", &unattributed).expect_err("refused");
+        let suggestion = error.suggestion.as_deref().expect("suggestion");
+        assert!(
+            suggestion.contains("inspect the role's privileges"),
+            "{suggestion}"
+        );
+        assert!(!suggestion.contains("Run:  then"), "{suggestion}");
+    }
+
     /// `PostgreSQL` allows almost anything in a quoted role name, including the
     /// comma any joined transport would split on. Carrying names as a list is
     /// what keeps the refusal's recovery path pointing at roles that exist.
@@ -1737,6 +1886,8 @@ mod tests {
                 privilege: "UPDATE".to_owned(),
                 owns: true,
                 public_grant: false,
+                self_superuser: false,
+                self_write_all: false,
                 grantees: Vec::new(),
                 settable: Vec::new(),
                 revoke_membership: Vec::new(),
@@ -1911,9 +2062,12 @@ class Connection:
             # different grantee from the pseudo-grantee of the same spelling.
             named_public = MODE == "role-named-public"
             return [{"privilege": p,
-                     "granted": granted or named_public,
+                     "granted": (granted or named_public
+                                 or MODE in ("role-self-superuser", "role-write-all")),
                      "owns": False,
                      "public_grant": granted,
+                     "self_superuser": MODE == "role-self-superuser",
+                     "self_write_all": MODE == "role-write-all",
                      "grantees": ["PUBLIC"] if named_public else [],
                      "settable": (["evil, role"] if odd else
                                   ["PUBLIC"] if named_public else
