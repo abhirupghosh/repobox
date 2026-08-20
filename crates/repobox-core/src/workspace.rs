@@ -314,9 +314,12 @@ impl StateBranchConfig {
                 "workspace branch runtime_role must be exactly `pepper_app`",
             ));
         }
-        if self.replicas == 0 || u8::try_from(self.replicas).is_err() {
+        // Xata's branch `configuration.replicas` counts read replicas beyond the
+        // primary, so a healthy single-instance branch reports 0. Refusing 0 here
+        // left no declarable value that a created branch could ever match.
+        if u8::try_from(self.replicas).is_err() {
             return Err(invalid_workspace_xata(
-                "workspace branch replicas must be between 1 and 255",
+                "workspace branch replicas must be between 0 and 255",
             ));
         }
         Ok(())
@@ -1171,5 +1174,34 @@ mod tests {
         ] {
             assert!(WorkspaceConfig::from_yaml(&invalid).is_err());
         }
+    }
+
+    #[test]
+    fn xata_workspace_branch_declares_the_read_replica_count_xata_reports() {
+        let raw =
+            include_str!("../../repobox/tests/fixtures/neura-workspace/repobox.workspace.yml");
+        let config = WorkspaceConfig::from_yaml(raw).unwrap();
+        let mut branch = config.state["postgres"].branch.clone().unwrap();
+
+        // Xata reports `configuration.replicas: 0` for a standard branch and for
+        // the preprod parent it inherits from, so 0 has to be declarable or no
+        // manifest can ever match a created branch.
+        branch.replicas = 0;
+        branch
+            .validate_xata()
+            .expect("zero read replicas is what Xata reports");
+        assert!(matches!(
+            branch.xata_remote().unwrap(),
+            RemoteServiceConfig::Xata { replicas: 0, .. }
+        ));
+
+        branch.replicas = 256;
+        assert_eq!(
+            branch
+                .validate_xata()
+                .expect_err("a count Xata cannot express stays refused")
+                .code,
+            "workspace_branch_xata_invalid"
+        );
     }
 }
