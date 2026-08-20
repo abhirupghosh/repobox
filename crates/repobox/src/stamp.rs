@@ -214,6 +214,18 @@ async def runtime_role(connection, role, password):
     row = await connection.fetchrow(ROLE_QUERY, role)
     if row is None or row['rolsuper'] or row['rolbypassrls'] or row['rolreplication'] or row['rolcreatedb'] or row['rolcreaterole'] or not row['rolcanlogin']:
         raise RuntimeError('runtime role failed post-check')
+    # The stamp is written by this privileged connection, which owns the table,
+    # so the runtime role cannot read its own branch identity without an
+    # explicit grant. Read is all it gets: the identity gate is only worth
+    # anything if the role being gated cannot rewrite what it is checked
+    # against. The revoke is not redundant with granting only SELECT -- it is
+    # what makes a role that was granted more elsewhere converge back.
+    await connection.execute(
+        f'GRANT SELECT ON public._repobox_identity TO {quote_identifier(role)}'
+    )
+    await connection.execute(
+        f'REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public._repobox_identity FROM {quote_identifier(role)}'
+    )
     return {'status': 'matching'}
 
 async def main():
@@ -1060,6 +1072,40 @@ mod tests {
         assert!(!program.contains("psycopg"));
     }
 
+    /// The stamp is written by the privileged connection that owns the table,
+    /// so without a grant the runtime role cannot read the identity it is
+    /// gated on -- and with the wrong grant it could rewrite it.
+    #[test]
+    fn the_runtime_role_is_granted_read_of_the_stamp_and_nothing_more() {
+        let program = ASYNCPG_PROGRAM;
+        assert!(
+            program
+                .contains("GRANT SELECT ON public._repobox_identity TO {quote_identifier(role)}"),
+            "the runtime role must be granted read of the stamp"
+        );
+        assert!(
+            program.contains(
+                "REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public._repobox_identity FROM {quote_identifier(role)}"
+            ),
+            "write access to the stamp must be revoked, not merely withheld"
+        );
+
+        // Every grant in the program is a SELECT: an identity gate the gated
+        // role can rewrite proves nothing.
+        for line in program.lines().filter(|line| line.contains("GRANT ")) {
+            let Some((privileges, _)) = line
+                .split_once("GRANT ")
+                .and_then(|(_, rest)| rest.split_once(" ON "))
+            else {
+                panic!("unparsable grant: {line}");
+            };
+            assert_eq!(privileges, "SELECT", "{line}");
+        }
+
+        // The role identifier is quoted rather than interpolated raw.
+        assert!(!program.contains("GRANT SELECT ON public._repobox_identity TO {role}"));
+    }
+
     #[test]
     fn inspect_identity_returns_validated_non_secret_fields() {
         let value = serde_json::json!({
@@ -1207,6 +1253,12 @@ class Connection:
             record("role:alter:LOGIN NOCREATEDB NOCREATEROLE PASSWORD")
         elif query.startswith("CREATE ROLE"):
             record("role:create:LOGIN")
+        elif query.startswith("GRANT ") or query.startswith("REVOKE "):
+            # Record the privilege list, which is the part that decides whether
+            # the runtime role can rewrite the identity it is checked against.
+            verb, rest = query.split(" ", 1)
+            privileges, target = rest.split(" ON ", 1)
+            record(f"identity:{verb.lower()}:{privileges.strip()} on {target.split()[0]}")
         return "OK"
 
     async def close(self):
@@ -1651,6 +1703,10 @@ esac
                 "password:quote",
                 "role:alter:LOGIN NOCREATEDB NOCREATEROLE PASSWORD",
                 "role:postcheck",
+                // The grant follows the post-check, so a role that failed its
+                // safety checks is never handed the identity table.
+                "identity:grant:SELECT on public._repobox_identity",
+                "identity:revoke:INSERT, UPDATE, DELETE, TRUNCATE on public._repobox_identity",
                 "connection:close",
             ]
         );
@@ -1685,6 +1741,8 @@ esac
             assert!(!calls.contains("password:quote"));
             assert!(!calls.contains("role:alter"));
             assert!(!calls.contains("role:postcheck"));
+            // An elevated role is refused before it can be granted anything.
+            assert!(!calls.contains("identity:grant"));
         }
     }
 }
