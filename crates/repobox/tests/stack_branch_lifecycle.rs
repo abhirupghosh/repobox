@@ -896,6 +896,10 @@ fn stack_branch_up_and_exec_rerun_gates_before_each_handoff() {
     let xata = XataStub::start();
     let up = command(repository.path(), &repository.path().join("unexpected"))
         .env("REPOBOX_XATA_API_URL", xata.url())
+        // This test is about the branch handoff, and its Docker is a shim, so
+        // no local state ever answers on its published port. Waive the
+        // readiness wait; `state_local_environment.rs` covers it directly.
+        .env("REPOBOX_TEST_LOCAL_STATE_READY_SECONDS", "0")
         .env("HOME", isolated_root.join("home"))
         .env("XDG_CONFIG_HOME", isolated_root.join("config"))
         .env("XDG_STATE_HOME", isolated_root.join("state"))

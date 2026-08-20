@@ -18,6 +18,7 @@ pub enum StackErrorCode {
     WriteEscalationRequiresApproval,
     BuildArgChangeRequiresRebuild,
     LocalPortUnavailable,
+    LocalStateNotReady,
     SecretsBundleUnavailable,
     BaseEnvironmentAttachOnly,
     StackNotRunning,
@@ -62,6 +63,7 @@ impl StackErrorCode {
         Self::WriteEscalationRequiresApproval,
         Self::BuildArgChangeRequiresRebuild,
         Self::LocalPortUnavailable,
+        Self::LocalStateNotReady,
         Self::SecretsBundleUnavailable,
         Self::BaseEnvironmentAttachOnly,
         Self::StackNotRunning,
@@ -106,6 +108,7 @@ impl StackErrorCode {
             Self::WriteEscalationRequiresApproval => "write_escalation_requires_approval",
             Self::BuildArgChangeRequiresRebuild => "build_arg_change_requires_rebuild",
             Self::LocalPortUnavailable => "local_port_unavailable",
+            Self::LocalStateNotReady => "local_state_not_ready",
             Self::SecretsBundleUnavailable => "secrets_bundle_unavailable",
             Self::BaseEnvironmentAttachOnly => "base_environment_attach_only",
             Self::StackNotRunning => "stack_not_running",
@@ -174,7 +177,8 @@ impl StackErrorCode {
             | Self::ProviderBranchListingUnavailable
             | Self::SecretBundleFailed
             | Self::RuntimeSupervisorCleanupIncomplete
-            | Self::RuntimeSupervisorStopFailed => ErrorKind::Runtime,
+            | Self::RuntimeSupervisorStopFailed
+            | Self::LocalStateNotReady => ErrorKind::Runtime,
             Self::SecretSourceUnauthorized | Self::ImageRegistryUnauthenticated => {
                 ErrorKind::Authentication
             }
@@ -220,6 +224,9 @@ impl StackErrorCode {
             }
             Self::LocalPortUnavailable => {
                 "Stop the process using the port, or change the binding's local port in `repobox.workspace.yml`, then re-run `repobox stack up`."
+            }
+            Self::LocalStateNotReady => {
+                "Run `repobox stack logs SERVICE` to see why the container never began answering, then re-run `repobox stack up`."
             }
             Self::SecretsBundleUnavailable => {
                 "Run `infisical login` or `railway login` for the configured secret source, then retry `repobox stack up`."
