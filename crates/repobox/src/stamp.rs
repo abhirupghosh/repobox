@@ -147,6 +147,14 @@ SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb,
 FROM pg_roles WHERE rolname = $1
 '''
 
+# has_table_privilege resolves the privilege the role can actually exercise,
+# following role membership and PUBLIC, which is what a direct REVOKE cannot see.
+WRITE_PRIVILEGE_QUERY = '''
+SELECT privilege,
+       has_table_privilege($1, 'public._repobox_identity', privilege) AS granted
+FROM unnest(ARRAY['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) AS privilege
+'''
+
 def quote_identifier(value):
     if not value or '\x00' in value:
         raise RuntimeError('invalid role identifier')
@@ -226,7 +234,21 @@ async def runtime_role(connection, role, password):
     await connection.execute(
         f'REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public._repobox_identity FROM {quote_identifier(role)}'
     )
-    return {'status': 'matching'}
+    # Revoking only removes what was granted to this role directly. Write access
+    # inherited through a group, or granted to PUBLIC, survives it -- and
+    # repobox deliberately does not revoke from PUBLIC, because tightening it
+    # reaches every role on the database. So check what the role can actually do
+    # and say so, rather than assuming the revoke converged.
+    writable = await connection.fetch(WRITE_PRIVILEGE_QUERY, role)
+    retained = sorted(row['privilege'] for row in writable if row['granted'])
+    warnings = []
+    if retained:
+        warnings.append(
+            'the runtime role ' + role + ' retains ' + ', '.join(retained)
+            + ' on public._repobox_identity through inherited or PUBLIC grants;'
+            + ' the identity stamp it is gated on is writable by the gated role'
+        )
+    return {'status': 'matching', 'warnings': warnings}
 
 async def main():
     request = json.loads(os.environ['REPOBOX_STAMP_REQUEST'])
@@ -327,6 +349,10 @@ struct RunnerResponse {
     status: String,
     #[serde(default)]
     identity: Option<StampIdentity>,
+    /// Findings the runner could detect but must not act on, such as write
+    /// access the runtime role holds through a grant repobox did not make.
+    #[serde(default)]
+    warnings: Vec<String>,
 }
 
 pub async fn write_stamp(
@@ -407,8 +433,23 @@ pub async fn provision_runtime_role(
         cancellation,
     ))
     .await?;
+    report_runner_warnings(&result);
     interpret_identity(result)?;
     runtime_url(direct_url, role, password)
+}
+
+/// Diagnostics go to stderr, per the agent contract, so a finding reaches an
+/// operator and the certification log without changing what the command returns.
+///
+/// These are deliberately not errors. Write access granted outside repobox may
+/// be an intentional decision about someone's database, and refusing `stack up`
+/// over it would substitute our judgement for theirs. Being silent about it
+/// would be worse: the identity gate would look sound while the gated role could
+/// rewrite what it is checked against.
+fn report_runner_warnings(result: &RunnerResponse) {
+    for warning in &result.warnings {
+        eprintln!("warning: identity stamp: {warning}");
+    }
 }
 
 pub async fn inspect_stamp(
@@ -1106,6 +1147,92 @@ mod tests {
         assert!(!program.contains("GRANT SELECT ON public._repobox_identity TO {role}"));
     }
 
+    /// Revoking only removes what was granted to the role directly, so on its
+    /// own it leaves inherited and PUBLIC write access unrevoked *and*
+    /// unnoticed. Repobox will not revoke from PUBLIC -- that reaches every
+    /// role on the database -- so the least it can do is look.
+    #[test]
+    fn effective_write_access_is_checked_after_the_revoke_rather_than_assumed() {
+        let program = ASYNCPG_PROGRAM;
+        assert!(
+            program.contains("has_table_privilege($1, 'public._repobox_identity', privilege)"),
+            "effective privilege must be resolved through has_table_privilege, \
+             which follows role membership and PUBLIC"
+        );
+        for privilege in ["INSERT", "UPDATE", "DELETE", "TRUNCATE"] {
+            assert!(
+                program.contains(privilege),
+                "the effective check must cover {privilege}"
+            );
+        }
+
+        let revoke = program
+            .find("REVOKE INSERT, UPDATE, DELETE, TRUNCATE")
+            .expect("the revoke is present");
+        let check = program
+            .find("WRITE_PRIVILEGE_QUERY, role")
+            .expect("the effective check is present");
+        assert!(
+            check > revoke,
+            "the check must run after the revoke, or it reports the state the revoke was about to change"
+        );
+
+        // Detection, not mutation: the program must never revoke from PUBLIC.
+        assert!(!program.contains("FROM PUBLIC"));
+        assert!(!program.contains("TO PUBLIC"));
+    }
+
+    /// The finding has to name the role and the privileges, because "something
+    /// is writable" is not something an operator can act on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retained_write_access_is_reported_without_failing_the_handoff() {
+        let (temp, root, bin) = runner_fixture();
+        let direct_url = Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap();
+
+        let clean = run_with_settings(
+            &root,
+            &direct_url,
+            &request(),
+            Operation::RuntimeRole,
+            Some(("pepper_app", "runtime-secret")),
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "role-safe"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(clean.status, "matching");
+        assert!(
+            clean.warnings.is_empty(),
+            "a converged role must not be warned about: {:?}",
+            clean.warnings
+        );
+
+        let writable = run_with_settings(
+            &root,
+            &direct_url,
+            &request(),
+            Operation::RuntimeRole,
+            Some(("pepper_app", "runtime-secret")),
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "role-writable"),
+        )
+        .await
+        .unwrap();
+        // Reported, not refused: a grant repobox did not make may be someone's
+        // deliberate decision about their own database.
+        assert_eq!(writable.status, "matching");
+        assert_eq!(writable.warnings.len(), 1);
+        let warning = &writable.warnings[0];
+        assert!(warning.contains("pepper_app"), "{warning}");
+        assert!(warning.contains("public._repobox_identity"), "{warning}");
+        for privilege in ["INSERT", "UPDATE", "DELETE", "TRUNCATE"] {
+            assert!(warning.contains(privilege), "{warning}");
+        }
+        assert!(!warning.contains("admin-secret"));
+        assert!(!warning.contains("runtime-secret"));
+    }
+
     #[test]
     fn inspect_identity_returns_validated_non_secret_fields() {
         let value = serde_json::json!({
@@ -1225,7 +1352,14 @@ class Connection:
     def __init__(self):
         self.role_reads = 0
 
-    async def fetch(self, query):
+    async def fetch(self, query, *args):
+        if "has_table_privilege" in query:
+            record("identity:effective-write-check")
+            # MODE role-writable stands in for a role that kept write access
+            # through a grant repobox did not make and must not revoke.
+            granted = MODE == "role-writable"
+            return [{"privilege": p, "granted": granted}
+                    for p in ["INSERT", "UPDATE", "DELETE", "TRUNCATE"]]
         record("identity:read")
         request = json.loads(os.environ["REPOBOX_STAMP_REQUEST"])
         return [{
@@ -1631,6 +1765,7 @@ esac
             interpret_identity(RunnerResponse {
                 status: "matching".to_owned(),
                 identity: None,
+                warnings: Vec::new(),
             })
             .is_ok()
         );
@@ -1646,6 +1781,7 @@ esac
                 interpret_identity(RunnerResponse {
                     status: status.to_owned(),
                     identity: None,
+                    warnings: Vec::new(),
                 })
                 .unwrap_err()
                 .code,
@@ -1707,6 +1843,9 @@ esac
                 // safety checks is never handed the identity table.
                 "identity:grant:SELECT on public._repobox_identity",
                 "identity:revoke:INSERT, UPDATE, DELETE, TRUNCATE on public._repobox_identity",
+                // Revoking is not the same as converging: the effective check
+                // is what notices write access repobox never granted.
+                "identity:effective-write-check",
                 "connection:close",
             ]
         );
