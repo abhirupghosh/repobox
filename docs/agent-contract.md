@@ -421,6 +421,47 @@ unchanged and generate byte-identical Compose projects. Because the manifest
 schema is `deny_unknown_fields`, a manifest that *uses* the field requires a
 Repobox build that understands it.
 
+## When a local state is considered ready
+
+`stack up` starts the generated Compose project with `--wait` and a bounded
+`--wait-timeout`, so a container that dies during boot fails the command instead
+of being reported as a successful start. Without `--wait`, Compose exits 0 as
+soon as it has *created* the containers.
+
+`--wait` on its own only proves a container is **running**. To make it prove
+*readiness*, declare a healthcheck on the local state and Compose will wait for
+healthy instead:
+
+```yaml
+state:
+  postgres:
+    local:
+      # …
+      healthcheck:
+        test: [CMD-SHELL, "pg_isready -U postgres"]
+        interval_seconds: 2
+        timeout_seconds: 3
+        retries: 15
+        start_period_seconds: 5
+```
+
+Durations are whole seconds rather than Compose's Go duration strings, so an
+unusable value is a manifest error the resolver reports rather than a Compose
+parse failure discovered at start. Only `test` is required, and it must begin
+with `CMD` or `CMD-SHELL`; every other field falls through to Compose's default
+when omitted. Repobox never supplies a healthcheck of its own — a readiness
+command is knowledge about the image, and the manifest is where that belongs.
+
+Whether or not a healthcheck is declared, Repobox then waits for each reachable
+local state to answer on its published host port before launching any code
+binding, and refuses with `local_state_not_ready` if one never does. This is not
+redundant with `--wait`: a published Docker port accepts connections as soon as
+the container exists, so a freshly initialized Postgres accepts and immediately
+resets for a second or more after Compose reports it running. A code binding
+launched into that window fails at startup for a reason that has nothing to do
+with its own code. A refusal here rolls the Compose project back exactly as a
+failed start does.
+
 ## Stack error codes
 
 Every stack error carries a non-empty `suggestion` with a concrete recovery command or flag.
@@ -441,6 +482,7 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 | `write_escalation_requires_approval` | 2 | Shared-data write access was requested without approval. | Review the stack plan, then re-run with `--write --yes` to approve shared-data writes. |
 | `build_arg_change_requires_rebuild` | 5 | A build-time environment value changed after the service was built. | Run `repobox stack down`, then re-run `repobox stack up` so the service is rebuilt with the new build argument. |
 | `local_port_unavailable` | 5 | A local binding's configured port is already occupied. | Stop the process using the port, or change the binding's local port in `repobox.workspace.yml`, then re-run `repobox stack up`. |
+| `local_state_not_ready` | 1 | A local state container started but never began answering on its published host port. | Run `repobox stack logs SERVICE` to see why the container never began answering, then re-run `repobox stack up`. |
 | `secrets_bundle_unavailable` | 1 | The configured preprod secret bundle could not be materialized. | Run `infisical login` or `railway login` for the configured secret source, then retry `repobox stack up`. |
 | `base_environment_attach_only` | 5 | The base environment may be attached to but never provider-branched. | Run `unset REPOBOX_BRANCH REPOBOX_ENV`; then attach with `repobox stack up --shared postgres`, or select a non-base environment with `repobox stack up --environment NON_BASE --branch postgres`. |
 | `stack_not_running` | 3 | No supervised stack exists for the selected workspace and environment. | Run `repobox stack up` for this workspace and environment, then retry the command. |

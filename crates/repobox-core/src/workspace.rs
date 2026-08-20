@@ -385,6 +385,69 @@ pub struct StateLocalConfig {
     /// is ever written to disk.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub environment: BTreeMap<String, String>,
+    /// How this image reports that it is ready to serve, not merely running.
+    ///
+    /// Declaring one makes `stack up` wait for *healthy* instead of *started*.
+    /// Repobox never supplies a default: a readiness command is knowledge about
+    /// the image, and the manifest is where image knowledge belongs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healthcheck: Option<StateLocalHealthcheck>,
+}
+
+/// A container healthcheck, declared per local state and passed through to
+/// Compose.
+///
+/// Durations are whole seconds rather than Compose's Go duration strings so an
+/// unparsable value is a manifest error the resolver reports, never a Compose
+/// parse failure discovered at start. Every field except `test` is optional and
+/// falls through to Compose's own default when omitted.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateLocalHealthcheck {
+    /// Compose's `test` argv, which must start with `CMD` or `CMD-SHELL`.
+    pub test: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_period_seconds: Option<u32>,
+}
+
+impl StateLocalHealthcheck {
+    /// Refuse a healthcheck Compose would accept syntactically but that could
+    /// never report healthy, and one whose durations are degenerate.
+    pub fn validate(&self, binding_name: &str) -> Result<()> {
+        let invalid = |message: String| StackErrorCode::WorkspaceManifestInvalid.error(message);
+        match self.test.first().map(String::as_str) {
+            Some("CMD" | "CMD-SHELL") => {}
+            _ => {
+                return Err(invalid(format!(
+                    "local state binding `{binding_name}` healthcheck test must start with CMD or CMD-SHELL"
+                )));
+            }
+        }
+        if self.test.len() < 2 || self.test[1..].iter().any(|part| part.trim().is_empty()) {
+            return Err(invalid(format!(
+                "local state binding `{binding_name}` healthcheck test needs a non-empty command after CMD or CMD-SHELL"
+            )));
+        }
+        for (field, value) in [
+            ("interval_seconds", self.interval_seconds),
+            ("timeout_seconds", self.timeout_seconds),
+            ("retries", self.retries),
+            ("start_period_seconds", self.start_period_seconds),
+        ] {
+            if value == Some(0) {
+                return Err(invalid(format!(
+                    "local state binding `{binding_name}` healthcheck `{field}` must be greater than zero"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The off-mode configuration for a stateful dependency.
