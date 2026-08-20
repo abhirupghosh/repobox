@@ -147,10 +147,21 @@ SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb,
 FROM pg_roles WHERE rolname = $1
 '''
 
-# has_table_privilege resolves the privilege the role can actually exercise,
-# following role membership and PUBLIC, which is what a direct REVOKE cannot see.
-# The grantee column attributes each one, so the refusal can name the exact
-# REVOKE that clears it rather than telling the operator to go looking.
+# What the role can ACQUIRE, not merely what it can exercise as-is.
+#
+# has_table_privilege alone answers the second question: it folds in PUBLIC and
+# inherited membership, which a direct REVOKE cannot see. It does not see a
+# membership granted WITH INHERIT FALSE, SET TRUE -- that confers nothing until
+# the session runs SET ROLE, one statement away, after which the role writes the
+# stamp freely. So `settable` asks the same privilege question of every role
+# reachable by SET ROLE; pg_has_role's MEMBER is transitive, so a chain of
+# memberships is covered by the same test.
+#
+# The attribution columns exist so the refusal can name the statement that
+# actually clears the finding. `grantees` is who holds a table grant, while
+# `revoke_membership` is the role's *direct* membership to drop -- in a chain the
+# holder is not a role the runtime role is directly a member of, so revoking the
+# holder would be a no-op.
 WRITE_PRIVILEGE_QUERY = '''
 SELECT w.privilege,
        has_table_privilege($1, 'public._repobox_identity', w.privilege) AS granted,
@@ -162,7 +173,19 @@ SELECT w.privilege,
                        FROM pg_class c, aclexplode(c.relacl) a
                        WHERE c.oid = 'public._repobox_identity'::regclass
                          AND a.privilege_type = w.privilege
-                         AND (a.grantee = 0 OR pg_has_role($1, a.grantee, 'USAGE'))) g), '') AS grantees
+                         AND (a.grantee = 0 OR pg_has_role($1, a.grantee, 'USAGE'))) g), '') AS grantees,
+       COALESCE((SELECT string_agg(r.rolname, ', ' ORDER BY r.rolname)
+                 FROM pg_roles r
+                 WHERE r.rolname <> $1
+                   AND pg_has_role($1, r.oid, 'MEMBER')
+                   AND has_table_privilege(r.oid, 'public._repobox_identity', w.privilege)), '') AS settable,
+       COALESCE((SELECT string_agg(DISTINCT d.rolname, ', ')
+                 FROM pg_auth_members m
+                 JOIN pg_roles d ON d.oid = m.roleid
+                 WHERE m.member = (SELECT oid FROM pg_roles WHERE rolname = $1)
+                   AND EXISTS (SELECT 1 FROM pg_roles r
+                               WHERE pg_has_role(d.oid, r.oid, 'MEMBER')
+                                 AND has_table_privilege(r.oid, 'public._repobox_identity', w.privilege))), '') AS revoke_membership
 FROM unnest(ARRAY['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) AS w(privilege)
 '''
 
@@ -252,12 +275,15 @@ async def runtime_role(connection, role, password):
     # and say so, rather than assuming the revoke converged.
     retained = []
     for row in await connection.fetch(WRITE_PRIVILEGE_QUERY, role):
-        if not row['granted']:
+        settable = row['settable'] or ''
+        if not row['granted'] and not settable:
             continue
         retained.append({
             'privilege': row['privilege'],
             'owns': bool(row['owns']),
             'grantees': row['grantees'] or '',
+            'settable': settable,
+            'revoke_membership': row['revoke_membership'] or '',
         })
     if retained:
         return {'status': 'runtime_role_writable', 'retained': retained}
@@ -380,17 +406,33 @@ struct RetainedPrivilege {
     /// grant, `PUBLIC`, or a group role the runtime role belongs to.
     #[serde(default)]
     grantees: String,
+    /// Roles holding it that the runtime role can reach with `SET ROLE`, which
+    /// it can do whether or not the membership grants inheritance.
+    #[serde(default)]
+    settable: String,
+    /// The runtime role's *direct* memberships that open a path to `settable`.
+    /// In a chain the holder is not a direct membership, so revoking the holder
+    /// would do nothing; this is what actually cuts the path.
+    #[serde(default)]
+    revoke_membership: String,
 }
 
 impl RetainedPrivilege {
     fn source(&self) -> String {
+        let mut sources = Vec::new();
         if self.owns {
-            "table ownership".to_owned()
-        } else if self.grantees.is_empty() {
-            "an undetermined grant".to_owned()
-        } else {
-            format!("a grant to {}", self.grantees)
+            sources.push("table ownership".to_owned());
         }
+        if !self.grantees.is_empty() {
+            sources.push(format!("a grant to {}", self.grantees));
+        }
+        if !self.settable.is_empty() {
+            sources.push(format!("SET ROLE to {}", self.settable));
+        }
+        if sources.is_empty() {
+            return "an undetermined grant".to_owned();
+        }
+        sources.join(" and ")
     }
 }
 
@@ -486,6 +528,15 @@ pub async fn provision_runtime_role(
 /// what prune and ownership are decided from. Every other gate in this codebase
 /// fails closed; this one has no reason to be the exception, and there is
 /// deliberately no flag to override it.
+/// `PUBLIC` is a keyword rather than a role name, so it must not be quoted.
+fn quote_role(name: &str) -> String {
+    if name == "PUBLIC" {
+        "PUBLIC".to_owned()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
 fn refuse_writable_stamp(role: &str, result: &RunnerResponse) -> Result<()> {
     if result.status != "runtime_role_writable" {
         return Ok(());
@@ -504,11 +555,11 @@ fn refuse_writable_stamp(role: &str, result: &RunnerResponse) -> Result<()> {
     // Group by what confers the privilege so the suggestion is the revoke the
     // operator can paste, not a description of one.
     let mut by_grantee = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+    let mut memberships = std::collections::BTreeSet::<&str>::new();
     let mut owned = false;
     for retained in &result.retained {
         if retained.owns {
             owned = true;
-            continue;
         }
         for grantee in retained.grantees.split(", ").filter(|g| !g.is_empty()) {
             by_grantee
@@ -516,21 +567,33 @@ fn refuse_writable_stamp(role: &str, result: &RunnerResponse) -> Result<()> {
                 .or_default()
                 .push(&retained.privilege);
         }
+        // Cut the SET ROLE path by dropping the membership, not the group's
+        // table grant: the group may hold write legitimately for other work,
+        // and it is this role's membership in it that is wrong.
+        memberships.extend(
+            retained
+                .revoke_membership
+                .split(", ")
+                .filter(|role| !role.is_empty()),
+        );
     }
     let mut remedies = by_grantee
         .into_iter()
         .map(|(grantee, privileges)| {
-            let target = if grantee == "PUBLIC" {
-                "PUBLIC".to_owned()
-            } else {
-                format!("\"{}\"", grantee.replace('"', "\"\""))
-            };
+            let target = quote_role(grantee);
             format!(
                 "REVOKE {} ON public._repobox_identity FROM {target};",
                 privileges.join(", ")
             )
         })
         .collect::<Vec<_>>();
+    for membership in memberships {
+        remedies.push(format!(
+            "REVOKE {} FROM \"{}\";",
+            quote_role(membership),
+            role.replace('"', "\"\"")
+        ));
+    }
     if owned {
         remedies.push(format!(
             "ALTER TABLE public._repobox_identity OWNER TO a role other than `{role}`;"
@@ -1262,6 +1325,20 @@ mod tests {
                 "the effective check must cover {privilege}"
             );
         }
+        // Exercisable-now is not the whole question: a membership that only
+        // grants SET ROLE confers write one statement later.
+        assert!(
+            program.contains("pg_has_role($1, r.oid, 'MEMBER')"),
+            "the oracle must cover roles reachable by SET ROLE, not only inherited ones"
+        );
+        assert!(
+            program.contains("has_table_privilege(r.oid, 'public._repobox_identity', w.privilege)"),
+            "each reachable role must be asked the same privilege question"
+        );
+        assert!(
+            program.contains("pg_auth_members"),
+            "the remedy needs the direct membership, which is where a chain is cut"
+        );
 
         let revoke = program
             .find("REVOKE INSERT, UPDATE, DELETE, TRUNCATE")
@@ -1355,6 +1432,52 @@ mod tests {
         }
     }
 
+    /// A membership granted `WITH INHERIT FALSE, SET TRUE` confers nothing the
+    /// role can exercise as-is, so an oracle that only asks what it can do now
+    /// sees an empty finding set and lets the handoff through -- after which one
+    /// `SET ROLE` gives the application write on the stamp.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_privilege_reachable_only_by_set_role_still_refuses_the_handoff() {
+        let (temp, root, bin) = runner_fixture();
+        let direct_url = Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap();
+
+        let settable = run_with_settings(
+            &root,
+            &direct_url,
+            &request(),
+            Operation::RuntimeRole,
+            Some(("pepper_app", "runtime-secret")),
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "role-settable"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(settable.status, "runtime_role_writable");
+
+        let error = refuse_writable_stamp("pepper_app", &settable)
+            .expect_err("a privilege one SET ROLE away is still write access");
+        assert_eq!(error.code, "identity_stamp_runtime_role_writable");
+        assert!(
+            error.message.contains("SET ROLE to writers"),
+            "{}",
+            error.message
+        );
+
+        // The remedy cuts the membership, not the group's table grant: the group
+        // may hold write legitimately for other work. And it names the *direct*
+        // membership, because revoking the holder in a chain is a no-op.
+        let suggestion = error.suggestion.as_deref().expect("suggestion");
+        assert!(
+            suggestion.contains("REVOKE \"mid\" FROM \"pepper_app\";"),
+            "{suggestion}"
+        );
+        assert!(
+            !suggestion.contains("REVOKE INSERT"),
+            "a SET ROLE path is not cleared by revoking table privileges: {suggestion}"
+        );
+    }
+
     /// Ownership confers write implicitly, with no ACL entry to revoke, so the
     /// remedy has to be reassignment rather than a REVOKE that would do nothing.
     #[test]
@@ -1366,6 +1489,8 @@ mod tests {
                 privilege: "UPDATE".to_owned(),
                 owns: true,
                 grantees: String::new(),
+                settable: String::new(),
+                revoke_membership: String::new(),
             }],
         };
 
@@ -1523,8 +1648,16 @@ class Connection:
             # MODE role-writable stands in for a role that kept write access
             # through a grant repobox did not make and must not revoke.
             granted = MODE == "role-writable"
-            return [{"privilege": p, "granted": granted, "owns": False,
-                     "grantees": "PUBLIC" if granted else ""}
+            # role-settable stands in for a membership granted WITH INHERIT
+            # FALSE, SET TRUE: nothing is exercisable now, but SET ROLE is one
+            # statement away.
+            settable = MODE == "role-settable"
+            return [{"privilege": p,
+                     "granted": granted,
+                     "owns": False,
+                     "grantees": "PUBLIC" if granted else "",
+                     "settable": "writers" if settable else "",
+                     "revoke_membership": "mid" if settable else ""}
                     for p in ["INSERT", "UPDATE", "DELETE", "TRUNCATE"]]
         record("identity:read")
         request = json.loads(os.environ["REPOBOX_STAMP_REQUEST"])
