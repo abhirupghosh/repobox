@@ -164,6 +164,10 @@ FROM pg_roles WHERE rolname = $1
 # before 16 reject the mode outright and fall back to 'MEMBER', which over-
 # refuses there rather than under-refusing.
 #
+# The attribution columns are arrays, not joined strings: a role name may
+# legally contain a comma, and a delimiter the name can also contain makes the
+# refusal's recovery path name roles that do not exist.
+#
 # The attribution columns exist so the refusal can name the statement that
 # actually clears the finding. `grantees` is who holds a table grant, while
 # `revoke_membership` is the role's *direct* membership to drop -- in a chain the
@@ -178,26 +182,26 @@ SELECT w.privilege,
        has_table_privilege($1, 'public._repobox_identity', w.privilege) AS granted,
        EXISTS (SELECT 1 FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner
                WHERE c.oid = 'public._repobox_identity'::regclass AND r.rolname = $1) AS owns,
-       COALESCE((SELECT string_agg(g.grantee, ', ' ORDER BY g.grantee)
+       COALESCE((SELECT array_agg(g.grantee ORDER BY g.grantee)
                  FROM (SELECT DISTINCT CASE WHEN a.grantee = 0 THEN 'PUBLIC'
                                             ELSE pg_get_userbyid(a.grantee) END AS grantee
                        FROM pg_class c, aclexplode(c.relacl) a
                        WHERE c.oid = 'public._repobox_identity'::regclass
                          AND a.privilege_type = w.privilege
-                         AND (a.grantee = 0 OR pg_has_role($1, a.grantee, 'USAGE'))) g), '') AS grantees,
-       COALESCE((SELECT string_agg(r.rolname, ', ' ORDER BY r.rolname)
+                         AND (a.grantee = 0 OR pg_has_role($1, a.grantee, 'USAGE'))) g), ARRAY[]::text[]) AS grantees,
+       COALESCE((SELECT array_agg(r.rolname ORDER BY r.rolname)
                  FROM pg_roles r, acquire q
                  WHERE r.rolname <> $1
                    AND pg_has_role($1, r.oid, q.mode)
-                   AND has_table_privilege(r.oid, 'public._repobox_identity', w.privilege)), '') AS settable,
-       COALESCE((SELECT string_agg(DISTINCT d.rolname, ', ')
+                   AND has_table_privilege(r.oid, 'public._repobox_identity', w.privilege)), ARRAY[]::text[]) AS settable,
+       COALESCE((SELECT array_agg(DISTINCT d.rolname ORDER BY d.rolname)
                  FROM pg_auth_members m
                  JOIN pg_roles d ON d.oid = m.roleid, acquire q
                  WHERE m.member = (SELECT oid FROM pg_roles WHERE rolname = $1)
                    AND pg_has_role($1, d.oid, q.mode)
                    AND EXISTS (SELECT 1 FROM pg_roles r
                                WHERE pg_has_role(d.oid, r.oid, q.mode)
-                                 AND has_table_privilege(r.oid, 'public._repobox_identity', w.privilege))), '') AS revoke_membership
+                                 AND has_table_privilege(r.oid, 'public._repobox_identity', w.privilege))), ARRAY[]::text[]) AS revoke_membership
 FROM unnest(ARRAY['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) AS w(privilege)
 '''
 
@@ -287,15 +291,15 @@ async def runtime_role(connection, role, password):
     # and say so, rather than assuming the revoke converged.
     retained = []
     for row in await connection.fetch(WRITE_PRIVILEGE_QUERY, role):
-        settable = row['settable'] or ''
+        settable = list(row['settable'] or [])
         if not row['granted'] and not settable:
             continue
         retained.append({
             'privilege': row['privilege'],
             'owns': bool(row['owns']),
-            'grantees': row['grantees'] or '',
+            'grantees': list(row['grantees'] or []),
             'settable': settable,
-            'revoke_membership': row['revoke_membership'] or '',
+            'revoke_membership': list(row['revoke_membership'] or []),
         })
     if retained:
         return {'status': 'runtime_role_writable', 'retained': retained}
@@ -414,19 +418,22 @@ struct RetainedPrivilege {
     /// appears in the ACL.
     #[serde(default)]
     owns: bool,
-    /// Comma-separated grantees that confer it: the role itself for a direct
-    /// grant, `PUBLIC`, or a group role the runtime role belongs to.
+    /// Grantees that confer it: the role itself for a direct grant, `PUBLIC`,
+    /// or a group role the runtime role belongs to.
+    ///
+    /// A list rather than a joined string, because a role name may legally
+    /// contain the delimiter any joining would pick.
     #[serde(default)]
-    grantees: String,
+    grantees: Vec<String>,
     /// Roles holding it that the runtime role can reach with `SET ROLE`, which
     /// it can do whether or not the membership grants inheritance.
     #[serde(default)]
-    settable: String,
+    settable: Vec<String>,
     /// The runtime role's *direct* memberships that open a path to `settable`.
     /// In a chain the holder is not a direct membership, so revoking the holder
     /// would do nothing; this is what actually cuts the path.
     #[serde(default)]
-    revoke_membership: String,
+    revoke_membership: Vec<String>,
 }
 
 impl RetainedPrivilege {
@@ -436,10 +443,10 @@ impl RetainedPrivilege {
             sources.push("table ownership".to_owned());
         }
         if !self.grantees.is_empty() {
-            sources.push(format!("a grant to {}", self.grantees));
+            sources.push(format!("a grant to {}", name_list(&self.grantees)));
         }
         if !self.settable.is_empty() {
-            sources.push(format!("SET ROLE to {}", self.settable));
+            sources.push(format!("SET ROLE to {}", name_list(&self.settable)));
         }
         if sources.is_empty() {
             return "an undetermined grant".to_owned();
@@ -540,6 +547,18 @@ pub async fn provision_runtime_role(
 /// what prune and ownership are decided from. Every other gate in this codebase
 /// fails closed; this one has no reason to be the exception, and there is
 /// deliberately no flag to override it.
+/// Render role names for a human-readable message.
+///
+/// Only for prose: names are carried as a list precisely because a comma is a
+/// legal character in one, so nothing may parse this back apart.
+fn name_list(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// `PUBLIC` is a keyword rather than a role name, so it must not be quoted.
 fn quote_role(name: &str) -> String {
     if name == "PUBLIC" {
@@ -573,21 +592,16 @@ fn refuse_writable_stamp(role: &str, result: &RunnerResponse) -> Result<()> {
         if retained.owns {
             owned = true;
         }
-        for grantee in retained.grantees.split(", ").filter(|g| !g.is_empty()) {
+        for grantee in &retained.grantees {
             by_grantee
-                .entry(grantee)
+                .entry(grantee.as_str())
                 .or_default()
                 .push(&retained.privilege);
         }
         // Cut the SET ROLE path by dropping the membership, not the group's
         // table grant: the group may hold write legitimately for other work,
         // and it is this role's membership in it that is wrong.
-        memberships.extend(
-            retained
-                .revoke_membership
-                .split(", ")
-                .filter(|role| !role.is_empty()),
-        );
+        memberships.extend(retained.revoke_membership.iter().map(String::as_str));
     }
     let mut remedies = by_grantee
         .into_iter()
@@ -1431,7 +1445,7 @@ mod tests {
             assert!(error.message.contains(privilege), "{}", error.message);
         }
         assert!(
-            error.message.contains("a grant to PUBLIC"),
+            error.message.contains("a grant to `PUBLIC`"),
             "{}",
             error.message
         );
@@ -1482,7 +1496,7 @@ mod tests {
             .expect_err("a privilege one SET ROLE away is still write access");
         assert_eq!(error.code, "identity_stamp_runtime_role_writable");
         assert!(
-            error.message.contains("SET ROLE to writers"),
+            error.message.contains("SET ROLE to `writers`"),
             "{}",
             error.message
         );
@@ -1529,6 +1543,47 @@ mod tests {
             .expect("a membership that cannot be assumed must not refuse the handoff");
     }
 
+    /// `PostgreSQL` allows almost anything in a quoted role name, including the
+    /// comma any joined transport would split on. Carrying names as a list is
+    /// what keeps the refusal's recovery path pointing at roles that exist.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_role_name_containing_the_delimiter_survives_intact() {
+        let (temp, root, bin) = runner_fixture();
+        let direct_url = Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap();
+
+        let odd = run_with_settings(
+            &root,
+            &direct_url,
+            &request(),
+            Operation::RuntimeRole,
+            Some(("pepper_app", "runtime-secret")),
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "role-comma-name"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(odd.status, "runtime_role_writable");
+        assert_eq!(odd.retained[0].settable, ["evil, role"]);
+
+        let error = refuse_writable_stamp("pepper_app", &odd).expect_err("still refused");
+        assert!(
+            error.message.contains("SET ROLE to `evil, role`"),
+            "the name must not be split into two: {}",
+            error.message
+        );
+
+        // The revoke names one role, quoted as one identifier.
+        let suggestion = error.suggestion.as_deref().expect("suggestion");
+        assert!(
+            suggestion.contains(r#"REVOKE "evil, role" FROM "pepper_app";"#),
+            "{suggestion}"
+        );
+        // The halves a split would have produced must not appear as roles.
+        assert!(!suggestion.contains(r#""evil" FROM"#), "{suggestion}");
+        assert!(!suggestion.contains(r#""role" FROM"#), "{suggestion}");
+    }
+
     /// Ownership confers write implicitly, with no ACL entry to revoke, so the
     /// remedy has to be reassignment rather than a REVOKE that would do nothing.
     #[test]
@@ -1539,9 +1594,9 @@ mod tests {
             retained: vec![RetainedPrivilege {
                 privilege: "UPDATE".to_owned(),
                 owns: true,
-                grantees: String::new(),
-                settable: String::new(),
-                revoke_membership: String::new(),
+                grantees: Vec::new(),
+                settable: Vec::new(),
+                revoke_membership: Vec::new(),
             }],
         };
 
@@ -1706,12 +1761,17 @@ class Connection:
             # exists in pg_auth_members, but 'SET' reachability is false, so the
             # query returns nothing for it.
             settable = MODE == "role-settable"
+            # role-comma-name carries a role whose name contains the delimiter
+            # any joined transport would split on.
+            odd = MODE == "role-comma-name"
             return [{"privilege": p,
                      "granted": granted,
                      "owns": False,
-                     "grantees": "PUBLIC" if granted else "",
-                     "settable": "writers" if settable else "",
-                     "revoke_membership": "mid" if settable else ""}
+                     "grantees": ["PUBLIC"] if granted else [],
+                     "settable": (["evil, role"] if odd else
+                                  ["writers"] if settable else []),
+                     "revoke_membership": (["evil, role"] if odd else
+                                           ["mid"] if settable else [])}
                     for p in ["INSERT", "UPDATE", "DELETE", "TRUNCATE"]]
         record("identity:read")
         request = json.loads(os.environ["REPOBOX_STAMP_REQUEST"])
