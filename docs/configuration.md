@@ -136,9 +136,16 @@ Every entry under `services` is one PostgreSQL data service.
 - For `provider: xata`, `remote.organization` is the Xata organization slug and
   `remote.project` is the Xata project identifier. Both are required.
 - Xata defaults are `base_branch: preprod`, `region: us-west-2`,
-  `instance_type: xata.small`, `postgres_version: "18"`, and `replicas: 1`.
+  `instance_type: xata.small`, `postgres_version: "18"`, and `replicas: 0`.
   Set any of these fields explicitly when the project requires a different Xata
   branch configuration.
+- `replicas` counts read replicas **beyond** the primary, which is how Xata
+  reports it: a healthy single-instance branch has `0`. Repobox asserts this
+  value against the branch Xata describes rather than requesting it, so
+  declaring `1` for an ordinary branch fails verification with
+  `xata_branch_configuration_mismatch`. The same rule governs the workspace
+  manifest's `state.<name>.branch.replicas`, which has no default and must be
+  declared.
 - The v1 schema accepts Xata configuration ahead of runtime client selection.
   Until the provider factory is available, provider operations fail closed with
   `provider_operation_unsupported`; they never fall through to PlanetScale.
@@ -205,7 +212,7 @@ state:
   postgres:
     default_mode: shared
     shared: { provider: xata, database: platform, branch: preprod, role: readonly }
-    branch: { provider: xata, organization: 4pki1d, project: prj_oqn12ctbsl58t7ovdg9l5ajomk, base_branch: preprod, region: us-west-2, instance_type: xata.small, postgres_version: "18", replicas: 1, runtime_role: pepper_app }
+    branch: { provider: xata, organization: 4pki1d, project: prj_oqn12ctbsl58t7ovdg9l5ajomk, base_branch: preprod, region: us-west-2, instance_type: xata.small, postgres_version: "18", replicas: 0, runtime_role: pepper_app }
     local: { image: "pgvector/pgvector:pg18", port: 16432 }
     env: { DATABASE_URL: pooled, ALEMBIC_DATABASE_URL: { direct: true, refuse_when_shared: true }, NEURA_DB_URL: direct }
     preflight: [python, scripts/db_preflight.py, --mode, quick]
