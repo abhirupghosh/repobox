@@ -208,6 +208,76 @@ fn a_container_input_that_is_not_a_bare_name_is_refused_without_echoing_it() {
     );
 }
 
+/// A declared input joins the environment of the `docker compose` process, and
+/// the Docker CLI reads that environment as its own configuration before any
+/// container does. Worse, the ownership and cleanup commands do not receive the
+/// map, so a redirected `up` would create containers on a daemon that
+/// `docker container ls`/`rm` never inspects.
+#[test]
+fn a_container_input_that_configures_the_docker_client_is_refused() {
+    for name in [
+        "DOCKER_HOST",
+        "DOCKER_CONTEXT",
+        "DOCKER_CONFIG",
+        "DOCKER_TLS_VERIFY",
+        "DOCKER_CERT_PATH",
+        "COMPOSE_FILE",
+        "COMPOSE_PROJECT_NAME",
+        "COMPOSE_PROFILES",
+        // Not a control variable anyone has to have heard of: the guard is a
+        // prefix, so a name Docker adds after this test was written is covered
+        // without anybody remembering to extend a list.
+        "COMPOSE_SOMETHING_INVENTED_LATER",
+    ] {
+        let envelope = refused_redis_local(&format!(
+            "{{ {COMPLETE_REDIS}, environment: {{ {name}: somewhere-else }} }}"
+        ));
+        assert_eq!(envelope["error"]["code"], "workspace_manifest_invalid");
+        let message = envelope["error"]["message"].as_str().expect("message");
+        assert!(
+            message.contains(&format!("container input `{name}`")),
+            "{message}"
+        );
+        assert!(
+            message.contains("configures the container runtime client"),
+            "{message}"
+        );
+        assert!(message.contains("`redis`"), "{message}");
+    }
+}
+
+/// The guard is on the exact prefixes Docker reads, so it must not swallow an
+/// ordinary container input that merely mentions them.
+#[test]
+fn a_container_input_that_only_resembles_a_docker_control_name_is_accepted() {
+    let raw = manifest(
+        "redis",
+        &format!(
+            "{{ {COMPLETE_REDIS}, environment: {{ DOCKERIZED: \"1\", MY_DOCKER_HOST: internal, docker_host: lowercase-is-not-read-by-docker }} }}"
+        ),
+    );
+    let (_directory, mut command) = command(&raw);
+    let output = command
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            ENVIRONMENT,
+            "--local",
+            "web",
+            "--dry-run",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .expect("run dry-run stack plan");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn a_container_input_with_an_empty_value_is_refused() {
     let envelope = refused_redis_local(&format!(
