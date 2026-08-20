@@ -215,13 +215,34 @@ acl AS (
     SELECT a.privilege_type AS privilege, a.grantee AS grantee
     FROM target t, aclexplode(t.relacl) a
     UNION
-    -- A column-level grant writes the row just as well, and lives in a
-    -- different catalog. Table-level REVOKE clears it, so it needs no separate
-    -- remedy, only to be seen.
     SELECT a.privilege_type AS privilege, a.grantee AS grantee
     FROM target t
     JOIN pg_attribute att ON att.attrelid = t.oid AND att.attnum > 0 AND NOT att.attisdropped
     CROSS JOIN LATERAL aclexplode(att.attacl) a
+),
+wanted AS (
+    SELECT unnest(ARRAY['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) AS privilege
+),
+-- Every principal that can write, by any source, with one definition of
+-- "can reach" used throughout. Splitting these into separate predicates is how
+-- a source ends up asking a different reachability question from its neighbour.
+writers AS (
+    SELECT p.privilege AS privilege, r.oid AS oid, r.rolname AS rolname
+    FROM wanted p, pg_roles r, acquire q, target t
+    WHERE r.oid = t.relowner
+       OR r.rolsuper
+       OR (p.privilege <> 'TRUNCATE'
+           AND pg_has_role(r.oid,
+                           (SELECT wa.oid FROM pg_roles wa WHERE wa.rolname = 'pg_write_all_data'),
+                           q.mode) IS TRUE)
+       OR EXISTS (SELECT 1 FROM acl a
+                  WHERE a.privilege = p.privilege AND a.grantee <> 0
+                    AND pg_has_role(r.oid, a.grantee, q.mode))
+),
+reachable AS (
+    SELECT r.oid AS oid, r.rolname AS rolname
+    FROM pg_roles r, acquire q
+    WHERE r.rolname <> $1 AND pg_has_role($1, r.oid, q.mode)
 )
 SELECT w.privilege,
        (has_table_privilege($1, 'public._repobox_identity', w.privilege)
@@ -237,35 +258,19 @@ SELECT w.privilege,
                  FROM acl a
                  WHERE a.privilege = w.privilege AND a.grantee <> 0
                    AND pg_has_role($1, a.grantee, 'USAGE')), ARRAY[]::text[]) AS grantees,
-       COALESCE((SELECT array_agg(r.rolname ORDER BY r.rolname)
-                 FROM pg_roles r, acquire q, target t
-                 WHERE r.rolname <> $1
-                   AND pg_has_role($1, r.oid, q.mode)
-                   AND (r.oid = t.relowner
-                        OR r.rolsuper
-                        OR (w.privilege <> 'TRUNCATE'
-                            AND pg_has_role(r.oid, (SELECT wa.oid FROM pg_roles wa
-                                                    WHERE wa.rolname = 'pg_write_all_data'),
-                                            'USAGE') IS TRUE)
-                        OR EXISTS (SELECT 1 FROM acl a
-                                   WHERE a.privilege = w.privilege AND a.grantee <> 0
-                                     AND pg_has_role(r.oid, a.grantee, 'USAGE')))), ARRAY[]::text[]) AS settable,
+       COALESCE((SELECT array_agg(rr.rolname ORDER BY rr.rolname)
+                 FROM reachable rr
+                 WHERE EXISTS (SELECT 1 FROM writers x
+                               WHERE x.privilege = w.privilege AND x.oid = rr.oid)),
+                ARRAY[]::text[]) AS settable,
        COALESCE((SELECT array_agg(DISTINCT d.rolname ORDER BY d.rolname)
-                 FROM pg_auth_members m JOIN pg_roles d ON d.oid = m.roleid, acquire q, target t
+                 FROM pg_auth_members m JOIN pg_roles d ON d.oid = m.roleid, acquire q
                  WHERE m.member = (SELECT r.oid FROM pg_roles r WHERE r.rolname = $1)
                    AND pg_has_role($1, d.oid, q.mode)
-                   AND EXISTS (SELECT 1 FROM pg_roles r
-                               WHERE pg_has_role(d.oid, r.oid, q.mode)
-                                 AND (r.oid = t.relowner
-                                      OR r.rolsuper
-                                      OR (w.privilege <> 'TRUNCATE'
-                                          AND pg_has_role(r.oid, (SELECT wa.oid FROM pg_roles wa
-                                                                  WHERE wa.rolname = 'pg_write_all_data'),
-                                                          'USAGE') IS TRUE)
-                                      OR EXISTS (SELECT 1 FROM acl a
-                                                 WHERE a.privilege = w.privilege AND a.grantee <> 0
-                                                   AND pg_has_role(r.oid, a.grantee, 'USAGE'))))), ARRAY[]::text[]) AS revoke_membership
-FROM unnest(ARRAY['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) AS w(privilege)
+                   AND EXISTS (SELECT 1 FROM writers x
+                               WHERE x.privilege = w.privilege
+                                 AND pg_has_role(d.oid, x.oid, q.mode))), ARRAY[]::text[]) AS revoke_membership
+FROM wanted w
 '''
 
 def quote_identifier(value):
@@ -706,13 +711,23 @@ fn refuse_writable_stamp(role: &str, result: &RunnerResponse) -> Result<()> {
             public_privileges.join(", ")
         ));
     }
-    remedies.extend(by_grantee.into_iter().map(|(grantee, privileges)| {
-        format!(
-            "REVOKE {} ON public._repobox_identity FROM {};",
-            privileges.join(", "),
-            quote_role(grantee)
-        )
-    }));
+    remedies.extend(
+        by_grantee
+            .into_iter()
+            // A group the runtime role only reaches through a membership is
+            // already cut by revoking that membership. Revoking the group's
+            // table privilege as well would strip it from every other member to
+            // fix one role's access, so the membership revoke is the whole
+            // remedy.
+            .filter(|(grantee, _)| !memberships.contains(grantee))
+            .map(|(grantee, privileges)| {
+                format!(
+                    "REVOKE {} ON public._repobox_identity FROM {};",
+                    privileges.join(", "),
+                    quote_role(grantee)
+                )
+            }),
+    );
     for membership in memberships {
         remedies.push(format!(
             "REVOKE {} FROM \"{}\";",
@@ -1456,6 +1471,11 @@ mod tests {
     #[test]
     fn effective_write_access_is_checked_after_the_revoke_rather_than_assumed() {
         let program = ASYNCPG_PROGRAM;
+        let write_query = program
+            .split_once("WRITE_PRIVILEGE_QUERY = '''")
+            .and_then(|(_, rest)| rest.split_once("'''"))
+            .map(|(query, _)| query)
+            .expect("the write-privilege query is present");
         assert!(
             program.contains("has_table_privilege($1, 'public._repobox_identity', w.privilege)"),
             "effective privilege must be resolved through has_table_privilege, \
@@ -1489,8 +1509,8 @@ mod tests {
         // which would blame an innocent membership for access the runtime role
         // already holds directly.
         assert!(
-            program.contains("pg_has_role(r.oid, a.grantee, 'USAGE')"),
-            "a reachable role counts only when it holds the privilege through its own ACL entry"
+            program.contains("pg_has_role(r.oid, a.grantee, q.mode)"),
+            "a reachable role counts only when it can reach a grantee holding the privilege"
         );
         // The rule itself: has_table_privilege answers whether the runtime role
         // has access, and is asked only of it. Asking it of a candidate role
@@ -1505,19 +1525,24 @@ mod tests {
         // Each site is asserted separately: implicit authority has to be asked of
         // reachable roles *and* of the runtime role itself, and a check present
         // at one site says nothing about the other.
-        assert_eq!(
-            program.matches("r.rolsuper").count(),
-            3,
-            "superuser must be tested for both reachable-role predicates and the role itself"
-        );
-        assert_eq!(
-            program.matches("'pg_write_all_data'").count(),
-            3,
-            "pg_write_all_data must be tested for both reachable-role predicates and the role itself"
+        // Asserted by section rather than by counting occurrences: a count is a
+        // proxy that passes when the same string survives somewhere unrelated.
+        let writers = write_query
+            .split_once("writers AS (")
+            .and_then(|(_, rest)| rest.split_once("),"))
+            .map(|(block, _)| block)
+            .expect("the writers definition is present");
+        assert!(
+            writers.contains("r.rolsuper"),
+            "a superuser writes every table, with no ACL entry to find"
         );
         assert!(
-            program.contains("AS self_write_all"),
-            "the runtime role's own pg_write_all_data membership must be reported"
+            writers.contains("'pg_write_all_data'"),
+            "pg_write_all_data writes every table's rows, with no ACL entry to find"
+        );
+        assert!(
+            write_query.contains("AS self_superuser") && write_query.contains("AS self_write_all"),
+            "the runtime role's own implicit authority must be reported too"
         );
         assert!(
             program.contains("w.privilege <> 'TRUNCATE'"),
@@ -1539,14 +1564,21 @@ mod tests {
             program.contains("att.attacl"),
             "attribution must read column grants as well as table grants"
         );
+        // One reachability definition. Every authority source is evaluated
+        // against the same `writers` set, so a source cannot drift into asking
+        // a different question from the one beside it.
+        assert!(
+            program.contains("writers AS (") && program.contains("reachable AS ("),
+            "reachability and write-authority must each be defined once"
+        );
+        assert_eq!(
+            program.matches("q.mode").count(),
+            5,
+            "every reachability test must use the single mode, not a mix of SET and USAGE"
+        );
         // rolbypassrls bypasses row security; it grants no DML of its own, so
         // flagging it would refuse a handoff over a path that does not exist.
         // It still belongs in the role post-check, which is a different query.
-        let write_query = program
-            .split_once("WRITE_PRIVILEGE_QUERY = '''")
-            .and_then(|(_, rest)| rest.split_once("'''"))
-            .map(|(query, _)| query)
-            .expect("the write-privilege query is present");
         assert!(
             !write_query.contains("rolbypassrls"),
             "rolbypassrls is not a write path and must not be tested as one"
@@ -1803,15 +1835,16 @@ mod tests {
 
         let error = refuse_writable_stamp("pepper_app", &named).expect_err("still refused");
         let suggestion = error.suggestion.as_deref().expect("suggestion");
+        // Reached through a membership, so the membership revoke is the remedy
+        // -- and it still has to quote the role, because the bare spelling means
+        // the pseudo-grantee and would revoke nothing that matters here.
         assert!(
-            suggestion.contains(r#"ON public._repobox_identity FROM "PUBLIC";"#),
+            suggestion.contains(r#"REVOKE "PUBLIC" FROM "pepper_app";"#),
             "the role must be quoted: {suggestion}"
         );
-        // The bare form would revoke the database-wide grant instead, report
-        // success, and leave the finding exactly where it was.
         assert!(
-            !suggestion.contains("ON public._repobox_identity FROM PUBLIC;"),
-            "the pseudo-grantee revoke does not clear a role's grant: {suggestion}"
+            !suggestion.contains("FROM PUBLIC;"),
+            "the bare spelling names the pseudo-grantee, not this role: {suggestion}"
         );
     }
 
@@ -1883,6 +1916,65 @@ mod tests {
         let suggestion = error.suggestion.as_deref().expect("suggestion");
         // A table-level revoke clears a column grant, so no column form is
         // needed in the remedy.
+        assert!(
+            suggestion.contains(r#"REVOKE UPDATE ON public._repobox_identity FROM "pepper_app";"#),
+            "{suggestion}"
+        );
+    }
+
+    /// Revoking a group's table privilege to fix one member's access strips it
+    /// from every other member. Cutting the membership fixes exactly the role
+    /// that is wrong and leaves the group intact.
+    #[test]
+    fn a_group_reached_by_membership_is_cut_at_the_membership_only() {
+        let inherited = RunnerResponse {
+            status: "runtime_role_writable".to_owned(),
+            identity: None,
+            retained: vec![RetainedPrivilege {
+                privilege: "UPDATE".to_owned(),
+                owns: false,
+                public_grant: false,
+                self_superuser: false,
+                self_write_all: false,
+                grantees: vec!["writers".to_owned()],
+                settable: vec!["writers".to_owned()],
+                revoke_membership: vec!["writers".to_owned()],
+            }],
+        };
+
+        let error = refuse_writable_stamp("pepper_app", &inherited).expect_err("refused");
+        let suggestion = error.suggestion.as_deref().expect("suggestion");
+        assert!(
+            suggestion.contains(r#"REVOKE "writers" FROM "pepper_app";"#),
+            "{suggestion}"
+        );
+        assert!(
+            !suggestion.contains("ON public._repobox_identity FROM \"writers\";"),
+            "the group keeps its grant for its other members: {suggestion}"
+        );
+    }
+
+    /// A grant straight to the runtime role has no membership to cut, so the
+    /// table revoke is the remedy and must survive the dedup.
+    #[test]
+    fn a_direct_grant_is_still_revoked_at_the_table() {
+        let direct = RunnerResponse {
+            status: "runtime_role_writable".to_owned(),
+            identity: None,
+            retained: vec![RetainedPrivilege {
+                privilege: "UPDATE".to_owned(),
+                owns: false,
+                public_grant: false,
+                self_superuser: false,
+                self_write_all: false,
+                grantees: vec!["pepper_app".to_owned()],
+                settable: Vec::new(),
+                revoke_membership: Vec::new(),
+            }],
+        };
+
+        let error = refuse_writable_stamp("pepper_app", &direct).expect_err("refused");
+        let suggestion = error.suggestion.as_deref().expect("suggestion");
         assert!(
             suggestion.contains(r#"REVOKE UPDATE ON public._repobox_identity FROM "pepper_app";"#),
             "{suggestion}"
