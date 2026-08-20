@@ -3827,32 +3827,62 @@ async fn await_port_ready(
     cancellation: &OperationCancellation,
 ) -> Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let expired = || {
+        StackErrorCode::LocalStateNotReady.error(format!(
+            "local state `{name}` did not answer on 127.0.0.1:{port} within {} seconds",
+            timeout.as_secs()
+        ))
+    };
     loop {
         cancellation.check()?;
-        if local_state_holds_connection(port).await {
-            return Ok(());
-        }
         if tokio::time::Instant::now() >= deadline {
-            return Err(StackErrorCode::LocalStateNotReady.error(format!(
-                "local state `{name}` did not answer on 127.0.0.1:{port} within {} seconds",
-                timeout.as_secs()
-            )));
+            return Err(expired());
         }
-        tokio::time::sleep(LOCAL_STATE_READY_INTERVAL).await;
+        // Racing the probe against cancellation is what makes a wedged port
+        // interruptible: a connection to a published port that drops packets
+        // neither succeeds nor fails, it simply never answers.
+        tokio::select! {
+            held = local_state_holds_connection(port, deadline) => {
+                if held {
+                    return Ok(());
+                }
+            }
+            () = cancellation.cancelled() => {}
+        }
+        cancellation.check()?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(expired());
+        }
+        tokio::time::sleep(LOCAL_STATE_READY_INTERVAL.min(remaining)).await;
     }
 }
 
 /// Whether the peer on `port` keeps a fresh connection rather than hanging up.
-async fn local_state_holds_connection(port: u16) -> bool {
+///
+/// Every wait here is bounded by `deadline`, including the connect. A published
+/// port that silently drops packets would otherwise block until the operating
+/// system abandons the handshake — around two minutes on Linux, far past any
+/// budget this caller set.
+async fn local_state_holds_connection(port: u16, deadline: tokio::time::Instant) -> bool {
     use tokio::io::AsyncReadExt as _;
 
-    let Ok(mut stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else {
+    let connect = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if connect.is_zero() {
+        return false;
+    }
+    let stream = tokio::time::timeout(connect, tokio::net::TcpStream::connect(("127.0.0.1", port)));
+    let Ok(Ok(mut stream)) = stream.await else {
         return false;
     };
+    let hold =
+        LOCAL_STATE_READY_HOLD.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
     let mut probe = [0_u8; 1];
-    match tokio::time::timeout(LOCAL_STATE_READY_HOLD, stream.read(&mut probe)).await {
-        // Silence for the whole hold window: the peer is waiting for us to speak.
-        Err(_elapsed) => true,
+    match tokio::time::timeout(hold, stream.read(&mut probe)).await {
+        // Silence for the whole hold window: the peer is waiting for us to
+        // speak. A window the deadline cut short proves nothing either way, so
+        // it is not readiness.
+        Err(_elapsed) => hold >= LOCAL_STATE_READY_HOLD,
         // The peer greeted us, which only a started server does.
         Ok(Ok(count)) => count > 0,
         // A clean EOF or a reset is the still-starting server hanging up.
@@ -7661,7 +7691,10 @@ pub(crate) async fn dispatch_with_workspace_branch(
                         &invocation_identity,
                         &rollback,
                     )?;
-                    return Err(error);
+                    // A rollback that left containers behind is what the next
+                    // `stack up` refuses on, so it must not be hidden by the
+                    // readiness failure that caused it.
+                    return Err(rollback.surfaced_error(error));
                 }
             } else {
                 write_stack_state(&state_path, &pending_state)?;
@@ -8623,9 +8656,10 @@ mod tests {
         let (greeting, greet_task) = peer_on_loopback(PeerBehaviour::Greet).await;
         let (hanging_up, hangup_task) = peer_on_loopback(PeerBehaviour::HangUp).await;
 
-        assert!(super::local_state_holds_connection(holding).await);
-        assert!(super::local_state_holds_connection(greeting).await);
-        assert!(!super::local_state_holds_connection(hanging_up).await);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert!(super::local_state_holds_connection(holding, deadline).await);
+        assert!(super::local_state_holds_connection(greeting, deadline).await);
+        assert!(!super::local_state_holds_connection(hanging_up, deadline).await);
 
         for task in [hold_task, greet_task, hangup_task] {
             task.abort();
@@ -8640,7 +8674,93 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        assert!(!super::local_state_holds_connection(port).await);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert!(!super::local_state_holds_connection(port, deadline).await);
+    }
+
+    /// A port whose handshake never completes, which is what a published
+    /// container port looks like when packets to it are dropped rather than
+    /// refused.
+    ///
+    /// Built by saturating a listener's accept queue and never accepting, so
+    /// further connection attempts are silently discarded. Where a platform
+    /// refuses instead of dropping, the tests using this still hold: they assert
+    /// an upper bound on how long the wait takes, and a refusal only reaches
+    /// that bound sooner.
+    async fn wedged_port() -> (u16, Vec<tokio::task::JoinHandle<()>>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind wedged listener");
+        let port = listener.local_addr().expect("wedged address").port();
+        let mut fillers = Vec::new();
+        for _ in 0..256 {
+            fillers.push(tokio::spawn(async move {
+                if let Ok(stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                    // Hold the slot for the life of the test; dropping it here
+                    // would drain the queue and un-wedge the port.
+                    std::future::pending::<()>().await;
+                    drop(stream);
+                }
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The listener is moved into the returned guard set so it outlives the
+        // probe; accepting is what we are deliberately never doing.
+        fillers.push(tokio::spawn(async move {
+            std::future::pending::<()>().await;
+            drop(listener);
+        }));
+        (port, fillers)
+    }
+
+    /// Without a bound on the connect itself, this waits for the operating
+    /// system to abandon the handshake -- about two minutes on Linux -- and the
+    /// caller's budget means nothing.
+    #[tokio::test]
+    async fn a_connect_that_never_completes_cannot_outlast_the_budget() {
+        let (port, fillers) = wedged_port().await;
+
+        let waited = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::await_port_ready(
+                "postgres",
+                port,
+                Duration::from_millis(500),
+                &OperationCancellation::default(),
+            ),
+        )
+        .await
+        .expect("the wait must respect its own budget, not the OS connect timeout");
+
+        let error = waited.expect_err("a wedged port is never ready");
+        assert_eq!(error.code, "local_state_not_ready");
+        for task in fillers {
+            task.abort();
+        }
+    }
+
+    /// Cancellation has to interrupt the connect, not merely be noticed between
+    /// attempts: a wedged port spends the entire budget inside one connect.
+    #[tokio::test]
+    async fn a_wait_on_a_wedged_port_is_interrupted_by_cancellation() {
+        let (port, fillers) = wedged_port().await;
+        let cancellation = OperationCancellation::default();
+        let trigger = cancellation.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            trigger.cancel();
+        });
+
+        let waited = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::await_port_ready("postgres", port, Duration::from_mins(1), &cancellation),
+        )
+        .await
+        .expect("cancellation must not wait out the budget");
+
+        let error = waited.expect_err("a cancelled wait does not succeed");
+        assert_eq!(error.code, "operation_interrupted", "{}", error.message);
+        for task in fillers {
+            task.abort();
+        }
     }
 
     #[tokio::test]
