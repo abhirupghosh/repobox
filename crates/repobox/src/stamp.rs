@@ -185,6 +185,14 @@ FROM pg_roles WHERE rolname = $1
 # exist before PostgreSQL 14, where the OID lookup yields NULL and the whole
 # test is NULL, which `IS TRUE` reads as false.
 #
+# Write access can also be granted one column at a time. has_table_privilege
+# reports false for a column-only grant, so the row could be rewritten with the
+# check seeing nothing -- verified. has_any_column_privilege covers it, and only
+# INSERT and UPDATE have a column form; asking it for DELETE or TRUNCATE is an
+# error rather than a false. Column grants live in pg_attribute.attacl, so the
+# ACL used for attribution is the union of both catalogs. A table-level REVOKE
+# clears a column grant, also verified, so the remedy needs no column form.
+#
 # A NULL relacl means owner-default privileges and no explicit grants at all;
 # aclexplode yields nothing for it, which is the right answer, because ownership
 # is reported separately.
@@ -206,9 +214,19 @@ target AS (
 acl AS (
     SELECT a.privilege_type AS privilege, a.grantee AS grantee
     FROM target t, aclexplode(t.relacl) a
+    UNION
+    -- A column-level grant writes the row just as well, and lives in a
+    -- different catalog. Table-level REVOKE clears it, so it needs no separate
+    -- remedy, only to be seen.
+    SELECT a.privilege_type AS privilege, a.grantee AS grantee
+    FROM target t
+    JOIN pg_attribute att ON att.attrelid = t.oid AND att.attnum > 0 AND NOT att.attisdropped
+    CROSS JOIN LATERAL aclexplode(att.attacl) a
 )
 SELECT w.privilege,
-       has_table_privilege($1, 'public._repobox_identity', w.privilege) AS granted,
+       (has_table_privilege($1, 'public._repobox_identity', w.privilege)
+        OR (w.privilege IN ('INSERT', 'UPDATE')
+            AND has_any_column_privilege($1, 'public._repobox_identity', w.privilege))) AS granted,
        (SELECT t.relowner = (SELECT r.oid FROM pg_roles r WHERE r.rolname = $1) FROM target t) AS owns,
        EXISTS (SELECT 1 FROM acl a WHERE a.privilege = w.privilege AND a.grantee = 0) AS public_grant,
        (SELECT r.rolsuper FROM pg_roles r WHERE r.rolname = $1) AS self_superuser,
@@ -1505,6 +1523,38 @@ mod tests {
             program.contains("w.privilege <> 'TRUNCATE'"),
             "pg_write_all_data does not confer TRUNCATE, so it must be asked per privilege"
         );
+        // A column-level grant rewrites the row while has_table_privilege reads
+        // false, so the oracle has to ask the column form too -- and only for
+        // the two privileges that have one.
+        assert!(
+            program
+                .contains("has_any_column_privilege($1, 'public._repobox_identity', w.privilege)"),
+            "column-level write access must be detected"
+        );
+        assert!(
+            program.contains("w.privilege IN ('INSERT', 'UPDATE')"),
+            "only INSERT and UPDATE have a column form; the others error"
+        );
+        assert!(
+            program.contains("att.attacl"),
+            "attribution must read column grants as well as table grants"
+        );
+        // rolbypassrls bypasses row security; it grants no DML of its own, so
+        // flagging it would refuse a handoff over a path that does not exist.
+        // It still belongs in the role post-check, which is a different query.
+        let write_query = program
+            .split_once("WRITE_PRIVILEGE_QUERY = '''")
+            .and_then(|(_, rest)| rest.split_once("'''"))
+            .map(|(query, _)| query)
+            .expect("the write-privilege query is present");
+        assert!(
+            !write_query.contains("rolbypassrls"),
+            "rolbypassrls is not a write path and must not be tested as one"
+        );
+        assert!(
+            write_query.contains("r.rolsuper"),
+            "superuser is a write path and must be tested as one"
+        );
         assert!(
             program.contains("a.grantee = 0") && program.contains("AS public_grant"),
             "the PUBLIC pseudo-grantee must be identified by OID, not by name"
@@ -1807,6 +1857,38 @@ mod tests {
         }
     }
 
+    /// `has_table_privilege` reads false for a column-only grant, so the row
+    /// could be rewritten with the check seeing nothing at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_column_level_grant_is_write_access_too() {
+        let (temp, root, bin) = runner_fixture();
+        let direct_url = Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap();
+
+        let column = run_with_settings(
+            &root,
+            &direct_url,
+            &request(),
+            Operation::RuntimeRole,
+            Some(("pepper_app", "runtime-secret")),
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "role-column-grant"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(column.status, "runtime_role_writable");
+
+        let error = refuse_writable_stamp("pepper_app", &column).expect_err("refused");
+        assert_eq!(error.code, "identity_stamp_runtime_role_writable");
+        let suggestion = error.suggestion.as_deref().expect("suggestion");
+        // A table-level revoke clears a column grant, so no column form is
+        // needed in the remedy.
+        assert!(
+            suggestion.contains(r#"REVOKE UPDATE ON public._repobox_identity FROM "pepper_app";"#),
+            "{suggestion}"
+        );
+    }
+
     /// A refusal that cannot say what to do is only half a refusal.
     #[test]
     fn a_finding_with_no_attribution_still_yields_something_to_act_on() {
@@ -2061,14 +2143,20 @@ class Connection:
             # role-named-public is a real role called PUBLIC, which is a
             # different grantee from the pseudo-grantee of the same spelling.
             named_public = MODE == "role-named-public"
+            # role-column-grant: a grant on one column only, which the table
+            # level oracle reports as absent.
+            column_grant = MODE == "role-column-grant"
             return [{"privilege": p,
                      "granted": (granted or named_public
+                                 or (column_grant and p == "UPDATE")
                                  or MODE in ("role-self-superuser", "role-write-all")),
                      "owns": False,
                      "public_grant": granted,
                      "self_superuser": MODE == "role-self-superuser",
                      "self_write_all": MODE == "role-write-all",
-                     "grantees": ["PUBLIC"] if named_public else [],
+                     "grantees": (["PUBLIC"] if named_public else
+                                  ["pepper_app"] if (column_grant and p == "UPDATE")
+                                  else []),
                      "settable": (["evil, role"] if odd else
                                   ["PUBLIC"] if named_public else
                                   ["writers"] if settable else []),
