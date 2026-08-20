@@ -53,6 +53,7 @@ pub struct ComposeRuntime {
     cleanup_identity: Option<Arc<RuntimeCleanupIdentity>>,
     docker_program: PathBuf,
     image_bindings: Vec<ImageBindingService>,
+    start_wait_timeout: Option<Duration>,
 }
 
 struct LogStreamReservation {
@@ -131,12 +132,27 @@ impl ComposeRuntime {
             cleanup_identity: None,
             docker_program: PathBuf::from("docker"),
             image_bindings: Vec::new(),
+            start_wait_timeout: None,
         }
     }
 
     /// Inject digest-pinned image services after the existing transform.
     pub fn with_image_bindings(mut self, bindings: Vec<ImageBindingService>) -> Self {
         self.image_bindings = bindings;
+        self
+    }
+
+    /// Make a detached start block until every service is running — or healthy,
+    /// where a healthcheck is declared — and fail if one dies first.
+    ///
+    /// This is opt-in rather than the default because `--wait` also fails a
+    /// project containing a service that legitimately runs to completion: a
+    /// migration or seed one-shot that exits 0 turns a working `up` into
+    /// `exited (0)` and exit 1. Repobox-generated projects contain only
+    /// long-running published services, so the trade is safe there and unsafe
+    /// against a Compose file the user wrote.
+    pub fn with_start_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.start_wait_timeout = Some(timeout);
         self
     }
 
@@ -443,7 +459,7 @@ impl ComposeRuntime {
             classify_snapshot(identity, snapshot)?;
         }
         let managed = self.cleanup_identity.is_some();
-        let args = if detach && managed {
+        let mut args = if detach && managed {
             vec!["up", "--detach"]
         } else if detach {
             vec!["up", "--detach", "--remove-orphans"]
@@ -452,6 +468,18 @@ impl ComposeRuntime {
         } else {
             vec!["up", "--remove-orphans"]
         };
+        let wait_timeout = self
+            .start_wait_timeout
+            .map(|timeout| timeout.as_secs().to_string());
+        if let Some(wait_timeout) = &wait_timeout
+            && detach
+        {
+            // Without `--wait`, Compose exits 0 the moment it has *created* the
+            // containers, so a container that dies during boot is reported as a
+            // successful start. `--wait` waits for running, or for healthy where
+            // a healthcheck is declared, and exits nonzero if one dies first.
+            args.extend(["--wait", "--wait-timeout", wait_timeout.as_str()]);
+        }
         let stdio = if quiet {
             ComposeStdio::Null
         } else {

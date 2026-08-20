@@ -25,7 +25,8 @@ use repobox_core::workspace::{
 use repobox_core::{ErrorKind, RepoboxError, Result};
 use repobox_process::{RuntimeCleanupIdentity, RuntimeCleanupReport, RuntimeLogOptions};
 use repobox_runtime_compose::{
-    ComposeRuntime, GeneratedComposeSpec, GeneratedService, ImageBindingService, generate_project,
+    ComposeRuntime, GeneratedComposeSpec, GeneratedHealthcheck, GeneratedService,
+    ImageBindingService, generate_project,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -43,6 +44,19 @@ use crate::stamp::{StampIdentity, StampRunner};
 use crate::supervisor::{
     RuntimeGroupKind, RuntimeSupervisor, SupervisedCleanupAttempt, SupervisedInstance,
 };
+
+/// How long `docker compose up --wait` may block before Repobox gives up on a
+/// generated local-state project. Compose's own default is unbounded, which
+/// would turn a healthcheck that never passes into a hung `stack up`.
+const LOCAL_STATE_START_WAIT_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long a started local state has to answer on its published host port.
+/// Compose has already confirmed the container is running, so this only has to
+/// cover first-boot initialization such as `initdb` on a cold volume.
+const LOCAL_STATE_READY_TIMEOUT: Duration = Duration::from_mins(1);
+/// How long a probe waits for the peer to speak or hang up before concluding it
+/// is holding the connection open, and how long it waits between attempts.
+const LOCAL_STATE_READY_HOLD: Duration = Duration::from_millis(250);
+const LOCAL_STATE_READY_INTERVAL: Duration = Duration::from_millis(50);
 
 pub(crate) const SERVICE_CONFIG_SOURCE_FILE: &str = "neura.config.deploy.yaml";
 pub(crate) const SERVICE_CONFIG_OUTPUT_FILE: &str = "neura.config.yaml";
@@ -1803,6 +1817,9 @@ fn validate_local_state_recipe(binding: &ResolvedBinding) -> Result<()> {
                 binding.wire.name
             )));
         }
+    }
+    if let Some(healthcheck) = &local.healthcheck {
+        healthcheck.validate(&binding.wire.name)?;
     }
     Ok(())
 }
@@ -3692,6 +3709,16 @@ async fn prepare_compose_supervisor(
                     .filter(|name| table.reachability.local_states.contains(*name))
                     .cloned()
                     .collect(),
+                healthcheck: local
+                    .healthcheck
+                    .as_ref()
+                    .map(|healthcheck| GeneratedHealthcheck {
+                        test: healthcheck.test.clone(),
+                        interval_seconds: healthcheck.interval_seconds,
+                        timeout_seconds: healthcheck.timeout_seconds,
+                        retries: healthcheck.retries,
+                        start_period_seconds: healthcheck.start_period_seconds,
+                    }),
             }
         })
         .collect::<Vec<_>>();
@@ -3714,7 +3741,8 @@ async fn prepare_compose_supervisor(
         BTreeSet::new(),
         BTreeMap::new(),
         BTreeMap::new(),
-    );
+    )
+    .with_start_wait_timeout(LOCAL_STATE_START_WAIT_TIMEOUT);
     let identity =
         RuntimeCleanupIdentity::new(invocation_id, &project_name, "compose", &project_name, None)?;
     let identity = unbound
@@ -3738,6 +3766,128 @@ async fn prepare_compose_supervisor(
         kind: RuntimeGroupKind::Compose,
     };
     Ok(Some((RuntimeSupervisor::new(vec![supervised]), persisted)))
+}
+
+/// Block until every reachable local state holds a connection open on its
+/// published host port, so a code binding is never launched into a window where
+/// its database is listening but not yet answering.
+///
+/// A bare TCP connect is not evidence of readiness. Docker's userland proxy
+/// accepts on a published port as soon as the container exists, so a connect
+/// against a Postgres that is still running `initdb` succeeds in well under a
+/// millisecond and is then reset — measured at 0.13 ms against a container that
+/// stayed unusable for another 1.3 seconds. What distinguishes the two is
+/// whether the peer *keeps* the connection: a ready server either greets us or
+/// stays silent, while one that is still starting hangs up at once.
+async fn await_local_state_readiness(
+    table: &BindingTable,
+    cancellation: &OperationCancellation,
+) -> Result<()> {
+    for binding in &table.bindings {
+        if binding.wire.kind != BindingKind::State
+            || binding.wire.mode != BindingMode::Local
+            || !table.reachability.local_states.contains(&binding.wire.name)
+        {
+            continue;
+        }
+        let port = binding
+            .state_local
+            .as_ref()
+            .and_then(|local| local.host_port)
+            .expect("reachable local state host port was validated");
+        let Some(timeout) = local_state_ready_timeout() else {
+            return Ok(());
+        };
+        await_port_ready(&binding.wire.name, port, timeout, cancellation).await?;
+    }
+    Ok(())
+}
+
+/// The readiness budget, adjustable only by a debug binary under test, using the
+/// same debug-only convention as `REPOBOX_TEST_STACK_CRASH_STAGE`.
+///
+/// A shortened budget lets the refusal path be exercised without a minute of
+/// wall clock. Zero waives the wait outright, which is what a hermetic test of
+/// some *other* part of the live start path needs: its Docker is a shim, so no
+/// local state ever answers.
+fn local_state_ready_timeout() -> Option<Duration> {
+    if cfg!(debug_assertions)
+        && let Ok(seconds) = env::var("REPOBOX_TEST_LOCAL_STATE_READY_SECONDS")
+        && let Ok(seconds) = seconds.parse::<u64>()
+    {
+        return (seconds > 0).then(|| Duration::from_secs(seconds));
+    }
+    Some(LOCAL_STATE_READY_TIMEOUT)
+}
+
+async fn await_port_ready(
+    name: &str,
+    port: u16,
+    timeout: Duration,
+    cancellation: &OperationCancellation,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let expired = || {
+        StackErrorCode::LocalStateNotReady.error(format!(
+            "local state `{name}` did not answer on 127.0.0.1:{port} within {} seconds",
+            timeout.as_secs()
+        ))
+    };
+    loop {
+        cancellation.check()?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(expired());
+        }
+        // Racing the probe against cancellation is what makes a wedged port
+        // interruptible: a connection to a published port that drops packets
+        // neither succeeds nor fails, it simply never answers.
+        tokio::select! {
+            held = local_state_holds_connection(port, deadline) => {
+                if held {
+                    return Ok(());
+                }
+            }
+            () = cancellation.cancelled() => {}
+        }
+        cancellation.check()?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(expired());
+        }
+        tokio::time::sleep(LOCAL_STATE_READY_INTERVAL.min(remaining)).await;
+    }
+}
+
+/// Whether the peer on `port` keeps a fresh connection rather than hanging up.
+///
+/// Every wait here is bounded by `deadline`, including the connect. A published
+/// port that silently drops packets would otherwise block until the operating
+/// system abandons the handshake — around two minutes on Linux, far past any
+/// budget this caller set.
+async fn local_state_holds_connection(port: u16, deadline: tokio::time::Instant) -> bool {
+    use tokio::io::AsyncReadExt as _;
+
+    let connect = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if connect.is_zero() {
+        return false;
+    }
+    let stream = tokio::time::timeout(connect, tokio::net::TcpStream::connect(("127.0.0.1", port)));
+    let Ok(Ok(mut stream)) = stream.await else {
+        return false;
+    };
+    let hold =
+        LOCAL_STATE_READY_HOLD.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+    let mut probe = [0_u8; 1];
+    match tokio::time::timeout(hold, stream.read(&mut probe)).await {
+        // Silence for the whole hold window: the peer is waiting for us to
+        // speak. A window the deadline cut short proves nothing either way, so
+        // it is not readiness.
+        Err(_elapsed) => hold >= LOCAL_STATE_READY_HOLD,
+        // The peer greeted us, which only a started server does.
+        Ok(Ok(count)) => count > 0,
+        // A clean EOF or a reset is the still-starting server hanging up.
+        Ok(Err(_)) => false,
+    }
 }
 
 fn write_generated_compose(path: &Path, contents: &[u8]) -> Result<()> {
@@ -7531,6 +7681,21 @@ pub(crate) async fn dispatch_with_workspace_branch(
                     )?;
                     return Err(failure.error);
                 }
+                // Compose has confirmed the containers are up; this confirms they
+                // answer. A code binding launched between the two fails at startup
+                // for a reason that has nothing to do with its own code.
+                if let Err(error) = await_local_state_readiness(&table, cancellation).await {
+                    let rollback = supervisor.cleanup_all_detailed(cancellation).await;
+                    persist_runtime_cleanup_attempt_locked(
+                        &state_path,
+                        &invocation_identity,
+                        &rollback,
+                    )?;
+                    // A rollback that left containers behind is what the next
+                    // `stack up` refuses on, so it must not be hidden by the
+                    // readiness failure that caused it.
+                    return Err(rollback.surfaced_error(error));
+                }
             } else {
                 write_stack_state(&state_path, &pending_state)?;
                 crash_stack_coordinator_at("pending_journal");
@@ -8449,6 +8614,209 @@ mod tests {
 
     #[cfg(unix)]
     const PROCESS_GROUP_TEST_DEADLINE: Duration = Duration::from_secs(5);
+
+    /// What a peer does with a fresh connection, which is the only signal that
+    /// separates a listening socket from a serving one.
+    enum PeerBehaviour {
+        Hold,
+        Greet,
+        HangUp,
+    }
+
+    /// Bind a loopback port and answer every connection the given way, until the
+    /// returned guard is dropped.
+    async fn peer_on_loopback(behaviour: PeerBehaviour) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind loopback probe peer");
+        let port = listener.local_addr().expect("probe peer address").port();
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                match behaviour {
+                    PeerBehaviour::Hold => held.push(stream),
+                    PeerBehaviour::Greet => {
+                        use tokio::io::AsyncWriteExt as _;
+                        let _ = stream.write_all(b"INFO {}\r\n").await;
+                        held.push(stream);
+                    }
+                    PeerBehaviour::HangUp => drop(stream),
+                }
+            }
+        });
+        (port, task)
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_hangs_up_at_once_is_not_ready_however_fast_it_accepts() {
+        // Docker's userland proxy accepts on a published port before the
+        // container serves, so "connect succeeded" is not readiness. Only
+        // whether the peer keeps the connection separates the two.
+        let (holding, hold_task) = peer_on_loopback(PeerBehaviour::Hold).await;
+        let (greeting, greet_task) = peer_on_loopback(PeerBehaviour::Greet).await;
+        let (hanging_up, hangup_task) = peer_on_loopback(PeerBehaviour::HangUp).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert!(super::local_state_holds_connection(holding, deadline).await);
+        assert!(super::local_state_holds_connection(greeting, deadline).await);
+        assert!(!super::local_state_holds_connection(hanging_up, deadline).await);
+
+        for task in [hold_task, greet_task, hangup_task] {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unbound_port_is_never_ready() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert!(!super::local_state_holds_connection(port, deadline).await);
+    }
+
+    /// A port whose handshake never completes, which is what a published
+    /// container port looks like when packets to it are dropped rather than
+    /// refused.
+    ///
+    /// Built by saturating a listener's accept queue and never accepting, so
+    /// further connection attempts are silently discarded. Where a platform
+    /// refuses instead of dropping, the tests using this still hold: they assert
+    /// an upper bound on how long the wait takes, and a refusal only reaches
+    /// that bound sooner.
+    async fn wedged_port() -> (u16, Vec<tokio::task::JoinHandle<()>>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind wedged listener");
+        let port = listener.local_addr().expect("wedged address").port();
+        let mut fillers = Vec::new();
+        for _ in 0..256 {
+            fillers.push(tokio::spawn(async move {
+                if let Ok(stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                    // Hold the slot for the life of the test; dropping it here
+                    // would drain the queue and un-wedge the port.
+                    std::future::pending::<()>().await;
+                    drop(stream);
+                }
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The listener is moved into the returned guard set so it outlives the
+        // probe; accepting is what we are deliberately never doing.
+        fillers.push(tokio::spawn(async move {
+            std::future::pending::<()>().await;
+            drop(listener);
+        }));
+        (port, fillers)
+    }
+
+    /// Without a bound on the connect itself, this waits for the operating
+    /// system to abandon the handshake -- about two minutes on Linux -- and the
+    /// caller's budget means nothing.
+    #[tokio::test]
+    async fn a_connect_that_never_completes_cannot_outlast_the_budget() {
+        let (port, fillers) = wedged_port().await;
+
+        let waited = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::await_port_ready(
+                "postgres",
+                port,
+                Duration::from_millis(500),
+                &OperationCancellation::default(),
+            ),
+        )
+        .await
+        .expect("the wait must respect its own budget, not the OS connect timeout");
+
+        let error = waited.expect_err("a wedged port is never ready");
+        assert_eq!(error.code, "local_state_not_ready");
+        for task in fillers {
+            task.abort();
+        }
+    }
+
+    /// Cancellation has to interrupt the connect, not merely be noticed between
+    /// attempts: a wedged port spends the entire budget inside one connect.
+    #[tokio::test]
+    async fn a_wait_on_a_wedged_port_is_interrupted_by_cancellation() {
+        let (port, fillers) = wedged_port().await;
+        let cancellation = OperationCancellation::default();
+        let trigger = cancellation.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            trigger.cancel();
+        });
+
+        let waited = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::await_port_ready("postgres", port, Duration::from_mins(1), &cancellation),
+        )
+        .await
+        .expect("cancellation must not wait out the budget");
+
+        let error = waited.expect_err("a cancelled wait does not succeed");
+        assert_eq!(error.code, "operation_interrupted", "{}", error.message);
+        for task in fillers {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_state_that_never_answers_times_out_naming_itself_and_its_port() {
+        let (port, task) = peer_on_loopback(PeerBehaviour::HangUp).await;
+
+        let error = super::await_port_ready(
+            "postgres",
+            port,
+            Duration::from_millis(200),
+            &OperationCancellation::default(),
+        )
+        .await
+        .expect_err("a peer that only ever hangs up must time out");
+
+        assert_eq!(error.code, "local_state_not_ready");
+        assert_eq!(error.kind, ErrorKind::Runtime);
+        assert!(
+            error.message.contains("`postgres`") && error.message.contains(&format!("{port}")),
+            "{}",
+            error.message
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_state_that_starts_answering_late_is_waited_for_rather_than_refused() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Hang up on the first connections the way a still-initializing server
+        // does, then start holding them.
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            let mut refused = 0;
+            while let Ok((stream, _)) = listener.accept().await {
+                if refused < 3 {
+                    refused += 1;
+                    drop(stream);
+                } else {
+                    held.push(stream);
+                }
+            }
+        });
+
+        super::await_port_ready(
+            "redis",
+            port,
+            Duration::from_secs(5),
+            &OperationCancellation::default(),
+        )
+        .await
+        .expect("a late but eventual answer must be waited for");
+        task.abort();
+    }
 
     #[cfg(unix)]
     struct TestProcessGroup {
@@ -10031,6 +10399,7 @@ services:
             container_port: None,
             command: Vec::new(),
             environment: BTreeMap::new(),
+            healthcheck: None,
         });
         let mut selections = ModeSelections::default();
         selections
@@ -10113,6 +10482,7 @@ services:
             container_port: None,
             command: Vec::new(),
             environment: BTreeMap::new(),
+            healthcheck: None,
         });
         let reparsed = WorkspaceConfig::from_yaml(
             &config.to_yaml().expect("serialize incomplete state recipe"),
