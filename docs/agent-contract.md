@@ -406,6 +406,16 @@ that declare the same name with different values are refused as
 without echoing either value. The same refusal covers a name that is not a bare
 environment-variable name and a declared name with an empty value.
 
+It also covers any name beginning `DOCKER_` or `COMPOSE_`. The Docker CLI reads
+its own configuration from the environment it is handed, so such a name never
+reaches a container — it retargets the command Repobox is running. `DOCKER_HOST`
+or `DOCKER_CONTEXT` would point `docker compose up` at a different daemon while
+the ownership and cleanup commands, which do not receive this map, kept
+inspecting the default one; the containers created on the other daemon would
+never be cleaned and the cleanup would still report itself complete. The guard
+is a prefix rather than a list of today's names, so a control variable Docker
+adds later is covered without anyone remembering to extend it.
+
 The field is optional and defaults to empty, so manifests that predate it parse
 unchanged and generate byte-identical Compose projects. Because the manifest
 schema is `deny_unknown_fields`, a manifest that *uses* the field requires a
