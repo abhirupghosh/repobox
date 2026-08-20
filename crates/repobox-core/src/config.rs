@@ -261,7 +261,9 @@ fn default_xata_postgres_version() -> String {
 }
 
 fn default_xata_replicas() -> u32 {
-    1
+    // Xata reports 0 read replicas for a standard single-instance branch, and
+    // this value is asserted against the created branch rather than requested.
+    0
 }
 
 fn default_compose_files() -> Vec<PathBuf> {
@@ -581,7 +583,7 @@ services:
                 region,
                 instance_type,
                 postgres_version,
-                replicas: 1,
+                replicas: 0,
                 ..
             } if region == "us-west-2"
                 && instance_type == "xata.small"
