@@ -207,7 +207,7 @@
               "type": "string"
             },
             "replicas": {
-              "default": 1,
+              "default": 0,
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
