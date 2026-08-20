@@ -164,9 +164,21 @@ FROM pg_roles WHERE rolname = $1
 # before 16 reject the mode outright and fall back to 'MEMBER', which over-
 # refuses there rather than under-refusing.
 #
-# The attribution columns are arrays, not joined strings: a role name may
-# legally contain a comma, and a delimiter the name can also contain makes the
-# refusal's recovery path name roles that do not exist.
+# Attribution comes from the table's own ACL, never from probing
+# has_table_privilege per candidate role. That probe answers whether a role has
+# access, not why, and a grant to PUBLIC makes it true for every role on the
+# server -- so probing would blame an innocent membership for access the runtime
+# role already holds directly, and send the operator to revoke it. The ACL says
+# which grantee actually carries the privilege.
+#
+# It also settles what PUBLIC means. `PUBLIC` in a GRANT is a pseudo-grantee with
+# OID 0, but `"PUBLIC"` is also a legal role name, and the two render as the same
+# string. The OID separates them, so `public_grant` is reported on its own and
+# every name in `grantees` is a real role that gets quoted.
+#
+# A NULL relacl means owner-default privileges and no explicit grants at all;
+# aclexplode yields nothing for it, which is the right answer, because ownership
+# is reported separately.
 #
 # The attribution columns exist so the refusal can name the statement that
 # actually clears the finding. `grantees` is who holds a table grant, while
@@ -177,31 +189,41 @@ WRITE_PRIVILEGE_QUERY = '''
 WITH acquire AS (
     SELECT CASE WHEN current_setting('server_version_num')::int >= 160000
                 THEN 'SET' ELSE 'MEMBER' END AS mode
+),
+target AS (
+    SELECT c.oid AS oid, c.relowner AS relowner, c.relacl AS relacl
+    FROM pg_class c WHERE c.oid = 'public._repobox_identity'::regclass
+),
+acl AS (
+    SELECT a.privilege_type AS privilege, a.grantee AS grantee
+    FROM target t, aclexplode(t.relacl) a
 )
 SELECT w.privilege,
        has_table_privilege($1, 'public._repobox_identity', w.privilege) AS granted,
-       EXISTS (SELECT 1 FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner
-               WHERE c.oid = 'public._repobox_identity'::regclass AND r.rolname = $1) AS owns,
-       COALESCE((SELECT array_agg(g.grantee ORDER BY g.grantee)
-                 FROM (SELECT DISTINCT CASE WHEN a.grantee = 0 THEN 'PUBLIC'
-                                            ELSE pg_get_userbyid(a.grantee) END AS grantee
-                       FROM pg_class c, aclexplode(c.relacl) a
-                       WHERE c.oid = 'public._repobox_identity'::regclass
-                         AND a.privilege_type = w.privilege
-                         AND (a.grantee = 0 OR pg_has_role($1, a.grantee, 'USAGE'))) g), ARRAY[]::text[]) AS grantees,
+       (SELECT t.relowner = (SELECT r.oid FROM pg_roles r WHERE r.rolname = $1) FROM target t) AS owns,
+       EXISTS (SELECT 1 FROM acl a WHERE a.privilege = w.privilege AND a.grantee = 0) AS public_grant,
+       COALESCE((SELECT array_agg(DISTINCT pg_get_userbyid(a.grantee) ORDER BY pg_get_userbyid(a.grantee))
+                 FROM acl a
+                 WHERE a.privilege = w.privilege AND a.grantee <> 0
+                   AND pg_has_role($1, a.grantee, 'USAGE')), ARRAY[]::text[]) AS grantees,
        COALESCE((SELECT array_agg(r.rolname ORDER BY r.rolname)
-                 FROM pg_roles r, acquire q
+                 FROM pg_roles r, acquire q, target t
                  WHERE r.rolname <> $1
                    AND pg_has_role($1, r.oid, q.mode)
-                   AND has_table_privilege(r.oid, 'public._repobox_identity', w.privilege)), ARRAY[]::text[]) AS settable,
+                   AND (r.oid = t.relowner
+                        OR EXISTS (SELECT 1 FROM acl a
+                                   WHERE a.privilege = w.privilege AND a.grantee <> 0
+                                     AND pg_has_role(r.oid, a.grantee, 'USAGE')))), ARRAY[]::text[]) AS settable,
        COALESCE((SELECT array_agg(DISTINCT d.rolname ORDER BY d.rolname)
-                 FROM pg_auth_members m
-                 JOIN pg_roles d ON d.oid = m.roleid, acquire q
-                 WHERE m.member = (SELECT oid FROM pg_roles WHERE rolname = $1)
+                 FROM pg_auth_members m JOIN pg_roles d ON d.oid = m.roleid, acquire q, target t
+                 WHERE m.member = (SELECT r.oid FROM pg_roles r WHERE r.rolname = $1)
                    AND pg_has_role($1, d.oid, q.mode)
                    AND EXISTS (SELECT 1 FROM pg_roles r
                                WHERE pg_has_role(d.oid, r.oid, q.mode)
-                                 AND has_table_privilege(r.oid, 'public._repobox_identity', w.privilege))), ARRAY[]::text[]) AS revoke_membership
+                                 AND (r.oid = t.relowner
+                                      OR EXISTS (SELECT 1 FROM acl a
+                                                 WHERE a.privilege = w.privilege AND a.grantee <> 0
+                                                   AND pg_has_role(r.oid, a.grantee, 'USAGE'))))), ARRAY[]::text[]) AS revoke_membership
 FROM unnest(ARRAY['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) AS w(privilege)
 '''
 
@@ -297,6 +319,7 @@ async def runtime_role(connection, role, password):
         retained.append({
             'privilege': row['privilege'],
             'owns': bool(row['owns']),
+            'public_grant': bool(row['public_grant']),
             'grantees': list(row['grantees'] or []),
             'settable': settable,
             'revoke_membership': list(row['revoke_membership'] or []),
@@ -418,8 +441,12 @@ struct RetainedPrivilege {
     /// appears in the ACL.
     #[serde(default)]
     owns: bool,
-    /// Grantees that confer it: the role itself for a direct grant, `PUBLIC`,
-    /// or a group role the runtime role belongs to.
+    /// Whether the `PUBLIC` pseudo-grantee carries it, which is a different
+    /// thing from a role that happens to be named `PUBLIC`.
+    #[serde(default)]
+    public_grant: bool,
+    /// Real roles whose grant the runtime role inherits. Never the pseudo
+    /// grantee, so every name here is quoted when a statement is built.
     ///
     /// A list rather than a joined string, because a role name may legally
     /// contain the delimiter any joining would pick.
@@ -441,6 +468,9 @@ impl RetainedPrivilege {
         let mut sources = Vec::new();
         if self.owns {
             sources.push("table ownership".to_owned());
+        }
+        if self.public_grant {
+            sources.push("a grant to PUBLIC".to_owned());
         }
         if !self.grantees.is_empty() {
             sources.push(format!("a grant to {}", name_list(&self.grantees)));
@@ -559,13 +589,10 @@ fn name_list(names: &[String]) -> String {
         .join(", ")
 }
 
-/// `PUBLIC` is a keyword rather than a role name, so it must not be quoted.
+/// Every name reaching this is a real role, including one named `PUBLIC`, so it
+/// is always quoted. The pseudo-grantee is carried as a flag and rendered bare.
 fn quote_role(name: &str) -> String {
-    if name == "PUBLIC" {
-        "PUBLIC".to_owned()
-    } else {
-        format!("\"{}\"", name.replace('"', "\"\""))
-    }
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 fn refuse_writable_stamp(role: &str, result: &RunnerResponse) -> Result<()> {
@@ -586,11 +613,15 @@ fn refuse_writable_stamp(role: &str, result: &RunnerResponse) -> Result<()> {
     // Group by what confers the privilege so the suggestion is the revoke the
     // operator can paste, not a description of one.
     let mut by_grantee = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+    let mut public_privileges = Vec::<&str>::new();
     let mut memberships = std::collections::BTreeSet::<&str>::new();
     let mut owned = false;
     for retained in &result.retained {
         if retained.owns {
             owned = true;
+        }
+        if retained.public_grant {
+            public_privileges.push(&retained.privilege);
         }
         for grantee in &retained.grantees {
             by_grantee
@@ -603,16 +634,23 @@ fn refuse_writable_stamp(role: &str, result: &RunnerResponse) -> Result<()> {
         // and it is this role's membership in it that is wrong.
         memberships.extend(retained.revoke_membership.iter().map(String::as_str));
     }
-    let mut remedies = by_grantee
-        .into_iter()
-        .map(|(grantee, privileges)| {
-            let target = quote_role(grantee);
-            format!(
-                "REVOKE {} ON public._repobox_identity FROM {target};",
-                privileges.join(", ")
-            )
-        })
-        .collect::<Vec<_>>();
+    let mut remedies = Vec::new();
+    if !public_privileges.is_empty() {
+        // Bare, because this is the pseudo-grantee. A role named `PUBLIC` would
+        // need quoting, and quoting the wrong one of the two silently revokes
+        // nothing that matters.
+        remedies.push(format!(
+            "REVOKE {} ON public._repobox_identity FROM PUBLIC;",
+            public_privileges.join(", ")
+        ));
+    }
+    remedies.extend(by_grantee.into_iter().map(|(grantee, privileges)| {
+        format!(
+            "REVOKE {} ON public._repobox_identity FROM {};",
+            privileges.join(", "),
+            quote_role(grantee)
+        )
+    }));
     for membership in memberships {
         remedies.push(format!(
             "REVOKE {} FROM \"{}\";",
@@ -1319,7 +1357,10 @@ mod tests {
 
         // Every grant in the program is a SELECT: an identity gate the gated
         // role can rewrite proves nothing.
-        for line in program.lines().filter(|line| line.contains("GRANT ")) {
+        for line in program
+            .lines()
+            .filter(|line| line.contains("GRANT ") && line.contains(" ON public._repobox_identity"))
+        {
             let Some((privileges, _)) = line
                 .split_once("GRANT ")
                 .and_then(|(_, rest)| rest.split_once(" ON "))
@@ -1368,9 +1409,25 @@ mod tests {
             program.contains("server_version_num") && program.contains("160000"),
             "the fallback must be gated on the server version that introduced 'SET'"
         );
+        // Attribution comes from the ACL, not from probing each role: a grant to
+        // PUBLIC makes has_table_privilege true for every role on the server,
+        // which would blame an innocent membership for access the runtime role
+        // already holds directly.
         assert!(
-            program.contains("has_table_privilege(r.oid, 'public._repobox_identity', w.privilege)"),
-            "each reachable role must be asked the same privilege question"
+            program.contains("pg_has_role(r.oid, a.grantee, 'USAGE')"),
+            "a reachable role counts only when it holds the privilege through its own ACL entry"
+        );
+        // The rule itself: has_table_privilege answers whether the runtime role
+        // has access, and is asked only of it. Asking it of a candidate role
+        // folds PUBLIC into the answer, which is how an innocent membership ends
+        // up blamed for a database-wide grant.
+        assert!(
+            !program.contains("has_table_privilege(r.oid"),
+            "attribution must read the ACL, never probe a candidate role"
+        );
+        assert!(
+            program.contains("a.grantee = 0") && program.contains("AS public_grant"),
+            "the PUBLIC pseudo-grantee must be identified by OID, not by name"
         );
         assert!(
             program.contains("pg_auth_members"),
@@ -1445,7 +1502,7 @@ mod tests {
             assert!(error.message.contains(privilege), "{}", error.message);
         }
         assert!(
-            error.message.contains("a grant to `PUBLIC`"),
+            error.message.contains("a grant to PUBLIC"),
             "{}",
             error.message
         );
@@ -1543,6 +1600,91 @@ mod tests {
             .expect("a membership that cannot be assumed must not refuse the handoff");
     }
 
+    /// A grant to `PUBLIC` makes every role on the server hold the privilege, so
+    /// attribution that probes each reachable role would blame an innocent
+    /// membership for access the runtime role already has directly -- and send
+    /// the operator to revoke a membership that was never the problem.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_public_grant_is_not_blamed_on_the_memberships_it_projects_onto() {
+        let (temp, root, bin) = runner_fixture();
+        let direct_url = Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap();
+
+        let public = run_with_settings(
+            &root,
+            &direct_url,
+            &request(),
+            Operation::RuntimeRole,
+            Some(("pepper_app", "runtime-secret")),
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "role-writable"),
+        )
+        .await
+        .unwrap();
+
+        let finding = &public.retained[0];
+        assert!(finding.public_grant);
+        assert!(
+            finding.settable.is_empty() && finding.revoke_membership.is_empty(),
+            "a PUBLIC grant must not be attributed to a membership: {finding:?}"
+        );
+
+        let error = refuse_writable_stamp("pepper_app", &public).expect_err("still refused");
+        let suggestion = error.suggestion.as_deref().expect("suggestion");
+        assert!(
+            suggestion.contains("ON public._repobox_identity FROM PUBLIC;"),
+            "{suggestion}"
+        );
+        // Nothing else is touched: revoking a membership would not clear this
+        // finding and would take away access the operator meant to grant.
+        assert!(
+            !suggestion.contains("FROM \"pepper_app\";"),
+            "the remedy must not revoke memberships for a PUBLIC grant: {suggestion}"
+        );
+    }
+
+    /// `PUBLIC` in a GRANT is a pseudo-grantee; `"PUBLIC"` is also a legal role
+    /// name. They render as the same string, so a remedy built from the name
+    /// revokes the database-wide grant and leaves the role's grant in place.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_role_named_public_is_revoked_as_a_role_not_as_the_pseudo_grantee() {
+        let (temp, root, bin) = runner_fixture();
+        let direct_url = Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap();
+
+        let named = run_with_settings(
+            &root,
+            &direct_url,
+            &request(),
+            Operation::RuntimeRole,
+            Some(("pepper_app", "runtime-secret")),
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "role-named-public"),
+        )
+        .await
+        .unwrap();
+
+        let finding = &named.retained[0];
+        assert!(
+            !finding.public_grant,
+            "a role named PUBLIC is not the pseudo-grantee: {finding:?}"
+        );
+        assert_eq!(finding.grantees, ["PUBLIC"]);
+
+        let error = refuse_writable_stamp("pepper_app", &named).expect_err("still refused");
+        let suggestion = error.suggestion.as_deref().expect("suggestion");
+        assert!(
+            suggestion.contains(r#"ON public._repobox_identity FROM "PUBLIC";"#),
+            "the role must be quoted: {suggestion}"
+        );
+        // The bare form would revoke the database-wide grant instead, report
+        // success, and leave the finding exactly where it was.
+        assert!(
+            !suggestion.contains("ON public._repobox_identity FROM PUBLIC;"),
+            "the pseudo-grantee revoke does not clear a role's grant: {suggestion}"
+        );
+    }
+
     /// `PostgreSQL` allows almost anything in a quoted role name, including the
     /// comma any joined transport would split on. Carrying names as a list is
     /// what keeps the refusal's recovery path pointing at roles that exist.
@@ -1594,6 +1736,7 @@ mod tests {
             retained: vec![RetainedPrivilege {
                 privilege: "UPDATE".to_owned(),
                 owns: true,
+                public_grant: false,
                 grantees: Vec::new(),
                 settable: Vec::new(),
                 revoke_membership: Vec::new(),
@@ -1764,13 +1907,19 @@ class Connection:
             # role-comma-name carries a role whose name contains the delimiter
             # any joined transport would split on.
             odd = MODE == "role-comma-name"
+            # role-named-public is a real role called PUBLIC, which is a
+            # different grantee from the pseudo-grantee of the same spelling.
+            named_public = MODE == "role-named-public"
             return [{"privilege": p,
-                     "granted": granted,
+                     "granted": granted or named_public,
                      "owns": False,
-                     "grantees": ["PUBLIC"] if granted else [],
+                     "public_grant": granted,
+                     "grantees": ["PUBLIC"] if named_public else [],
                      "settable": (["evil, role"] if odd else
+                                  ["PUBLIC"] if named_public else
                                   ["writers"] if settable else []),
                      "revoke_membership": (["evil, role"] if odd else
+                                           ["PUBLIC"] if named_public else
                                            ["mid"] if settable else [])}
                     for p in ["INSERT", "UPDATE", "DELETE", "TRUNCATE"]]
         record("identity:read")
