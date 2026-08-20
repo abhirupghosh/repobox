@@ -154,8 +154,15 @@ FROM pg_roles WHERE rolname = $1
 # membership granted WITH INHERIT FALSE, SET TRUE -- that confers nothing until
 # the session runs SET ROLE, one statement away, after which the role writes the
 # stamp freely. So `settable` asks the same privilege question of every role
-# reachable by SET ROLE; pg_has_role's MEMBER is transitive, so a chain of
-# memberships is covered by the same test.
+# reachable by SET ROLE.
+#
+# Reachability is 'SET', not 'MEMBER'. PG16 split membership into independent
+# INHERIT and SET options, and 'MEMBER' reports the membership while ignoring
+# whether it can be assumed -- so a WITH SET FALSE grant, which SET ROLE refuses,
+# would be reported as write access and refuse a handoff over a path that does
+# not exist. 'SET' honours the option at every hop, including chains. Servers
+# before 16 reject the mode outright and fall back to 'MEMBER', which over-
+# refuses there rather than under-refusing.
 #
 # The attribution columns exist so the refusal can name the statement that
 # actually clears the finding. `grantees` is who holds a table grant, while
@@ -163,6 +170,10 @@ FROM pg_roles WHERE rolname = $1
 # holder is not a role the runtime role is directly a member of, so revoking the
 # holder would be a no-op.
 WRITE_PRIVILEGE_QUERY = '''
+WITH acquire AS (
+    SELECT CASE WHEN current_setting('server_version_num')::int >= 160000
+                THEN 'SET' ELSE 'MEMBER' END AS mode
+)
 SELECT w.privilege,
        has_table_privilege($1, 'public._repobox_identity', w.privilege) AS granted,
        EXISTS (SELECT 1 FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner
@@ -175,16 +186,17 @@ SELECT w.privilege,
                          AND a.privilege_type = w.privilege
                          AND (a.grantee = 0 OR pg_has_role($1, a.grantee, 'USAGE'))) g), '') AS grantees,
        COALESCE((SELECT string_agg(r.rolname, ', ' ORDER BY r.rolname)
-                 FROM pg_roles r
+                 FROM pg_roles r, acquire q
                  WHERE r.rolname <> $1
-                   AND pg_has_role($1, r.oid, 'MEMBER')
+                   AND pg_has_role($1, r.oid, q.mode)
                    AND has_table_privilege(r.oid, 'public._repobox_identity', w.privilege)), '') AS settable,
        COALESCE((SELECT string_agg(DISTINCT d.rolname, ', ')
                  FROM pg_auth_members m
-                 JOIN pg_roles d ON d.oid = m.roleid
+                 JOIN pg_roles d ON d.oid = m.roleid, acquire q
                  WHERE m.member = (SELECT oid FROM pg_roles WHERE rolname = $1)
+                   AND pg_has_role($1, d.oid, q.mode)
                    AND EXISTS (SELECT 1 FROM pg_roles r
-                               WHERE pg_has_role(d.oid, r.oid, 'MEMBER')
+                               WHERE pg_has_role(d.oid, r.oid, q.mode)
                                  AND has_table_privilege(r.oid, 'public._repobox_identity', w.privilege))), '') AS revoke_membership
 FROM unnest(ARRAY['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) AS w(privilege)
 '''
@@ -1328,8 +1340,19 @@ mod tests {
         // Exercisable-now is not the whole question: a membership that only
         // grants SET ROLE confers write one statement later.
         assert!(
-            program.contains("pg_has_role($1, r.oid, 'MEMBER')"),
+            program.contains("pg_has_role($1, r.oid, q.mode)"),
             "the oracle must cover roles reachable by SET ROLE, not only inherited ones"
+        );
+        // 'MEMBER' reports the membership while ignoring whether it can be
+        // assumed, so a `WITH SET FALSE` grant would refuse a handoff over a
+        // path SET ROLE actually denies.
+        assert!(
+            program.contains("THEN 'SET' ELSE 'MEMBER' END"),
+            "reachability must be asked as 'SET', falling back only where the server lacks it"
+        );
+        assert!(
+            program.contains("server_version_num") && program.contains("160000"),
+            "the fallback must be gated on the server version that introduced 'SET'"
         );
         assert!(
             program.contains("has_table_privilege(r.oid, 'public._repobox_identity', w.privilege)"),
@@ -1476,6 +1499,34 @@ mod tests {
             !suggestion.contains("REVOKE INSERT"),
             "a SET ROLE path is not cleared by revoking table privileges: {suggestion}"
         );
+    }
+
+    /// A membership the role cannot assume is not write access. `MEMBER` reports
+    /// the membership regardless of its SET option, so an oracle built on it
+    /// would refuse the handoff over a path `SET ROLE` denies -- and hand the
+    /// operator a revoke for a privilege they never had.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_membership_that_cannot_be_assumed_is_not_treated_as_write_access() {
+        let (temp, root, bin) = runner_fixture();
+        let direct_url = Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap();
+
+        let unusable = run_with_settings(
+            &root,
+            &direct_url,
+            &request(),
+            Operation::RuntimeRole,
+            Some(("pepper_app", "runtime-secret")),
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "role-member-not-settable"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(unusable.status, "matching");
+        assert!(unusable.retained.is_empty());
+        refuse_writable_stamp("pepper_app", &unusable)
+            .expect("a membership that cannot be assumed must not refuse the handoff");
     }
 
     /// Ownership confers write implicitly, with no ACL entry to revoke, so the
@@ -1651,6 +1702,9 @@ class Connection:
             # role-settable stands in for a membership granted WITH INHERIT
             # FALSE, SET TRUE: nothing is exercisable now, but SET ROLE is one
             # statement away.
+            # role-member-not-settable is the WITH SET FALSE shape: the row
+            # exists in pg_auth_members, but 'SET' reachability is false, so the
+            # query returns nothing for it.
             settable = MODE == "role-settable"
             return [{"privilege": p,
                      "granted": granted,
