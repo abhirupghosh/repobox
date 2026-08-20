@@ -51,6 +51,27 @@ pub(crate) struct SupervisedCleanupAttempt {
     pub(crate) failures: Vec<String>,
 }
 
+impl SupervisedCleanupAttempt {
+    /// The error to surface for `cause`, given how this rollback went.
+    ///
+    /// A rollback that could not finish outranks the failure that triggered it.
+    /// The leftovers are what the next `repobox stack up` refuses on, so an
+    /// operator shown only the original cause is told the least actionable half
+    /// of what happened. The cause is still carried, because it is the reason
+    /// the rollback ran at all.
+    pub(crate) fn surfaced_error(&self, cause: RepoboxError) -> RepoboxError {
+        if self.failures.is_empty() && self.report.is_complete() {
+            return cause;
+        }
+        let residue = if self.failures.is_empty() {
+            "rollback left exact-owned resources behind".to_owned()
+        } else {
+            format!("rollback failed: {}", self.failures.join(", "))
+        };
+        cleanup_incomplete(format!("{} ({residue})", cause.message))
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct SupervisedStartFailure {
     pub(crate) error: RepoboxError,
@@ -132,30 +153,18 @@ impl RuntimeSupervisor {
                 let rollback = self
                     .cleanup_prefix_detailed(started + 1, cancellation)
                     .await;
-                let error = if rollback.failures.is_empty() && rollback.report.is_complete() {
-                    RepoboxError::new(
-                        error.kind,
-                        error.code,
-                        format!(
-                            "runtime instance `{}` failed to start: {}",
-                            instance.name, error.message
-                        ),
-                    )
-                    .with_suggestion(error.suggestion.unwrap_or_else(|| {
-                        "Inspect the failed runtime and retry `repobox stack up`.".to_owned()
-                    }))
-                } else if rollback.failures.is_empty() {
-                    cleanup_incomplete(format!(
-                        "runtime instance `{}` failed to start and rollback left exact-owned resources",
-                        instance.name
-                    ))
-                } else {
-                    cleanup_incomplete(format!(
-                        "runtime instance `{}` failed to start and rollback failed: {}",
-                        instance.name,
-                        rollback.failures.join(", ")
-                    ))
-                };
+                let cause = RepoboxError::new(
+                    error.kind,
+                    error.code,
+                    format!(
+                        "runtime instance `{}` failed to start: {}",
+                        instance.name, error.message
+                    ),
+                )
+                .with_suggestion(error.suggestion.unwrap_or_else(|| {
+                    "Inspect the failed runtime and retry `repobox stack up`.".to_owned()
+                }));
+                let error = rollback.surfaced_error(cause);
                 return Err(SupervisedStartFailure { error, rollback });
             }
         }
@@ -680,6 +689,72 @@ mod tests {
             .unwrap_err();
         assert_eq!(failure.error.code, "runtime_supervisor_cleanup_incomplete");
         assert_eq!(failure.rollback.failures.len(), 1);
+    }
+
+    fn attempt(
+        remaining: Vec<RuntimeOwnedResource>,
+        failures: Vec<String>,
+    ) -> SupervisedCleanupAttempt {
+        let mut report = SupervisedCleanupReport::default();
+        report.instances.insert(
+            "compose".to_owned(),
+            RuntimeCleanupReport {
+                remaining,
+                ..RuntimeCleanupReport::default()
+            },
+        );
+        SupervisedCleanupAttempt { report, failures }
+    }
+
+    /// The leftovers are what the next `stack up` refuses on, so they must reach
+    /// the operator -- but so must the failure that caused the rollback, or the
+    /// report says what is wrong without saying why.
+    #[test]
+    fn an_incomplete_rollback_outranks_its_cause_without_discarding_it() {
+        let cause = StackErrorCode::LocalStateNotReady
+            .error("local state `postgres` did not answer on 127.0.0.1:16432 within 60 seconds");
+
+        let surfaced = attempt(vec![remaining_network("compose-net")], Vec::new())
+            .surfaced_error(cause.clone());
+        assert_eq!(surfaced.code, "runtime_supervisor_cleanup_incomplete");
+        assert!(
+            surfaced.message.contains("`postgres`"),
+            "{}",
+            surfaced.message
+        );
+        assert!(
+            surfaced
+                .message
+                .contains("rollback left exact-owned resources behind"),
+            "{}",
+            surfaced.message
+        );
+
+        let surfaced = attempt(Vec::new(), vec!["compose (compose_stop_failed)".to_owned()])
+            .surfaced_error(cause);
+        assert_eq!(surfaced.code, "runtime_supervisor_cleanup_incomplete");
+        assert!(
+            surfaced.message.contains("`postgres`"),
+            "{}",
+            surfaced.message
+        );
+        assert!(
+            surfaced.message.contains("compose_stop_failed"),
+            "{}",
+            surfaced.message
+        );
+    }
+
+    /// A rollback that finished has nothing to add, so the cause must pass
+    /// through untouched -- code, message, and suggestion.
+    #[test]
+    fn a_complete_rollback_surfaces_its_cause_unchanged() {
+        let cause = StackErrorCode::LocalStateNotReady.error("local state `redis` did not answer");
+        let surfaced = attempt(Vec::new(), Vec::new()).surfaced_error(cause.clone());
+
+        assert_eq!(surfaced.code, cause.code);
+        assert_eq!(surfaced.message, cause.message);
+        assert_eq!(surfaced.suggestion, cause.suggestion);
     }
 
     #[tokio::test]
