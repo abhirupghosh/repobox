@@ -147,6 +147,132 @@ SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb,
 FROM pg_roles WHERE rolname = $1
 '''
 
+# What the role can ACQUIRE, not merely what it can exercise as-is.
+#
+# has_table_privilege alone answers the second question: it folds in PUBLIC and
+# inherited membership, which a direct REVOKE cannot see. It does not see a
+# membership granted WITH INHERIT FALSE, SET TRUE -- that confers nothing until
+# the session runs SET ROLE, one statement away, after which the role writes the
+# stamp freely. So `settable` asks the same privilege question of every role
+# reachable by SET ROLE.
+#
+# Reachability is 'SET', not 'MEMBER'. PG16 split membership into independent
+# INHERIT and SET options, and 'MEMBER' reports the membership while ignoring
+# whether it can be assumed -- so a WITH SET FALSE grant, which SET ROLE refuses,
+# would be reported as write access and refuse a handoff over a path that does
+# not exist. 'SET' honours the option at every hop, including chains. Servers
+# before 16 reject the mode outright and fall back to 'MEMBER', which over-
+# refuses there rather than under-refusing.
+#
+# Attribution comes from the table's own ACL, never from probing
+# has_table_privilege per candidate role. That probe answers whether a role has
+# access, not why, and a grant to PUBLIC makes it true for every role on the
+# server -- so probing would blame an innocent membership for access the runtime
+# role already holds directly, and send the operator to revoke it. The ACL says
+# which grantee actually carries the privilege.
+#
+# It also settles what PUBLIC means. `PUBLIC` in a GRANT is a pseudo-grantee with
+# OID 0, but `"PUBLIC"` is also a legal role name, and the two render as the same
+# string. The OID separates them, so `public_grant` is reported on its own and
+# every name in `grantees` is a real role that gets quoted.
+#
+# Some authority carries no ACL entry at all. A superuser writes every table,
+# and a member of the predefined pg_write_all_data role writes every table's
+# rows -- verified live: both forge the stamp through SET ROLE with zero ACL
+# entries and no ownership. Those are checked as role properties, since there is
+# nothing in the ACL to read. pg_write_all_data does not confer TRUNCATE, also
+# verified, so it is asked per privilege rather than as a blanket. It does not
+# exist before PostgreSQL 14, where the OID lookup yields NULL and the whole
+# test is NULL, which `IS TRUE` reads as false.
+#
+# Write access can also be granted one column at a time. has_table_privilege
+# reports false for a column-only grant, so the row could be rewritten with the
+# check seeing nothing -- verified. has_any_column_privilege covers it, and only
+# INSERT and UPDATE have a column form; asking it for DELETE or TRUNCATE is an
+# error rather than a false. Column grants live in pg_attribute.attacl, so the
+# ACL used for attribution is the union of both catalogs. A table-level REVOKE
+# clears a column grant, also verified, so the remedy needs no column form.
+#
+# A NULL relacl means owner-default privileges and no explicit grants at all;
+# aclexplode yields nothing for it, which is the right answer, because ownership
+# is reported separately.
+#
+# The attribution columns exist so the refusal can name the statement that
+# actually clears the finding. `grantees` is who holds a table grant, while
+# `revoke_membership` is the role's *direct* membership to drop -- in a chain the
+# holder is not a role the runtime role is directly a member of, so revoking the
+# holder would be a no-op.
+WRITE_PRIVILEGE_QUERY = '''
+WITH acquire AS (
+    SELECT CASE WHEN current_setting('server_version_num')::int >= 160000
+                THEN 'SET' ELSE 'MEMBER' END AS mode
+),
+target AS (
+    SELECT c.oid AS oid, c.relowner AS relowner, c.relacl AS relacl
+    FROM pg_class c WHERE c.oid = 'public._repobox_identity'::regclass
+),
+acl AS (
+    SELECT a.privilege_type AS privilege, a.grantee AS grantee
+    FROM target t, aclexplode(t.relacl) a
+    UNION
+    SELECT a.privilege_type AS privilege, a.grantee AS grantee
+    FROM target t
+    JOIN pg_attribute att ON att.attrelid = t.oid AND att.attnum > 0 AND NOT att.attisdropped
+    CROSS JOIN LATERAL aclexplode(att.attacl) a
+),
+wanted AS (
+    SELECT unnest(ARRAY['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) AS privilege
+),
+-- Every principal that can write, by any source, with one definition of
+-- "can reach" used throughout. Splitting these into separate predicates is how
+-- a source ends up asking a different reachability question from its neighbour.
+writers AS (
+    SELECT p.privilege AS privilege, r.oid AS oid, r.rolname AS rolname
+    FROM wanted p, pg_roles r, acquire q, target t
+    WHERE r.oid = t.relowner
+       OR r.rolsuper
+       OR (p.privilege <> 'TRUNCATE'
+           AND pg_has_role(r.oid,
+                           (SELECT wa.oid FROM pg_roles wa WHERE wa.rolname = 'pg_write_all_data'),
+                           q.mode) IS TRUE)
+       OR EXISTS (SELECT 1 FROM acl a
+                  WHERE a.privilege = p.privilege AND a.grantee <> 0
+                    AND pg_has_role(r.oid, a.grantee, q.mode))
+),
+reachable AS (
+    SELECT r.oid AS oid, r.rolname AS rolname
+    FROM pg_roles r, acquire q
+    WHERE r.rolname <> $1 AND pg_has_role($1, r.oid, q.mode)
+)
+SELECT w.privilege,
+       (has_table_privilege($1, 'public._repobox_identity', w.privilege)
+        OR (w.privilege IN ('INSERT', 'UPDATE')
+            AND has_any_column_privilege($1, 'public._repobox_identity', w.privilege))) AS granted,
+       (SELECT t.relowner = (SELECT r.oid FROM pg_roles r WHERE r.rolname = $1) FROM target t) AS owns,
+       EXISTS (SELECT 1 FROM acl a WHERE a.privilege = w.privilege AND a.grantee = 0) AS public_grant,
+       (SELECT r.rolsuper FROM pg_roles r WHERE r.rolname = $1) AS self_superuser,
+       (w.privilege <> 'TRUNCATE'
+        AND pg_has_role($1, (SELECT wa.oid FROM pg_roles wa WHERE wa.rolname = 'pg_write_all_data'),
+                        'USAGE') IS TRUE) AS self_write_all,
+       COALESCE((SELECT array_agg(DISTINCT pg_get_userbyid(a.grantee) ORDER BY pg_get_userbyid(a.grantee))
+                 FROM acl a
+                 WHERE a.privilege = w.privilege AND a.grantee <> 0
+                   AND pg_has_role($1, a.grantee, 'USAGE')), ARRAY[]::text[]) AS grantees,
+       COALESCE((SELECT array_agg(rr.rolname ORDER BY rr.rolname)
+                 FROM reachable rr
+                 WHERE EXISTS (SELECT 1 FROM writers x
+                               WHERE x.privilege = w.privilege AND x.oid = rr.oid)),
+                ARRAY[]::text[]) AS settable,
+       COALESCE((SELECT array_agg(DISTINCT d.rolname ORDER BY d.rolname)
+                 FROM pg_auth_members m JOIN pg_roles d ON d.oid = m.roleid, acquire q
+                 WHERE m.member = (SELECT r.oid FROM pg_roles r WHERE r.rolname = $1)
+                   AND pg_has_role($1, d.oid, q.mode)
+                   AND EXISTS (SELECT 1 FROM writers x
+                               WHERE x.privilege = w.privilege
+                                 AND pg_has_role(d.oid, x.oid, q.mode))), ARRAY[]::text[]) AS revoke_membership
+FROM wanted w
+'''
+
 def quote_identifier(value):
     if not value or '\x00' in value:
         raise RuntimeError('invalid role identifier')
@@ -214,6 +340,40 @@ async def runtime_role(connection, role, password):
     row = await connection.fetchrow(ROLE_QUERY, role)
     if row is None or row['rolsuper'] or row['rolbypassrls'] or row['rolreplication'] or row['rolcreatedb'] or row['rolcreaterole'] or not row['rolcanlogin']:
         raise RuntimeError('runtime role failed post-check')
+    # The stamp is written by this privileged connection, which owns the table,
+    # so the runtime role cannot read its own branch identity without an
+    # explicit grant. Read is all it gets: the identity gate is only worth
+    # anything if the role being gated cannot rewrite what it is checked
+    # against. The revoke is not redundant with granting only SELECT -- it is
+    # what makes a role that was granted more elsewhere converge back.
+    await connection.execute(
+        f'GRANT SELECT ON public._repobox_identity TO {quote_identifier(role)}'
+    )
+    await connection.execute(
+        f'REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public._repobox_identity FROM {quote_identifier(role)}'
+    )
+    # Revoking only removes what was granted to this role directly. Write access
+    # inherited through a group, or granted to PUBLIC, survives it -- and
+    # repobox deliberately does not revoke from PUBLIC, because tightening it
+    # reaches every role on the database. So check what the role can actually do
+    # and say so, rather than assuming the revoke converged.
+    retained = []
+    for row in await connection.fetch(WRITE_PRIVILEGE_QUERY, role):
+        settable = list(row['settable'] or [])
+        if not row['granted'] and not settable:
+            continue
+        retained.append({
+            'privilege': row['privilege'],
+            'owns': bool(row['owns']),
+            'public_grant': bool(row['public_grant']),
+            'self_superuser': bool(row['self_superuser']),
+            'self_write_all': bool(row['self_write_all']),
+            'grantees': list(row['grantees'] or []),
+            'settable': settable,
+            'revoke_membership': list(row['revoke_membership'] or []),
+        })
+    if retained:
+        return {'status': 'runtime_role_writable', 'retained': retained}
     return {'status': 'matching'}
 
 async def main():
@@ -315,6 +475,77 @@ struct RunnerResponse {
     status: String,
     #[serde(default)]
     identity: Option<StampIdentity>,
+    /// Write access on the identity stamp that the runtime role still holds
+    /// after the revoke, with what confers it.
+    #[serde(default)]
+    retained: Vec<RetainedPrivilege>,
+}
+
+/// One write privilege the runtime role can still exercise on the stamp.
+#[derive(Debug, Deserialize)]
+struct RetainedPrivilege {
+    privilege: String,
+    /// The role owns the table, so the privilege is implicit and no grant
+    /// appears in the ACL.
+    #[serde(default)]
+    owns: bool,
+    /// Whether the `PUBLIC` pseudo-grantee carries it, which is a different
+    /// thing from a role that happens to be named `PUBLIC`.
+    #[serde(default)]
+    public_grant: bool,
+    /// The runtime role is a superuser, which writes every table with no ACL
+    /// entry to point at. The role post-check refuses this earlier, so reaching
+    /// here means something changed it since.
+    #[serde(default)]
+    self_superuser: bool,
+    /// The runtime role belongs to `pg_write_all_data`, which writes every
+    /// table's rows and likewise appears in no ACL.
+    #[serde(default)]
+    self_write_all: bool,
+    /// Real roles whose grant the runtime role inherits. Never the pseudo
+    /// grantee, so every name here is quoted when a statement is built.
+    ///
+    /// A list rather than a joined string, because a role name may legally
+    /// contain the delimiter any joining would pick.
+    #[serde(default)]
+    grantees: Vec<String>,
+    /// Roles holding it that the runtime role can reach with `SET ROLE`, which
+    /// it can do whether or not the membership grants inheritance.
+    #[serde(default)]
+    settable: Vec<String>,
+    /// The runtime role's *direct* memberships that open a path to `settable`.
+    /// In a chain the holder is not a direct membership, so revoking the holder
+    /// would do nothing; this is what actually cuts the path.
+    #[serde(default)]
+    revoke_membership: Vec<String>,
+}
+
+impl RetainedPrivilege {
+    fn source(&self) -> String {
+        let mut sources = Vec::new();
+        if self.owns {
+            sources.push("table ownership".to_owned());
+        }
+        if self.public_grant {
+            sources.push("a grant to PUBLIC".to_owned());
+        }
+        if self.self_superuser {
+            sources.push("being a superuser".to_owned());
+        }
+        if self.self_write_all {
+            sources.push("membership of pg_write_all_data".to_owned());
+        }
+        if !self.grantees.is_empty() {
+            sources.push(format!("a grant to {}", name_list(&self.grantees)));
+        }
+        if !self.settable.is_empty() {
+            sources.push(format!("SET ROLE to {}", name_list(&self.settable)));
+        }
+        if sources.is_empty() {
+            return "an undetermined grant".to_owned();
+        }
+        sources.join(" and ")
+    }
 }
 
 pub async fn write_stamp(
@@ -395,8 +626,144 @@ pub async fn provision_runtime_role(
         cancellation,
     ))
     .await?;
+    refuse_writable_stamp(role, &result)?;
     interpret_identity(result)?;
     runtime_url(direct_url, role, password)
+}
+
+/// Refuse the handoff when the role being gated can rewrite the record that
+/// gates it.
+///
+/// `public._repobox_identity` is repobox's own gate record, not the operator's
+/// data, so declining to act here would not be deference -- it would be handing
+/// out credentials for a branch whose identity the holder can forge, which is
+/// what prune and ownership are decided from. Every other gate in this codebase
+/// fails closed; this one has no reason to be the exception, and there is
+/// deliberately no flag to override it.
+/// Render role names for a human-readable message.
+///
+/// Only for prose: names are carried as a list precisely because a comma is a
+/// legal character in one, so nothing may parse this back apart.
+fn name_list(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Every name reaching this is a real role, including one named `PUBLIC`, so it
+/// is always quoted. The pseudo-grantee is carried as a flag and rendered bare.
+fn quote_role(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn refuse_writable_stamp(role: &str, result: &RunnerResponse) -> Result<()> {
+    if result.status != "runtime_role_writable" {
+        return Ok(());
+    }
+    if result.retained.is_empty() {
+        return Err(runner_protocol_error());
+    }
+
+    let findings = result
+        .retained
+        .iter()
+        .map(|retained| format!("{} through {}", retained.privilege, retained.source()))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    // Group by what confers the privilege so the suggestion is the revoke the
+    // operator can paste, not a description of one.
+    let mut by_grantee = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+    let mut public_privileges = Vec::<&str>::new();
+    let mut superuser = false;
+    let mut memberships = std::collections::BTreeSet::<&str>::new();
+    let mut owned = false;
+    for retained in &result.retained {
+        if retained.owns {
+            owned = true;
+        }
+        if retained.public_grant {
+            public_privileges.push(&retained.privilege);
+        }
+        if retained.self_superuser {
+            superuser = true;
+        }
+        for grantee in &retained.grantees {
+            by_grantee
+                .entry(grantee.as_str())
+                .or_default()
+                .push(&retained.privilege);
+        }
+        // Cut the SET ROLE path by dropping the membership, not the group's
+        // table grant: the group may hold write legitimately for other work,
+        // and it is this role's membership in it that is wrong.
+        memberships.extend(retained.revoke_membership.iter().map(String::as_str));
+    }
+    let mut remedies = Vec::new();
+    if !public_privileges.is_empty() {
+        // Bare, because this is the pseudo-grantee. A role named `PUBLIC` would
+        // need quoting, and quoting the wrong one of the two silently revokes
+        // nothing that matters.
+        remedies.push(format!(
+            "REVOKE {} ON public._repobox_identity FROM PUBLIC;",
+            public_privileges.join(", ")
+        ));
+    }
+    remedies.extend(
+        by_grantee
+            .into_iter()
+            // A group the runtime role only reaches through a membership is
+            // already cut by revoking that membership. Revoking the group's
+            // table privilege as well would strip it from every other member to
+            // fix one role's access, so the membership revoke is the whole
+            // remedy.
+            .filter(|(grantee, _)| !memberships.contains(grantee))
+            .map(|(grantee, privileges)| {
+                format!(
+                    "REVOKE {} ON public._repobox_identity FROM {};",
+                    privileges.join(", "),
+                    quote_role(grantee)
+                )
+            }),
+    );
+    for membership in memberships {
+        remedies.push(format!(
+            "REVOKE {} FROM \"{}\";",
+            quote_role(membership),
+            role.replace('"', "\"\"")
+        ));
+    }
+    if owned {
+        remedies.push(format!(
+            "ALTER TABLE public._repobox_identity OWNER TO a role other than `{role}`;"
+        ));
+    }
+    if superuser {
+        remedies.push(format!("ALTER ROLE {} NOSUPERUSER;", quote_role(role)));
+    }
+    if remedies.is_empty() {
+        // Refusing without a remedy leaves an operator with nowhere to go, so
+        // say that plainly rather than emitting an empty instruction.
+        remedies.push(
+            "inspect the role's privileges on public._repobox_identity directly; \
+             Repobox could not attribute this access to a grant, a membership, \
+             or ownership."
+                .to_owned(),
+        );
+    }
+
+    Err(stamp_error(
+        "identity_stamp_runtime_role_writable",
+        &format!(
+            "the runtime role `{role}` can write public._repobox_identity ({findings}), so it could forge the branch identity it is gated on"
+        ),
+        &format!(
+            "Do not hand off credentials. Run: {} then retry `repobox stack up`.",
+            remedies.join(" ")
+        ),
+    ))
 }
 
 pub async fn inspect_stamp(
@@ -1060,6 +1427,676 @@ mod tests {
         assert!(!program.contains("psycopg"));
     }
 
+    /// The stamp is written by the privileged connection that owns the table,
+    /// so without a grant the runtime role cannot read the identity it is
+    /// gated on -- and with the wrong grant it could rewrite it.
+    #[test]
+    fn the_runtime_role_is_granted_read_of_the_stamp_and_nothing_more() {
+        let program = ASYNCPG_PROGRAM;
+        assert!(
+            program
+                .contains("GRANT SELECT ON public._repobox_identity TO {quote_identifier(role)}"),
+            "the runtime role must be granted read of the stamp"
+        );
+        assert!(
+            program.contains(
+                "REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public._repobox_identity FROM {quote_identifier(role)}"
+            ),
+            "write access to the stamp must be revoked, not merely withheld"
+        );
+
+        // Every grant in the program is a SELECT: an identity gate the gated
+        // role can rewrite proves nothing.
+        for line in program
+            .lines()
+            .filter(|line| line.contains("GRANT ") && line.contains(" ON public._repobox_identity"))
+        {
+            let Some((privileges, _)) = line
+                .split_once("GRANT ")
+                .and_then(|(_, rest)| rest.split_once(" ON "))
+            else {
+                panic!("unparsable grant: {line}");
+            };
+            assert_eq!(privileges, "SELECT", "{line}");
+        }
+
+        // The role identifier is quoted rather than interpolated raw.
+        assert!(!program.contains("GRANT SELECT ON public._repobox_identity TO {role}"));
+    }
+
+    /// Revoking only removes what was granted to the role directly, so on its
+    /// own it leaves inherited and PUBLIC write access unrevoked *and*
+    /// unnoticed. Repobox will not revoke from PUBLIC -- that reaches every
+    /// role on the database -- so the least it can do is look.
+    #[test]
+    fn effective_write_access_is_checked_after_the_revoke_rather_than_assumed() {
+        let program = ASYNCPG_PROGRAM;
+        let write_query = program
+            .split_once("WRITE_PRIVILEGE_QUERY = '''")
+            .and_then(|(_, rest)| rest.split_once("'''"))
+            .map(|(query, _)| query)
+            .expect("the write-privilege query is present");
+        assert!(
+            program.contains("has_table_privilege($1, 'public._repobox_identity', w.privilege)"),
+            "effective privilege must be resolved through has_table_privilege, \
+             which follows role membership and PUBLIC"
+        );
+        for privilege in ["INSERT", "UPDATE", "DELETE", "TRUNCATE"] {
+            assert!(
+                program.contains(privilege),
+                "the effective check must cover {privilege}"
+            );
+        }
+        // Exercisable-now is not the whole question: a membership that only
+        // grants SET ROLE confers write one statement later.
+        assert!(
+            program.contains("pg_has_role($1, r.oid, q.mode)"),
+            "the oracle must cover roles reachable by SET ROLE, not only inherited ones"
+        );
+        // 'MEMBER' reports the membership while ignoring whether it can be
+        // assumed, so a `WITH SET FALSE` grant would refuse a handoff over a
+        // path SET ROLE actually denies.
+        assert!(
+            program.contains("THEN 'SET' ELSE 'MEMBER' END"),
+            "reachability must be asked as 'SET', falling back only where the server lacks it"
+        );
+        assert!(
+            program.contains("server_version_num") && program.contains("160000"),
+            "the fallback must be gated on the server version that introduced 'SET'"
+        );
+        // Attribution comes from the ACL, not from probing each role: a grant to
+        // PUBLIC makes has_table_privilege true for every role on the server,
+        // which would blame an innocent membership for access the runtime role
+        // already holds directly.
+        assert!(
+            program.contains("pg_has_role(r.oid, a.grantee, q.mode)"),
+            "a reachable role counts only when it can reach a grantee holding the privilege"
+        );
+        // The rule itself: has_table_privilege answers whether the runtime role
+        // has access, and is asked only of it. Asking it of a candidate role
+        // folds PUBLIC into the answer, which is how an innocent membership ends
+        // up blamed for a database-wide grant.
+        assert!(
+            !program.contains("has_table_privilege(r.oid"),
+            "attribution must read the ACL, never probe a candidate role"
+        );
+        // Authority that writes every table leaves no ACL entry to read, so it
+        // is checked as a property of the role instead.
+        // Each site is asserted separately: implicit authority has to be asked of
+        // reachable roles *and* of the runtime role itself, and a check present
+        // at one site says nothing about the other.
+        // Asserted by section rather than by counting occurrences: a count is a
+        // proxy that passes when the same string survives somewhere unrelated.
+        let writers = write_query
+            .split_once("writers AS (")
+            .and_then(|(_, rest)| rest.split_once("),"))
+            .map(|(block, _)| block)
+            .expect("the writers definition is present");
+        assert!(
+            writers.contains("r.rolsuper"),
+            "a superuser writes every table, with no ACL entry to find"
+        );
+        assert!(
+            writers.contains("'pg_write_all_data'"),
+            "pg_write_all_data writes every table's rows, with no ACL entry to find"
+        );
+        assert!(
+            write_query.contains("AS self_superuser") && write_query.contains("AS self_write_all"),
+            "the runtime role's own implicit authority must be reported too"
+        );
+        assert!(
+            program.contains("w.privilege <> 'TRUNCATE'"),
+            "pg_write_all_data does not confer TRUNCATE, so it must be asked per privilege"
+        );
+        // A column-level grant rewrites the row while has_table_privilege reads
+        // false, so the oracle has to ask the column form too -- and only for
+        // the two privileges that have one.
+        assert!(
+            program
+                .contains("has_any_column_privilege($1, 'public._repobox_identity', w.privilege)"),
+            "column-level write access must be detected"
+        );
+        assert!(
+            program.contains("w.privilege IN ('INSERT', 'UPDATE')"),
+            "only INSERT and UPDATE have a column form; the others error"
+        );
+        assert!(
+            program.contains("att.attacl"),
+            "attribution must read column grants as well as table grants"
+        );
+        // One reachability definition. Every authority source is evaluated
+        // against the same `writers` set, so a source cannot drift into asking
+        // a different question from the one beside it.
+        assert!(
+            program.contains("writers AS (") && program.contains("reachable AS ("),
+            "reachability and write-authority must each be defined once"
+        );
+        assert_eq!(
+            program.matches("q.mode").count(),
+            5,
+            "every reachability test must use the single mode, not a mix of SET and USAGE"
+        );
+        // rolbypassrls bypasses row security; it grants no DML of its own, so
+        // flagging it would refuse a handoff over a path that does not exist.
+        // It still belongs in the role post-check, which is a different query.
+        assert!(
+            !write_query.contains("rolbypassrls"),
+            "rolbypassrls is not a write path and must not be tested as one"
+        );
+        assert!(
+            write_query.contains("r.rolsuper"),
+            "superuser is a write path and must be tested as one"
+        );
+        assert!(
+            program.contains("a.grantee = 0") && program.contains("AS public_grant"),
+            "the PUBLIC pseudo-grantee must be identified by OID, not by name"
+        );
+        assert!(
+            program.contains("pg_auth_members"),
+            "the remedy needs the direct membership, which is where a chain is cut"
+        );
+
+        let revoke = program
+            .find("REVOKE INSERT, UPDATE, DELETE, TRUNCATE")
+            .expect("the revoke is present");
+        let check = program
+            .find("WRITE_PRIVILEGE_QUERY, role")
+            .expect("the effective check is present");
+        assert!(
+            check > revoke,
+            "the check must run after the revoke, or it reports the state the revoke was about to change"
+        );
+
+        // Detection, not mutation: the program must never revoke from PUBLIC.
+        assert!(!program.contains("FROM PUBLIC"));
+        assert!(!program.contains("TO PUBLIC"));
+    }
+
+    /// The finding has to name the role and the privileges, because "something
+    /// is writable" is not something an operator can act on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stamp_the_runtime_role_can_write_refuses_the_handoff() {
+        let (temp, root, bin) = runner_fixture();
+        let direct_url = Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap();
+
+        let clean = run_with_settings(
+            &root,
+            &direct_url,
+            &request(),
+            Operation::RuntimeRole,
+            Some(("pepper_app", "runtime-secret")),
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "role-safe"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(clean.status, "matching");
+        assert!(clean.retained.is_empty());
+        refuse_writable_stamp("pepper_app", &clean).expect("a converged role proceeds");
+
+        let writable = run_with_settings(
+            &root,
+            &direct_url,
+            &request(),
+            Operation::RuntimeRole,
+            Some(("pepper_app", "runtime-secret")),
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "role-writable"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(writable.status, "runtime_role_writable");
+
+        let error = refuse_writable_stamp("pepper_app", &writable)
+            .expect_err("a role that can rewrite its own gate record is refused");
+        assert_eq!(error.code, "identity_stamp_runtime_role_writable");
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert!(error.message.contains("pepper_app"), "{}", error.message);
+        assert!(
+            error.message.contains("public._repobox_identity"),
+            "{}",
+            error.message
+        );
+        // Every retained privilege is named with what confers it, so the
+        // operator is not left to go looking for the grant.
+        for privilege in ["INSERT", "UPDATE", "DELETE", "TRUNCATE"] {
+            assert!(error.message.contains(privilege), "{}", error.message);
+        }
+        assert!(
+            error.message.contains("a grant to PUBLIC"),
+            "{}",
+            error.message
+        );
+
+        // The suggestion is the revoke itself, not a description of one.
+        let suggestion = error.suggestion.as_deref().expect("suggestion");
+        assert!(
+            suggestion.contains(
+                "REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public._repobox_identity FROM PUBLIC;"
+            ),
+            "{suggestion}"
+        );
+        assert!(
+            suggestion.contains("Do not hand off credentials"),
+            "{suggestion}"
+        );
+
+        for secret in ["admin-secret", "runtime-secret"] {
+            assert!(!error.message.contains(secret));
+            assert!(!suggestion.contains(secret));
+        }
+    }
+
+    /// A membership granted `WITH INHERIT FALSE, SET TRUE` confers nothing the
+    /// role can exercise as-is, so an oracle that only asks what it can do now
+    /// sees an empty finding set and lets the handoff through -- after which one
+    /// `SET ROLE` gives the application write on the stamp.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_privilege_reachable_only_by_set_role_still_refuses_the_handoff() {
+        let (temp, root, bin) = runner_fixture();
+        let direct_url = Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap();
+
+        let settable = run_with_settings(
+            &root,
+            &direct_url,
+            &request(),
+            Operation::RuntimeRole,
+            Some(("pepper_app", "runtime-secret")),
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "role-settable"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(settable.status, "runtime_role_writable");
+
+        let error = refuse_writable_stamp("pepper_app", &settable)
+            .expect_err("a privilege one SET ROLE away is still write access");
+        assert_eq!(error.code, "identity_stamp_runtime_role_writable");
+        assert!(
+            error.message.contains("SET ROLE to `writers`"),
+            "{}",
+            error.message
+        );
+
+        // The remedy cuts the membership, not the group's table grant: the group
+        // may hold write legitimately for other work. And it names the *direct*
+        // membership, because revoking the holder in a chain is a no-op.
+        let suggestion = error.suggestion.as_deref().expect("suggestion");
+        assert!(
+            suggestion.contains("REVOKE \"mid\" FROM \"pepper_app\";"),
+            "{suggestion}"
+        );
+        assert!(
+            !suggestion.contains("REVOKE INSERT"),
+            "a SET ROLE path is not cleared by revoking table privileges: {suggestion}"
+        );
+    }
+
+    /// A membership the role cannot assume is not write access. `MEMBER` reports
+    /// the membership regardless of its SET option, so an oracle built on it
+    /// would refuse the handoff over a path `SET ROLE` denies -- and hand the
+    /// operator a revoke for a privilege they never had.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_membership_that_cannot_be_assumed_is_not_treated_as_write_access() {
+        let (temp, root, bin) = runner_fixture();
+        let direct_url = Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap();
+
+        let unusable = run_with_settings(
+            &root,
+            &direct_url,
+            &request(),
+            Operation::RuntimeRole,
+            Some(("pepper_app", "runtime-secret")),
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "role-member-not-settable"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(unusable.status, "matching");
+        assert!(unusable.retained.is_empty());
+        refuse_writable_stamp("pepper_app", &unusable)
+            .expect("a membership that cannot be assumed must not refuse the handoff");
+    }
+
+    /// A grant to `PUBLIC` makes every role on the server hold the privilege, so
+    /// attribution that probes each reachable role would blame an innocent
+    /// membership for access the runtime role already has directly -- and send
+    /// the operator to revoke a membership that was never the problem.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_public_grant_is_not_blamed_on_the_memberships_it_projects_onto() {
+        let (temp, root, bin) = runner_fixture();
+        let direct_url = Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap();
+
+        let public = run_with_settings(
+            &root,
+            &direct_url,
+            &request(),
+            Operation::RuntimeRole,
+            Some(("pepper_app", "runtime-secret")),
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "role-writable"),
+        )
+        .await
+        .unwrap();
+
+        let finding = &public.retained[0];
+        assert!(finding.public_grant);
+        assert!(
+            finding.settable.is_empty() && finding.revoke_membership.is_empty(),
+            "a PUBLIC grant must not be attributed to a membership: {finding:?}"
+        );
+
+        let error = refuse_writable_stamp("pepper_app", &public).expect_err("still refused");
+        let suggestion = error.suggestion.as_deref().expect("suggestion");
+        assert!(
+            suggestion.contains("ON public._repobox_identity FROM PUBLIC;"),
+            "{suggestion}"
+        );
+        // Nothing else is touched: revoking a membership would not clear this
+        // finding and would take away access the operator meant to grant.
+        assert!(
+            !suggestion.contains("FROM \"pepper_app\";"),
+            "the remedy must not revoke memberships for a PUBLIC grant: {suggestion}"
+        );
+    }
+
+    /// `PUBLIC` in a GRANT is a pseudo-grantee; `"PUBLIC"` is also a legal role
+    /// name. They render as the same string, so a remedy built from the name
+    /// revokes the database-wide grant and leaves the role's grant in place.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_role_named_public_is_revoked_as_a_role_not_as_the_pseudo_grantee() {
+        let (temp, root, bin) = runner_fixture();
+        let direct_url = Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap();
+
+        let named = run_with_settings(
+            &root,
+            &direct_url,
+            &request(),
+            Operation::RuntimeRole,
+            Some(("pepper_app", "runtime-secret")),
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "role-named-public"),
+        )
+        .await
+        .unwrap();
+
+        let finding = &named.retained[0];
+        assert!(
+            !finding.public_grant,
+            "a role named PUBLIC is not the pseudo-grantee: {finding:?}"
+        );
+        assert_eq!(finding.grantees, ["PUBLIC"]);
+
+        let error = refuse_writable_stamp("pepper_app", &named).expect_err("still refused");
+        let suggestion = error.suggestion.as_deref().expect("suggestion");
+        // Reached through a membership, so the membership revoke is the remedy
+        // -- and it still has to quote the role, because the bare spelling means
+        // the pseudo-grantee and would revoke nothing that matters here.
+        assert!(
+            suggestion.contains(r#"REVOKE "PUBLIC" FROM "pepper_app";"#),
+            "the role must be quoted: {suggestion}"
+        );
+        assert!(
+            !suggestion.contains("FROM PUBLIC;"),
+            "the bare spelling names the pseudo-grantee, not this role: {suggestion}"
+        );
+    }
+
+    /// Superuser and `pg_write_all_data` write every table with no ACL entry and
+    /// no ownership, so an oracle that reads only the ACL sees nothing and lets
+    /// the handoff through. The role post-check already refuses those flags on
+    /// the runtime role itself; the same standard has to cover what it can
+    /// become.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn authority_that_leaves_no_acl_entry_is_still_write_access() {
+        let (temp, root, bin) = runner_fixture();
+        let direct_url = Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap();
+
+        for (mode, expected) in [
+            ("role-self-superuser", "being a superuser"),
+            ("role-write-all", "membership of pg_write_all_data"),
+        ] {
+            let response = run_with_settings(
+                &root,
+                &direct_url,
+                &request(),
+                Operation::RuntimeRole,
+                Some(("pepper_app", "runtime-secret")),
+                &OperationCancellation::default(),
+                &test_settings(temp.path(), &bin, mode),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status, "runtime_role_writable", "{mode}");
+
+            let error =
+                refuse_writable_stamp("pepper_app", &response).expect_err("must refuse: {mode}");
+            assert_eq!(error.code, "identity_stamp_runtime_role_writable");
+            assert!(error.message.contains(expected), "{}", error.message);
+
+            // Detected but unattributed would refuse with nothing to act on.
+            let suggestion = error.suggestion.as_deref().expect("suggestion");
+            assert!(
+                !suggestion.contains("Run:  then"),
+                "the remedy must not be empty: {suggestion}"
+            );
+        }
+    }
+
+    /// `has_table_privilege` reads false for a column-only grant, so the row
+    /// could be rewritten with the check seeing nothing at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_column_level_grant_is_write_access_too() {
+        let (temp, root, bin) = runner_fixture();
+        let direct_url = Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap();
+
+        let column = run_with_settings(
+            &root,
+            &direct_url,
+            &request(),
+            Operation::RuntimeRole,
+            Some(("pepper_app", "runtime-secret")),
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "role-column-grant"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(column.status, "runtime_role_writable");
+
+        let error = refuse_writable_stamp("pepper_app", &column).expect_err("refused");
+        assert_eq!(error.code, "identity_stamp_runtime_role_writable");
+        let suggestion = error.suggestion.as_deref().expect("suggestion");
+        // A table-level revoke clears a column grant, so no column form is
+        // needed in the remedy.
+        assert!(
+            suggestion.contains(r#"REVOKE UPDATE ON public._repobox_identity FROM "pepper_app";"#),
+            "{suggestion}"
+        );
+    }
+
+    /// Revoking a group's table privilege to fix one member's access strips it
+    /// from every other member. Cutting the membership fixes exactly the role
+    /// that is wrong and leaves the group intact.
+    #[test]
+    fn a_group_reached_by_membership_is_cut_at_the_membership_only() {
+        let inherited = RunnerResponse {
+            status: "runtime_role_writable".to_owned(),
+            identity: None,
+            retained: vec![RetainedPrivilege {
+                privilege: "UPDATE".to_owned(),
+                owns: false,
+                public_grant: false,
+                self_superuser: false,
+                self_write_all: false,
+                grantees: vec!["writers".to_owned()],
+                settable: vec!["writers".to_owned()],
+                revoke_membership: vec!["writers".to_owned()],
+            }],
+        };
+
+        let error = refuse_writable_stamp("pepper_app", &inherited).expect_err("refused");
+        let suggestion = error.suggestion.as_deref().expect("suggestion");
+        assert!(
+            suggestion.contains(r#"REVOKE "writers" FROM "pepper_app";"#),
+            "{suggestion}"
+        );
+        assert!(
+            !suggestion.contains("ON public._repobox_identity FROM \"writers\";"),
+            "the group keeps its grant for its other members: {suggestion}"
+        );
+    }
+
+    /// A grant straight to the runtime role has no membership to cut, so the
+    /// table revoke is the remedy and must survive the dedup.
+    #[test]
+    fn a_direct_grant_is_still_revoked_at_the_table() {
+        let direct = RunnerResponse {
+            status: "runtime_role_writable".to_owned(),
+            identity: None,
+            retained: vec![RetainedPrivilege {
+                privilege: "UPDATE".to_owned(),
+                owns: false,
+                public_grant: false,
+                self_superuser: false,
+                self_write_all: false,
+                grantees: vec!["pepper_app".to_owned()],
+                settable: Vec::new(),
+                revoke_membership: Vec::new(),
+            }],
+        };
+
+        let error = refuse_writable_stamp("pepper_app", &direct).expect_err("refused");
+        let suggestion = error.suggestion.as_deref().expect("suggestion");
+        assert!(
+            suggestion.contains(r#"REVOKE UPDATE ON public._repobox_identity FROM "pepper_app";"#),
+            "{suggestion}"
+        );
+    }
+
+    /// A refusal that cannot say what to do is only half a refusal.
+    #[test]
+    fn a_finding_with_no_attribution_still_yields_something_to_act_on() {
+        let unattributed = RunnerResponse {
+            status: "runtime_role_writable".to_owned(),
+            identity: None,
+            retained: vec![RetainedPrivilege {
+                privilege: "UPDATE".to_owned(),
+                owns: false,
+                public_grant: false,
+                self_superuser: false,
+                self_write_all: false,
+                grantees: Vec::new(),
+                settable: Vec::new(),
+                revoke_membership: Vec::new(),
+            }],
+        };
+
+        let error = refuse_writable_stamp("pepper_app", &unattributed).expect_err("refused");
+        let suggestion = error.suggestion.as_deref().expect("suggestion");
+        assert!(
+            suggestion.contains("inspect the role's privileges"),
+            "{suggestion}"
+        );
+        assert!(!suggestion.contains("Run:  then"), "{suggestion}");
+    }
+
+    /// `PostgreSQL` allows almost anything in a quoted role name, including the
+    /// comma any joined transport would split on. Carrying names as a list is
+    /// what keeps the refusal's recovery path pointing at roles that exist.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_role_name_containing_the_delimiter_survives_intact() {
+        let (temp, root, bin) = runner_fixture();
+        let direct_url = Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap();
+
+        let odd = run_with_settings(
+            &root,
+            &direct_url,
+            &request(),
+            Operation::RuntimeRole,
+            Some(("pepper_app", "runtime-secret")),
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "role-comma-name"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(odd.status, "runtime_role_writable");
+        assert_eq!(odd.retained[0].settable, ["evil, role"]);
+
+        let error = refuse_writable_stamp("pepper_app", &odd).expect_err("still refused");
+        assert!(
+            error.message.contains("SET ROLE to `evil, role`"),
+            "the name must not be split into two: {}",
+            error.message
+        );
+
+        // The revoke names one role, quoted as one identifier.
+        let suggestion = error.suggestion.as_deref().expect("suggestion");
+        assert!(
+            suggestion.contains(r#"REVOKE "evil, role" FROM "pepper_app";"#),
+            "{suggestion}"
+        );
+        // The halves a split would have produced must not appear as roles.
+        assert!(!suggestion.contains(r#""evil" FROM"#), "{suggestion}");
+        assert!(!suggestion.contains(r#""role" FROM"#), "{suggestion}");
+    }
+
+    /// Ownership confers write implicitly, with no ACL entry to revoke, so the
+    /// remedy has to be reassignment rather than a REVOKE that would do nothing.
+    #[test]
+    fn a_runtime_role_that_owns_the_stamp_is_told_to_reassign_it() {
+        let owned = RunnerResponse {
+            status: "runtime_role_writable".to_owned(),
+            identity: None,
+            retained: vec![RetainedPrivilege {
+                privilege: "UPDATE".to_owned(),
+                owns: true,
+                public_grant: false,
+                self_superuser: false,
+                self_write_all: false,
+                grantees: Vec::new(),
+                settable: Vec::new(),
+                revoke_membership: Vec::new(),
+            }],
+        };
+
+        let error = refuse_writable_stamp("pepper_app", &owned).expect_err("ownership is refused");
+        assert_eq!(error.code, "identity_stamp_runtime_role_writable");
+        assert!(
+            error.message.contains("UPDATE through table ownership"),
+            "{}",
+            error.message
+        );
+        let suggestion = error.suggestion.as_deref().expect("suggestion");
+        assert!(
+            suggestion.contains("ALTER TABLE public._repobox_identity OWNER TO"),
+            "{suggestion}"
+        );
+        assert!(!suggestion.contains("REVOKE"), "{suggestion}");
+    }
+
+    /// A refusal status with nothing to name would tell the operator only that
+    /// something is wrong, so it is a protocol fault rather than a refusal.
+    #[test]
+    fn a_writable_status_with_no_findings_is_a_protocol_error() {
+        let empty = RunnerResponse {
+            status: "runtime_role_writable".to_owned(),
+            identity: None,
+            retained: Vec::new(),
+        };
+
+        let error = refuse_writable_stamp("pepper_app", &empty).expect_err("empty finding set");
+        assert_eq!(error.code, "identity_stamp_runner_protocol_invalid");
+    }
+
     #[test]
     fn inspect_identity_returns_validated_non_secret_fields() {
         let value = serde_json::json!({
@@ -1179,7 +2216,46 @@ class Connection:
     def __init__(self):
         self.role_reads = 0
 
-    async def fetch(self, query):
+    async def fetch(self, query, *args):
+        if "has_table_privilege" in query:
+            record("identity:effective-write-check")
+            # MODE role-writable stands in for a role that kept write access
+            # through a grant repobox did not make and must not revoke.
+            granted = MODE == "role-writable"
+            # role-settable stands in for a membership granted WITH INHERIT
+            # FALSE, SET TRUE: nothing is exercisable now, but SET ROLE is one
+            # statement away.
+            # role-member-not-settable is the WITH SET FALSE shape: the row
+            # exists in pg_auth_members, but 'SET' reachability is false, so the
+            # query returns nothing for it.
+            settable = MODE == "role-settable"
+            # role-comma-name carries a role whose name contains the delimiter
+            # any joined transport would split on.
+            odd = MODE == "role-comma-name"
+            # role-named-public is a real role called PUBLIC, which is a
+            # different grantee from the pseudo-grantee of the same spelling.
+            named_public = MODE == "role-named-public"
+            # role-column-grant: a grant on one column only, which the table
+            # level oracle reports as absent.
+            column_grant = MODE == "role-column-grant"
+            return [{"privilege": p,
+                     "granted": (granted or named_public
+                                 or (column_grant and p == "UPDATE")
+                                 or MODE in ("role-self-superuser", "role-write-all")),
+                     "owns": False,
+                     "public_grant": granted,
+                     "self_superuser": MODE == "role-self-superuser",
+                     "self_write_all": MODE == "role-write-all",
+                     "grantees": (["PUBLIC"] if named_public else
+                                  ["pepper_app"] if (column_grant and p == "UPDATE")
+                                  else []),
+                     "settable": (["evil, role"] if odd else
+                                  ["PUBLIC"] if named_public else
+                                  ["writers"] if settable else []),
+                     "revoke_membership": (["evil, role"] if odd else
+                                           ["PUBLIC"] if named_public else
+                                           ["mid"] if settable else [])}
+                    for p in ["INSERT", "UPDATE", "DELETE", "TRUNCATE"]]
         record("identity:read")
         request = json.loads(os.environ["REPOBOX_STAMP_REQUEST"])
         return [{
@@ -1207,6 +2283,12 @@ class Connection:
             record("role:alter:LOGIN NOCREATEDB NOCREATEROLE PASSWORD")
         elif query.startswith("CREATE ROLE"):
             record("role:create:LOGIN")
+        elif query.startswith("GRANT ") or query.startswith("REVOKE "):
+            # Record the privilege list, which is the part that decides whether
+            # the runtime role can rewrite the identity it is checked against.
+            verb, rest = query.split(" ", 1)
+            privileges, target = rest.split(" ON ", 1)
+            record(f"identity:{verb.lower()}:{privileges.strip()} on {target.split()[0]}")
         return "OK"
 
     async def close(self):
@@ -1579,6 +2661,7 @@ esac
             interpret_identity(RunnerResponse {
                 status: "matching".to_owned(),
                 identity: None,
+                retained: Vec::new(),
             })
             .is_ok()
         );
@@ -1594,6 +2677,7 @@ esac
                 interpret_identity(RunnerResponse {
                     status: status.to_owned(),
                     identity: None,
+                    retained: Vec::new(),
                 })
                 .unwrap_err()
                 .code,
@@ -1651,6 +2735,13 @@ esac
                 "password:quote",
                 "role:alter:LOGIN NOCREATEDB NOCREATEROLE PASSWORD",
                 "role:postcheck",
+                // The grant follows the post-check, so a role that failed its
+                // safety checks is never handed the identity table.
+                "identity:grant:SELECT on public._repobox_identity",
+                "identity:revoke:INSERT, UPDATE, DELETE, TRUNCATE on public._repobox_identity",
+                // Revoking is not the same as converging: the effective check
+                // is what notices write access repobox never granted.
+                "identity:effective-write-check",
                 "connection:close",
             ]
         );
@@ -1685,6 +2776,8 @@ esac
             assert!(!calls.contains("password:quote"));
             assert!(!calls.contains("role:alter"));
             assert!(!calls.contains("role:postcheck"));
+            // An elevated role is refused before it can be granted anything.
+            assert!(!calls.contains("identity:grant"));
         }
     }
 }
