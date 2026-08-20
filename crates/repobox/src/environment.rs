@@ -665,8 +665,9 @@ pub(crate) struct WorkspaceBranchRequest {
 
 impl WorkspaceBranchRequest {
     pub(crate) fn validate(&self) -> Result<()> {
+        // `replicas` mirrors Xata's read-replica count, where 0 is the healthy
+        // single-instance value; see `StateBranchConfig::validate_xata`.
         if self.runtime_role != "pepper_app"
-            || self.replicas == 0
             || self.canonical_name.is_empty()
             || ["preprod", "main", "prod", self.base_branch.as_str()]
                 .iter()
