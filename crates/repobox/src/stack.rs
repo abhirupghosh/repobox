@@ -20,7 +20,7 @@ use repobox_core::stack::{
 use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::workspace::{
     self, BindingRole, EnvValueConfig, SecretSource, StateEnvBinding, StateLocalConfig,
-    TierOverride, WorkspaceConfig, valid_environment_name,
+    TierOverride, WorkspaceConfig, is_container_runtime_control_name, valid_environment_name,
 };
 use repobox_core::{ErrorKind, RepoboxError, Result};
 use repobox_process::{RuntimeCleanupIdentity, RuntimeCleanupReport, RuntimeLogOptions};
@@ -1782,6 +1782,18 @@ fn validate_local_state_recipe(binding: &ResolvedBinding) -> Result<()> {
             // would put the value in the error and in every log that carries it.
             return Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
                 "local state binding `{}` declares a container input that is not a bare environment-variable name",
+                binding.wire.name
+            )));
+        }
+        if is_container_runtime_control_name(name) {
+            // These never reach the container. `docker compose` reads its own
+            // configuration from the environment it is given, and the ownership
+            // and cleanup commands do not receive this map — so a manifest
+            // `DOCKER_HOST` would create containers on one daemon while
+            // `docker container ls`/`rm` inspected and cleaned another, and the
+            // orphans left behind would be reported as a complete cleanup.
+            return Err(StackErrorCode::WorkspaceManifestInvalid.error(format!(
+                "local state binding `{}` declares container input `{name}`, which configures the container runtime client rather than the container",
                 binding.wire.name
             )));
         }

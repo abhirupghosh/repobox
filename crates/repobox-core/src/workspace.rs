@@ -40,6 +40,25 @@ pub fn valid_environment_name(name: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+/// Whether `name` configures the container runtime's *client* rather than a
+/// container.
+///
+/// A local state's declared inputs become part of the environment of the
+/// `docker compose` process, which is how a bare name in the generated file
+/// resolves to a value. The Docker CLI reads its own configuration from that
+/// same environment first, so such a name never reaches a container: it retargets
+/// the command Repobox is running.
+///
+/// This is matched by prefix rather than against a list of today's names. Docker
+/// and Compose add control variables routinely, and a frozen list would silently
+/// stop covering them while still looking like a guard. Nothing legitimate is
+/// lost: a container that genuinely wants `DOCKER_HOST` cannot be served by this
+/// field anyway, because one process environment is shared by the client and
+/// every service in the project.
+pub fn is_container_runtime_control_name(name: &str) -> bool {
+    name.starts_with("DOCKER_") || name.starts_with("COMPOSE_")
+}
+
 /// Top-level `repobox.workspace.yml` document.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -913,6 +932,32 @@ mod tests {
         }
         for rejected in ["", "1TOKEN", "API TOKEN", "API-TOKEN", "TÖKEN", "KEY=value"] {
             assert!(!valid_environment_name(rejected), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn container_runtime_control_names_are_matched_by_prefix_and_exact_case() {
+        for control in [
+            "DOCKER_HOST",
+            "DOCKER_CONTEXT",
+            "DOCKER_CONFIG",
+            "COMPOSE_FILE",
+            "COMPOSE_PROJECT_NAME",
+            "COMPOSE_A_VARIABLE_DOCKER_HAS_NOT_ADDED_YET",
+        ] {
+            assert!(is_container_runtime_control_name(control), "{control}");
+        }
+        // Docker reads these names in upper case only, and a name that merely
+        // contains one is an ordinary container input.
+        for ordinary in [
+            "docker_host",
+            "Docker_Host",
+            "MY_DOCKER_HOST",
+            "DOCKERIZED",
+            "COMPOSER_HOME",
+            "POSTGRES_HOST_AUTH_METHOD",
+        ] {
+            assert!(!is_container_runtime_control_name(ordinary), "{ordinary}");
         }
     }
 
