@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use repobox_core::workspace::valid_environment_name;
 use repobox_core::{ErrorKind, RepoboxError, Result};
 use serde::Serialize;
 
@@ -273,7 +274,7 @@ fn reject_dependency_cycles(spec: &GeneratedComposeSpec) -> Result<()> {
 }
 
 fn validate_keys(service: &GeneratedService, list: &str, keys: &[String]) -> Result<()> {
-    if keys.iter().all(|key| valid_environment_key(key)) {
+    if keys.iter().all(|key| valid_environment_name(key)) {
         return Ok(());
     }
     Err(RepoboxError::new(
@@ -285,12 +286,6 @@ fn validate_keys(service: &GeneratedService, list: &str, keys: &[String]) -> Res
         ),
     )
     .with_suggestion(INVALID_ENVIRONMENT_KEY_SUGGESTION))
-}
-
-fn valid_environment_key(key: &str) -> bool {
-    let mut bytes = key.bytes();
-    matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
-        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
 fn sorted_values(values: &[String]) -> Vec<String> {
