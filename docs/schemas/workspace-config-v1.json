@@ -520,6 +520,13 @@
             "null"
           ]
         },
+        "environment": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Literal container inputs this image needs to boot, keyed by bare\nenvironment-variable name.\n\nThese are not application secrets and never come from the secret\nbundle: they configure a throwaway container published on loopback,\nand the value is the same for every developer who runs this manifest.\nThe generated Compose file carries only the names; the values reach\nthe container through Compose's own process environment, so no value\nis ever written to disk.",
+          "type": "object"
+        },
         "host_port": {
           "format": "uint16",
           "maximum": 65535,
