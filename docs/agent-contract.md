@@ -361,6 +361,66 @@ The field is optional and defaults to empty, so manifests that predate it parse
 unchanged. Because the manifest schema is `deny_unknown_fields`, a manifest that
 *uses* the field requires a Repobox build that understands it.
 
+## Local state container inputs
+
+A `state.*.local` block runs a container, and most images need environment input
+to boot at all — a `postgres` image with neither `POSTGRES_PASSWORD` nor
+`POSTGRES_HOST_AUTH_METHOD` exits 1 before it ever listens. Declare those inputs
+in the local block:
+
+```yaml
+state:
+  postgres:
+    local:
+      image: "pgvector/pgvector:pg18"
+      host_port: 16432
+      container_port: 5432
+      command: [postgres]
+      environment:
+        POSTGRES_HOST_AUTH_METHOD: trust
+```
+
+These are **not** application secrets and never come from the secret bundle,
+`generated_stable`, or `secrets.overrides`. They configure a throwaway container
+published on loopback, and the value is identical for every developer who runs
+the manifest, so a literal is the honest representation. The
+`state.*.env` block above is unrelated: it names the variables by which *code*
+reaches the service, and it keeps resolving exactly as before.
+
+The two halves of the plumbing are deliberate. The generated Compose file
+carries only the bare **names**:
+
+```yaml
+    environment:
+    - POSTGRES_HOST_AUTH_METHOD
+```
+
+and the **values** reach Compose through its own process environment. No value is
+written to disk, which preserves the secret-free generated-file invariant; and
+names alone would resolve to empty, which for most images is as fatal as
+declaring nothing.
+
+That process environment is shared by the whole project, so two local states
+that declare the same name with different values are refused as
+`workspace_manifest_invalid` during resolution — before Docker is contacted, and
+without echoing either value. The same refusal covers a name that is not a bare
+environment-variable name and a declared name with an empty value.
+
+It also covers any name beginning `DOCKER_` or `COMPOSE_`. The Docker CLI reads
+its own configuration from the environment it is handed, so such a name never
+reaches a container — it retargets the command Repobox is running. `DOCKER_HOST`
+or `DOCKER_CONTEXT` would point `docker compose up` at a different daemon while
+the ownership and cleanup commands, which do not receive this map, kept
+inspecting the default one; the containers created on the other daemon would
+never be cleaned and the cleanup would still report itself complete. The guard
+is a prefix rather than a list of today's names, so a control variable Docker
+adds later is covered without anyone remembering to extend it.
+
+The field is optional and defaults to empty, so manifests that predate it parse
+unchanged and generate byte-identical Compose projects. Because the manifest
+schema is `deny_unknown_fields`, a manifest that *uses* the field requires a
+Repobox build that understands it.
+
 ## Stack error codes
 
 Every stack error carries a non-empty `suggestion` with a concrete recovery command or flag.

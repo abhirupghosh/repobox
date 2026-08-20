@@ -163,3 +163,175 @@ fn cli_incomplete_reachable_state_fails_before_secret_or_runtime_error() {
     assert!(!stderr.contains("secret_bundle"));
     assert!(!stderr.contains("runtime_failed"));
 }
+
+/// Run a `--dry-run` plan for a manifest whose `redis` local recipe is the
+/// given literal, and return the refusal envelope it must produce.
+fn refused_redis_local(redis_local: &str) -> Value {
+    let (_directory, mut command) = command(&manifest("redis", redis_local));
+    let output = command
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            ENVIRONMENT,
+            "--local",
+            "web",
+            "--dry-run",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .expect("run dry-run stack plan");
+    assert_eq!(output.status.code(), Some(2));
+    serde_json::from_slice(&output.stderr).expect("JSON error envelope")
+}
+
+const COMPLETE_REDIS: &str =
+    "image: redis:8-alpine, host_port: 16379, container_port: 6379, command: [redis-server]";
+
+#[test]
+fn a_container_input_that_is_not_a_bare_name_is_refused_without_echoing_it() {
+    let envelope = refused_redis_local(&format!(
+        "{{ {COMPLETE_REDIS}, environment: {{ \"REDIS_PASSWORD=leaked-value\": ignored }} }}"
+    ));
+    assert_eq!(envelope["error"]["code"], "workspace_manifest_invalid");
+    let message = envelope["error"]["message"].as_str().expect("message");
+    assert!(message.contains("local state binding `redis`"), "{message}");
+    assert!(
+        message.contains("bare environment-variable name"),
+        "{message}"
+    );
+    // A `KEY=value` name carries a value; echoing the rejected text would put
+    // that value in the error envelope and in every log that carries it.
+    assert!(
+        !String::from_utf8_lossy(&serde_json::to_vec(&envelope).unwrap()).contains("leaked-value")
+    );
+}
+
+/// A declared input joins the environment of the `docker compose` process, and
+/// the Docker CLI reads that environment as its own configuration before any
+/// container does. Worse, the ownership and cleanup commands do not receive the
+/// map, so a redirected `up` would create containers on a daemon that
+/// `docker container ls`/`rm` never inspects.
+#[test]
+fn a_container_input_that_configures_the_docker_client_is_refused() {
+    for name in [
+        "DOCKER_HOST",
+        "DOCKER_CONTEXT",
+        "DOCKER_CONFIG",
+        "DOCKER_TLS_VERIFY",
+        "DOCKER_CERT_PATH",
+        "COMPOSE_FILE",
+        "COMPOSE_PROJECT_NAME",
+        "COMPOSE_PROFILES",
+        // Not a control variable anyone has to have heard of: the guard is a
+        // prefix, so a name Docker adds after this test was written is covered
+        // without anybody remembering to extend a list.
+        "COMPOSE_SOMETHING_INVENTED_LATER",
+    ] {
+        let envelope = refused_redis_local(&format!(
+            "{{ {COMPLETE_REDIS}, environment: {{ {name}: somewhere-else }} }}"
+        ));
+        assert_eq!(envelope["error"]["code"], "workspace_manifest_invalid");
+        let message = envelope["error"]["message"].as_str().expect("message");
+        assert!(
+            message.contains(&format!("container input `{name}`")),
+            "{message}"
+        );
+        assert!(
+            message.contains("configures the container runtime client"),
+            "{message}"
+        );
+        assert!(message.contains("`redis`"), "{message}");
+    }
+}
+
+/// The guard is on the exact prefixes Docker reads, so it must not swallow an
+/// ordinary container input that merely mentions them.
+#[test]
+fn a_container_input_that_only_resembles_a_docker_control_name_is_accepted() {
+    let raw = manifest(
+        "redis",
+        &format!(
+            "{{ {COMPLETE_REDIS}, environment: {{ DOCKERIZED: \"1\", MY_DOCKER_HOST: internal, docker_host: lowercase-is-not-read-by-docker }} }}"
+        ),
+    );
+    let (_directory, mut command) = command(&raw);
+    let output = command
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            ENVIRONMENT,
+            "--local",
+            "web",
+            "--dry-run",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .expect("run dry-run stack plan");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_container_input_with_an_empty_value_is_refused() {
+    let envelope = refused_redis_local(&format!(
+        "{{ {COMPLETE_REDIS}, environment: {{ REDIS_ARGS: \"  \" }} }}"
+    ));
+    assert_eq!(envelope["error"]["code"], "workspace_manifest_invalid");
+    let message = envelope["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains("container input `REDIS_ARGS` with an empty value"),
+        "{message}"
+    );
+}
+
+/// Compose resolves a bare name from one process environment shared by the
+/// whole project, so two local states cannot each win the same name.
+#[test]
+fn two_local_states_disagreeing_on_one_container_input_are_refused_before_docker() {
+    let raw = manifest(
+        "redis",
+        &format!("{{ {COMPLETE_REDIS}, environment: {{ SHARED_INPUT: from-redis }} }}"),
+    )
+    .replace(
+        "command: [--jetstream] }",
+        "command: [--jetstream], environment: { SHARED_INPUT: from-nats } }",
+    )
+    .replace("consumes: [redis]", "consumes: [redis, nats]");
+    let (_directory, mut command) = command(&raw);
+    let output = command
+        .args([
+            "stack",
+            "up",
+            "--environment",
+            ENVIRONMENT,
+            "--local",
+            "web",
+            "--dry-run",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .expect("run dry-run stack plan");
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: Value = serde_json::from_slice(&output.stderr).expect("JSON error envelope");
+    assert_eq!(envelope["error"]["code"], "workspace_manifest_invalid");
+    let message = envelope["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains("`nats`") && message.contains("`redis`"),
+        "the refusal must name both offending bindings: {message}"
+    );
+    assert!(
+        message.contains("container input `SHARED_INPUT`"),
+        "{message}"
+    );
+    for value in ["from-redis", "from-nats"] {
+        assert!(!message.contains(value), "{message}");
+    }
+}
