@@ -196,7 +196,7 @@ impl<'a> WorkspaceBranchLifecycle<'a> {
         let expected = intent(request)?;
         if let Some(journal) = read_journal(&self.journal_path)? {
             if journal.intent != expected {
-                return Err(identity_unverified());
+                return Err(intent_superseded(&self.journal_path));
             }
             if cleanup_is_pending(&journal.events) {
                 self.compensate_locked(request).await?;
@@ -204,7 +204,7 @@ impl<'a> WorkspaceBranchLifecycle<'a> {
         }
         let (mut journal, new_intent) = if let Some(journal) = read_journal(&self.journal_path)? {
             if journal.intent != expected {
-                return Err(identity_unverified());
+                return Err(intent_superseded(&self.journal_path));
             }
             let retry_after_confirmed_cleanup = journal.owned.is_none()
                 && journal.events.last() == Some(&LifecycleEvent::CleanupComplete);
@@ -598,6 +598,21 @@ fn identity_unverified() -> RepoboxError {
         .error("workspace branch immutable identity could not be proven")
 }
 
+/// A journal is bound to the exact create intent that opened it, so editing the
+/// manifest's branch descriptor strands the old one. Refusing it is correct, but
+/// the refusal has to say so: the recovery is a file the operator is otherwise
+/// never told about.
+fn intent_superseded(journal_path: &Path) -> RepoboxError {
+    StackErrorCode::WorkspaceBranchIdentityUnverified
+        .error(format!(
+            "the recorded workspace branch create intent does not match the current manifest ({})",
+            journal_path.display()
+        ))
+        .with_suggestion(
+            "Confirm no branch from the recorded intent is still outstanding, delete that journal file, then retry.",
+        )
+}
+
 /// Keep the provider failure that opened the unresolved create inside the
 /// lifecycle's own refusal. The lifecycle codes describe only that identity is
 /// unproven, so a discarded cause leaves the operator with no way to tell a
@@ -922,6 +937,35 @@ mod tests {
                 .unwrap()
                 .owned
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_superseded_create_intent_names_the_journal_that_strands_it() {
+        let temp = TempDir::new().unwrap();
+        let provider = FakeProvider::default();
+        let coordinator = lifecycle(&provider, &temp);
+        coordinator.ensure_owned(&request()).await.unwrap();
+
+        // Editing the branch descriptor changes the intent fingerprint, so the
+        // journal written by the previous descriptor no longer applies.
+        let mut edited = request();
+        edited.replicas = 0;
+        let error = coordinator.ensure_owned(&edited).await.unwrap_err();
+
+        assert_eq!(error.code, "workspace_branch_identity_unverified");
+        assert!(
+            error.message.contains("branch-lifecycle.json"),
+            "refusal did not name the journal to remove: {}",
+            error.message
+        );
+        assert!(
+            error
+                .suggestion
+                .as_deref()
+                .is_some_and(|hint| hint.contains("delete that journal file")),
+            "refusal did not name the recovery: {:?}",
+            error.suggestion
         );
     }
 
