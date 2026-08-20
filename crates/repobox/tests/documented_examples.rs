@@ -25,11 +25,31 @@ const REFERENCE_DOC: &str = "docs/configuration.md";
 /// than to parsing.
 const DOCS_WITH_MANIFESTS: &[&str] = &[REFERENCE_DOC, "docs/features/sandboxed-stacks.md"];
 
-/// The complete `state.*.local` key set, which is what drifted.
-const LOCAL_STATE_KEYS: &[&str] = &["image", "host_port", "container_port", "command"];
-
 fn repository_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// The `state.*.local` field names, read out of the manifest schema the parser
+/// generates from `StateLocalConfig` itself.
+///
+/// Restating them here would give a test about documentation drift its own
+/// drift-prone copy of the thing it checks. Deriving them also means a field
+/// added to the struct is legal in the docs the moment it exists, rather than
+/// when someone remembers to extend a list.
+fn local_state_field_names() -> BTreeSet<String> {
+    let schema = WorkspaceConfig::json_schema();
+    let properties = schema
+        .get("$defs")
+        .and_then(|defs| defs.get("StateLocalConfig"))
+        .and_then(|local| local.get("properties"))
+        .and_then(serde_json::Value::as_object)
+        .expect("the manifest schema describes StateLocalConfig's properties");
+    let names = properties.keys().cloned().collect::<BTreeSet<_>>();
+    assert!(
+        !names.is_empty(),
+        "StateLocalConfig has no schema properties; this test would then accept anything"
+    );
+    names
 }
 
 /// The first fenced YAML block in `document` that is a workspace manifest.
@@ -73,7 +93,7 @@ fn the_reference_manifest_is_one_repobox_accepts() {
 /// held to the field names the schema actually has.
 #[test]
 fn every_documented_local_state_block_uses_the_current_field_names() {
-    let allowed = LOCAL_STATE_KEYS.iter().copied().collect::<BTreeSet<_>>();
+    let allowed = local_state_field_names();
     for document in DOCS_WITH_MANIFESTS {
         let manifest = documented_manifest(document);
         let parsed: Value = serde_yaml_ng::from_str(&manifest)
@@ -90,13 +110,15 @@ fn every_documented_local_state_block_uses_the_current_field_names() {
             let declared = local
                 .keys()
                 .filter_map(Value::as_str)
+                .map(str::to_owned)
                 .collect::<BTreeSet<_>>();
             let retired = declared.difference(&allowed).collect::<Vec<_>>();
             assert!(
                 retired.is_empty(),
                 "{document}: state.{}.local declares {retired:?}, which the schema does not have. \
-                 StateLocalConfig takes {LOCAL_STATE_KEYS:?}.",
-                name.as_str().unwrap_or("<non-string>")
+                 StateLocalConfig takes {:?}.",
+                name.as_str().unwrap_or("<non-string>"),
+                allowed.iter().collect::<Vec<_>>()
             );
         }
     }
