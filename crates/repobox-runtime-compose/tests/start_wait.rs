@@ -30,6 +30,7 @@ exit 0
 struct FakeDocker {
     _temporary: tempfile::TempDir,
     state: PathBuf,
+    binaries: PathBuf,
     executable: PathBuf,
 }
 
@@ -37,15 +38,39 @@ impl FakeDocker {
     fn new() -> Self {
         let temporary = tempfile::tempdir().unwrap();
         let state = temporary.path().join("state");
+        let binaries = temporary.path().join("bin");
         fs::create_dir_all(&state).unwrap();
-        let executable = temporary.path().join("docker");
+        fs::create_dir_all(&binaries).unwrap();
+        let executable = binaries.join("docker");
         fs::write(&executable, FAKE_DOCKER).unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
         Self {
             _temporary: temporary,
             state,
+            binaries,
             executable,
         }
+    }
+
+    /// The environment every Docker invocation is given.
+    ///
+    /// `with_docker_program` only redirects the calls the driver makes itself.
+    /// Resolving the Compose project shells out to a bare `docker`, so the shim
+    /// also has to be the first `docker` on the path — otherwise the test needs
+    /// a real Docker installed and is not hermetic. Built with `join_paths` so
+    /// the separator is the platform's, not this file's assumption about it.
+    fn command_environment(&self) -> BTreeMap<String, String> {
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let mut search = vec![self.binaries.clone()];
+        search.extend(std::env::split_paths(&inherited));
+        let path = std::env::join_paths(search).expect("shim directory is a valid PATH entry");
+        BTreeMap::from([
+            (
+                "FAKE_DOCKER_STATE".to_owned(),
+                self.state.display().to_string(),
+            ),
+            ("PATH".to_owned(), path.to_string_lossy().into_owned()),
+        ])
     }
 
     fn runtime(&self) -> ComposeRuntime {
@@ -57,10 +82,7 @@ impl FakeDocker {
             "rbx-test",
             BTreeSet::new(),
             BTreeMap::new(),
-            BTreeMap::from([(
-                "FAKE_DOCKER_STATE".to_owned(),
-                self.state.display().to_string(),
-            )]),
+            self.command_environment(),
         )
         .with_docker_program(&self.executable)
     }
