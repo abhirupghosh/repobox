@@ -340,7 +340,7 @@ state:
     default_mode: shared
     shared: { provider: xata, database: platform, branch: preprod, role: readonly }
     branch: { provider: xata, database: platform, base_branch: preprod }
-    local:  { image: "pgvector/pgvector:pg18", port: 16432 }
+    local:  { image: "pgvector/pgvector:pg18", host_port: 16432, container_port: 5432, command: [postgres] }
     env:
       DATABASE_URL:         pooled
       ALEMBIC_DATABASE_URL: { direct: true, refuse_when_shared: true }
@@ -349,7 +349,7 @@ state:
 
   redis:
     default_mode: local
-    local: { image: "redis:8-alpine", port: 16379, args: [--maxmemory-policy, allkeys-lru] }
+    local: { image: "redis:8-alpine", host_port: 16379, container_port: 6379, command: [redis-server, --maxmemory-policy, allkeys-lru] }
     env: { REDIS_URL: url }
     namespace_env: REDIS_KEY_PREFIX
 
@@ -357,19 +357,19 @@ state:
     default_mode: off
     off:    { tier_override: { storage: platform } }      # skips S3 validation at boot
     shared: { }                                            # preprod bucket, prefixed writes
-    local:  { image: "cgr.dev/chainguard/minio:latest", port: 16900 }
+    local:  { image: "cgr.dev/chainguard/minio:latest", host_port: 16900, container_port: 9000, command: [server, /data] }
     env: { S3_ENDPOINT_URL: endpoint, KB_STORAGE_PRESIGN_ENDPOINT: endpoint }
     namespace_env: S3_KEY_PREFIX
 
   temporal:
     default_mode: shared
-    local: { image: "temporalio/temporal:latest", port: 17233 }
+    local: { image: "temporalio/temporal:latest", host_port: 17233, container_port: 7233, command: [server, start-dev, --ip, 0.0.0.0, --namespace, default] }
     env: { NEURA_TEMPORAL_HOST: hostport, NEURA_TEMPORAL_API_KEY: clear_when_local }
     namespace_env: NEURA_TEMPORAL_NAMESPACE
 
   nats:
     default_mode: off
-    local: { image: "nats:2.12-alpine", port: 16222 }
+    local: { image: "nats:2.12-alpine", host_port: 16222, container_port: 4222, command: [--jetstream] }
     env: { NEURA_NATS_URL: url }
 
 secrets:
