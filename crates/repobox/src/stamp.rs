@@ -149,10 +149,21 @@ FROM pg_roles WHERE rolname = $1
 
 # has_table_privilege resolves the privilege the role can actually exercise,
 # following role membership and PUBLIC, which is what a direct REVOKE cannot see.
+# The grantee column attributes each one, so the refusal can name the exact
+# REVOKE that clears it rather than telling the operator to go looking.
 WRITE_PRIVILEGE_QUERY = '''
-SELECT privilege,
-       has_table_privilege($1, 'public._repobox_identity', privilege) AS granted
-FROM unnest(ARRAY['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) AS privilege
+SELECT w.privilege,
+       has_table_privilege($1, 'public._repobox_identity', w.privilege) AS granted,
+       EXISTS (SELECT 1 FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner
+               WHERE c.oid = 'public._repobox_identity'::regclass AND r.rolname = $1) AS owns,
+       COALESCE((SELECT string_agg(g.grantee, ', ' ORDER BY g.grantee)
+                 FROM (SELECT DISTINCT CASE WHEN a.grantee = 0 THEN 'PUBLIC'
+                                            ELSE pg_get_userbyid(a.grantee) END AS grantee
+                       FROM pg_class c, aclexplode(c.relacl) a
+                       WHERE c.oid = 'public._repobox_identity'::regclass
+                         AND a.privilege_type = w.privilege
+                         AND (a.grantee = 0 OR pg_has_role($1, a.grantee, 'USAGE'))) g), '') AS grantees
+FROM unnest(ARRAY['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) AS w(privilege)
 '''
 
 def quote_identifier(value):
@@ -239,16 +250,18 @@ async def runtime_role(connection, role, password):
     # repobox deliberately does not revoke from PUBLIC, because tightening it
     # reaches every role on the database. So check what the role can actually do
     # and say so, rather than assuming the revoke converged.
-    writable = await connection.fetch(WRITE_PRIVILEGE_QUERY, role)
-    retained = sorted(row['privilege'] for row in writable if row['granted'])
-    warnings = []
+    retained = []
+    for row in await connection.fetch(WRITE_PRIVILEGE_QUERY, role):
+        if not row['granted']:
+            continue
+        retained.append({
+            'privilege': row['privilege'],
+            'owns': bool(row['owns']),
+            'grantees': row['grantees'] or '',
+        })
     if retained:
-        warnings.append(
-            'the runtime role ' + role + ' retains ' + ', '.join(retained)
-            + ' on public._repobox_identity through inherited or PUBLIC grants;'
-            + ' the identity stamp it is gated on is writable by the gated role'
-        )
-    return {'status': 'matching', 'warnings': warnings}
+        return {'status': 'runtime_role_writable', 'retained': retained}
+    return {'status': 'matching'}
 
 async def main():
     request = json.loads(os.environ['REPOBOX_STAMP_REQUEST'])
@@ -349,10 +362,36 @@ struct RunnerResponse {
     status: String,
     #[serde(default)]
     identity: Option<StampIdentity>,
-    /// Findings the runner could detect but must not act on, such as write
-    /// access the runtime role holds through a grant repobox did not make.
+    /// Write access on the identity stamp that the runtime role still holds
+    /// after the revoke, with what confers it.
     #[serde(default)]
-    warnings: Vec<String>,
+    retained: Vec<RetainedPrivilege>,
+}
+
+/// One write privilege the runtime role can still exercise on the stamp.
+#[derive(Debug, Deserialize)]
+struct RetainedPrivilege {
+    privilege: String,
+    /// The role owns the table, so the privilege is implicit and no grant
+    /// appears in the ACL.
+    #[serde(default)]
+    owns: bool,
+    /// Comma-separated grantees that confer it: the role itself for a direct
+    /// grant, `PUBLIC`, or a group role the runtime role belongs to.
+    #[serde(default)]
+    grantees: String,
+}
+
+impl RetainedPrivilege {
+    fn source(&self) -> String {
+        if self.owns {
+            "table ownership".to_owned()
+        } else if self.grantees.is_empty() {
+            "an undetermined grant".to_owned()
+        } else {
+            format!("a grant to {}", self.grantees)
+        }
+    }
 }
 
 pub async fn write_stamp(
@@ -433,23 +472,81 @@ pub async fn provision_runtime_role(
         cancellation,
     ))
     .await?;
-    report_runner_warnings(&result);
+    refuse_writable_stamp(role, &result)?;
     interpret_identity(result)?;
     runtime_url(direct_url, role, password)
 }
 
-/// Diagnostics go to stderr, per the agent contract, so a finding reaches an
-/// operator and the certification log without changing what the command returns.
+/// Refuse the handoff when the role being gated can rewrite the record that
+/// gates it.
 ///
-/// These are deliberately not errors. Write access granted outside repobox may
-/// be an intentional decision about someone's database, and refusing `stack up`
-/// over it would substitute our judgement for theirs. Being silent about it
-/// would be worse: the identity gate would look sound while the gated role could
-/// rewrite what it is checked against.
-fn report_runner_warnings(result: &RunnerResponse) {
-    for warning in &result.warnings {
-        eprintln!("warning: identity stamp: {warning}");
+/// `public._repobox_identity` is repobox's own gate record, not the operator's
+/// data, so declining to act here would not be deference -- it would be handing
+/// out credentials for a branch whose identity the holder can forge, which is
+/// what prune and ownership are decided from. Every other gate in this codebase
+/// fails closed; this one has no reason to be the exception, and there is
+/// deliberately no flag to override it.
+fn refuse_writable_stamp(role: &str, result: &RunnerResponse) -> Result<()> {
+    if result.status != "runtime_role_writable" {
+        return Ok(());
     }
+    if result.retained.is_empty() {
+        return Err(runner_protocol_error());
+    }
+
+    let findings = result
+        .retained
+        .iter()
+        .map(|retained| format!("{} through {}", retained.privilege, retained.source()))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    // Group by what confers the privilege so the suggestion is the revoke the
+    // operator can paste, not a description of one.
+    let mut by_grantee = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+    let mut owned = false;
+    for retained in &result.retained {
+        if retained.owns {
+            owned = true;
+            continue;
+        }
+        for grantee in retained.grantees.split(", ").filter(|g| !g.is_empty()) {
+            by_grantee
+                .entry(grantee)
+                .or_default()
+                .push(&retained.privilege);
+        }
+    }
+    let mut remedies = by_grantee
+        .into_iter()
+        .map(|(grantee, privileges)| {
+            let target = if grantee == "PUBLIC" {
+                "PUBLIC".to_owned()
+            } else {
+                format!("\"{}\"", grantee.replace('"', "\"\""))
+            };
+            format!(
+                "REVOKE {} ON public._repobox_identity FROM {target};",
+                privileges.join(", ")
+            )
+        })
+        .collect::<Vec<_>>();
+    if owned {
+        remedies.push(format!(
+            "ALTER TABLE public._repobox_identity OWNER TO a role other than `{role}`;"
+        ));
+    }
+
+    Err(stamp_error(
+        "identity_stamp_runtime_role_writable",
+        &format!(
+            "the runtime role `{role}` can write public._repobox_identity ({findings}), so it could forge the branch identity it is gated on"
+        ),
+        &format!(
+            "Do not hand off credentials. Run: {} then retry `repobox stack up`.",
+            remedies.join(" ")
+        ),
+    ))
 }
 
 pub async fn inspect_stamp(
@@ -1155,7 +1252,7 @@ mod tests {
     fn effective_write_access_is_checked_after_the_revoke_rather_than_assumed() {
         let program = ASYNCPG_PROGRAM;
         assert!(
-            program.contains("has_table_privilege($1, 'public._repobox_identity', privilege)"),
+            program.contains("has_table_privilege($1, 'public._repobox_identity', w.privilege)"),
             "effective privilege must be resolved through has_table_privilege, \
              which follows role membership and PUBLIC"
         );
@@ -1186,7 +1283,7 @@ mod tests {
     /// is writable" is not something an operator can act on.
     #[cfg(unix)]
     #[tokio::test]
-    async fn retained_write_access_is_reported_without_failing_the_handoff() {
+    async fn a_stamp_the_runtime_role_can_write_refuses_the_handoff() {
         let (temp, root, bin) = runner_fixture();
         let direct_url = Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap();
 
@@ -1202,11 +1299,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(clean.status, "matching");
-        assert!(
-            clean.warnings.is_empty(),
-            "a converged role must not be warned about: {:?}",
-            clean.warnings
-        );
+        assert!(clean.retained.is_empty());
+        refuse_writable_stamp("pepper_app", &clean).expect("a converged role proceeds");
 
         let writable = run_with_settings(
             &root,
@@ -1219,18 +1313,89 @@ mod tests {
         )
         .await
         .unwrap();
-        // Reported, not refused: a grant repobox did not make may be someone's
-        // deliberate decision about their own database.
-        assert_eq!(writable.status, "matching");
-        assert_eq!(writable.warnings.len(), 1);
-        let warning = &writable.warnings[0];
-        assert!(warning.contains("pepper_app"), "{warning}");
-        assert!(warning.contains("public._repobox_identity"), "{warning}");
+        assert_eq!(writable.status, "runtime_role_writable");
+
+        let error = refuse_writable_stamp("pepper_app", &writable)
+            .expect_err("a role that can rewrite its own gate record is refused");
+        assert_eq!(error.code, "identity_stamp_runtime_role_writable");
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert!(error.message.contains("pepper_app"), "{}", error.message);
+        assert!(
+            error.message.contains("public._repobox_identity"),
+            "{}",
+            error.message
+        );
+        // Every retained privilege is named with what confers it, so the
+        // operator is not left to go looking for the grant.
         for privilege in ["INSERT", "UPDATE", "DELETE", "TRUNCATE"] {
-            assert!(warning.contains(privilege), "{warning}");
+            assert!(error.message.contains(privilege), "{}", error.message);
         }
-        assert!(!warning.contains("admin-secret"));
-        assert!(!warning.contains("runtime-secret"));
+        assert!(
+            error.message.contains("a grant to PUBLIC"),
+            "{}",
+            error.message
+        );
+
+        // The suggestion is the revoke itself, not a description of one.
+        let suggestion = error.suggestion.as_deref().expect("suggestion");
+        assert!(
+            suggestion.contains(
+                "REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public._repobox_identity FROM PUBLIC;"
+            ),
+            "{suggestion}"
+        );
+        assert!(
+            suggestion.contains("Do not hand off credentials"),
+            "{suggestion}"
+        );
+
+        for secret in ["admin-secret", "runtime-secret"] {
+            assert!(!error.message.contains(secret));
+            assert!(!suggestion.contains(secret));
+        }
+    }
+
+    /// Ownership confers write implicitly, with no ACL entry to revoke, so the
+    /// remedy has to be reassignment rather than a REVOKE that would do nothing.
+    #[test]
+    fn a_runtime_role_that_owns_the_stamp_is_told_to_reassign_it() {
+        let owned = RunnerResponse {
+            status: "runtime_role_writable".to_owned(),
+            identity: None,
+            retained: vec![RetainedPrivilege {
+                privilege: "UPDATE".to_owned(),
+                owns: true,
+                grantees: String::new(),
+            }],
+        };
+
+        let error = refuse_writable_stamp("pepper_app", &owned).expect_err("ownership is refused");
+        assert_eq!(error.code, "identity_stamp_runtime_role_writable");
+        assert!(
+            error.message.contains("UPDATE through table ownership"),
+            "{}",
+            error.message
+        );
+        let suggestion = error.suggestion.as_deref().expect("suggestion");
+        assert!(
+            suggestion.contains("ALTER TABLE public._repobox_identity OWNER TO"),
+            "{suggestion}"
+        );
+        assert!(!suggestion.contains("REVOKE"), "{suggestion}");
+    }
+
+    /// A refusal status with nothing to name would tell the operator only that
+    /// something is wrong, so it is a protocol fault rather than a refusal.
+    #[test]
+    fn a_writable_status_with_no_findings_is_a_protocol_error() {
+        let empty = RunnerResponse {
+            status: "runtime_role_writable".to_owned(),
+            identity: None,
+            retained: Vec::new(),
+        };
+
+        let error = refuse_writable_stamp("pepper_app", &empty).expect_err("empty finding set");
+        assert_eq!(error.code, "identity_stamp_runner_protocol_invalid");
     }
 
     #[test]
@@ -1358,7 +1523,8 @@ class Connection:
             # MODE role-writable stands in for a role that kept write access
             # through a grant repobox did not make and must not revoke.
             granted = MODE == "role-writable"
-            return [{"privilege": p, "granted": granted}
+            return [{"privilege": p, "granted": granted, "owns": False,
+                     "grantees": "PUBLIC" if granted else ""}
                     for p in ["INSERT", "UPDATE", "DELETE", "TRUNCATE"]]
         record("identity:read")
         request = json.loads(os.environ["REPOBOX_STAMP_REQUEST"])
@@ -1765,7 +1931,7 @@ esac
             interpret_identity(RunnerResponse {
                 status: "matching".to_owned(),
                 identity: None,
-                warnings: Vec::new(),
+                retained: Vec::new(),
             })
             .is_ok()
         );
@@ -1781,7 +1947,7 @@ esac
                 interpret_identity(RunnerResponse {
                     status: status.to_owned(),
                     identity: None,
-                    warnings: Vec::new(),
+                    retained: Vec::new(),
                 })
                 .unwrap_err()
                 .code,
