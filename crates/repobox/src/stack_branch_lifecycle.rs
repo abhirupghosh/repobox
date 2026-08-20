@@ -196,7 +196,7 @@ impl<'a> WorkspaceBranchLifecycle<'a> {
         let expected = intent(request)?;
         if let Some(journal) = read_journal(&self.journal_path)? {
             if journal.intent != expected {
-                return Err(identity_unverified());
+                return Err(intent_superseded(&self.journal_path));
             }
             if cleanup_is_pending(&journal.events) {
                 self.compensate_locked(request).await?;
@@ -204,7 +204,7 @@ impl<'a> WorkspaceBranchLifecycle<'a> {
         }
         let (mut journal, new_intent) = if let Some(journal) = read_journal(&self.journal_path)? {
             if journal.intent != expected {
-                return Err(identity_unverified());
+                return Err(intent_superseded(&self.journal_path));
             }
             let retry_after_confirmed_cleanup = journal.owned.is_none()
                 && journal.events.last() == Some(&LifecycleEvent::CleanupComplete);
@@ -269,15 +269,17 @@ impl<'a> WorkspaceBranchLifecycle<'a> {
             Err(create_error) => {
                 journal.events.push(LifecycleEvent::Failed);
                 write_journal(&self.journal_path, &journal)?;
-                let observations = self
+                let observed = self
                     .provider
                     .observe_create_reconciliation(
                         &request.organization,
                         &request.project,
                         &request.canonical_name,
                     )
-                    .await
-                    .map_err(|_| create_error)?;
+                    .await;
+                let Ok(observations) = observed else {
+                    return Err(create_error);
+                };
                 reconcile_observations(
                     &self.journal_path,
                     &mut journal,
@@ -285,6 +287,7 @@ impl<'a> WorkspaceBranchLifecycle<'a> {
                     &observations,
                     &self.attempt_id,
                 )
+                .map_err(|refusal| caused_by(refusal, &create_error))
             }
         }
     }
@@ -595,6 +598,35 @@ fn identity_unverified() -> RepoboxError {
         .error("workspace branch immutable identity could not be proven")
 }
 
+/// A journal is bound to the exact create intent that opened it, so editing the
+/// manifest's branch descriptor strands the old one. Refusing it is correct, but
+/// the refusal has to say so: the recovery is a file the operator is otherwise
+/// never told about.
+fn intent_superseded(journal_path: &Path) -> RepoboxError {
+    StackErrorCode::WorkspaceBranchIdentityUnverified
+        .error(format!(
+            "the recorded workspace branch create intent does not match the current manifest ({})",
+            journal_path.display()
+        ))
+        .with_suggestion(
+            "Confirm no branch from the recorded intent is still outstanding, delete that journal file, then retry.",
+        )
+}
+
+/// Keep the provider failure that opened the unresolved create inside the
+/// lifecycle's own refusal. The lifecycle codes describe only that identity is
+/// unproven, so a discarded cause leaves the operator with no way to tell a
+/// configuration mismatch from a lost response.
+fn caused_by(refusal: RepoboxError, cause: &RepoboxError) -> RepoboxError {
+    RepoboxError {
+        message: format!(
+            "{} (branch create failed first: {}: {})",
+            refusal.message, cause.code, cause.message
+        ),
+        ..refusal
+    }
+}
+
 fn cleanup_incomplete() -> RepoboxError {
     StackErrorCode::WorkspaceBranchCleanupIncomplete
         .error("workspace branch cleanup is not authorized for this provenance")
@@ -616,6 +648,7 @@ mod tests {
     struct FakeState {
         create_result: Option<Result<Branch>>,
         observations: Vec<CreateReconciliationObservation>,
+        observe_fails: bool,
         deletes: Vec<String>,
         delete_errors_remaining: usize,
     }
@@ -663,7 +696,15 @@ mod tests {
             _: &str,
             _: &str,
         ) -> Result<Vec<CreateReconciliationObservation>> {
-            Ok(self.0.lock().unwrap().observations.clone())
+            let state = self.0.lock().unwrap();
+            if state.observe_fails {
+                return Err(RepoboxError::new(
+                    ErrorKind::Runtime,
+                    "provider_branch_listing_unavailable",
+                    "listing unavailable",
+                ));
+            }
+            Ok(state.observations.clone())
         }
         async fn delete_branch_by_id(&self, _: &str, _: &str, id: &str) -> Result<()> {
             let mut state = self.0.lock().unwrap();
@@ -721,6 +762,16 @@ mod tests {
 
     fn create_error() -> RepoboxError {
         RepoboxError::new(ErrorKind::Runtime, "lost_response", "lost")
+    }
+
+    /// The shape the Xata client actually produced when a created branch
+    /// reported a configuration the manifest could not declare.
+    fn configuration_mismatch_error() -> RepoboxError {
+        RepoboxError::new(
+            ErrorKind::Conflict,
+            "xata_branch_configuration_mismatch",
+            "Xata branch `rbx-feature` configuration mismatch: expected 1 replica(s), got 0",
+        )
     }
 
     #[cfg(any(unix, windows))]
@@ -887,6 +938,113 @@ mod tests {
                 .owned
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn a_superseded_create_intent_names_the_journal_that_strands_it() {
+        let temp = TempDir::new().unwrap();
+        let provider = FakeProvider::default();
+        let coordinator = lifecycle(&provider, &temp);
+        coordinator.ensure_owned(&request()).await.unwrap();
+
+        // Editing the branch descriptor changes the intent fingerprint, so the
+        // journal written by the previous descriptor no longer applies.
+        let mut edited = request();
+        edited.replicas = 0;
+        let error = coordinator.ensure_owned(&edited).await.unwrap_err();
+
+        assert_eq!(error.code, "workspace_branch_identity_unverified");
+        assert!(
+            error.message.contains("branch-lifecycle.json"),
+            "refusal did not name the journal to remove: {}",
+            error.message
+        );
+        assert!(
+            error
+                .suggestion
+                .as_deref()
+                .is_some_and(|hint| hint.contains("delete that journal file")),
+            "refusal did not name the recovery: {:?}",
+            error.suggestion
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_read_replica_branches_are_declarable_and_reconcilable() {
+        let temp = TempDir::new().unwrap();
+        let provider = FakeProvider::default();
+        let mut request = request();
+        // The shape Xata reports for preprod and every branch inheriting from it.
+        request.replicas = 0;
+        let mut observed = observation("br-created");
+        observed.replicas = 0;
+        provider.0.lock().unwrap().create_result = Some(Err(create_error()));
+        provider.0.lock().unwrap().observations = vec![observed];
+
+        let authority = lifecycle(&provider, &temp)
+            .ensure_owned(&request)
+            .await
+            .unwrap();
+
+        assert_eq!(authority.provider_id, "br-created");
+    }
+
+    #[tokio::test]
+    async fn unreconciled_create_refusal_names_the_provider_failure_that_caused_it() {
+        let temp = TempDir::new().unwrap();
+        let provider = FakeProvider::default();
+        provider.0.lock().unwrap().create_result = Some(Err(configuration_mismatch_error()));
+        let mut observed = observation("br-created");
+        observed.replicas = 0;
+        provider.0.lock().unwrap().observations = vec![observed];
+
+        let error = lifecycle(&provider, &temp)
+            .ensure_owned(&request())
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code, "workspace_branch_identity_unverified");
+        assert!(
+            error.message.contains("xata_branch_configuration_mismatch"),
+            "refusal dropped the provider error code: {}",
+            error.message
+        );
+        assert!(
+            error.message.contains("expected 1 replica(s), got 0"),
+            "refusal dropped the provider error detail: {}",
+            error.message
+        );
+    }
+
+    #[tokio::test]
+    async fn unobservable_create_surfaces_the_provider_failure_unchanged() {
+        let temp = TempDir::new().unwrap();
+        let provider = FakeProvider::default();
+        provider.0.lock().unwrap().create_result = Some(Err(configuration_mismatch_error()));
+        provider.0.lock().unwrap().observe_fails = true;
+
+        let error = lifecycle(&provider, &temp)
+            .ensure_owned(&request())
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code, "xata_branch_configuration_mismatch");
+        assert_eq!(error.message, configuration_mismatch_error().message);
+    }
+
+    #[tokio::test]
+    async fn reconciled_create_does_not_report_the_superseded_provider_failure() {
+        let temp = TempDir::new().unwrap();
+        let provider = FakeProvider::default();
+        provider.0.lock().unwrap().create_result = Some(Err(configuration_mismatch_error()));
+        provider.0.lock().unwrap().observations = vec![observation("br-reconciled")];
+
+        let authority = lifecycle(&provider, &temp)
+            .ensure_owned(&request())
+            .await
+            .unwrap();
+
+        assert_eq!(authority.provider_id, "br-reconciled");
     }
 
     #[tokio::test]

@@ -136,9 +136,16 @@ Every entry under `services` is one PostgreSQL data service.
 - For `provider: xata`, `remote.organization` is the Xata organization slug and
   `remote.project` is the Xata project identifier. Both are required.
 - Xata defaults are `base_branch: preprod`, `region: us-west-2`,
-  `instance_type: xata.small`, `postgres_version: "18"`, and `replicas: 1`.
+  `instance_type: xata.small`, `postgres_version: "18"`, and `replicas: 0`.
   Set any of these fields explicitly when the project requires a different Xata
   branch configuration.
+- `replicas` counts read replicas **beyond** the primary, which is how Xata
+  reports it: a healthy single-instance branch has `0`. Repobox asserts this
+  value against the branch Xata describes rather than requesting it, so
+  declaring `1` for an ordinary branch fails verification with
+  `xata_branch_configuration_mismatch`. The same rule governs the workspace
+  manifest's `state.<name>.branch.replicas`, which has no default and must be
+  declared.
 - The v1 schema accepts Xata configuration ahead of runtime client selection.
   Until the provider factory is available, provider operations fail closed with
   `provider_operation_unsupported`; they never fall through to PlanetScale.
@@ -205,30 +212,30 @@ state:
   postgres:
     default_mode: shared
     shared: { provider: xata, database: platform, branch: preprod, role: readonly }
-    branch: { provider: xata, organization: org000, project: prj_00000000000000000000000000, base_branch: preprod, region: us-west-2, instance_type: xata.small, postgres_version: "18", replicas: 1, runtime_role: pepper_app }
-    local: { image: "pgvector/pgvector:pg18", port: 16432 }
+    branch: { provider: xata, organization: org000, project: prj_00000000000000000000000000, base_branch: preprod, region: us-west-2, instance_type: xata.small, postgres_version: "18", replicas: 0, runtime_role: pepper_app }
+    local: { image: "pgvector/pgvector:pg18", host_port: 16432, container_port: 5432, command: [postgres] }
     env: { DATABASE_URL: pooled, ALEMBIC_DATABASE_URL: { direct: true, refuse_when_shared: true }, NEURA_DB_URL: direct }
     preflight: [python, scripts/db_preflight.py, --mode, quick]
   redis:
     default_mode: local
-    local: { image: "redis:8-alpine", port: 16379, args: [--maxmemory-policy, allkeys-lru] }
+    local: { image: "redis:8-alpine", host_port: 16379, container_port: 6379, command: [redis-server, --maxmemory-policy, allkeys-lru] }
     env: { REDIS_URL: url }
     namespace_env: REDIS_KEY_PREFIX
   blob:
     default_mode: "off"
     "off": { tier_override: { storage: platform } }
     shared: {}
-    local: { image: "cgr.dev/chainguard/minio:latest", port: 16900 }
+    local: { image: "cgr.dev/chainguard/minio:latest", host_port: 16900, container_port: 9000, command: [server, /data] }
     env: { S3_ENDPOINT_URL: endpoint, KB_STORAGE_PRESIGN_ENDPOINT: endpoint }
     namespace_env: S3_KEY_PREFIX
   temporal:
     default_mode: shared
-    local: { image: "temporalio/temporal:latest", port: 17233 }
+    local: { image: "temporalio/temporal:latest", host_port: 17233, container_port: 7233, command: [server, start-dev, --ip, 0.0.0.0, --namespace, default] }
     env: { NEURA_TEMPORAL_HOST: hostport, NEURA_TEMPORAL_API_KEY: clear_when_local }
     namespace_env: NEURA_TEMPORAL_NAMESPACE
   nats:
     default_mode: "off"
-    local: { image: "nats:2.12-alpine", port: 16222 }
+    local: { image: "nats:2.12-alpine", host_port: 16222, container_port: 4222, command: [--jetstream] }
     env: { NEURA_NATS_URL: url }
 secrets:
   source: infisical
