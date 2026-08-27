@@ -1,6 +1,6 @@
 # Repobox adoption standard
 
-<!-- repobox-adoption-standard: 1.1.0 -->
+<!-- repobox-adoption-standard: 1.2.0 -->
 <!-- repobox-ref: d5cad805b8e5e57f742d300f6177e34540e105ca -->
 <!-- repobox-verified: 2026-08-27 -->
 
@@ -48,7 +48,7 @@ Three lines after the H1 (after frontmatter, if the regime requires it), in the 
 the root pointer:
 
 ```
-<!-- repobox-adoption-standard: 1.1.0 -->
+<!-- repobox-adoption-standard: 1.2.0 -->
 <!-- repobox-ref: <40-char repobox commit the doc was verified against> -->
 <!-- repobox-verified: YYYY-MM-DD -->
 ```
@@ -307,6 +307,7 @@ grep -Eq '^<!-- repobox-verified: [0-9]{4}-[0-9]{2}-[0-9]{2} -->$' "$doc" || fai
 verified=$(sed -n 's/^<!-- repobox-verified: \([0-9][0-9-]*\) -->$/\1/p' "$doc" | head -1)
 norm=$(date -u -d "$verified" +%F 2>/dev/null || date -u -j -f %Y-%m-%d "$verified" +%F 2>/dev/null)
 [ -n "$verified" ] && [ "$norm" != "$verified" ] && fail "verified $verified is not a real calendar date"
+[ -n "$verified" ] && [ "$(echo "$verified" | tr -d -)" -gt "$(date -u +%Y%m%d)" ] && fail "verified $verified is in the future"
 cutoff=$(date -u -d '90 days ago' +%F 2>/dev/null || date -u -v-90d +%F)
 [ -n "$verified" ] && [ "$(echo "$verified" | tr -d -)" -lt "$(echo "$cutoff" | tr -d -)" ] && fail "verified $verified is over 90 days old"
 [ "$(grep -Eo '^## [1-8]\.' "$doc" | tr -d '\n')" = "$(printf '## %d.' 1 2 3 4 5 6 7 8)" ] || fail "sections missing or out of order"
@@ -317,7 +318,11 @@ Expected `OK: <doc> conforms`, exit 0. Executed 2026-08-27 under `sh`, `bash`, `
 against a conforming fixture (0), one with §5 removed (1), one stamped 2026-01-01 (1, "over 90 days
 old"), one with the ref line removed (1), one with no verified date (1), one quoting a second
 literal stamp line (0 — the `head -1` is what keeps that a pass rather than a numeric test error),
-and one stamped 2026-02-30 (1, "not a real calendar date").
+one stamped 2026-02-30 (1, "not a real calendar date"), one stamped today (0), one stamped tomorrow
+(1, "is in the future"), and one stamped a year ahead (1, same). A leap-day fixture, 2024-02-29,
+fails only as "over 90 days old" — never "not a real calendar date" — which is the point: the
+calendar check accepts it. No leap day falls inside the 90-day window today, so that message is the
+strongest available proof the check does not reject one.
 
 The `| head -1` on `verified=` is load-bearing: a doc that *quotes* a literal stamp line — as this
 one does — makes the `sed` match twice, and a two-line `verified` turns the age comparison into a
@@ -333,6 +338,17 @@ at exit 0, so without it a doc with no verified date would fail a second time, n
 The GNU branch was executed here on coreutils 9.4; the BSD branch was exercised against a stub
 reproducing its documented `-j -f` rollover, not on a real BSD host.
 
+**The future check rejects what the age check structurally cannot.** `2027-08-27` is a real calendar
+date and is not over 90 days old, so every other assertion passed it — a typo'd year or a skewed
+clock bought a year of apparent freshness, silently. It needs no GNU/BSD split: `date -u +%Y%m%d` is
+the same on both, so this is one line, not two.
+
+**The bound is UTC today, with no slack, so stamp with `date -u +%F`.** `repobox-verified` carries no
+timezone, so a doc stamped from *local* today somewhere east of UTC can be one day ahead of the
+runner and will fail here for part of every day. That is the intended trade: a day of slack would
+have to be argued as "nobody is off by only one day", which is the same shape of reasoning that got
+the future-date gap declined once already. A loud, one-line fix on a correct doc beats a silent hole.
+
 ---
 
 ## Versioning
@@ -344,6 +360,13 @@ This standard carries its own semver, stamped by every per-repo doc.
 | MAJOR | a required section added, removed, or reordered; stamp format changes | revise every per-repo doc before its next merge |
 | MINOR | a new requirement inside an existing section | satisfy it at the next `repobox-ref` bump |
 | PATCH | wording, examples, links | none |
+
+**1.2.0** — MINOR, same reason as 1.1.0: the smoke now rejects a `repobox-verified` date in the
+future, closing the other half of the freshness gap. A future date is a real calendar date and is
+not over 90 days old, so nothing caught it and a typo'd year read as fresh for a year. Raised as a
+P1 against `abhirupghosh/neura-harness#45`, after being declined once on cost — the deciding
+argument was that a future stamp is reachable by typo or clock skew and was mechanically
+unprevented, which "an author would not do that" does not answer.
 
 **1.1.0** — MINOR, because a doc that used to pass now fails: the smoke validates `repobox-verified`
 as a real calendar date, not just as `YYYY-MM-DD`, so an impossible date like `2026-02-30` is
@@ -359,5 +382,5 @@ the root pointer is named and its smoke invocation stated, member pins must equa
 `$(pwd)` is blessed as an anchor, the relief clause gains a §5 wording, a §7 reading and the
 `repobox init` hazard, and T1/T2 are scoped to evidence blocks and to claims about repobox.
 
-Current version: **1.1.0**. Bump it in this file's stamp in the same PR as the change, so
+Current version: **1.2.0**. Bump it in this file's stamp in the same PR as the change, so
 `grep -rn 'repobox-adoption-standard:'` shows which docs predate it.
