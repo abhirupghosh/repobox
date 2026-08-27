@@ -1,0 +1,577 @@
+# Sandboxed stacks quickstart
+
+How to obtain a `repobox` binary that has the `stack` subcommand, and how to drive a workspace with
+it from a cold start. This is repobox's own usage guide for the sandboxed-stacks surface — the
+missing first step in front of [the design doc](features/sandboxed-stacks.md), which describes the
+model but assumes you already have a binary that can run it.
+
+If you are writing the doc a *consuming* repo ships, this is not that document. The contract that
+one satisfies is the [adoption standard](adoption-standard.md); this page carries no conforms-to
+stamp and is deliberately not one of its eight-section artifacts.
+
+**Verification.** Every command block below was executed on 2026-08-27, on Linux, against a
+`--release` source build of `d5cad805b8e5e57f742d300f6177e34540e105ca` (`d5cad80`, `main`) — except
+the one block that deliberately runs the stale `repobox` already on `PATH`, which is the point of
+that block. Anything not executed carries an explicit `UNTESTED` line directly above it, and there
+is no third state. JSON on this page is re-indented and line-wrapped for reading; keys and values
+are as emitted, elisions are marked `…`, and no value is altered. Source citations are `path:line`
+against that same ref; they are relative on purpose, because this file lives in the repobox repo.
+**Do not copy that citation style into another repo** — there, a claim needs the pinned permalink
+form the adoption standard requires.
+
+---
+
+## Two surfaces, one binary
+
+`repobox` ships two independent surfaces. Almost every "why did it say that?" moment in a first hour
+comes from being on the other one.
+
+| | Environments (v0.1) | Sandboxed stacks |
+|---|---|---|
+| Manifest | `.repobox.yml` | `repobox.workspace.yml` |
+| Scope | one repository | a multi-repo workspace |
+| Commands | `init`, `run`, `stop`, `pull`, `status`, `logs`, `env`, `service`, `job` | `stack up`, `down`, `status`, `url`, `exec`, `logs`, `restart`, plus `stack list --remote` and `stack prune` |
+| Data control plane | PlanetScale | Xata (preprod and ephemeral sandbox branches) |
+| Unit of isolation | the Git branch's data environment | workspace + environment → a namespace |
+| Bridge between them | none — `repobox.workspace.yml` is a separate strict document with **no migration** from `.repobox.yml` ([configuration.md](configuration.md#workspace-manifest)) | |
+
+They are not layered. A `.repobox.yml` does not configure `stack`, and a `repobox.workspace.yml`
+does not configure `run`.
+
+The `Commands` row lists only the verbs that belong to a surface. `repobox --help` shows eighteen
+top-level subcommands; the eight not in either column — `auth`, `config`, `doctor`, `update`,
+`telemetry`, `completion`, `agent-context`, `help` — are surface-neutral and work either way.
+
+The one place the split leaks into error messages is registry resolution. `stack list --remote` and
+`stack prune` operate on a *remote registry* and fall back to `.repobox.yml`
+(`crates/repobox/src/app.rs:154-160`), so in a tree with neither file they report the v0.1 surface's
+`config_not_found` — not `workspace_manifest_not_found`. Both are observed below.
+
+---
+
+## Get a binary that has `stack`
+
+**There is no release to install.** repobox has zero tagged releases — no Homebrew tap and no
+crates.io package either, as the [README's Install section](../README.md#install) records — and
+`stack` appears nowhere in [CHANGELOG.md](../CHANGELOG.md). A `repobox` already on `PATH` therefore
+predates the subtree entirely:
+
+```sh
+repobox stack --help
+```
+
+```
+error: unrecognized subcommand 'stack'
+
+  tip: a similar subcommand exists: 'status'
+
+Usage: repobox [OPTIONS] [COMMAND]
+```
+
+Exit 2. That installed binary reports `repobox 0.1.0` — and so does a fresh source build of `main`,
+because the version string has not moved. **`--version` cannot tell them apart.** Neither can
+`which`. The only reliable signal is whether `stack` is in `--help`.
+
+For the same reason, do not `cargo install --path`: it overwrites `~/.cargo/bin/repobox` with a
+binary that looks identical to the one it replaced. Build to a distinct path and invoke that path.
+
+### The recipe
+
+Rust 1.97.1, pinned by `rust-toolchain.toml`.
+
+```sh
+git clone https://github.com/abhirupghosh/repobox.git
+cd repobox
+git checkout d5cad805b8e5e57f742d300f6177e34540e105ca
+CARGO_TARGET_DIR=/tmp/repobox-d5cad80 cargo build --release --locked --package repobox
+```
+
+The binary lands at `$CARGO_TARGET_DIR/release/repobox`. Building that ref with every release
+dependency compiled from scratch took **3m38s** on an idle 2026-era Linux box; the debug profile is
+faster to produce and behaves identically (both were exercised for this page, and their
+`agent-context --json` payloads were byte-identical). `CARGO_TARGET_DIR` keeps the build out of the
+checkout's `target/`, which matters if you are building a pinned ref inside a worktree you also
+develop in.
+
+Give it a name and use it everywhere below:
+
+```sh
+export REPOBOX=/tmp/repobox-d5cad80/release/repobox
+export REPOBOX_NO_UPDATE_CHECK=1
+"$REPOBOX" --version
+```
+
+```
+repobox 0.1.0
+```
+
+Exit 0 — the same string the stale install prints. `REPOBOX_NO_UPDATE_CHECK=1` suppresses the
+release check, which has nothing to find and costs a network round trip on every invocation.
+
+### Pinning the ref
+
+Because acquisition is "build this SHA", the SHA is the interface.
+
+- **Pin a 40-character commit, never a branch or a tag.** `main` moves; a build from `main` on
+  Tuesday is not the tool you documented on Monday. Any CI job that builds repobox should check out
+  a SHA for the same reason.
+- **A consuming repo commits that SHA** as `.repobox-pin`, names who bumps it, and re-runs its
+  command evidence in the bump PR — see the adoption standard,
+  [§1](adoption-standard.md#1--what-repobox-can-do-for-this-repo-today) and
+  [§7](adoption-standard.md#7--ownership-and-freshness).
+- **A pin bump is a documentation change.** Exit codes and error codes are stable across the 0–6
+  range, but suggestion strings, plan field names, and which verbs are implemented are not
+  contract-frozen; re-run the block, do not assume.
+
+---
+
+## Agent entry: ask the binary
+
+An agent's first call is discovery, never `--help` scraping. It is also the only stack-adjacent
+command that **succeeds** with or without a manifest — the payload differs, the exit code does not —
+which makes it safe to call before you know where you are.
+
+```sh
+REPOBOX_NO_UPDATE_CHECK=1 "$REPOBOX" agent-context --json --no-input --repo /abs/path/to/workspace
+```
+
+Exit 0. One JSON envelope on stdout — `{"schema_version":1,"command":"agent-context","data":{…}}` —
+about 52 KB for the workspace below, in under 0.02 s. `data` carries `commands` (the full argument
+manifest), `contract`, `recommended_sequence`, `database_connection`, `environment_variables` (each
+tagged `secret: true|false`), `schemas`, and `workspace`. Those are the seven you will reach for;
+the envelope carries **thirteen** in all, the other six being `mutations`, `output_schema_refs`,
+`project`, `runtime_guidance`, `schema_version`, and `tool` (observed). Read the payload rather than
+assuming a list in prose is closed.
+
+**`data.workspace` is the branch point.** It is `null` when no `repobox.workspace.yml` exists at or
+above `--repo` (observed), and otherwise the resolved workspace:
+
+```sh
+"$REPOBOX" agent-context --json --no-input --repo /abs/path/to/workspace | jq '.data.workspace'
+```
+
+```json
+{
+  "base_environment": "preprod",
+  "bindings": [
+    { "default_mode": "shared", "kind": "code", "legal_modes": ["shared", "local", "hosted", "image", "off"],
+      "member": "app", "name": "api", "namespace_env": null, "publishes": ["APP_API_URL"], "role": "http" },
+    { "default_mode": "shared", "kind": "state", "legal_modes": ["shared", "branch", "local", "off"],
+      "member": null, "name": "postgres", "namespace_env": null, "publishes": [], "role": null },
+    { "default_mode": "local", "kind": "state", "legal_modes": ["shared", "branch", "local", "off"],
+      "member": null, "name": "redis", "namespace_env": "REDIS_KEY_PREFIX", "publishes": [], "role": null }
+  ],
+  "environment": "sandbox-demo",
+  "guards": [
+    { "code": "shared_temporal_refused", "rule": "a local queue consumer forces temporal to local" },
+    { "code": "migration_against_shared_data_refused", "rule": "migrations are refused while postgres is shared" },
+    { "code": "redis_never_shared", "rule": "redis cannot be shared until the shared service requires authentication" },
+    { "code": "nats_required_for_outbox", "rule": "a local outbox forces nats to local" },
+    { "code": "shared_frontend_is_shared", "rule": "a shared frontend is never repointed to a local api" }
+  ],
+  "id": "3a1f5f0e-6d2c-4b47-9a3e-8f1c0d7b2e64",
+  "legal_branch": ["postgres", "redis"],
+  "legal_hosted": ["api"],
+  "legal_image": ["api"],
+  "legal_local": ["api", "postgres", "redis"],
+  "legal_off": ["api", "postgres", "redis"],
+  "legal_shared": ["api", "postgres", "redis"],
+  "manifest_path": "/abs/path/to/workspace/repobox.workspace.yml",
+  "members": [{ "base_branch": "main", "name": "app", "path": ".", "repo": "acme/app" }],
+  "mode_precedence": ["flag", "env", "guard", "manifest"],
+  "name": "demo"
+}
+```
+
+Three things to read out of that payload before running anything:
+
+- **`environment`** is what the run will be scoped to. It comes from `--environment`, else
+  `REPOBOX_ENV`, else the current Git branch — here the checkout is on `sandbox-demo`.
+- **`mode_precedence`** is `flag → env → guard → manifest`. A guard outranks the manifest but not an
+  explicit flag plus `--yes`.
+- **`legal_modes` is per binding *kind*, not per declared block.** `redis` lists `shared` as legal
+  even though this manifest declares no `shared` block for it. What refuses `--shared redis` is the
+  `redis_never_shared` guard, not mode legality — see the refusals table.
+
+**Anchor with `--repo <absolute path>`.** Manifest discovery walks *upward* only
+(`crates/repobox-core/src/workspace.rs:974-983`), so a sibling member repo never finds a manifest
+that lives in another member's tree.
+
+---
+
+## A workspace to run against
+
+Every command in the quickstart was executed against this manifest, in a fresh Git repository whose
+current branch is `sandbox-demo`. It is a minimal but complete document: one member, one code
+binding, two state services, and a `branch:` descriptor.
+
+```yaml
+version: 1
+workspace:
+  id: 3a1f5f0e-6d2c-4b47-9a3e-8f1c0d7b2e64
+  name: demo
+members:
+  - { name: app, repo: acme/app, path: ., git: { base_branch: main } }
+data:
+  base_environment: preprod
+bindings:
+  api:
+    member: app
+    role: http
+    shared: { url: https://api.preprod.example.com, health: /health }
+    local: { exec: [python3, -m, http.server, "8000"], url: http://127.0.0.1:8000, health: /health }
+    consumes: [postgres, redis]
+    publishes: { APP_API_URL: "{url}" }
+state:
+  postgres:
+    default_mode: shared
+    shared: { provider: xata, database: demo, branch: preprod, role: readonly }
+    branch: { provider: xata, organization: acme, project: prj_example, base_branch: preprod, region: us-west-2, instance_type: xata.small, postgres_version: "18", replicas: 0, runtime_role: pepper_app }
+    local: { image: "postgres:18-alpine", host_port: 15432, container_port: 5432, command: [postgres] }
+    env: { DATABASE_URL: pooled }
+  redis:
+    default_mode: local
+    local: { image: "redis:8-alpine", host_port: 16379, container_port: 6379, command: [redis-server] }
+    env: { REDIS_URL: url }
+    namespace_env: REDIS_KEY_PREFIX
+secrets:
+  source: infisical
+  paths: { backend: /api, frontend: /frontend, tooling: /repobox }
+```
+
+This block is loaded by `crates/repobox/tests/documented_examples.rs` and parsed with the same
+`WorkspaceConfig` the binary uses, so it cannot rot into an example that no longer copies. For the
+full field reference — `image:` blocks, `env` generation, backend secret descriptors — read
+[configuration.md](configuration.md#workspace-manifest); the shipped Neura-shaped manifest lives
+there too.
+
+What bites first-time authors:
+
+- **Every struct is `deny_unknown_fields`.** A typo is a hard parse error, not an ignored key.
+- **All seven top-level keys are required**: `version`, `workspace`, `members`, `data`, `bindings`,
+  `state`, `secrets`. There are no defaults for the block itself.
+- **`data.base_environment` names the *source*.** It is what a sandbox is derived from, never the
+  sandbox's own name.
+- **The `branch:` descriptor is narrow and total.** All nine fields are required, `provider` must be
+  exactly `xata`, and `runtime_role` must be exactly `pepper_app`
+  (`crates/repobox-core/src/workspace.rs:312`) — a Neura-specific pin in the validator today, not
+  a value you get to choose. `postgres_version` is a **string** field
+  (`crates/repobox-core/src/workspace.rs:279`) — quote it, as the schema and every shipped example
+  do; a bare `18` happens to load today because the YAML reader coerces the scalar (observed), but
+  that is the deserializer being lenient, not the type being numeric. `replicas` counts read
+  replicas *beyond* the primary, so a healthy single-instance branch is `0`
+  (`crates/repobox-core/src/workspace.rs:317-324`).
+- **Quote `off`.** If any non-Rust tool also reads this manifest, a bare `off` is boolean `false`
+  under YAML 1.1 and the string `"off"` under YAML 1.2 — the two readers diverge on the same file.
+- **No secret values, ever.** The manifest carries hosts, ports, paths, images, commands, and
+  variable *names*.
+
+---
+
+## The quickstart
+
+### 1. Ask what exists before assuming it does not
+
+```sh
+"$REPOBOX" stack status --json --no-input --repo /abs/path/to/workspace
+```
+
+```json
+{"schema_version":1,"error":{"kind":"not_found","code":"stack_not_running","message":"no durable stack state exists at <HOME>/.local/state/repobox/workspaces/3a1f5f0e-6d2c-4b47-9a3e-8f1c0d7b2e64/sandbox-demo-cdf08896…/stack/state.json","suggestion":"Run `repobox stack up` for this workspace and environment, then retry the command."}}
+```
+
+Exit 3, envelope on **stderr**. This is the normal cold-start answer, not a fault. The path it names
+is the durable state directory for this workspace *and this environment*: switch Git branches and
+you get a different one. (The real message spells out your home directory and the full environment
+hash; both are shortened above.)
+
+### 2. Plan before you touch anything
+
+```sh
+"$REPOBOX" stack up --dry-run --json --no-input --repo /abs/path/to/workspace
+```
+
+Exit 0. Four JSONL events on stdout, in order — `plan`, `runtime_groups`, `secret_sources`,
+`result` — one object per line. Wrapped here, with the RFC 3339 timestamps replaced by `…`:
+
+```json
+{"schema_version":1,"sequence":1,"timestamp":"…","event":"plan","data":{
+  "bindings":[
+    {"guard":null,"health":"/health","image_digest":null,"kind":"code","member":"app","mode":"shared","mode_source":"manifest","name":"api","namespace":null,"publishes":{},"url":"https://api.preprod.example.com"},
+    {"guard":null,"health":null,"image_digest":null,"kind":"state","member":null,"mode":"shared","mode_source":"manifest","name":"postgres","namespace":null,"publishes":{},"url":null},
+    {"guard":null,"health":null,"image_digest":null,"kind":"state","member":null,"mode":"local","mode_source":"manifest","name":"redis","namespace":"rbx-3a1f5f0e-sandbox-demo-cdf08896","publishes":{},"url":null}],
+  "environment":"sandbox-demo",
+  "environment_variables":[{"build_arg":false,"layer":"attachment","name":"APP_API_URL","secret":false,"source":"attachment"}],
+  "generated_artifacts":[],
+  "isolation":{"namespace":"rbx-3a1f5f0e-sandbox-demo-cdf08896","namespace_env":{}},
+  "operation":"up","provider_calls":[],"warnings":[],
+  "workspace":"demo","workspace_id":"3a1f5f0e-6d2c-4b47-9a3e-8f1c0d7b2e64"}}
+{"schema_version":1,"sequence":2,"timestamp":"…","event":"runtime_groups","data":{"instances":[],"schema_version":1}}
+{"schema_version":1,"sequence":3,"timestamp":"…","event":"secret_sources","data":[{"allow_overrides":[],"required_keys":[],"source":"infisical:/api"}]}
+{"schema_version":1,"sequence":4,"timestamp":"…","event":"result","data":{"…":"every key of `plan`, unchanged","undo_command":"repobox stack down","undo_reason":"stop the planned stack processes"}}
+```
+
+The `result` event repeats the `plan` payload verbatim and adds `undo_command` and `undo_reason`;
+only that repetition is elided above.
+
+Read `provider_calls` and `runtime_groups.instances` first. Here both are empty: with every code
+binding resolved to `shared` and the only local state (`redis`) reachable from nothing that runs,
+**this plan starts nothing**. An all-shared `stack up` therefore succeeds, prints a plan, and leaves
+you with no stack — which is why `exit 0` is not evidence that anything is running. `stack status`
+is.
+
+### 3. Choose modes, and read what that costs
+
+```sh
+"$REPOBOX" stack up --local api --branch postgres --dry-run --json --no-input \
+  --repo /abs/path/to/workspace
+```
+
+Exit 0, same four events. Three things change:
+
+```json
+"provider_calls":[
+  {"action":"create_branch","provider":"xata","resource":"postgres"},
+  {"action":"stamp_identity","provider":"repobox","resource":"postgres"},
+  {"action":"ensure_runtime_role","provider":"repobox","resource":"postgres"},
+  {"action":"run_preflight","provider":"repobox","resource":"postgres"},
+  {"action":"handoff_credentials","provider":"repobox","resource":"postgres"}
+]
+"environment_variables":[
+  {"build_arg":false,"layer":"attachment","name":"APP_API_URL","secret":false,"source":"attachment"},
+  {"build_arg":false,"layer":"attachment","name":"DATABASE_URL","secret":true,"source":"state:postgres"},
+  {"build_arg":false,"layer":"isolation","name":"REDIS_KEY_PREFIX","secret":false,"source":"namespace_env"},
+  {"build_arg":false,"layer":"attachment","name":"REDIS_URL","secret":false,"source":"state:redis"}
+]
+"isolation":{"namespace":"rbx-3a1f5f0e-sandbox-demo-cdf08896","namespace_env":{"REDIS_KEY_PREFIX":"rbx-3a1f5f0e-sandbox-demo-cdf08896"}}
+```
+
+and `runtime_groups` now names two instances: a Compose group `rbx-3a1f5f0e-sandbox-demo-cdf08896`
+carrying `redis`, and a native instance `api`. `mode_source` flips from `manifest` to `flag` for the
+two bindings you named.
+
+`provider_calls` is the whole point of the dry run. Those five actions are what `--yes` would
+execute against a real provider: create the branch, stamp `_repobox_identity` on it, provision the
+runtime role, run the manifest's preflight, and hand off credentials. `secret: true` on
+`DATABASE_URL` means the *name* is carried and the value is not — the plan never contains a value,
+pinned by the test `dry_run_plan_omits_secret_values` (`crates/repobox/src/stack.rs:12031`, a
+`#[cfg(test)]` module in that file rather than the implementation).
+
+### 4. Mutations refuse until you approve them
+
+```sh
+"$REPOBOX" stack up --local api --branch postgres --json --no-input --repo /abs/path/to/workspace
+```
+
+```json
+{"schema_version":1,"error":{"kind":"usage","code":"workspace_branch_confirmation_required","message":"workspace branch creation was not approved","suggestion":"Review the dry-run plan, then re-run the same command with `--yes`; do not bypass lifecycle checks."}}
+```
+
+Exit 2, and it refuses **before any provider call** — no branch was created running this. Every
+mutating stack path is fail-closed this way under `--no-input`.
+
+### 5. The live run
+
+> UNTESTED against `d5cad80` — this creates a real Xata branch, stamps it, and performs a
+> credential handoff. It needs credentials this page will not fabricate, and running it against a
+> shared provider to produce a doc sample is not a legitimate reason to create one.
+
+```sh
+infisical run --env=preprod --path=/repobox -- \
+  "$REPOBOX" stack up --local api --branch postgres --yes --json --no-input \
+  --repo /abs/path/to/workspace
+```
+
+That wrapper form is not decoration. `REPOBOX_WORKSPACE_MASTER_KEY` must reach the process from the
+machine identity rather than a shell you exported it in, and it is the exact invocation repobox's
+own error suggestions name (`crates/repobox/src/credentials.rs:316-318`). See
+[Credentials](#credentials).
+
+### 6. Work in the stack, then tear it down
+
+```sh
+"$REPOBOX" stack url api --json --no-input --repo /abs/path/to/workspace
+"$REPOBOX" stack logs --json --no-input --repo /abs/path/to/workspace
+"$REPOBOX" stack restart api --json --no-input --repo /abs/path/to/workspace
+"$REPOBOX" stack down --json --no-input --repo /abs/path/to/workspace
+```
+
+All four were executed against a workspace with nothing up; all four answer `stack_not_running` at
+exit 3 with the same suggestion, which is the correct "there is no stack here" response rather than
+a crash.
+
+`stack exec` is the exception and worth knowing about early:
+
+```sh
+"$REPOBOX" stack exec --json --no-input --repo /abs/path/to/workspace -- printenv APP_API_URL
+```
+
+It takes **no binding argument** — argv goes after `--`, and passing a binding name first is a
+`cli_usage_error` at exit 2 (observed). It resolves a plan and runs your command in the resolved
+environment whether or not a stack is up, emitting a `plan` event, a `log` event per line your
+command writes, and — **only when your command exits 0** — a `result` event.
+
+**`exec` does not propagate your command's exit status.** A non-zero child becomes a repobox runtime
+error: exit **1**, `error.code` `native_runtime_failed`, an error envelope on stderr, and **no
+`result` event** (`crates/repobox/src/app.rs:1053-1061`, where the child's status is discarded in
+favor of `ErrorKind::Runtime`, which maps to 1 at `crates/repobox-core/src/error.rs:19-28`).
+Observed: `stack exec … -- sh -c 'exit 7'` exits **1**, prints one `plan` line on stdout and nothing
+else, and answers `native_runtime_failed` on stderr. So a `pytest` exiting 5 (nothing collected), a
+`pytest` exiting 2 (usage), and repobox failing to start the process at all are indistinguishable to
+the caller. If you need the child's status, capture it inside the command —
+`-- sh -c 'pytest; echo "rc=$?"'` — and read it out of the `log` stream.
+
+Unlike `--dry-run`, `exec` **materializes secrets**. Run against this workspace it exited 0 and its
+`plan` carried 75 environment variables, 61 of them with `"source":"infisical:/api"` — where the
+same workspace's `stack up --dry-run` named that source in `secret_sources` and fetched nothing,
+carrying a single variable. So `exec` needs a working secret store; a dry run does not. (Names are
+deliberately not reproduced here; they are whatever your bundle holds.)
+
+---
+
+## Output shapes and exit codes
+
+- **Immediate commands** emit exactly one JSON envelope on stdout:
+  `{"schema_version":1,"command":"<name>","data":{…}}`.
+- **Streaming commands** — `stack up`, `stack exec`, `stack logs` — emit JSONL on stdout, one object
+  per line carrying `schema_version`, `sequence`, `timestamp`, `event`, `data`. A stream that runs
+  to completion ends with an `event: "result"` line — that is the pinned contract
+  ([agent-contract.md](agent-contract.md)), and it is a statement about the success case. A stream
+  that fails has **no** `result`: the error envelope goes to stderr and the last stdout line is
+  whichever event it reached. For `stack up` the completing sequence is `plan`, `runtime_groups`,
+  `secret_sources`, `result`; for `stack exec` it is `plan`, a `log` per output line, `result`.
+  Never block waiting on a `result` a non-zero exit means is not coming — read the exit code first.
+- **Errors** emit one envelope on **stderr**:
+  `{"schema_version":1,"error":{"kind","code","message","suggestion"}}`. Data goes to stdout,
+  diagnostics and errors to stderr; a JSON parser pointed at stdout never has to skip a log line.
+- **Mutations** carry `undo_command` and `undo_reason` on the `result` event.
+- **Exit codes are stable in the 0–6 range** and mirror `error.kind`. The authoritative table, the
+  precedence rules, and the full stack error catalog live in
+  [agent-contract.md](agent-contract.md) — pinned by `crates/repobox/tests/contract_docs.rs`. They
+  are deliberately **not** restated here; a second copy drifts and the test only holds the first.
+
+### Dated expectations
+
+Observed 2026-08-27 against `d5cad80`, `--release`, Linux, against the manifest above.
+
+| Command (all with `--json --no-input --repo <ws>`) | Exit | Emits | Observed |
+|---|---:|---|---|
+| `agent-context` | 0 | one envelope | 50–55 KB; 0.01–0.02 s |
+| `stack status`, nothing up | 3 | error, `stack_not_running` | < 0.02 s |
+| `stack up --dry-run` (all-shared) | 0 | 4 JSONL events | `provider_calls: []`, `instances: []`; < 0.02 s |
+| `stack up --local api --branch postgres --dry-run` | 0 | 4 JSONL events | 5 `provider_calls`, 4 `environment_variables`, 2 runtime instances; < 0.02 s |
+| `stack up --local api --branch postgres` (no `--yes`) | 2 | error, `workspace_branch_confirmation_required` | refuses before any provider call |
+| `stack list` | 1 | error, `stack_not_implemented` | — |
+| `stack list --remote`, no Xata key | 4 | error, `xata_api_key_missing` | — |
+| `stack down` / `url` / `logs` / `restart`, nothing up | 3 | error, `stack_not_running` | — |
+
+**The caveat worth internalizing:** an empty `provider_calls` and an empty `instances` list are the
+*normal* output for an all-shared plan, not a truncated one, and `stack_not_running` at exit 3 is
+the normal output for a workspace you have not started. Neither is variance to hunt. The only slow
+step in a cold start is the `cargo build` — every command in the table above is effectively
+instantaneous, so a `stack` command that hangs is doing network I/O (secrets, provider, or the
+update check you should have disabled), not computing.
+
+---
+
+## When it refuses you
+
+Every refusal below was executed. Branch on the exit code **plus** `error.code`, then run what
+`error.suggestion` tells you — every stack error carries a non-empty one naming a concrete command
+or flag. Never invent a recovery, and never retry a `2` unchanged.
+
+| `error.code` | Exit | What it actually means | Do this |
+|---|---:|---|---|
+| `workspace_manifest_not_found` | 3 | No `repobox.workspace.yml` at or above `--repo`. Discovery walks upward only. | Point `--repo` at the workspace root, not at a member. |
+| `config_not_found` | 3 | You called `stack list --remote` or `stack prune` — registry verbs — in a tree with neither a manifest nor a `.repobox.yml`. `stack prune` reaches this only once confirmed: a bare `stack prune` answers `confirmation_required` at exit 2 first, because confirmation gating precedes registry resolution (observed both ways). | You are being routed to the v0.1 surface. Check you meant a stack verb. |
+| `stack_not_running` | 3 | No durable state for this workspace **and this environment**. | `stack up`, or check which branch you are on. |
+| `stack_not_implemented` | 1 | Bare `stack list`. `stack list --remote` is a different, implemented command. | Use `--remote`. |
+| `workspace_branch_confirmation_required` | 2 | A branch-creating `stack up` was not approved. | Read the dry-run `provider_calls`, then re-run with `--yes`. |
+| `confirmation_required` + `guard redis_never_shared` | 2 | A guard refused a mode you asked for — here, shared preprod Redis is passwordless and off-network. | Take the guard seriously; `--yes` overrides it if you truly mean it. |
+| `write_escalation_invalid_mode` | 2 | `--write` is available only when postgres resolves to shared *and reachable*, so it fails on an all-shared default with no local consumer. | Add a local code binding, e.g. `--write --local api`, or drop `--write`. |
+| `image_reference_incomplete` | 2 | `--image api` against a binding with no `image:` block. This is a **configuration** error, not a missing feature — the flag ships and works. | Add `registry`, `repository`, and `digest` (preferred) or `tag`. |
+| `unknown_template_reference` | 2 | `--hosted api` cannot resolve `{url}`, because there is no hosted runtime to resolve it from. | Do not use `--hosted`; see below. |
+| `xata_api_key_missing` | 4 | A remote verb ran with no Xata credential in the credential store. | See [Credentials](#credentials). Do not blind-retry a `4`. |
+| `cli_usage_error` | 2 | Flag or argument shape — observed here for a binding name passed to `stack exec`. `stack prune` also requires `--older-than DURATION`, accepting only non-negative whole-hour `NNNh` values (`crates/repobox/src/stack.rs:6694`); that refusal was *not* reproducible here, because with no Xata key `stack prune` answered `xata_api_key_missing` before it validated the flag. | Fix the invocation. Expect refusals in the order the binary checks them, not the order you typed them. |
+
+---
+
+## Not yet: gated, stubbed, and deferred
+
+This page does not keep its own limitations list. The authoritative one, verified against this same
+ref, is the **§4 seed table in the [adoption standard](adoption-standard.md)** — "§4 — Not yet:
+gated, stubbed, and broken". It covers bare `repobox stack list`, `--hosted <binding>`,
+`--share tailscale`, the nightly reaper's variable gate, and `off.tier_override.storage`, each with
+its issue link or an explicit `no issue — do not promise this`. Read it there; a copy here would be
+a second thing to keep true.
+
+Two of those rows are things you will trip over inside this quickstart, so know their shape:
+
+- **`--hosted <binding>` does not fail cleanly.** Executed here it answered
+  `unknown_template_reference` on `{url}` at exit 2 — a confusing message for "hosted execution is
+  deferred". Do not read it as a manifest bug in your `publishes` block.
+- **Bare `stack list` is not the same command as `stack list --remote`.** The first is unimplemented
+  (exit 1); the second is implemented and merely needs a credential (exit 4 without one).
+
+And one thing that is *not* a gate, despite reading like one: `--image` is fully shipped. It refuses
+only because the example manifest declares no `image:` block. Manifest prerequisites are
+configuration errors, not missing features.
+
+---
+
+## Credentials
+
+**Key names only, on this page and in any doc that copies it.** No value, no URL, no connection
+string, no login link — a live credential in a document is a defect whether or not it still works.
+
+Two different mechanisms, and confusing them is the most common credential failure, because a bundle
+listed with one of its two required keys fails at the second:
+
+| Mechanism | Variable names | Read by | If absent |
+|---|---|---|---|
+| Credential store — environment, else keyring, else a 0600 file | `REPOBOX_XATA_API_KEY`, falling back to `XATA_API_KEY` | `stack list --remote`, `stack prune` | `xata_api_key_missing`, exit 4 (observed) |
+| Infisical bundle `preprod:/repobox` | `XATA_ORG_API_KEY` (`crates/repobox/src/stack.rs:263-268`) **and** `REPOBOX_WORKSPACE_MASTER_KEY` (`crates/repobox/src/stack.rs:639`) | `stack up --branch postgres` | `secret_bundle_failed`, exit 1; a missing master key is reported by name |
+
+Application secrets are separate again: they come from the bundles named in the manifest's
+`secrets.paths`, surfaced in the plan's `secret_sources` event as a source and a required-key list.
+`--dry-run` names those sources without fetching them; `stack up` and `stack exec` fetch (observed).
+
+The handling rules are not style preferences:
+
+- **Infisical is the only source.** No `.env` with real values, no pasted credential, no
+  `gh secret set` from a documented procedure.
+- **Never echo a value.** No `echo "$VAR"`, no `cat` of a bundle, no `--json` dump of a
+  credential-bearing artifact. Repobox holds up its end: `contract.secrets_in_output` is `false`,
+  plan output carries `secret: true` names with no values, and injected credentials are never
+  written into the repository.
+- **Never in argv.** Credentials arrive by environment or credential store. Each agent tool call is
+  a fresh shell, so export and use must happen in **one** call — hence
+  `infisical run --env=<env> --path=<path> -- <command>` rather than an `export` on a previous line.
+- **A presence check is a canary check**, not a length check: exit code, *and* non-empty, *and* no
+  ESC/ANSI bytes, *and* shape-valid. An expired Infisical session prints a login TUI and exits 0, so
+  a byte count reads terminal chrome as a present secret.
+
+---
+
+## Where to go next
+
+- [Sandboxed stacks](features/sandboxed-stacks.md) — the model: binding modes, guards, the data
+  plane, phase gates.
+- [Agent and automation contract](agent-contract.md) — exit codes, error catalog, JSON/JSONL
+  envelopes, streams. The pinned source of truth for everything this page summarizes.
+- [Configuration](configuration.md#workspace-manifest) — the full `repobox.workspace.yml` field
+  reference and the shipped Neura-shaped manifest.
+- [Adoption standard](adoption-standard.md) — what a *consuming* repo's `TESTING-WITH-REPOBOX.md`
+  must contain, including the §4 limitations table this page defers to.
+- [Architecture](architecture.md) — crate boundaries, the Compose and secret boundaries, the hosted
+  runtime seam.
+
+## Freshness
+
+Verified 2026-08-27 against `d5cad805b8e5e57f742d300f6177e34540e105ca`, by executing every block on
+this page that does not carry an `UNTESTED` line. Re-run them on a ref bump: the exit codes and
+error codes are stable, but suggestion strings, plan field names, and which verbs are implemented
+are not frozen.
+
+The manifest above is held to the parser by `crates/repobox/tests/documented_examples.rs`, so a
+schema change breaks the test rather than the reader. Nothing else on this page is machine-checked.
