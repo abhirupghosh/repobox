@@ -17,13 +17,26 @@ use serde_yaml_ng::Value;
 /// meant to lift straight into their own workspace.
 const REFERENCE_DOC: &str = "docs/configuration.md";
 
+/// The quickstart's worked example, which is also the workspace its command
+/// blocks were executed against. A reader following that page copies this
+/// manifest before running anything, so a version repobox cannot load breaks
+/// the page at step one.
+const QUICKSTART_DOC: &str = "docs/stack-quickstart.md";
+
+/// Manifests a reader is told to copy verbatim, and which must therefore load.
+const COPYABLE_MANIFEST_DOCS: &[&str] = &[REFERENCE_DOC, QUICKSTART_DOC];
+
 /// Every document carrying a workspace manifest, including illustrative ones.
 ///
 /// The design-doc sketch in `sandboxed-stacks.md` is deliberately not a
 /// document repobox can load — its workspace `id` is elided and its `branch:`
 /// block is abbreviated — so it is held to using current field names rather
 /// than to parsing.
-const DOCS_WITH_MANIFESTS: &[&str] = &[REFERENCE_DOC, "docs/features/sandboxed-stacks.md"];
+const DOCS_WITH_MANIFESTS: &[&str] = &[
+    REFERENCE_DOC,
+    QUICKSTART_DOC,
+    "docs/features/sandboxed-stacks.md",
+];
 
 fn repository_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -73,19 +86,21 @@ fn documented_manifest(document: &str) -> String {
     manifest.to_owned()
 }
 
-/// A reader who copies the reference manifest must get a workspace repobox
-/// loads, not a parse error naming a field the schema retired.
+/// A reader who copies a manifest we present as copyable must get a workspace
+/// repobox loads, not a parse error naming a field the schema retired.
 #[test]
-fn the_reference_manifest_is_one_repobox_accepts() {
-    let manifest = documented_manifest(REFERENCE_DOC);
+fn every_copyable_manifest_is_one_repobox_accepts() {
+    for document in COPYABLE_MANIFEST_DOCS {
+        let manifest = documented_manifest(document);
 
-    if let Err(error) = WorkspaceConfig::from_yaml(&manifest) {
-        panic!(
-            "the manifest documented in {REFERENCE_DOC} is not loadable: {}\n\
-             Copying it into a workspace fails the same way. Update the example \
-             alongside the schema change that invalidated it.",
-            error.message
-        );
+        if let Err(error) = WorkspaceConfig::from_yaml(&manifest) {
+            panic!(
+                "the manifest documented in {document} is not loadable: {}\n\
+                 Copying it into a workspace fails the same way. Update the example \
+                 alongside the schema change that invalidated it.",
+                error.message
+            );
+        }
     }
 }
 
