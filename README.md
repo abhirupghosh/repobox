@@ -25,7 +25,14 @@ cd repobox
 cargo install --path crates/repobox --locked
 ```
 
-Tagged releases are designed for:
+Note that `cargo install --path` overwrites `~/.cargo/bin/repobox` with a binary reporting the same `0.1.0` version string as the one it replaces, so `--version` cannot tell a source build from a stale install. To pin a known ref and keep the binary distinguishable, build instead of install:
+
+```sh
+git checkout <40-char sha>
+cargo build --release --locked --package repobox   # -> target/release/repobox
+```
+
+Neither of the following works yet — there is no tagged release, no Homebrew tap, and no `repobox` crate on crates.io. They describe the intended distribution once one is cut:
 
 ```sh
 cargo install repobox --locked
@@ -91,7 +98,7 @@ adds `repobox stack up/down/status/url/exec/logs/restart`, plus `stack list --re
 `stack prune` over branch-scoped sandboxes. Xata is the provider for preprod and ephemeral
 sandbox branches; PlanetScale stays the production control plane and backs `repobox pull`.
 
-`stack` ships in no tagged release. Build from source, as above, to get it.
+`stack` ships in no tagged release. Get it with the pinned build above — `git checkout <40-char sha>` then `cargo build --release --locked --package repobox`, and invoke `target/release/repobox` explicitly. A consuming repo must commit that SHA; see the adoption standard below.
 
 - [Sandboxed stacks](docs/features/sandboxed-stacks.md) — design, scope, and phase gates
 - [Agent and automation contract](docs/agent-contract.md) — `stack` grammar, error codes, exits
