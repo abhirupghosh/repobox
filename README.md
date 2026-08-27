@@ -100,6 +100,7 @@ sandbox branches; PlanetScale stays the production control plane and backs `repo
 
 `stack` ships in no tagged release. Get it with the pinned build above — `git checkout <40-char sha>` then `cargo build --release --locked --package repobox`, and invoke `target/release/repobox` explicitly. A consuming repo must commit that SHA; see the adoption standard below.
 
+- [Sandboxed stacks quickstart](docs/stack-quickstart.md) — **start here**: getting a binary with `stack`, agent entry, a worked manifest, and executed commands with exit codes
 - [Sandboxed stacks](docs/features/sandboxed-stacks.md) — design, scope, and phase gates
 - [Agent and automation contract](docs/agent-contract.md) — `stack` grammar, error codes, exits
 - [Adoption standard](docs/adoption-standard.md) — what a consuming repo's `TESTING-WITH-REPOBOX.md` must contain
