@@ -1,6 +1,6 @@
 # Repobox adoption standard
 
-<!-- repobox-adoption-standard: 1.0.0 -->
+<!-- repobox-adoption-standard: 1.0.1 -->
 <!-- repobox-ref: d5cad805b8e5e57f742d300f6177e34540e105ca -->
 <!-- repobox-verified: 2026-08-27 -->
 
@@ -30,7 +30,11 @@ runbook symptom-first — which a capability guide is not. Adoption there adds a
 `.docs-pairs.yaml` plus a filing-table row, then files under it. Not as a runbook, not at the root.
 
 **Root pointer — only for the path-regex case.** Ten lines at the root: the stamp and a link, so an
-agent finds it from `ls`. A repo whose regime owns a docs tree gets **none**; its index row is the
+agent finds it from `ls`. The pointer file is `TESTING-WITH-REPOBOX.md` at the repo root — the
+canonical name, which the canonical doc has surrendered to it. So in this case the smoke must be
+invoked with the canonical doc's path as its argument: the bare default (`${1:-TESTING-WITH-REPOBOX.md}`,
+see [Enforcement](#enforcement)) hits the pointer, which carries the stamp but no numbered sections.
+A repo whose regime owns a docs tree gets **none**; its index row is the
 discovery surface, and a pointer there would need a registered pair
 (`apps/cli-admin/src/cli_admin/commands/docs.py:579` fails a pair unless both files exist) with an
 HTML twin and full metadata. Not a ten-line file.
@@ -44,7 +48,7 @@ Three lines after the H1 (after frontmatter, if the regime requires it), in the 
 the root pointer:
 
 ```
-<!-- repobox-adoption-standard: 1.0.0 -->
+<!-- repobox-adoption-standard: 1.0.1 -->
 <!-- repobox-ref: <40-char repobox commit the doc was verified against> -->
 <!-- repobox-verified: YYYY-MM-DD -->
 ```
@@ -71,9 +75,15 @@ renumber or insert between them; extra H2s may follow §8.
 | 8 | `## 8. Rationalizations` | Which excuse is about to talk me past the check? |
 
 **Relief when §1's verdict is `repobox does not run this repo.`** §3 and §5 collapse to one line
-each (`none — repobox runs no command here`; `none`), §4 to why no manifest declares the repo, and
-every §2 `repobox` cell reads `not the tool`. All eight headings still exist, in order. This is the
-`abhirupghosh/neura-harness` case: `grep -rn repobox` there returns nothing.
+each (`none — repobox runs no command here`; `none`, or the fuller
+`none — repobox reads no credential here; the repo's own credential lanes are in §2`), §4 to why no
+manifest declares the repo, and every §2 `repobox` cell reads `not the tool`. All eight headings
+still exist, in order. This is the `abhirupghosh/neura-harness` case: `grep -rn repobox` there
+returns nothing.
+
+**One hazard is specific to relief-clause repos.** `config_not_found`'s suggestion is `repobox init`,
+which would write a `.repobox.yml` into a repo that has deliberately refused one. §6 tells agents to
+execute `error.suggestion`; here they must not, and the per-repo doc's §6 has to say so by name.
 
 ### §1 — What repobox can do for this repo today
 
@@ -91,7 +101,9 @@ sha>`, build command, binary path. Not "install repobox", and not `cargo install
 The **pinned-ref policy**: the adoption PR commits `.repobox-pin`, one 40-character SHA, never a
 branch or tag; name who bumps it; state that a bump re-opens §3 in the bump PR. The stamp's
 `repobox-ref` equals that file. The doc's own stamp may **not** serve as the pin — that makes §7's
-staleness rule circular.
+staleness rule circular. **Every adopting repo commits its own `.repobox-pin`, members included** — a
+member repo's pin must *equal* the workspace owner's, and the member's bump PR follows the owner's.
+Two repos in one workspace on two repobox builds is the drift the pin exists to prevent.
 
 Fails review if: no recipe; a version number presented as installable; no committed `.repobox-pin`;
 a capability §4 also lists.
@@ -114,7 +126,8 @@ repobox is JSON-first, so every block is written for a machine reader:
 
 - `--json --no-input` on anything an agent runs; `--dry-run` before anything that mutates.
 - Anchor with `--repo <absolute path>`. Manifest discovery walks *upward* only, so a sibling member
-  repo never finds it.
+  repo never finds it. `--repo "$(pwd)"` satisfies this — it expands to an absolute path — when the
+  block is run from the workspace root.
 - Follow every block with the **shape** — envelope keys, JSONL event names, exit code — taken from
   the pinned `agent-contract.md` (§6), never hand-copied.
 - **Manifest prerequisites belong here, not §4.** A flag that ships but stays inert until the
@@ -135,7 +148,8 @@ differ and §6 tells agents to branch on `error.code`:
 | Command | With no manifest | Exit |
 |---|---|---:|
 | `stack up/down/status/url/logs/restart/exec`, bare `stack list` | `workspace_manifest_not_found` | 3 |
-| `stack list --remote`, `stack prune` | resolve a *remote registry*, falling back to `.repobox.yml` (`crates/repobox/src/app.rs:154-157`): with neither file, `config_not_found` suggesting `repobox init`, routing the agent onto the v0.1 environments surface. With a `.repobox.yml` present they operate on the project registry and never mention the manifest. | 3 |
+| `stack list --remote`, `stack prune` *once past the gate* (`--yes` or `--dry-run`) | resolve a *remote registry*, falling back to `.repobox.yml` (`crates/repobox/src/app.rs:154-157`): with neither file, `config_not_found` suggesting `repobox init`, routing the agent onto the v0.1 environments surface. With a `.repobox.yml` present they operate on the project registry and never mention the manifest. | 3 |
+| bare `stack prune` (no `--yes`, no `--dry-run`) | `confirmation_required` — the confirmation gate fires **before** any config resolution, so this answer is identical with and without a manifest. The split is three-way, not two-way: a bare prune never reaches the row above. | 2 |
 
 One mandatory **dated expectation table** — command, exit, emits, observed values with a date and
 short ref. Ranges, not point values, plus one caveat naming the slow or empty result that is
@@ -152,7 +166,7 @@ Seed rows, verified against `d5cad80` on 2026-08-27:
 
 | What people ask for | What actually happens | Tracked as |
 |---|---|---|
-| bare `repobox stack list` | `stack_not_implemented`, exit 1, suggestion "lifecycle verbs land in P1B-9" (`crates/repobox/src/stack.rs:8545`). `stack list --remote` is a different, implemented command. | `no issue — do not promise this` |
+| bare `repobox stack list` **in a manifest-present workspace** | `stack_not_implemented`, exit 1, suggestion "lifecycle verbs land in P1B-9" (`crates/repobox/src/stack.rs:8545`). With **no** manifest the load runs first, so the answer is `workspace_manifest_not_found` at exit 3 instead — §3's no-manifest table, not this row. `stack list --remote` is a different, implemented command. | `no issue — do not promise this` |
 | `--hosted <binding>` | P4, deferred; no hosted runtime adapter, and today it fails with a confusing `unknown_template_reference` on `{url}` rather than a clean refusal | repobox#25, #61, #65 |
 | `--share tailscale` | parses, appears in `stack up --help` EXAMPLES, then is ignored: `ShareMode` is declared at `crates/repobox/src/cli.rs:365` and read nowhere else | `no issue — do not promise this` |
 | a nightly reaper for expired sandbox branches | variable-gated off in `abhirupghosh/platform`; scheduled runs are skipped and would still be dry-run | repobox#58 |
@@ -210,6 +224,8 @@ Fails review if: the doc restates repobox's error-code or exit-code table, or li
   two disagree, the decision wins and the doc is wrong.
 - **Staleness is tied to `.repobox-pin`**: the doc is stale the moment that SHA changes. The bump PR
   re-runs §3, updates both stamp dates, and re-earns §1's verdict — in that PR, not a follow-up.
+  Under the relief clause §3 is one line, so "the bump PR re-runs §3" reads: **re-runs §1's
+  executable blocks and re-earns §1's verdict against the workspace owner's manifest.**
 - Independent of pins, a `repobox-verified` older than 90 days is stale. The smoke asserts this, so
   it fails a check rather than a convention.
 - **A claim you cannot re-verify moves to §4 with an issue link.** Do not hedge it in §1–§3, and do
@@ -234,12 +250,16 @@ section, not a style note, because it is the part that survives contact with a h
 A per-repo doc that breaks one is wrong even if it reads well.
 
 - **T1 — Executed or marked.** Every command block was executed against the stamped ref, or carries
-  the literal line `> UNTESTED against <short-ref> — <why>` directly above it. No third state.
+  the literal line `> UNTESTED against <short-ref> — <why>` directly above it. No third state. T1
+  scopes to **evidence blocks** — any block documenting output, exit codes, or observed behavior. A
+  pure syntax illustration that asserts no output is exempt, and must not show output; the moment it
+  does, it is evidence and T1 applies.
 - **T2 — Claims cite a resolvable source.** A claim about what repobox does cites the pinned
   permalink `https://github.com/abhirupghosh/repobox/blob/<repobox-ref>/<path>#L<line>`, same SHA as
   the stamp, or a committed schema under `docs/schemas/`. Line numbers are stable under a 40-char
   pin, so this resolves from any repo at no cost. A bare `path:line`, a README, or another repo's
-  doc is not a citation.
+  doc is not a citation *for a claim about repobox*. A claim about the **consuming** repo's own
+  files is the other case: cite the bare `path:line` within that repo, where it resolves.
 - **T3 — repobox wins.** Where a per-repo doc and repobox's committed schemas or pinned
   `agent-contract.md` disagree, repobox is right by definition. Fix the doc in the same PR or delete
   the claim; never "document the discrepancy".
@@ -284,7 +304,7 @@ fail() { echo "FAIL: $1"; rc=1; }
 grep -Eq '^<!-- repobox-adoption-standard: [0-9]+\.[0-9]+\.[0-9]+ -->$' "$doc" || fail "no conforms-to stamp"
 grep -Eq '^<!-- repobox-ref: [0-9a-f]{40} -->$' "$doc" || fail "no 40-char repobox ref"
 grep -Eq '^<!-- repobox-verified: [0-9]{4}-[0-9]{2}-[0-9]{2} -->$' "$doc" || fail "no verified date"
-verified=$(sed -n 's/^<!-- repobox-verified: \([0-9][0-9-]*\) -->$/\1/p' "$doc")
+verified=$(sed -n 's/^<!-- repobox-verified: \([0-9][0-9-]*\) -->$/\1/p' "$doc" | head -1)
 cutoff=$(date -u -d '90 days ago' +%F 2>/dev/null || date -u -v-90d +%F)
 [ -n "$verified" ] && [ "$(echo "$verified" | tr -d -)" -lt "$(echo "$cutoff" | tr -d -)" ] && fail "verified $verified is over 90 days old"
 [ "$(grep -Eo '^## [1-8]\.' "$doc" | tr -d '\n')" = "$(printf '## %d.' 1 2 3 4 5 6 7 8)" ] || fail "sections missing or out of order"
@@ -293,7 +313,13 @@ cutoff=$(date -u -d '90 days ago' +%F 2>/dev/null || date -u -v-90d +%F)
 
 Expected `OK: <doc> conforms`, exit 0. Executed 2026-08-27 under `sh`, `bash`, `dash`, and `zsh`
 against a conforming fixture (0), one with §5 removed (1), one stamped 2026-01-01 (1, "over 90 days
-old"), one with the ref line removed (1), and one with no verified date (1).
+old"), one with the ref line removed (1), one with no verified date (1), and one quoting a second
+literal stamp line (0 — the `head -1` is what keeps that a pass rather than a numeric test error).
+
+The `| head -1` on `verified=` is load-bearing: a doc that *quotes* a literal stamp line — as this
+one does — makes the `sed` match twice, and a two-line `verified` turns the age comparison into a
+numeric test error rather than a check. A consuming repo that copied this smoke verbatim must
+refresh its copy at its next standard bump.
 
 ---
 
@@ -307,5 +333,12 @@ This standard carries its own semver, stamped by every per-repo doc.
 | MINOR | a new requirement inside an existing section | satisfy it at the next `repobox-ref` bump |
 | PATCH | wording, examples, links | none |
 
-Current version: **1.0.0**. Bump it in this file's stamp in the same PR as the change, so
+**1.0.1** — corrections and sharpenings, no new requirement: §4's bare `stack list` seed row now
+names its manifest-present context (§3 owns the no-manifest answer), §3's no-manifest split is
+three-way with `stack prune`'s confirmation gate, the smoke's `verified=` takes only the first match,
+the root pointer is named and its smoke invocation stated, member pins must equal the owner's,
+`$(pwd)` is blessed as an anchor, the relief clause gains a §5 wording, a §7 reading and the
+`repobox init` hazard, and T1/T2 are scoped to evidence blocks and to claims about repobox.
+
+Current version: **1.0.1**. Bump it in this file's stamp in the same PR as the change, so
 `grep -rn 'repobox-adoption-standard:'` shows which docs predate it.
