@@ -270,10 +270,10 @@ Three rows are negative results, each load-bearing:
   surfaces to `ARCH_RE` is a separate change.
 - **harness**: the `AGENTS.md` "Validation" block is prose that `tests.yml` re-lists independently.
   Nothing parses it, so a line added there runs only if a human reads it.
-- **repobox**: `documented_examples.rs` reads only `docs/configuration.md` and
-  `docs/features/sandboxed-stacks.md`; `contract_docs.rs` reads only `docs/agent-contract.md`.
+- **repobox**: `documented_examples.rs` reads `docs/configuration.md`, `docs/stack-quickstart.md`,
+  and `docs/features/sandboxed-stacks.md`; `contract_docs.rs` reads only `docs/agent-contract.md`.
   Neither opens this standard, and a doc with no fenced manifest panics the first
-  (`crates/repobox/tests/documented_examples.rs:68`), so it cannot simply be listed there.
+  (`crates/repobox/tests/documented_examples.rs:81`), so it cannot simply be listed there.
 
 The smoke checks the stamp, its age, and section order; it needs no repobox binary. POSIX shell — do
 not "fix" it by adding process substitution:

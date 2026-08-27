@@ -38,6 +38,10 @@ comes from being on the other one.
 They are not layered. A `.repobox.yml` does not configure `stack`, and a `repobox.workspace.yml`
 does not configure `run`.
 
+The `Commands` row lists only the verbs that belong to a surface. `repobox --help` shows eighteen
+top-level subcommands; the eight not in either column — `auth`, `config`, `doctor`, `update`,
+`telemetry`, `completion`, `agent-context`, `help` — are surface-neutral and work either way.
+
 The one place the split leaks into error messages is registry resolution. `stack list --remote` and
 `stack prune` operate on a *remote registry* and fall back to `.repobox.yml`
 (`crates/repobox/src/app.rs:154-160`), so in a tree with neither file they report the v0.1 surface's
@@ -112,8 +116,9 @@ Because acquisition is "build this SHA", the SHA is the interface.
   Tuesday is not the tool you documented on Monday. Any CI job that builds repobox should check out
   a SHA for the same reason.
 - **A consuming repo commits that SHA** as `.repobox-pin`, names who bumps it, and re-runs its
-  command evidence in the bump PR — see the adoption standard, [§1](adoption-standard.md) and
-  [§7](adoption-standard.md).
+  command evidence in the bump PR — see the adoption standard,
+  [§1](adoption-standard.md#1--what-repobox-can-do-for-this-repo-today) and
+  [§7](adoption-standard.md#7--ownership-and-freshness).
 - **A pin bump is a documentation change.** Exit codes and error codes are stable across the 0–6
   range, but suggestion strings, plan field names, and which verbs are implemented are not
   contract-frozen; re-run the block, do not assume.
@@ -123,8 +128,8 @@ Because acquisition is "build this SHA", the SHA is the interface.
 ## Agent entry: ask the binary
 
 An agent's first call is discovery, never `--help` scraping. It is also the only stack-adjacent
-command that behaves the same with and without a manifest, which makes it safe to call before you
-know where you are.
+command that **succeeds** with or without a manifest — the payload differs, the exit code does not —
+which makes it safe to call before you know where you are.
 
 ```sh
 REPOBOX_NO_UPDATE_CHECK=1 "$REPOBOX" agent-context --json --no-input --repo /abs/path/to/workspace
@@ -133,7 +138,10 @@ REPOBOX_NO_UPDATE_CHECK=1 "$REPOBOX" agent-context --json --no-input --repo /abs
 Exit 0. One JSON envelope on stdout — `{"schema_version":1,"command":"agent-context","data":{…}}` —
 about 52 KB for the workspace below, in under 0.02 s. `data` carries `commands` (the full argument
 manifest), `contract`, `recommended_sequence`, `database_connection`, `environment_variables` (each
-tagged `secret: true|false`), `schemas`, and `workspace`.
+tagged `secret: true|false`), `schemas`, and `workspace`. Those are the seven you will reach for;
+the envelope carries **thirteen** in all, the other six being `mutations`, `output_schema_refs`,
+`project`, `runtime_guidance`, `schema_version`, and `tool` (observed). Read the payload rather than
+assuming a list in prose is closed.
 
 **`data.workspace` is the branch point.** It is `null` when no `repobox.workspace.yml` exists at or
 above `--repo` (observed), and otherwise the resolved workspace:
@@ -247,9 +255,12 @@ What bites first-time authors:
 - **The `branch:` descriptor is narrow and total.** All nine fields are required, `provider` must be
   exactly `xata`, and `runtime_role` must be exactly `pepper_app`
   (`crates/repobox-core/src/workspace.rs:312`) — a Neura-specific pin in the validator today, not
-  a value you get to choose. `postgres_version` must be **quoted**: it deserializes as a string, and
-  a bare `18` is a YAML integer. `replicas` counts read replicas *beyond* the primary, so a healthy
-  single-instance branch is `0` (`crates/repobox-core/src/workspace.rs:317-324`).
+  a value you get to choose. `postgres_version` is a **string** field
+  (`crates/repobox-core/src/workspace.rs:279`) — quote it, as the schema and every shipped example
+  do; a bare `18` happens to load today because the YAML reader coerces the scalar (observed), but
+  that is the deserializer being lenient, not the type being numeric. `replicas` counts read
+  replicas *beyond* the primary, so a healthy single-instance branch is `0`
+  (`crates/repobox-core/src/workspace.rs:317-324`).
 - **Quote `off`.** If any non-Rust tool also reads this manifest, a bare `off` is boolean `false`
   under YAML 1.1 and the string `"off"` under YAML 1.2 — the two readers diverge on the same file.
 - **No secret values, ever.** The manifest carries hosts, ports, paths, images, commands, and
@@ -342,8 +353,9 @@ two bindings you named.
 `provider_calls` is the whole point of the dry run. Those five actions are what `--yes` would
 execute against a real provider: create the branch, stamp `_repobox_identity` on it, provision the
 runtime role, run the manifest's preflight, and hand off credentials. `secret: true` on
-`DATABASE_URL` means the *name* is carried and the value is not — the plan never contains a value
-(`crates/repobox/src/stack.rs:12031`).
+`DATABASE_URL` means the *name* is carried and the value is not — the plan never contains a value,
+pinned by the test `dry_run_plan_omits_secret_values` (`crates/repobox/src/stack.rs:12031`, a
+`#[cfg(test)]` module in that file rather than the implementation).
 
 ### 4. Mutations refuse until you approve them
 
@@ -396,8 +408,18 @@ a crash.
 
 It takes **no binding argument** — argv goes after `--`, and passing a binding name first is a
 `cli_usage_error` at exit 2 (observed). It resolves a plan and runs your command in the resolved
-environment whether or not a stack is up, emitting `plan`, `log`, `result` and exiting with your
-command's status.
+environment whether or not a stack is up, emitting a `plan` event, a `log` event per line your
+command writes, and — **only when your command exits 0** — a `result` event.
+
+**`exec` does not propagate your command's exit status.** A non-zero child becomes a repobox runtime
+error: exit **1**, `error.code` `native_runtime_failed`, an error envelope on stderr, and **no
+`result` event** (`crates/repobox/src/app.rs:1053-1061`, where the child's status is discarded in
+favor of `ErrorKind::Runtime`, which maps to 1 at `crates/repobox-core/src/error.rs:19-28`).
+Observed: `stack exec … -- sh -c 'exit 7'` exits **1**, prints one `plan` line on stdout and nothing
+else, and answers `native_runtime_failed` on stderr. So a `pytest` exiting 5 (nothing collected), a
+`pytest` exiting 2 (usage), and repobox failing to start the process at all are indistinguishable to
+the caller. If you need the child's status, capture it inside the command —
+`-- sh -c 'pytest; echo "rc=$?"'` — and read it out of the `log` stream.
 
 Unlike `--dry-run`, `exec` **materializes secrets**. Run against this workspace it exited 0 and its
 `plan` carried 75 environment variables, 61 of them with `"source":"infisical:/api"` — where the
@@ -412,9 +434,13 @@ deliberately not reproduced here; they are whatever your bundle holds.)
 - **Immediate commands** emit exactly one JSON envelope on stdout:
   `{"schema_version":1,"command":"<name>","data":{…}}`.
 - **Streaming commands** — `stack up`, `stack exec`, `stack logs` — emit JSONL on stdout, one object
-  per line carrying `schema_version`, `sequence`, `timestamp`, `event`, `data`, always terminated by
-  an `event: "result"` line. For `stack up` the sequence is `plan`, `runtime_groups`,
-  `secret_sources`, `result`; for `stack exec` it is `plan`, `log`, `result`.
+  per line carrying `schema_version`, `sequence`, `timestamp`, `event`, `data`. A stream that runs
+  to completion ends with an `event: "result"` line — that is the pinned contract
+  ([agent-contract.md](agent-contract.md)), and it is a statement about the success case. A stream
+  that fails has **no** `result`: the error envelope goes to stderr and the last stdout line is
+  whichever event it reached. For `stack up` the completing sequence is `plan`, `runtime_groups`,
+  `secret_sources`, `result`; for `stack exec` it is `plan`, a `log` per output line, `result`.
+  Never block waiting on a `result` a non-zero exit means is not coming — read the exit code first.
 - **Errors** emit one envelope on **stderr**:
   `{"schema_version":1,"error":{"kind","code","message","suggestion"}}`. Data goes to stdout,
   diagnostics and errors to stderr; a JSON parser pointed at stdout never has to skip a log line.
@@ -457,7 +483,7 @@ or flag. Never invent a recovery, and never retry a `2` unchanged.
 | `error.code` | Exit | What it actually means | Do this |
 |---|---:|---|---|
 | `workspace_manifest_not_found` | 3 | No `repobox.workspace.yml` at or above `--repo`. Discovery walks upward only. | Point `--repo` at the workspace root, not at a member. |
-| `config_not_found` | 3 | You called `stack list --remote` or `stack prune` — registry verbs — in a tree with neither a manifest nor a `.repobox.yml`. | You are being routed to the v0.1 surface. Check you meant a stack verb. |
+| `config_not_found` | 3 | You called `stack list --remote` or `stack prune` — registry verbs — in a tree with neither a manifest nor a `.repobox.yml`. `stack prune` reaches this only once confirmed: a bare `stack prune` answers `confirmation_required` at exit 2 first, because confirmation gating precedes registry resolution (observed both ways). | You are being routed to the v0.1 surface. Check you meant a stack verb. |
 | `stack_not_running` | 3 | No durable state for this workspace **and this environment**. | `stack up`, or check which branch you are on. |
 | `stack_not_implemented` | 1 | Bare `stack list`. `stack list --remote` is a different, implemented command. | Use `--remote`. |
 | `workspace_branch_confirmation_required` | 2 | A branch-creating `stack up` was not approved. | Read the dry-run `provider_calls`, then re-run with `--yes`. |
