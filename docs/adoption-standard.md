@@ -1,6 +1,6 @@
 # Repobox adoption standard
 
-<!-- repobox-adoption-standard: 1.0.1 -->
+<!-- repobox-adoption-standard: 1.1.0 -->
 <!-- repobox-ref: d5cad805b8e5e57f742d300f6177e34540e105ca -->
 <!-- repobox-verified: 2026-08-27 -->
 
@@ -48,7 +48,7 @@ Three lines after the H1 (after frontmatter, if the regime requires it), in the 
 the root pointer:
 
 ```
-<!-- repobox-adoption-standard: 1.0.1 -->
+<!-- repobox-adoption-standard: 1.1.0 -->
 <!-- repobox-ref: <40-char repobox commit the doc was verified against> -->
 <!-- repobox-verified: YYYY-MM-DD -->
 ```
@@ -305,6 +305,8 @@ grep -Eq '^<!-- repobox-adoption-standard: [0-9]+\.[0-9]+\.[0-9]+ -->$' "$doc" |
 grep -Eq '^<!-- repobox-ref: [0-9a-f]{40} -->$' "$doc" || fail "no 40-char repobox ref"
 grep -Eq '^<!-- repobox-verified: [0-9]{4}-[0-9]{2}-[0-9]{2} -->$' "$doc" || fail "no verified date"
 verified=$(sed -n 's/^<!-- repobox-verified: \([0-9][0-9-]*\) -->$/\1/p' "$doc" | head -1)
+norm=$(date -u -d "$verified" +%F 2>/dev/null || date -u -j -f %Y-%m-%d "$verified" +%F 2>/dev/null)
+[ -n "$verified" ] && [ "$norm" != "$verified" ] && fail "verified $verified is not a real calendar date"
 cutoff=$(date -u -d '90 days ago' +%F 2>/dev/null || date -u -v-90d +%F)
 [ -n "$verified" ] && [ "$(echo "$verified" | tr -d -)" -lt "$(echo "$cutoff" | tr -d -)" ] && fail "verified $verified is over 90 days old"
 [ "$(grep -Eo '^## [1-8]\.' "$doc" | tr -d '\n')" = "$(printf '## %d.' 1 2 3 4 5 6 7 8)" ] || fail "sections missing or out of order"
@@ -313,13 +315,23 @@ cutoff=$(date -u -d '90 days ago' +%F 2>/dev/null || date -u -v-90d +%F)
 
 Expected `OK: <doc> conforms`, exit 0. Executed 2026-08-27 under `sh`, `bash`, `dash`, and `zsh`
 against a conforming fixture (0), one with §5 removed (1), one stamped 2026-01-01 (1, "over 90 days
-old"), one with the ref line removed (1), one with no verified date (1), and one quoting a second
-literal stamp line (0 — the `head -1` is what keeps that a pass rather than a numeric test error).
+old"), one with the ref line removed (1), one with no verified date (1), one quoting a second
+literal stamp line (0 — the `head -1` is what keeps that a pass rather than a numeric test error),
+and one stamped 2026-02-30 (1, "not a real calendar date").
 
 The `| head -1` on `verified=` is load-bearing: a doc that *quotes* a literal stamp line — as this
 one does — makes the `sed` match twice, and a two-line `verified` turns the age comparison into a
 numeric test error rather than a check. A consuming repo that copied this smoke verbatim must
 refresh its copy at its next standard bump.
+
+**The `norm=` round-trip is a calendar check, not another format check.** The three `grep`s prove
+shape only, so `2026-02-30` satisfied all of them and then sailed through the age comparison as the
+number 20260230. The two `date` implementations reject it differently and the equality catches both:
+GNU `date -u -d` errors, leaving `norm` empty; BSD `date -u -j -f` instead *rolls it over* to
+`2026-03-02`. The `[ -n "$verified" ]` guard is not decoration — GNU `date -d ''` returns **today**
+at exit 0, so without it a doc with no verified date would fail a second time, naming an empty date.
+The GNU branch was executed here on coreutils 9.4; the BSD branch was exercised against a stub
+reproducing its documented `-j -f` rollover, not on a real BSD host.
 
 ---
 
@@ -333,6 +345,13 @@ This standard carries its own semver, stamped by every per-repo doc.
 | MINOR | a new requirement inside an existing section | satisfy it at the next `repobox-ref` bump |
 | PATCH | wording, examples, links | none |
 
+**1.1.0** — MINOR, because a doc that used to pass now fails: the smoke validates `repobox-verified`
+as a real calendar date, not just as `YYYY-MM-DD`, so an impossible date like `2026-02-30` is
+rejected instead of silently satisfying the freshness rule (Greptile P2 on repobox#223). The
+consumer obligation — "satisfy it at the next `repobox-ref` bump" — was discharged immediately
+instead: every consuming repo refreshed its copied smoke and its stamp in the same train as this
+change, so no doc is left stamped at a version whose smoke it does not run.
+
 **1.0.1** — corrections and sharpenings, no new requirement: §4's bare `stack list` seed row now
 names its manifest-present context (§3 owns the no-manifest answer), §3's no-manifest split is
 three-way with `stack prune`'s confirmation gate, the smoke's `verified=` takes only the first match,
@@ -340,5 +359,5 @@ the root pointer is named and its smoke invocation stated, member pins must equa
 `$(pwd)` is blessed as an anchor, the relief clause gains a §5 wording, a §7 reading and the
 `repobox init` hazard, and T1/T2 are scoped to evidence blocks and to claims about repobox.
 
-Current version: **1.0.1**. Bump it in this file's stamp in the same PR as the change, so
+Current version: **1.1.0**. Bump it in this file's stamp in the same PR as the change, so
 `grep -rn 'repobox-adoption-standard:'` shows which docs predate it.
