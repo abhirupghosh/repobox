@@ -2,7 +2,8 @@
 
 Repobox is an agent-native, terminal-only development environment platform. It keeps application processes on your machine while moving stateful dependencies into persistent, branch-scoped remote environments.
 
-The v0.1 implementation starts with PostgreSQL on PlanetScale and Docker Compose:
+The v0.1 implementation covers PostgreSQL on two control planes — PlanetScale and Xata — with
+Docker Compose. On the PlanetScale environments surface:
 
 - every Git branch receives isolated remote data, including `main`;
 - every detected Compose Postgres service can map to its own PlanetScale database;
@@ -24,7 +25,14 @@ cd repobox
 cargo install --path crates/repobox --locked
 ```
 
-Tagged releases are designed for:
+Note that `cargo install --path` overwrites `~/.cargo/bin/repobox` with a binary reporting the same `0.1.0` version string as the one it replaces, so `--version` cannot tell a source build from a stale install. To pin a known ref and keep the binary distinguishable, build instead of install:
+
+```sh
+git checkout <40-char sha>
+cargo build --release --locked --package repobox   # -> target/release/repobox
+```
+
+Neither of the following works yet — there is no tagged release, no Homebrew tap, and no `repobox` crate on crates.io. They describe the intended distribution once one is cut:
 
 ```sh
 cargo install repobox --locked
@@ -81,6 +89,21 @@ For unattended automation, set `PLANETSCALE_SERVICE_TOKEN_ID` and `PLANETSCALE_S
 Immediate commands emit one JSON envelope. Provider create/pull/resume operations, `run`, and log streams emit JSONL through a final `result` event. Data goes to stdout; diagnostics and structured errors go to stderr. Mutations return `undo_command` or an explicit `undo_reason`.
 
 See the [agent contract](docs/agent-contract.md) and `repobox help agents`.
+
+## Sandboxed stacks
+
+A second surface runs a multi-repo workspace as one stack. It is driven by
+`repobox.workspace.yml` — a separate strict document, with no migration from `.repobox.yml` — and
+adds `repobox stack up/down/status/url/exec/logs/restart`, plus `stack list --remote` and
+`stack prune` over branch-scoped sandboxes. Xata is the provider for preprod and ephemeral
+sandbox branches; PlanetScale stays the production control plane and backs `repobox pull`.
+
+`stack` ships in no tagged release. Get it with the pinned build above — `git checkout <40-char sha>` then `cargo build --release --locked --package repobox`, and invoke `target/release/repobox` explicitly. A consuming repo must commit that SHA; see the adoption standard below.
+
+- [Sandboxed stacks quickstart](docs/stack-quickstart.md) — **start here**: getting a binary with `stack`, agent entry, a worked manifest, and executed commands with exit codes
+- [Sandboxed stacks](docs/features/sandboxed-stacks.md) — design, scope, and phase gates
+- [Agent and automation contract](docs/agent-contract.md) — `stack` grammar, error codes, exits
+- [Adoption standard](docs/adoption-standard.md) — what a consuming repo's `TESTING-WITH-REPOBOX.md` must contain
 
 ## Existing and local data
 
