@@ -10,6 +10,7 @@
 
 ## Reference
 
+- [Sandboxed stacks quickstart](/docs/stack-quickstart.md): how to obtain a `stack`-capable binary (build from a pinned ref; there is no release), the two surfaces disambiguated, `agent-context` entry, a copyable workspace manifest, and executed commands with their exit codes.
 - [Architecture](/docs/architecture.md): crate boundaries, create/pull state machines, Compose and secret boundaries, TUI kernel, and hosted runtime seam.
 - [Configuration](/docs/configuration.md): strict `.repobox.yml` fields, bootstrapping, agent guides, and resolution.
 - [Agent contract](/docs/agent-contract.md): command grammar, JSON/JSONL, errors, exits, auth, jobs, and compatibility.
