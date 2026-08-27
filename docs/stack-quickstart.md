@@ -391,7 +391,7 @@ a crash.
 `stack exec` is the exception and worth knowing about early:
 
 ```sh
-"$REPOBOX" stack exec --json --no-input --repo /abs/path/to/workspace -- <command>
+"$REPOBOX" stack exec --json --no-input --repo /abs/path/to/workspace -- printenv APP_API_URL
 ```
 
 It takes **no binding argument** — argv goes after `--`, and passing a binding name first is a
