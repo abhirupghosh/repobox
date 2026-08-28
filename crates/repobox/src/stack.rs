@@ -1297,6 +1297,27 @@ fn image_runtime_from_persisted_status(
     context: &WorkspaceContext,
     status: &StackStatus,
 ) -> Result<Option<ComposeRuntime>> {
+    image_runtime_from_persisted_status_inner(context, status, true)
+}
+
+/// Reconstruct the image Compose project for `stack list` even when the
+/// current manifest no longer has that binding's `image:` block.
+///
+/// `stack down` must still refuse (`image_reference_incomplete`) so a live
+/// container is not reported stopped. Inventory only needs the project name
+/// and the persisted digest to run `docker compose ps`.
+fn image_runtime_for_local_inventory(
+    context: &WorkspaceContext,
+    status: &StackStatus,
+) -> Result<Option<ComposeRuntime>> {
+    image_runtime_from_persisted_status_inner(context, status, false)
+}
+
+fn image_runtime_from_persisted_status_inner(
+    context: &WorkspaceContext,
+    status: &StackStatus,
+    require_manifest_image: bool,
+) -> Result<Option<ComposeRuntime>> {
     let mut services = Vec::new();
     for binding in &status.bindings {
         if binding.binding.mode != BindingMode::Image {
@@ -1305,26 +1326,37 @@ fn image_runtime_from_persisted_status(
         let Some(digest) = binding.binding.image_digest.as_deref() else {
             continue;
         };
-        let Some(image) = context
+        let image = context
             .config
             .bindings
             .get(&binding.binding.name)
-            .and_then(|config| config.image.as_ref())
-        else {
-            // The stack state says this container is running, and the manifest
-            // that described it is gone. Skipping would report a clean
-            // `stack down` over a live container; refusing here leaves the
-            // stack state on disk so a restored manifest can still stop it.
-            return Err(StackErrorCode::ImageReferenceIncomplete.error(format!(
-                "image binding `{}` is recorded in the stack state but {} no longer describes its image; the stack state was kept so its container is not abandoned",
-                binding.binding.name,
-                workspace::WORKSPACE_FILE_NAME
-            )));
+            .and_then(|config| config.image.as_ref());
+        let (registry, repository) = match image {
+            Some(image) => (
+                image.registry.trim().to_owned(),
+                image.repository.trim().to_owned(),
+            ),
+            None if require_manifest_image => {
+                // The stack state says this container is running, and the
+                // manifest that described it is gone. Skipping would report a
+                // clean `stack down` over a live container; refusing here
+                // leaves the stack state on disk so a restored manifest can
+                // still stop it.
+                return Err(StackErrorCode::ImageReferenceIncomplete.error(format!(
+                    "image binding `{}` is recorded in the stack state but {} no longer describes its image; the stack state was kept so its container is not abandoned",
+                    binding.binding.name,
+                    workspace::WORKSPACE_FILE_NAME
+                )));
+            }
+            None => (
+                "persisted".to_owned(),
+                binding.binding.name.trim().to_owned(),
+            ),
         };
         services.push(ImageBindingService {
             name: binding.binding.name.clone(),
-            registry: image.registry.trim().to_owned(),
-            repository: image.repository.trim().to_owned(),
+            registry,
+            repository,
             digest: digest.to_owned(),
             environment: BTreeMap::new(),
             published_port: binding
@@ -4493,7 +4525,7 @@ async fn local_stack_is_running(
         return Ok(true);
     }
     let compose = persisted_compose_supervisor(context, state)?;
-    let image = image_runtime_from_persisted_status(context, &state.status)?;
+    let image = image_runtime_for_local_inventory(context, &state.status)?;
     runtime_inspect_is_running(compose.as_ref(), image.as_ref()).await
 }
 
@@ -11191,6 +11223,30 @@ services:
         assert!(
             super::image_runtime_from_persisted_status(&context, &image_only.status)
                 .expect("reconstruct image runtime from the persisted digest")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn list_inventory_inspects_image_runtime_after_manifest_image_block_is_gone() {
+        let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let context = workspace();
+        let mut status = super::sanitize_status(stack_status_from_table(
+            &status_table_with_private_metadata(),
+            &BTreeMap::new(),
+        ));
+        status.bindings[0].binding.mode = BindingMode::Image;
+        status.bindings[0].binding.image_digest = Some(digest.to_owned());
+
+        let error = super::image_runtime_from_persisted_status(&context, &status)
+            .expect_err("down still refuses when the manifest no longer describes the image");
+        assert_eq!(error.code, "image_reference_incomplete");
+
+        assert!(
+            super::image_runtime_for_local_inventory(&context, &status)
+                .expect(
+                    "list reconstructs the persisted image project without the current image block"
+                )
                 .is_some()
         );
     }
