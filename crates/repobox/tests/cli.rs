@@ -1538,9 +1538,10 @@ state: {}",
 fn stack_down_recovers_descendants_after_workload_exit() {
     let repository = lifecycle_workspace();
     let manifest_path = repository.path().join("repobox.workspace.yml");
+    // Redirect `>` truncates before write; publish via rename so readers never see an empty pidfile.
     let manifest = fs::read_to_string(&manifest_path).unwrap().replace(
         "trap 'exit 0' TERM INT; while :; do sleep 1; done",
-        "(trap '' TERM INT; while :; do sleep 1; done) & echo $! > descendant.pid; wait",
+        "(trap '' TERM INT; while :; do sleep 1; done) & echo $! > descendant.pid.tmp && mv descendant.pid.tmp descendant.pid; wait",
     );
     fs::write(manifest_path, manifest).unwrap();
     let state = start_lifecycle_stack(repository.path());
