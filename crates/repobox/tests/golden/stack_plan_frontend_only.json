@@ -200,6 +200,7 @@
     },
     "operation": "up",
     "provider_calls": [],
+    "runtime": null,
     "warnings": [],
     "workspace": "platform",
     "workspace_id": "<uuid>"

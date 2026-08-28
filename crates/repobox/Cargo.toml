@@ -31,6 +31,7 @@ repobox-process = { path = "../repobox-process", version = "0.2.0" }
 repobox-provider-planetscale = { path = "../repobox-provider-planetscale", version = "0.2.0" }
 repobox-provider-xata = { path = "../repobox-provider-xata", version = "0.2.0" }
 repobox-runtime-compose = { path = "../repobox-runtime-compose", version = "0.2.0" }
+repobox-runtime-modal = { path = "../repobox-runtime-modal", version = "0.2.0" }
 repobox-runtime-native = { path = "../repobox-runtime-native", version = "0.2.0" }
 reqwest.workspace = true
 rpassword.workspace = true
