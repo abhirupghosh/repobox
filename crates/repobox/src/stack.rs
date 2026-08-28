@@ -1349,8 +1349,12 @@ fn image_runtime_from_persisted_status_inner(
                 )));
             }
             None => (
-                "persisted".to_owned(),
-                binding.binding.name.trim().to_owned(),
+                // Inventory only needs a parseable Compose project for
+                // `docker compose -p <image-project> ps`. Binding names are
+                // not OCI repositories (uppercase / underscore are legal
+                // workspace names), so this reference is a constant.
+                "example.com".to_owned(),
+                "repobox-inventory".to_owned(),
             ),
         };
         services.push(ImageBindingService {
@@ -11235,6 +11239,7 @@ services:
             &status_table_with_private_metadata(),
             &BTreeMap::new(),
         ));
+        status.bindings[0].binding.name = "API_Service".to_owned();
         status.bindings[0].binding.mode = BindingMode::Image;
         status.bindings[0].binding.image_digest = Some(digest.to_owned());
 
@@ -11247,7 +11252,8 @@ services:
                 .expect(
                     "list reconstructs the persisted image project without the current image block"
                 )
-                .is_some()
+                .is_some(),
+            "uppercase / underscore binding names must not become the OCI repository"
         );
     }
 
