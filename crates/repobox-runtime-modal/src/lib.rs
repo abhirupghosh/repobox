@@ -93,13 +93,11 @@ impl ModalRuntime {
         for (launch_id, path, record) in
             list_hosted_records(&self.paths, self.workspace_id, &self.environment)?
         {
-            if let Some(sandbox_id) = record.sandbox_id.clone() {
-                invoke(
-                    "terminate",
-                    &sidecar_request(&launch_id, &record, Some(sandbox_id)),
-                )
-                .await?;
-            }
+            invoke(
+                "terminate",
+                &sidecar_request(&launch_id, &record, record.sandbox_id.clone()),
+            )
+            .await?;
             delete_hosted_record(&path)?;
             deleted.push(launch_id);
         }
@@ -125,26 +123,37 @@ impl ModalRuntime {
         }
         match invoke("create", &sidecar_request(&launch_id, &record, None)).await {
             Ok(created) => {
-                record.sandbox_id = Some(
-                    created
-                        .get("sandbox_id")
-                        .and_then(|value| value.as_str())
-                        .ok_or_else(|| {
-                            StackErrorCode::HostedSdkUnavailable
-                                .error("Modal sidecar create did not return a sandbox_id")
-                        })?
-                        .to_owned(),
-                );
-                if let Some(name) = created.get("sandbox_name").and_then(|value| value.as_str()) {
+                let sandbox_id = created
+                    .get("sandbox_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                let Some(sandbox_id) = sandbox_id else {
+                    if invoke("terminate", &sidecar_request(&launch_id, &record, None))
+                        .await
+                        .is_ok()
+                    {
+                        let _ = delete_hosted_record(&path);
+                    }
+                    return Err(StackErrorCode::HostedSdkUnavailable
+                        .error("Modal sidecar create did not return a sandbox_id"));
+                };
+                record.sandbox_id = Some(sandbox_id);
+                if let Some(name) = created
+                    .get("sandbox_name")
+                    .and_then(serde_json::Value::as_str)
+                {
                     record.sandbox_name = name.to_owned();
                 }
                 if let Err(error) = write_hosted_record(&path, &record) {
-                    let _ = invoke(
+                    if invoke(
                         "terminate",
                         &sidecar_request(&launch_id, &record, record.sandbox_id.clone()),
                     )
-                    .await;
-                    let _ = delete_hosted_record(&path);
+                    .await
+                    .is_ok()
+                    {
+                        let _ = delete_hosted_record(&path);
+                    }
                     return Err(error);
                 }
                 Ok(HostedLaunch {
@@ -154,7 +163,15 @@ impl ModalRuntime {
                 })
             }
             Err(error) => {
-                let _ = delete_hosted_record(&path);
+                if invoke(
+                    "terminate",
+                    &sidecar_request(&launch_id, &record, record.sandbox_id.clone()),
+                )
+                .await
+                .is_ok()
+                {
+                    let _ = delete_hosted_record(&path);
+                }
                 Err(error)
             }
         }
