@@ -1196,13 +1196,8 @@ fn stack_exec_interrupt_does_not_emit_result() {
     .expect("spawn long-running stack exec");
     let ready_deadline = Instant::now() + Duration::from_secs(20);
     while !ready.exists() {
-        if let Some(status) = child
-            .try_wait()
-            .expect("poll stack exec before interrupt")
-        {
-            panic!(
-                "stack exec exited before the child reached its interrupt barrier: {status}"
-            );
+        if let Some(status) = child.try_wait().expect("poll stack exec before interrupt") {
+            panic!("stack exec exited before the child reached its interrupt barrier: {status}");
         }
         assert!(
             Instant::now() < ready_deadline,
