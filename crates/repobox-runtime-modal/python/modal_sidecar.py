@@ -14,22 +14,28 @@ def fail(message: str) -> None:
     raise SystemExit(1)
 
 
-def recover_sandbox_id(request: dict) -> str | None:
+def recover_sandbox_id(request: dict) -> str:
     import modal
 
     name = request.get("sandbox_name")
     if not isinstance(name, str) or not name:
-        return None
+        fail("terminate requires sandbox_id or sandbox_name")
+    errors: list[str] = []
     try:
         for sandbox in modal.Sandbox.list():
-            if getattr(sandbox, "name", None) == name:
-                return sandbox.object_id
-    except Exception:
-        pass
+            object_id = getattr(sandbox, "object_id", None)
+            if object_id and getattr(sandbox, "name", None) == name:
+                return object_id
+    except Exception as exc:
+        errors.append(f"list: {exc}")
     try:
-        return modal.Sandbox.from_name("repobox-hosted", name).object_id
-    except Exception:
-        return None
+        object_id = modal.Sandbox.from_name("repobox-hosted", name).object_id
+        if object_id:
+            return object_id
+    except Exception as exc:
+        errors.append(f"from_name: {exc}")
+    detail = "; ".join(errors) if errors else f"sandbox `{name}` was not found"
+    fail(f"could not recover sandbox_id for `{name}`: {detail}")
 
 
 def main() -> None:
@@ -62,13 +68,12 @@ def main() -> None:
         emit({"ok": True, "verb": "create", "sandbox_id": sandbox.object_id, "sandbox_name": request.get("sandbox_name")})
         return
     if verb == "terminate":
-        sandbox_id = request.get("sandbox_id") or recover_sandbox_id(request)
+        sandbox_id = request.get("sandbox_id")
         if not sandbox_id:
-            emit({"ok": True, "verb": "terminate", "sandbox_id": None})
-            return
+            sandbox_id = recover_sandbox_id(request)
         try:
             modal.Sandbox.from_id(sandbox_id).terminate()
-        except Exception as exc:  # noqa: BLE001 - already-gone is success
+        except Exception as exc:  # noqa: BLE001 - already-gone is success only with a proven id
             message = str(exc).lower()
             if "not found" not in message and "notexist" not in message:
                 fail(f"terminate failed: {exc}")

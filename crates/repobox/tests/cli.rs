@@ -482,7 +482,7 @@ if verb == "reserve":
 elif verb == "create":
     print(json.dumps({"ok": True, "verb": "create", "sandbox_id": "sb-stub", "sandbox_name": request.get("sandbox_name")}))
 elif verb == "terminate":
-    print(json.dumps({"ok": True, "verb": "terminate", "sandbox_id": request.get("sandbox_id") or "sb-stub"}))
+    print(json.dumps({"ok": True, "verb": "terminate", "sandbox_id": request.get("sandbox_id")}))
 else:
     print(json.dumps({"ok": False, "error": "unsupported verb"}))
     sys.exit(1)
@@ -712,7 +712,7 @@ fn live_hosted_modal_down_terminates_reservation_without_sandbox_id() {
         serde_json::from_slice(&fs::read(&records[0]).unwrap()).unwrap();
     record["sandbox_id"] = serde_json::Value::Null;
     fs::write(&records[0], serde_json::to_vec_pretty(&record).unwrap()).unwrap();
-    isolated_command(directory.path())
+    let output = isolated_command(directory.path())
         .env("REPOBOX_MODAL_SIDECAR", &sidecar)
         .args([
             "stack",
@@ -722,9 +722,16 @@ fn live_hosted_modal_down_terminates_reservation_without_sandbox_id() {
             "--json",
             "--no-input",
         ])
-        .assert()
-        .success();
-    assert!(hosted_record_files(directory.path()).is_empty());
+        .output()
+        .unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_stack_error(
+        output.status.code().expect("process exited normally"),
+        &envelope,
+        2,
+        repobox_core::stack_errors::StackErrorCode::HostedSdkUnavailable,
+    );
+    assert_eq!(hosted_record_files(directory.path()).len(), 1);
     let terminate = fake_sidecar_log(&sidecar)
         .into_iter()
         .find(|entry| entry["verb"] == "terminate")
