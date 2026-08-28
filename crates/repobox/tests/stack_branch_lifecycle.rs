@@ -1030,3 +1030,125 @@ fn stack_branch_up_and_exec_rerun_gates_before_each_handoff() {
         );
     }
 }
+
+fn stack_exec_fixture() -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
+    let repository = repository();
+    let isolated = tempfile::tempdir().unwrap();
+    let isolated_root = isolated.path().canonicalize().unwrap();
+    let marker = repository.path().join("lifecycle-order");
+    install_live_shims(repository.path(), &marker);
+    (repository, isolated, isolated_root)
+}
+
+fn stack_exec_output(
+    repository: &Path,
+    isolated_root: &Path,
+    argv: &[&str],
+) -> std::process::Output {
+    command(repository, &repository.join("unexpected"))
+        .env("HOME", isolated_root.join("home"))
+        .env("XDG_CONFIG_HOME", isolated_root.join("config"))
+        .env("XDG_STATE_HOME", isolated_root.join("state"))
+        .env("XDG_CACHE_HOME", isolated_root.join("cache"))
+        .env_remove("REPOBOX_LOCAL")
+        .env_remove("REPOBOX_BRANCH")
+        .args([
+            "stack",
+            "exec",
+            "--environment",
+            "rbx-live",
+            "--json",
+            "--no-input",
+            "--",
+        ])
+        .args(argv)
+        .output()
+        .unwrap()
+}
+
+fn json_error_envelopes(stderr: &[u8]) -> Vec<serde_json::Value> {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|value| value.get("error").is_some())
+        .collect()
+}
+
+fn result_event(stdout: &[u8]) -> Option<serde_json::Value> {
+    json_lines(stdout)
+        .into_iter()
+        .find(|event| event["event"] == "result")
+}
+
+#[test]
+fn stack_exec_propagates_a_completed_child_exit_code() {
+    let (repository, isolated, isolated_root) = stack_exec_fixture();
+    let _isolated = isolated;
+    let output = stack_exec_output(repository.path(), &isolated_root, &["sh", "-c", "exit 7"]);
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result = result_event(&output.stdout).expect("completed child must emit a result event");
+    assert_eq!(result["data"]["exit_code"], 7);
+    assert!(
+        json_error_envelopes(&output.stderr).is_empty(),
+        "completed child must not print an error envelope: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn stack_exec_zero_exit_still_emits_result() {
+    let (repository, isolated, isolated_root) = stack_exec_fixture();
+    let _isolated = isolated;
+    let output = stack_exec_output(repository.path(), &isolated_root, &["sh", "-c", "exit 0"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result = result_event(&output.stdout).expect("successful child must emit a result event");
+    assert_eq!(result["data"]["exit_code"], 0);
+    assert!(
+        json_error_envelopes(&output.stderr).is_empty(),
+        "successful child must not print an error envelope: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn stack_exec_spawn_failure_stays_native_runtime_failed() {
+    let (repository, isolated, isolated_root) = stack_exec_fixture();
+    let _isolated = isolated;
+    let output = stack_exec_output(
+        repository.path(),
+        &isolated_root,
+        &["/no-such-repobox-stack-exec-binary"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        result_event(&output.stdout).is_none(),
+        "spawn failure must not emit a result event: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let errors = json_error_envelopes(&output.stderr);
+    assert_eq!(
+        errors.len(),
+        1,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(errors[0]["error"]["code"], "native_runtime_failed");
+}
