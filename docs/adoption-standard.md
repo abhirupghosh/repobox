@@ -172,7 +172,6 @@ Seed rows, verified against `d5cad80` on 2026-08-27:
 | `--hosted <binding>` | P4, deferred; no hosted runtime adapter, and today it fails with a confusing `unknown_template_reference` on `{url}` rather than a clean refusal | repobox#25, #61, #65 |
 | `--share tailscale` | parses, appears in `stack up --help` EXAMPLES, then is ignored: `ShareMode` is declared at `crates/repobox/src/cli.rs:365` and read nowhere else | `no issue — do not promise this` |
 | a nightly reaper for expired sandbox branches | variable-gated off in `abhirupghosh/platform`; scheduled runs are skipped and would still be dry-run | repobox#58 |
-| `off.tier_override.storage` suppressing storage validation (Neura fullstack) | writes root-level `storage.tier` while the app reads `infrastructure.storage.tier`, so it is silently inert — dropped, not misapplied. An off blob boots anyway: platform#704 made `S3_ENDPOINT_URL` optional. | repobox#222 |
 
 Fails review if: a capability named in §1–§3 also appears here; a shipped-but-unconfigured flag is
 filed here instead of §3.
