@@ -70,15 +70,60 @@
       "type": "object"
     },
     "GuardCode": {
-      "description": "The five named guards (§3.3) that can force a binding's mode.",
+      "description": "Named guards that can force a binding's mode.",
       "enum": [
         "shared_temporal_refused",
         "migration_against_shared_data_refused",
         "redis_never_shared",
         "nats_required_for_outbox",
-        "shared_frontend_is_shared"
+        "shared_frontend_is_shared",
+        "hosted_modal_forces_local_code"
       ],
       "type": "string"
+    },
+    "HostedRuntimeInfo": {
+      "description": "Whole-stack hosted runtime selected for a plan or status snapshot.\n\nIds and URLs are always present and JSON `null` until a launch record and\ntunnels exist. Location is `sandbox` for Modal; it is not a `BindingMode`.",
+      "properties": {
+        "driver": {
+          "type": "string"
+        },
+        "gateway_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "location": {
+          "type": "string"
+        },
+        "minio_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sandbox_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sandbox_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "driver",
+        "location",
+        "sandbox_id",
+        "sandbox_name",
+        "gateway_url",
+        "minio_url"
+      ],
+      "type": "object"
     },
     "IsolationPlan": {
       "description": "The isolation namespace and the env vars that project it (§3.2).",
@@ -223,6 +268,16 @@
     "isolation": {
       "$ref": "#/$defs/IsolationPlan"
     },
+    "runtime": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/HostedRuntimeInfo"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "workspace": {
       "type": "string"
     }
@@ -231,7 +286,8 @@
     "workspace",
     "environment",
     "bindings",
-    "isolation"
+    "isolation",
+    "runtime"
   ],
   "title": "StackStatus",
   "type": "object"

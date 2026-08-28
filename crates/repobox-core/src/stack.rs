@@ -106,7 +106,7 @@ pub enum EnvLayer {
     Attachment,
 }
 
-/// The five named guards (§3.3) that can force a binding's mode.
+/// Named guards that can force a binding's mode.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GuardCode {
@@ -115,6 +115,7 @@ pub enum GuardCode {
     RedisNeverShared,
     NatsRequiredForOutbox,
     SharedFrontendIsShared,
+    HostedModalForcesLocalCode,
 }
 
 impl GuardCode {
@@ -126,6 +127,7 @@ impl GuardCode {
             GuardCode::RedisNeverShared => "redis_never_shared",
             GuardCode::NatsRequiredForOutbox => "nats_required_for_outbox",
             GuardCode::SharedFrontendIsShared => "shared_frontend_is_shared",
+            GuardCode::HostedModalForcesLocalCode => "hosted_modal_forces_local_code",
         }
     }
 }
@@ -198,6 +200,24 @@ pub struct StackWarning {
     pub suggestion: Option<String>,
 }
 
+/// Whole-stack hosted runtime selected for a plan or status snapshot.
+///
+/// Ids and URLs are always present and JSON `null` until a launch record and
+/// tunnels exist. Location is `sandbox` for Modal; it is not a `BindingMode`.
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct HostedRuntimeInfo {
+    pub driver: String,
+    pub location: String,
+    #[schemars(with = "RequiredNull<String>")]
+    pub sandbox_id: Option<String>,
+    #[schemars(with = "RequiredNull<String>")]
+    pub sandbox_name: Option<String>,
+    #[schemars(with = "RequiredNull<String>")]
+    pub gateway_url: Option<String>,
+    #[schemars(with = "RequiredNull<String>")]
+    pub minio_url: Option<String>,
+}
+
 /// The full plan a `repobox stack` mutation would execute.
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct StackPlan {
@@ -211,6 +231,8 @@ pub struct StackPlan {
     pub warnings: Vec<StackWarning>,
     pub provider_calls: Vec<PlannedCall>,
     pub generated_artifacts: Vec<String>,
+    #[schemars(with = "RequiredNull<HostedRuntimeInfo>")]
+    pub runtime: Option<HostedRuntimeInfo>,
 }
 
 /// The observed health of a binding at status time.
@@ -243,6 +265,8 @@ pub struct StackStatus {
     pub environment: String,
     pub bindings: Vec<StackStatusBinding>,
     pub isolation: IsolationPlan,
+    #[schemars(with = "RequiredNull<HostedRuntimeInfo>")]
+    pub runtime: Option<HostedRuntimeInfo>,
 }
 
 #[cfg(test)]
@@ -289,6 +313,10 @@ mod tests {
                 GuardCode::SharedFrontendIsShared,
                 "shared_frontend_is_shared",
             ),
+            (
+                GuardCode::HostedModalForcesLocalCode,
+                "hosted_modal_forces_local_code",
+            ),
         ];
         for (code, expected) in cases {
             assert_eq!(to_string(&code), expected);
@@ -304,6 +332,7 @@ mod tests {
             GuardCode::RedisNeverShared.as_str(),
             GuardCode::NatsRequiredForOutbox.as_str(),
             GuardCode::SharedFrontendIsShared.as_str(),
+            GuardCode::HostedModalForcesLocalCode.as_str(),
         ];
         let unique: std::collections::BTreeSet<_> = values.iter().collect();
         assert_eq!(unique.len(), values.len());
@@ -359,6 +388,7 @@ mod tests {
                 resource: "acme/main".to_string(),
             }],
             generated_artifacts: vec![".repobox/stack.env".to_string()],
+            runtime: None,
         }
     }
 
@@ -472,6 +502,71 @@ mod tests {
             "detail",
         ] {
             assert!(required.contains(&key), "{key} must be in `required`");
+        }
+    }
+
+    #[test]
+    fn hosted_runtime_ids_are_required_and_nullable_in_schema() {
+        let schema = schemars::schema_for!(HostedRuntimeInfo);
+        let value = serde_json::to_value(&schema).unwrap();
+        let required: Vec<&str> = value["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for key in [
+            "driver",
+            "location",
+            "sandbox_id",
+            "sandbox_name",
+            "gateway_url",
+            "minio_url",
+        ] {
+            assert!(required.contains(&key), "{key} must be in `required`");
+        }
+        for key in ["sandbox_id", "sandbox_name", "gateway_url", "minio_url"] {
+            let ty = &value["properties"][key]["type"];
+            assert!(
+                ty.as_array().unwrap().iter().any(|v| v == "null"),
+                "{key} must still accept null"
+            );
+        }
+
+        let info = HostedRuntimeInfo {
+            driver: "modal".to_owned(),
+            location: "sandbox".to_owned(),
+            sandbox_id: None,
+            sandbox_name: None,
+            gateway_url: None,
+            minio_url: None,
+        };
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(json["driver"], "modal");
+        assert_eq!(json["location"], "sandbox");
+        for key in ["sandbox_id", "sandbox_name", "gateway_url", "minio_url"] {
+            assert!(json[key].is_null(), "{key} must serialize as null");
+        }
+
+        for schema in [
+            serde_json::to_value(schemars::schema_for!(StackPlan)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(StackStatus)).unwrap(),
+        ] {
+            let required: Vec<&str> = schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert!(
+                required.contains(&"runtime"),
+                "runtime must be in `required`"
+            );
+            let any_of = schema["properties"]["runtime"]["anyOf"].as_array().unwrap();
+            assert!(
+                any_of.iter().any(|s| s["type"] == "null"),
+                "runtime must still accept null"
+            );
         }
     }
 }

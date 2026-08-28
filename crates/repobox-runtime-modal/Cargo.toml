@@ -1,0 +1,17 @@
+[package]
+name = "repobox-runtime-modal"
+description = "Modal hosted runtime adapter for Repobox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+repobox-core = { path = "../repobox-core", version = "0.2.0" }
+
+[lints]
+workspace = true
