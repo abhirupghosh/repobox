@@ -265,7 +265,10 @@ async fn stack_command_with_factory(
         if let StackCommand::Up(args) = &command {
             let mut peek = args.clone();
             let hosted = crate::stack::take_hosted_runtime(&workspace.config, &mut peek)?;
-            crate::stack::refuse_unimplemented_hosted_launch(cli.dry_run, hosted)?;
+            if hosted == Some(repobox_runtime_modal::HostedRuntimeSelector::Modal) && !cli.dry_run {
+                return crate::stack::dispatch(cli, output, repository, command, cancellation)
+                    .await;
+            }
         }
         if !crate::stack::command_requests_workspace_branch(&workspace.config, &command) {
             return crate::stack::dispatch(cli, output, repository, command, cancellation).await;
