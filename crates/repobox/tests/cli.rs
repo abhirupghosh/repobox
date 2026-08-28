@@ -262,10 +262,22 @@ fn json_version_uses_the_stable_envelope() {
     if env!("REPOBOX_GIT_SHA").is_empty() {
         assert_eq!(value["data"].get("git_sha"), None);
     } else {
-        assert_eq!(value["data"]["git_sha"], env!("REPOBOX_GIT_SHA"));
+        let git_sha = env!("REPOBOX_GIT_SHA");
+        assert_eq!(value["data"]["git_sha"], git_sha);
         assert!(
-            env!("REPOBOX_VERSION").contains(env!("REPOBOX_GIT_SHA")),
+            git_sha.len() == 12
+                && git_sha
+                    .chars()
+                    .all(|character| character.is_ascii_hexdigit()),
+            "embedded git sha must be the 12-char HEAD hex, not a dirty suffix: {git_sha:?}"
+        );
+        assert!(
+            env!("REPOBOX_VERSION").contains(git_sha),
             "embedded --version must include the compile-time git sha"
+        );
+        assert!(
+            !env!("REPOBOX_VERSION").contains("-dirty"),
+            "embedded --version must not advertise a dirty suffix"
         );
     }
 }
@@ -291,6 +303,24 @@ fn plain_version_embeds_package_version_and_compile_time_git_sha() {
         stdout.contains(env!("CARGO_PKG_VERSION")),
         "plain --version stdout {stdout:?} must include the package version"
     );
+    assert!(
+        !stdout.contains("-dirty"),
+        "plain --version stdout {stdout:?} must not advertise a dirty suffix"
+    );
+    if !env!("REPOBOX_GIT_SHA").is_empty() {
+        let git_sha = env!("REPOBOX_GIT_SHA");
+        assert!(
+            git_sha.len() == 12
+                && git_sha
+                    .chars()
+                    .all(|character| character.is_ascii_hexdigit()),
+            "embedded git sha must be the 12-char HEAD hex, not a dirty suffix: {git_sha:?}"
+        );
+        assert!(
+            stdout.contains(git_sha),
+            "plain --version stdout {stdout:?} must include the compile-time git sha"
+        );
+    }
 }
 
 #[test]
