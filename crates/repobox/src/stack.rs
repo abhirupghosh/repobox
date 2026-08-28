@@ -12,9 +12,10 @@ use repobox_core::output::PlannedCall;
 use repobox_core::paths::RepoboxPaths;
 use repobox_core::provider::{DatabaseProvider, ObservedBranch};
 use repobox_core::redaction::SecretRedactor;
+use repobox_core::runtime::RuntimeDriver;
 use repobox_core::stack::{
     BindingHealth, BindingKind, BindingMode, EnvAssignment, EnvLayer, GuardApplication, GuardCode,
-    HostedRuntimeInfo, IsolationPlan, ModeSource, StackBinding, StackPlan, StackStatus,
+    HostedRuntimeInfo, IsolationPlan, ModeSource, StackBinding, StackList, StackPlan, StackStatus,
     StackStatusBinding, StackWarning,
 };
 use repobox_core::stack_errors::StackErrorCode;
@@ -1292,10 +1293,31 @@ async fn stop_started_image_runtime(runtime: Option<&ComposeRuntime>) -> Result<
     }
 }
 
-async fn stop_image_bindings_from_status(
+fn image_runtime_from_persisted_status(
     context: &WorkspaceContext,
     status: &StackStatus,
-) -> Result<()> {
+) -> Result<Option<ComposeRuntime>> {
+    image_runtime_from_persisted_status_inner(context, status, true)
+}
+
+/// Reconstruct the image Compose project for `stack list` even when the
+/// current manifest no longer has that binding's `image:` block.
+///
+/// `stack down` must still refuse (`image_reference_incomplete`) so a live
+/// container is not reported stopped. Inventory only needs the project name
+/// and the persisted digest to run `docker compose ps`.
+fn image_runtime_for_local_inventory(
+    context: &WorkspaceContext,
+    status: &StackStatus,
+) -> Result<Option<ComposeRuntime>> {
+    image_runtime_from_persisted_status_inner(context, status, false)
+}
+
+fn image_runtime_from_persisted_status_inner(
+    context: &WorkspaceContext,
+    status: &StackStatus,
+    require_manifest_image: bool,
+) -> Result<Option<ComposeRuntime>> {
     let mut services = Vec::new();
     for binding in &status.bindings {
         if binding.binding.mode != BindingMode::Image {
@@ -1304,26 +1326,41 @@ async fn stop_image_bindings_from_status(
         let Some(digest) = binding.binding.image_digest.as_deref() else {
             continue;
         };
-        let Some(image) = context
+        let image = context
             .config
             .bindings
             .get(&binding.binding.name)
-            .and_then(|config| config.image.as_ref())
-        else {
-            // The stack state says this container is running, and the manifest
-            // that described it is gone. Skipping would report a clean
-            // `stack down` over a live container; refusing here leaves the
-            // stack state on disk so a restored manifest can still stop it.
-            return Err(StackErrorCode::ImageReferenceIncomplete.error(format!(
-                "image binding `{}` is recorded in the stack state but {} no longer describes its image; the stack state was kept so its container is not abandoned",
-                binding.binding.name,
-                workspace::WORKSPACE_FILE_NAME
-            )));
+            .and_then(|config| config.image.as_ref());
+        let (registry, repository) = match image {
+            Some(image) => (
+                image.registry.trim().to_owned(),
+                image.repository.trim().to_owned(),
+            ),
+            None if require_manifest_image => {
+                // The stack state says this container is running, and the
+                // manifest that described it is gone. Skipping would report a
+                // clean `stack down` over a live container; refusing here
+                // leaves the stack state on disk so a restored manifest can
+                // still stop it.
+                return Err(StackErrorCode::ImageReferenceIncomplete.error(format!(
+                    "image binding `{}` is recorded in the stack state but {} no longer describes its image; the stack state was kept so its container is not abandoned",
+                    binding.binding.name,
+                    workspace::WORKSPACE_FILE_NAME
+                )));
+            }
+            None => (
+                // Inventory only needs a parseable Compose project for
+                // `docker compose -p <image-project> ps`. Binding names are
+                // not OCI repositories (uppercase / underscore are legal
+                // workspace names), so this reference is a constant.
+                "example.com".to_owned(),
+                "repobox-inventory".to_owned(),
+            ),
         };
         services.push(ImageBindingService {
             name: binding.binding.name.clone(),
-            registry: image.registry.trim().to_owned(),
-            repository: image.repository.trim().to_owned(),
+            registry,
+            repository,
             digest: digest.to_owned(),
             environment: BTreeMap::new(),
             published_port: binding
@@ -1334,11 +1371,23 @@ async fn stop_image_bindings_from_status(
         });
     }
     if services.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    compose_runtime_for_image_bindings(context, &status.environment, services)?
-        .stop_quiet()
-        .await
+    Ok(Some(compose_runtime_for_image_bindings(
+        context,
+        &status.environment,
+        services,
+    )?))
+}
+
+async fn stop_image_bindings_from_status(
+    context: &WorkspaceContext,
+    status: &StackStatus,
+) -> Result<()> {
+    match image_runtime_from_persisted_status(context, status)? {
+        Some(runtime) => runtime.stop_quiet().await,
+        None => Ok(()),
+    }
 }
 
 fn resolve_image_digest(image: &workspace::ImageBindingConfig) -> Result<String> {
@@ -4425,6 +4474,77 @@ fn read_stack_state(path: &Path) -> Result<PersistedStackState> {
     })?;
     validate_persisted_state(&state)?;
     Ok(state)
+}
+
+fn read_stack_state_if_present(path: &Path) -> Result<Option<PersistedStackState>> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(_) => Ok(Some(read_stack_state(path)?)),
+        Err(error) => Err(invalid_stack_state(format!(
+            "could not inspect durable stack state {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// Native `running` from `LiveExact` supervisor or workload liveness.
+///
+/// Incomplete cleanup journals and recorded image digests are leftover
+/// metadata, not a live stack. Compose-only and image-only stacks persist no
+/// Native supervisors; those are inspected via `docker compose ps`.
+fn local_supervised_stack_is_running(state: &PersistedStackState) -> Result<bool> {
+    for process in &state.processes {
+        if matches!(
+            observe_persisted_supervisor(process)?,
+            PersistedSupervisorObservation::LiveExact
+        ) || persisted_workload_is_live_exact(process)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn persisted_workload_is_live_exact(process: &PersistedProcessState) -> Result<bool> {
+    let Some(pid) = process.workload_pid else {
+        return Ok(false);
+    };
+    let Some(expected) = process.workload_start_identity.as_deref() else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        observed_process_start_identity(pid)?,
+        Some(observed) if observed == expected
+    ))
+}
+
+async fn runtime_inspect_is_running(
+    compose: Option<&RuntimeSupervisor>,
+    image: Option<&ComposeRuntime>,
+) -> Result<bool> {
+    if let Some(supervisor) = compose {
+        for (_, status) in supervisor.status_all().await? {
+            if status.running {
+                return Ok(true);
+            }
+        }
+    }
+    if let Some(runtime) = image {
+        return Ok(runtime.status().await?.running);
+    }
+    Ok(false)
+}
+
+async fn local_stack_is_running(
+    context: &WorkspaceContext,
+    state: &PersistedStackState,
+) -> Result<bool> {
+    if local_supervised_stack_is_running(state)? {
+        return Ok(true);
+    }
+    let compose = persisted_compose_supervisor(context, state)?;
+    let image = image_runtime_for_local_inventory(context, &state.status)?;
+    runtime_inspect_is_running(compose.as_ref(), image.as_ref()).await
 }
 
 fn write_stack_state(path: &Path, state: &PersistedStackState) -> Result<()> {
@@ -8698,6 +8818,34 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 Some("restart the same runtime instance again".to_owned()),
             )
         }
+        StackCommand::List(args) if !args.remote => {
+            let environment =
+                selected_environment(repository, args.environment.environment.as_deref(), false)
+                    .await?;
+            let state_path = stack_state_path(&context, &environment);
+            let state = match fs::symlink_metadata(&state_path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(invalid_stack_state(format!(
+                        "could not inspect durable stack state {}: {error}",
+                        state_path.display()
+                    )));
+                }
+                Ok(_) => with_stack_lock(&state_path, || read_stack_state_if_present(&state_path))?,
+            };
+            let running = match state {
+                None => false,
+                Some(state) => local_stack_is_running(&context, &state).await?,
+            };
+            output.data(
+                "stack list",
+                &StackList {
+                    workspace: context.config.workspace.name.clone(),
+                    environment,
+                    running,
+                },
+            )
+        }
         other => {
             let verb = match other {
                 StackCommand::List(_) => "list",
@@ -8750,6 +8898,8 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::future::Future;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::pin::Pin;
     #[cfg(unix)]
@@ -8768,7 +8918,7 @@ mod tests {
     };
     use repobox_core::stack::{
         BindingHealth, BindingKind, BindingMode, EnvLayer, GuardApplication, GuardCode,
-        IsolationPlan, ModeSource, StackBinding, StackStatus,
+        IsolationPlan, ModeSource, StackBinding, StackList, StackStatus,
     };
     use repobox_core::stack_errors::StackErrorCode;
     use repobox_core::workspace::{
@@ -10945,6 +11095,304 @@ services:
         let _: StackStatus =
             serde_json::from_value(json["data"].clone()).expect("deserialize AX-3 status data");
         assert!(!json.to_string().contains(STATUS_PRIVATE_SENTINEL));
+    }
+
+    #[test]
+    fn stack_list_json_uses_three_field_inventory_shape() {
+        let list = StackList {
+            workspace: "demo".to_owned(),
+            environment: "sandbox-demo".to_owned(),
+            running: false,
+        };
+        let envelope = SuccessEnvelope::new("stack list", list);
+        let json = serde_json::to_value(&envelope).expect("serialize list envelope");
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["command"], "stack list");
+        assert_eq!(
+            json["data"],
+            serde_json::json!({
+                "workspace": "demo",
+                "environment": "sandbox-demo",
+                "running": false
+            })
+        );
+
+        let committed: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/schemas/stack-list-v1.json"
+        )))
+        .expect("parse committed stack list schema");
+        let generated = serde_json::to_value(schemars::schema_for!(StackList))
+            .expect("serialize generated stack list schema");
+        assert_eq!(generated, committed, "stack list schema drifted");
+        let data = json["data"].as_object().expect("list data object");
+        let schema_properties = committed["properties"]
+            .as_object()
+            .expect("schema root properties");
+        assert_eq!(
+            data.keys().collect::<BTreeSet<_>>(),
+            schema_properties.keys().collect::<BTreeSet<_>>()
+        );
+    }
+
+    #[test]
+    fn local_list_treats_missing_and_dead_state_as_not_running() {
+        let directory = tempdir().expect("create temporary state directory");
+        let state_path = directory.path().join("stack/state.json");
+        assert!(
+            super::read_stack_state_if_present(&state_path)
+                .expect("missing state is not an error")
+                .is_none()
+        );
+
+        let status = super::sanitize_status(stack_status_from_table(
+            &status_table_with_private_metadata(),
+            &BTreeMap::new(),
+        ));
+        let state = super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-000000000009".to_owned(),
+            launch_complete: true,
+            status,
+            processes: vec![super::PersistedProcessState {
+                binding: "api".to_owned(),
+                launch_token_sha256: "0".repeat(64),
+                phase: super::PersistedProcessPhase::Running,
+                supervisor_pid: Some(4242),
+                process_group_id: Some(4242),
+                supervisor_start_identity: Some("linux-starttime:123".to_owned()),
+                workload_pid: Some(4243),
+                workload_start_identity: Some("linux-starttime:124".to_owned()),
+                started_at_unix_ms: Some(1),
+                native_control: None,
+            }],
+            runtimes: Vec::new(),
+            recorded_at_unix_ms: 2,
+        };
+        assert!(
+            !super::local_supervised_stack_is_running(&state)
+                .expect("dead recorded pids are not running")
+        );
+
+        let mut leftover = state_with_compose_cleanup_authority();
+        leftover.launch_complete = true;
+        leftover.processes = state.processes;
+        leftover.runtimes[0].cleanup_complete = false;
+        assert!(
+            !super::local_supervised_stack_is_running(&leftover)
+                .expect("incomplete cleanup without a live supervisor is not running")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_running_includes_orphaned_live_exact_workloads() {
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exec sleep 60")
+            .spawn()
+            .expect("spawn orphaned workload");
+        let pid = child.id();
+        let identity = match super::process_start_identity(pid) {
+            Ok(identity) => identity,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("workload identity: {error}");
+            }
+        };
+        let status = super::sanitize_status(stack_status_from_table(
+            &status_table_with_private_metadata(),
+            &BTreeMap::new(),
+        ));
+        let state = super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-00000000000c".to_owned(),
+            launch_complete: true,
+            status,
+            processes: vec![super::PersistedProcessState {
+                binding: "api".to_owned(),
+                launch_token_sha256: "0".repeat(64),
+                phase: super::PersistedProcessPhase::Running,
+                supervisor_pid: Some(4242),
+                process_group_id: Some(4242),
+                supervisor_start_identity: Some("linux-starttime:123".to_owned()),
+                workload_pid: Some(pid),
+                workload_start_identity: Some(identity),
+                started_at_unix_ms: Some(1),
+                native_control: None,
+            }],
+            runtimes: Vec::new(),
+            recorded_at_unix_ms: 2,
+        };
+        let running = super::local_supervised_stack_is_running(&state);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            running.expect("orphaned LiveExact workload is still a running stack"),
+            "a live workload must keep stack list running after the supervisor is gone"
+        );
+    }
+
+    #[test]
+    fn compose_only_and_image_only_stacks_persist_no_native_supervisors() {
+        let context = workspace();
+        let compose_only = state_with_compose_cleanup_authority();
+        assert!(
+            compose_only.processes.is_empty(),
+            "Compose-only stacks do not journal Native supervisors"
+        );
+        assert!(
+            !super::local_supervised_stack_is_running(&compose_only)
+                .expect("empty processes are not a live Native stack")
+        );
+        assert!(
+            super::persisted_compose_supervisor(&context, &compose_only)
+                .expect("rebuild Compose driver from persisted runtimes")
+                .is_some()
+        );
+
+        let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut context = workspace();
+        with_api_image(&mut context.config, digest);
+        let mut status = super::sanitize_status(stack_status_from_table(
+            &status_table_with_private_metadata(),
+            &BTreeMap::new(),
+        ));
+        status.bindings[0].binding.mode = BindingMode::Image;
+        let image_without_digest = super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-00000000000a".to_owned(),
+            launch_complete: true,
+            status: status.clone(),
+            processes: Vec::new(),
+            runtimes: Vec::new(),
+            recorded_at_unix_ms: 3,
+        };
+        assert!(
+            super::image_runtime_from_persisted_status(&context, &image_without_digest.status)
+                .expect("image mode without a digest was never started")
+                .is_none()
+        );
+
+        status.bindings[0].binding.image_digest = Some(digest.to_owned());
+        let image_only = super::PersistedStackState {
+            status,
+            ..image_without_digest
+        };
+        assert!(
+            image_only.processes.is_empty() && image_only.runtimes.is_empty(),
+            "image-only stacks persist digest-pinned bindings, not Native or Compose journals"
+        );
+        assert!(
+            !super::local_supervised_stack_is_running(&image_only)
+                .expect("recorded image digest is leftover metadata, not liveness")
+        );
+        assert!(
+            super::image_runtime_from_persisted_status(&context, &image_only.status)
+                .expect("reconstruct image runtime from the persisted digest")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn list_inventory_inspects_image_runtime_after_manifest_image_block_is_gone() {
+        let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let context = workspace();
+        let mut status = super::sanitize_status(stack_status_from_table(
+            &status_table_with_private_metadata(),
+            &BTreeMap::new(),
+        ));
+        status.bindings[0].binding.name = "API_Service".to_owned();
+        status.bindings[0].binding.mode = BindingMode::Image;
+        status.bindings[0].binding.image_digest = Some(digest.to_owned());
+
+        let error = super::image_runtime_from_persisted_status(&context, &status)
+            .expect_err("down still refuses when the manifest no longer describes the image");
+        assert_eq!(error.code, "image_reference_incomplete");
+
+        assert!(
+            super::image_runtime_for_local_inventory(&context, &status)
+                .expect(
+                    "list reconstructs the persisted image project without the current image block"
+                )
+                .is_some(),
+            "uppercase / underscore binding names must not become the OCI repository"
+        );
+    }
+
+    #[cfg(unix)]
+    fn fake_compose_ps_docker(state: &str) -> (tempfile::TempDir, PathBuf) {
+        let script = format!(
+            "#!/bin/sh\nset -eu\ncat >/dev/null\ncase \" $* \" in\n  *\" ps \"*)\n    printf '%s\\n' '{{\"Service\":\"api\",\"State\":\"{state}\",\"Health\":\"\"}}'\n    ;;\nesac\nexit 0\n"
+        );
+        let temporary = tempdir().expect("fake docker directory");
+        let docker = temporary.path().join("docker");
+        fs::write(&docker, script).expect("write fake docker");
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).expect("chmod fake docker");
+        (temporary, docker)
+    }
+
+    #[cfg(unix)]
+    fn image_only_list_state() -> (
+        tempfile::TempDir,
+        WorkspaceContext,
+        super::PersistedStackState,
+    ) {
+        let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let directory = tempdir().expect("workspace tempdir");
+        let manifest = directory.path().join("repobox.workspace.yml");
+        fs::write(&manifest, WORKSPACE_FIXTURE).expect("write workspace fixture");
+        let mut context = WorkspaceContext::load(directory.path()).expect("load workspace context");
+        with_api_image(&mut context.config, digest);
+        let mut status = super::sanitize_status(stack_status_from_table(
+            &status_table_with_private_metadata(),
+            &BTreeMap::new(),
+        ));
+        status.bindings[0].binding.mode = BindingMode::Image;
+        status.bindings[0].binding.image_digest = Some(digest.to_owned());
+        let state = super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-00000000000b".to_owned(),
+            launch_complete: true,
+            status,
+            processes: Vec::new(),
+            runtimes: Vec::new(),
+            recorded_at_unix_ms: 4,
+        };
+        (directory, context, state)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_running_follows_live_compose_ps_not_recorded_metadata() {
+        let (_workspace, context, state) = image_only_list_state();
+        assert!(
+            !super::local_supervised_stack_is_running(&state)
+                .expect("image-only state has no Native supervisors")
+        );
+
+        let (_keep_running, running_docker) = fake_compose_ps_docker("running");
+        let running = super::image_runtime_from_persisted_status(&context, &state.status)
+            .expect("reconstruct image runtime")
+            .expect("digest-pinned image binding")
+            .with_docker_program(&running_docker);
+        assert!(
+            super::runtime_inspect_is_running(None, Some(&running))
+                .await
+                .expect("live compose ps running")
+        );
+
+        let (_keep_exited, exited_docker) = fake_compose_ps_docker("exited");
+        let exited = super::image_runtime_from_persisted_status(&context, &state.status)
+            .expect("reconstruct image runtime")
+            .expect("digest-pinned image binding")
+            .with_docker_program(&exited_docker);
+        assert!(
+            !super::runtime_inspect_is_running(None, Some(&exited))
+                .await
+                .expect("exited compose ps is not running")
+        );
     }
 
     #[test]

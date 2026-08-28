@@ -2478,6 +2478,7 @@ fn contract_schemas() -> serde_json::Value {
         "dry_run": schemars::schema_for!(repobox_core::output::DryRunPlan),
         "stack_plan": schemars::schema_for!(repobox_core::stack::StackPlan),
         "stack_status": schemars::schema_for!(repobox_core::stack::StackStatus),
+        "stack_list": schemars::schema_for!(repobox_core::stack::StackList),
     })
 }
 

@@ -4,8 +4,19 @@ All notable changes to Repobox will be documented here.
 
 ## Unreleased
 
+### Added
+
+- Bare `repobox stack list` reports this workspace and environment's local
+  running inventory (`workspace`, `environment`, `running`) as a one-shot
+  SuccessEnvelope. A cold workspace succeeds with `running: false`.
+  `stack list --remote` is unchanged.
+
 ### Fixed
 
+- Bare `stack list` reports `running: true` when a `LiveExact` native supervisor
+  or workload is alive, or a persisted Compose/image runtime reports
+  `docker compose ps` state `running`. Incomplete cleanup journals and recorded
+  image digests stay leftover metadata.
 - Download private GitHub Release archives through the GitHub assets API when
   `GH_TOKEN` or `GITHUB_TOKEN` is set (`GET /repos/.../releases/assets/{id}`
   with `Accept: application/octet-stream`). The public `releases/download` URL
