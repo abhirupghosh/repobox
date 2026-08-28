@@ -8,9 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
 
 fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1045,13 +1047,38 @@ fn stack_exec_output(
     isolated_root: &Path,
     argv: &[&str],
 ) -> std::process::Output {
-    command(repository, &repository.join("unexpected"))
+    stack_exec_std_command(repository, isolated_root, argv)
+        .output()
+        .unwrap()
+}
+
+fn stack_exec_std_command(
+    repository: &Path,
+    isolated_root: &Path,
+    argv: &[&str],
+) -> std::process::Command {
+    let _ = command(repository, &repository.join("unexpected"));
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin!("repobox"));
+    command
+        .current_dir(repository)
         .env("HOME", isolated_root.join("home"))
         .env("XDG_CONFIG_HOME", isolated_root.join("config"))
         .env("XDG_STATE_HOME", isolated_root.join("state"))
         .env("XDG_CACHE_HOME", isolated_root.join("cache"))
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                repository.join("bin").display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("REPOBOX_NO_UPDATE_CHECK", "1")
+        .env_remove("REPOBOX_ENV")
         .env_remove("REPOBOX_LOCAL")
         .env_remove("REPOBOX_BRANCH")
+        .env_remove("XATA_API_KEY")
+        .env_remove("REPOBOX_XATA_API_KEY")
         .args([
             "stack",
             "exec",
@@ -1061,9 +1088,8 @@ fn stack_exec_output(
             "--no-input",
             "--",
         ])
-        .args(argv)
-        .output()
-        .unwrap()
+        .args(argv);
+    command
 }
 
 fn json_error_envelopes(stderr: &[u8]) -> Vec<serde_json::Value> {
@@ -1151,4 +1177,88 @@ fn stack_exec_spawn_failure_stays_native_runtime_failed() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(errors[0]["error"]["code"], "native_runtime_failed");
+}
+
+#[test]
+fn stack_exec_interrupt_does_not_emit_result() {
+    let (repository, isolated, isolated_root) = stack_exec_fixture();
+    let _isolated = isolated;
+    let ready = repository.path().join("exec-interrupt-ready");
+    let ready_script = format!(": > '{}'; exec sleep 60", ready.display());
+    let mut child = stack_exec_std_command(
+        repository.path(),
+        &isolated_root,
+        &["sh", "-c", &ready_script],
+    )
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .expect("spawn long-running stack exec");
+    let ready_deadline = Instant::now() + Duration::from_secs(20);
+    while !ready.exists() {
+        if let Some(status) = child
+            .try_wait()
+            .expect("poll stack exec before interrupt")
+        {
+            panic!(
+                "stack exec exited before the child reached its interrupt barrier: {status}"
+            );
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "stack exec child never reached its interrupt barrier"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    kill(
+        Pid::from_raw(child.id().try_into().expect("repobox pid fits i32")),
+        Signal::SIGINT,
+    )
+    .expect("interrupt exact repobox child");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .expect("poll exact repobox child after interrupt")
+        {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let kill_result = child.kill();
+            let reap_result = child.wait();
+            panic!(
+                "repobox did not interrupt and reap stack exec before the deadline; exact-child kill={kill_result:?}, reap={reap_result:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let output = child
+        .wait_with_output()
+        .expect("collect exact repobox child interrupt output");
+    assert_eq!(output.status, status);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        result_event(&output.stdout).is_none(),
+        "interrupt must not emit a result event: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let errors = json_error_envelopes(&output.stderr);
+    assert_eq!(
+        errors.len(),
+        1,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(errors[0]["error"]["code"], "operation_interrupted");
+    let suggestion = errors[0]["error"]["suggestion"].as_str().unwrap_or("");
+    assert!(
+        !suggestion.to_ascii_lowercase().contains("job uuid"),
+        "interrupt suggestion must not tell agents to resume a job UUID: {suggestion}"
+    );
 }
