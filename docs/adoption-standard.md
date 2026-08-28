@@ -169,7 +169,6 @@ Seed rows, verified against `d5cad80` on 2026-08-27:
 
 | What people ask for | What actually happens | Tracked as |
 |---|---|---|
-| bare `repobox stack list` **in a manifest-present workspace** | `stack_not_implemented`, exit 1, suggestion "lifecycle verbs land in P1B-9" (`crates/repobox/src/stack.rs:8545`). With **no** manifest the load runs first, so the answer is `workspace_manifest_not_found` at exit 3 instead — §3's no-manifest table, not this row. `stack list --remote` is a different, implemented command. | `no issue — do not promise this` |
 | `--hosted <binding>` | P4, deferred; no hosted runtime adapter, and today it fails with a confusing `unknown_template_reference` on `{url}` rather than a clean refusal | repobox#25, #61, #65 |
 | `--share tailscale` | parses, appears in `stack up --help` EXAMPLES, then is ignored: `ShareMode` is declared at `crates/repobox/src/cli.rs:365` and read nowhere else | `no issue — do not promise this` |
 | a nightly reaper for expired sandbox branches | variable-gated off in `abhirupghosh/platform`; scheduled runs are skipped and would still be dry-run | repobox#58 |
