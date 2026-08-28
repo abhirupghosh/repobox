@@ -38,6 +38,10 @@ All notable changes to Repobox will be documented here.
 
 ### Fixed
 
+- Propagate a completed `stack exec` child's exit code (including Unix signal
+  death as 128+signal) on a JSONL `result` event instead of mapping it to
+  `native_runtime_failed` at exit 1. Spawn and setup failures still use the
+  runtime kind with no `result`.
 - Keep secret scanning license-independent after the organization transfer by
   installing a checksum-pinned Gitleaks CLI directly.
 - Honor the explicit `--environment` selector for top-level `logs` instead of

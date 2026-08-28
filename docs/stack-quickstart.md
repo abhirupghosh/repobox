@@ -409,17 +409,16 @@ a crash.
 It takes **no binding argument** — argv goes after `--`, and passing a binding name first is a
 `cli_usage_error` at exit 2 (observed). It resolves a plan and runs your command in the resolved
 environment whether or not a stack is up, emitting a `plan` event, a `log` event per line your
-command writes, and — **only when your command exits 0** — a `result` event.
+command writes, and — once the child has started and completed — a `result` event that carries
+`exit_code`.
 
-**`exec` does not propagate your command's exit status.** A non-zero child becomes a repobox runtime
-error: exit **1**, `error.code` `native_runtime_failed`, an error envelope on stderr, and **no
-`result` event** (`crates/repobox/src/app.rs:1053-1061`, where the child's status is discarded in
-favor of `ErrorKind::Runtime`, which maps to 1 at `crates/repobox-core/src/error.rs:19-28`).
-Observed: `stack exec … -- sh -c 'exit 7'` exits **1**, prints one `plan` line on stdout and nothing
-else, and answers `native_runtime_failed` on stderr. So a `pytest` exiting 5 (nothing collected), a
-`pytest` exiting 2 (usage), and repobox failing to start the process at all are indistinguishable to
-the caller. If you need the child's status, capture it inside the command —
-`-- sh -c 'pytest; echo "rc=$?"'` — and read it out of the `log` stream.
+**`exec` propagates your command's exit status.** After a child that started and completed
+(including non-zero, including Unix signal death mapped as `128+signal`), stdout gets a JSONL
+`result` with `exit_code` and the process terminates with that same code. There is no error
+envelope. Distinguisher: a `result` event means the process exit is the child's code; an error
+envelope on stderr means a Repobox kind (still 1–6). Spawn and setup failures still answer
+`native_runtime_failed` at exit **1** with no `result`. So `stack exec … -- sh -c 'exit 7'` exits
+**7** with a `result` event, while a missing executable exits **1** with `native_runtime_failed`.
 
 Unlike `--dry-run`, `exec` **materializes secrets**. Run against this workspace it exited 0 and its
 `plan` carried 75 environment variables, 61 of them with `"source":"infisical:/api"` — where the
@@ -436,19 +435,22 @@ deliberately not reproduced here; they are whatever your bundle holds.)
 - **Streaming commands** — `stack up`, `stack exec`, `stack logs` — emit JSONL on stdout, one object
   per line carrying `schema_version`, `sequence`, `timestamp`, `event`, `data`. A stream that runs
   to completion ends with an `event: "result"` line — that is the pinned contract
-  ([agent-contract.md](agent-contract.md)), and it is a statement about the success case. A stream
-  that fails has **no** `result`: the error envelope goes to stderr and the last stdout line is
+  ([agent-contract.md](agent-contract.md)). A Repobox failure (spawn, setup, usage, interrupt
+  cleanup) has **no** `result`: the error envelope goes to stderr and the last stdout line is
   whichever event it reached. For `stack up` the completing sequence is `plan`, `runtime_groups`,
-  `secret_sources`, `result`; for `stack exec` it is `plan`, a `log` per output line, `result`.
-  Never block waiting on a `result` a non-zero exit means is not coming — read the exit code first.
+  `secret_sources`, `result`; for `stack exec` it is `plan`, a `log` per output line, `result`
+  carrying `exit_code`. A completed `stack exec` child is not a Repobox failure: the `result` is
+  present even when the child exits non-zero, and that process exit is the child's code. Read the
+  stream first; a `result` event means the exit is the child's, not a 1–6 kind.
 - **Errors** emit one envelope on **stderr**:
   `{"schema_version":1,"error":{"kind","code","message","suggestion"}}`. Data goes to stdout,
   diagnostics and errors to stderr; a JSON parser pointed at stdout never has to skip a log line.
 - **Mutations** carry `undo_command` and `undo_reason` on the `result` event.
-- **Exit codes are stable in the 0–6 range** and mirror `error.kind`. The authoritative table, the
-  precedence rules, and the full stack error catalog live in
-  [agent-contract.md](agent-contract.md) — pinned by `crates/repobox/tests/contract_docs.rs`. They
-  are deliberately **not** restated here; a second copy drifts and the test only holds the first.
+- **Exit codes are stable in the 0–6 range** and mirror `error.kind`, with the `stack exec`
+  completed-child exception documented in [agent-contract.md](agent-contract.md). The authoritative
+  table, the precedence rules, and the full stack error catalog live there — pinned by
+  `crates/repobox/tests/contract_docs.rs`. They are deliberately **not** restated here; a second copy
+  drifts and the test only holds the first.
 
 ### Dated expectations
 
