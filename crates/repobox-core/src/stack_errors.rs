@@ -45,6 +45,12 @@ pub enum StackErrorCode {
     ImageDigestUnresolved,
     ImageRegistryUnauthenticated,
     ImageBuildArgMismatch,
+    HostedRuntimeRequired,
+    HostedRuntimeMixedWithBindings,
+    HostedRuntimeNameCollidesWithBinding,
+    HostedShareUnsupported,
+    HostedSharedPostgresRefused,
+    HostedSdkUnavailable,
 }
 
 impl StackErrorCode {
@@ -90,6 +96,12 @@ impl StackErrorCode {
         Self::ImageDigestUnresolved,
         Self::ImageRegistryUnauthenticated,
         Self::ImageBuildArgMismatch,
+        Self::HostedRuntimeRequired,
+        Self::HostedRuntimeMixedWithBindings,
+        Self::HostedRuntimeNameCollidesWithBinding,
+        Self::HostedShareUnsupported,
+        Self::HostedSharedPostgresRefused,
+        Self::HostedSdkUnavailable,
     ];
 
     /// The stable `snake_case` value carried in a JSON error envelope.
@@ -135,6 +147,14 @@ impl StackErrorCode {
             Self::ImageDigestUnresolved => "image_digest_unresolved",
             Self::ImageRegistryUnauthenticated => "image_registry_unauthenticated",
             Self::ImageBuildArgMismatch => "image_build_arg_mismatch",
+            Self::HostedRuntimeRequired => "hosted_runtime_required",
+            Self::HostedRuntimeMixedWithBindings => "hosted_runtime_mixed_with_bindings",
+            Self::HostedRuntimeNameCollidesWithBinding => {
+                "hosted_runtime_name_collides_with_binding"
+            }
+            Self::HostedShareUnsupported => "hosted_share_unsupported",
+            Self::HostedSharedPostgresRefused => "hosted_shared_postgres_refused",
+            Self::HostedSdkUnavailable => "hosted_sdk_unavailable",
         }
     }
 
@@ -160,7 +180,13 @@ impl StackErrorCode {
             | Self::WorkspaceBranchConfirmationRequired
             | Self::ImageReferenceIncomplete
             | Self::ImageModeIllegalForState
-            | Self::ImageBuildArgMismatch => ErrorKind::Usage,
+            | Self::ImageBuildArgMismatch
+            | Self::HostedRuntimeRequired
+            | Self::HostedRuntimeMixedWithBindings
+            | Self::HostedRuntimeNameCollidesWithBinding
+            | Self::HostedShareUnsupported
+            | Self::HostedSharedPostgresRefused
+            | Self::HostedSdkUnavailable => ErrorKind::Usage,
             Self::SharedTemporalRefused
             | Self::MigrationAgainstSharedDataRefused
             | Self::RedisNeverShared
@@ -305,6 +331,24 @@ impl StackErrorCode {
             }
             Self::ImageBuildArgMismatch => {
                 "Rebuild and republish the image with the current build arguments, or select a digest whose baked `Config.Env` / `org.repobox.build_arg.*` values match."
+            }
+            Self::HostedRuntimeRequired => {
+                "Pass `--hosted modal` to select the whole-stack Modal runtime, or drop `--hosted BINDING` until railway hosted bindings ship."
+            }
+            Self::HostedRuntimeMixedWithBindings => {
+                "Use `--hosted modal` alone; leftover `--hosted BINDING` cannot share a Modal sandbox."
+            }
+            Self::HostedRuntimeNameCollidesWithBinding => {
+                "Rename the workspace binding named `modal`, or drop `--hosted modal`."
+            }
+            Self::HostedShareUnsupported => {
+                "Drop `--share`; Modal already publishes encrypted tunnels."
+            }
+            Self::HostedSharedPostgresRefused => {
+                "Re-run with `--branch postgres` for host Xata, or `--local postgres` for in-sandbox Postgres; shared preprod Postgres is refused under `--hosted modal`."
+            }
+            Self::HostedSdkUnavailable => {
+                "Use `repobox stack up --hosted modal --dry-run --json --no-input` to inspect the hosted plan. Live Modal launch is not implemented in this increment; do not expect Compose or native processes on this machine."
             }
         }
     }
