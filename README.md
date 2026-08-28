@@ -26,7 +26,7 @@ Linux and macOS (x86_64 and arm64) GitHub Release archives, with SHA-256 checksu
 
 The default bindir is `~/.local/bin` (`REPOBOX_BINDIR` overrides it). The script constructs the host archive name from `uname`, downloads it from the GitHub Release, and verifies `SHA256SUMS` when that asset is present.
 
-Releases are private while this repository is private. Set `GH_TOKEN` or `GITHUB_TOKEN` so the script can authorize the download; the token is sent as an HTTP header and is never printed.
+Releases are private while this repository is private. Set `GH_TOKEN` or `GITHUB_TOKEN` so the script can authorize the download via the GitHub releases API (`/releases/assets/{id}`); the public `releases/download` URL 404s for private assets. The token is written to a mode-600 curl config and is never printed. `python3` is required when a token is set.
 
 `repobox --version` and `repobox --json --version` report the package version plus the compile-time 12-character git SHA. Two 0.2.0 binaries are therefore distinguishable.
 
