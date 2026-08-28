@@ -28,7 +28,7 @@ The default bindir is `~/.local/bin` (`REPOBOX_BINDIR` overrides it). The script
 
 Releases are private while this repository is private. Set `GH_TOKEN` or `GITHUB_TOKEN` so the script can authorize the download; the token is sent as an HTTP header and is never printed.
 
-`repobox --version` and `repobox --json --version` report the package version plus the compile-time git SHA (and a `-dirty` suffix if tracked files differed at build time). Two 0.2.0 binaries are therefore distinguishable.
+`repobox --version` and `repobox --json --version` report the package version plus the compile-time 12-character git SHA. Two 0.2.0 binaries are therefore distinguishable.
 
 To build from source instead:
 

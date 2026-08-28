@@ -57,22 +57,7 @@ fn git_revision(manifest_dir: &str) -> Option<String> {
     if sha.is_empty() || !sha.chars().all(|character| character.is_ascii_hexdigit()) {
         return None;
     }
-    let dirty = Command::new("git")
-        .args([
-            "-C",
-            manifest_dir,
-            "status",
-            "--porcelain",
-            "--untracked-files=no",
-        ])
-        .output()
-        .ok()
-        .is_some_and(|output| output.status.success() && !output.stdout.is_empty());
-    if dirty {
-        Some(format!("{sha}-dirty"))
-    } else {
-        Some(sha)
-    }
+    Some(sha)
 }
 
 fn git_stdout(manifest_dir: &str, args: &[&str]) -> Option<String> {
