@@ -14,7 +14,7 @@ use repobox_core::provider::{DatabaseProvider, ObservedBranch};
 use repobox_core::redaction::SecretRedactor;
 use repobox_core::stack::{
     BindingHealth, BindingKind, BindingMode, EnvAssignment, EnvLayer, GuardApplication, GuardCode,
-    HostedRuntimeInfo, IsolationPlan, ModeSource, StackBinding, StackPlan, StackStatus,
+    HostedRuntimeInfo, IsolationPlan, ModeSource, StackBinding, StackList, StackPlan, StackStatus,
     StackStatusBinding, StackWarning,
 };
 use repobox_core::stack_errors::StackErrorCode;
@@ -4427,6 +4427,34 @@ fn read_stack_state(path: &Path) -> Result<PersistedStackState> {
     Ok(state)
 }
 
+fn read_stack_state_if_present(path: &Path) -> Result<Option<PersistedStackState>> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(_) => Ok(Some(read_stack_state(path)?)),
+        Err(error) => Err(invalid_stack_state(format!(
+            "could not inspect durable stack state {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn local_supervised_stack_is_running(state: &PersistedStackState) -> Result<bool> {
+    for process in &state.processes {
+        if matches!(
+            observe_persisted_supervisor(process)?,
+            PersistedSupervisorObservation::LiveExact
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(state.launch_complete
+        && (state
+            .runtimes
+            .iter()
+            .any(|runtime| !runtime.cleanup_complete)
+            || state_records_started_image_bindings(state)))
+}
+
 fn write_stack_state(path: &Path, state: &PersistedStackState) -> Result<()> {
     write_stack_state_observed(path, state, None)
 }
@@ -8698,6 +8726,35 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 Some("restart the same runtime instance again".to_owned()),
             )
         }
+        StackCommand::List(args) if !args.remote => {
+            let environment =
+                selected_environment(repository, args.environment.environment.as_deref(), false)
+                    .await?;
+            let state_path = stack_state_path(&context, &environment);
+            let running = match fs::symlink_metadata(&state_path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => {
+                    return Err(invalid_stack_state(format!(
+                        "could not inspect durable stack state {}: {error}",
+                        state_path.display()
+                    )));
+                }
+                Ok(_) => with_stack_lock(&state_path, || {
+                    Ok(match read_stack_state_if_present(&state_path)? {
+                        None => false,
+                        Some(state) => local_supervised_stack_is_running(&state)?,
+                    })
+                })?,
+            };
+            output.data(
+                "stack list",
+                &StackList {
+                    workspace: context.config.workspace.name.clone(),
+                    environment,
+                    running,
+                },
+            )
+        }
         other => {
             let verb = match other {
                 StackCommand::List(_) => "list",
@@ -8768,7 +8825,7 @@ mod tests {
     };
     use repobox_core::stack::{
         BindingHealth, BindingKind, BindingMode, EnvLayer, GuardApplication, GuardCode,
-        IsolationPlan, ModeSource, StackBinding, StackStatus,
+        IsolationPlan, ModeSource, StackBinding, StackList, StackStatus,
     };
     use repobox_core::stack_errors::StackErrorCode;
     use repobox_core::workspace::{
@@ -10945,6 +11002,84 @@ services:
         let _: StackStatus =
             serde_json::from_value(json["data"].clone()).expect("deserialize AX-3 status data");
         assert!(!json.to_string().contains(STATUS_PRIVATE_SENTINEL));
+    }
+
+    #[test]
+    fn stack_list_json_uses_three_field_inventory_shape() {
+        let list = StackList {
+            workspace: "demo".to_owned(),
+            environment: "sandbox-demo".to_owned(),
+            running: false,
+        };
+        let envelope = SuccessEnvelope::new("stack list", list);
+        let json = serde_json::to_value(&envelope).expect("serialize list envelope");
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["command"], "stack list");
+        assert_eq!(
+            json["data"],
+            serde_json::json!({
+                "workspace": "demo",
+                "environment": "sandbox-demo",
+                "running": false
+            })
+        );
+
+        let committed: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/schemas/stack-list-v1.json"
+        )))
+        .expect("parse committed stack list schema");
+        let generated = serde_json::to_value(schemars::schema_for!(StackList))
+            .expect("serialize generated stack list schema");
+        assert_eq!(generated, committed, "stack list schema drifted");
+        let data = json["data"].as_object().expect("list data object");
+        let schema_properties = committed["properties"]
+            .as_object()
+            .expect("schema root properties");
+        assert_eq!(
+            data.keys().collect::<BTreeSet<_>>(),
+            schema_properties.keys().collect::<BTreeSet<_>>()
+        );
+    }
+
+    #[test]
+    fn local_list_treats_missing_and_dead_state_as_not_running() {
+        let directory = tempdir().expect("create temporary state directory");
+        let state_path = directory.path().join("stack/state.json");
+        assert!(
+            super::read_stack_state_if_present(&state_path)
+                .expect("missing state is not an error")
+                .is_none()
+        );
+
+        let status = super::sanitize_status(stack_status_from_table(
+            &status_table_with_private_metadata(),
+            &BTreeMap::new(),
+        ));
+        let state = super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-000000000009".to_owned(),
+            launch_complete: true,
+            status,
+            processes: vec![super::PersistedProcessState {
+                binding: "api".to_owned(),
+                launch_token_sha256: "0".repeat(64),
+                phase: super::PersistedProcessPhase::Running,
+                supervisor_pid: Some(4242),
+                process_group_id: Some(4242),
+                supervisor_start_identity: Some("linux-starttime:123".to_owned()),
+                workload_pid: Some(4243),
+                workload_start_identity: Some("linux-starttime:124".to_owned()),
+                started_at_unix_ms: Some(1),
+                native_control: None,
+            }],
+            runtimes: Vec::new(),
+            recorded_at_unix_ms: 2,
+        };
+        assert!(
+            !super::local_supervised_stack_is_running(&state)
+                .expect("dead recorded pids are not running")
+        );
     }
 
     #[test]

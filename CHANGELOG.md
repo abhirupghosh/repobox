@@ -4,6 +4,13 @@ All notable changes to Repobox will be documented here.
 
 ## Unreleased
 
+### Added
+
+- Bare `repobox stack list` reports this workspace and environment's local
+  running inventory (`workspace`, `environment`, `running`) as a one-shot
+  SuccessEnvelope. A cold workspace succeeds with `running: false`.
+  `stack list --remote` is unchanged.
+
 ### Fixed
 
 - Download private GitHub Release archives through the GitHub assets API when
