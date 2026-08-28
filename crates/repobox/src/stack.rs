@@ -4438,6 +4438,9 @@ fn read_stack_state_if_present(path: &Path) -> Result<Option<PersistedStackState
     }
 }
 
+/// `running` is this environment's supervised local stack from process
+/// liveness (`LiveExact`). Incomplete cleanup journals and recorded image
+/// digests are leftover metadata, not a live stack.
 fn local_supervised_stack_is_running(state: &PersistedStackState) -> Result<bool> {
     for process in &state.processes {
         if matches!(
@@ -4447,12 +4450,7 @@ fn local_supervised_stack_is_running(state: &PersistedStackState) -> Result<bool
             return Ok(true);
         }
     }
-    Ok(state.launch_complete
-        && (state
-            .runtimes
-            .iter()
-            .any(|runtime| !runtime.cleanup_complete)
-            || state_records_started_image_bindings(state)))
+    Ok(false)
 }
 
 fn write_stack_state(path: &Path, state: &PersistedStackState) -> Result<()> {
@@ -11079,6 +11077,15 @@ services:
         assert!(
             !super::local_supervised_stack_is_running(&state)
                 .expect("dead recorded pids are not running")
+        );
+
+        let mut leftover = state_with_compose_cleanup_authority();
+        leftover.launch_complete = true;
+        leftover.processes = state.processes;
+        leftover.runtimes[0].cleanup_complete = false;
+        assert!(
+            !super::local_supervised_stack_is_running(&leftover)
+                .expect("incomplete cleanup without a live supervisor is not running")
         );
     }
 
