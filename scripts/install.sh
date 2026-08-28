@@ -1,14 +1,17 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 
 # Downloads a GitHub Release archive for this host, verifies SHA-256 when
 # SHA256SUMS is present, and installs `repobox` into a user-writable bindir.
+# Archive names are built from uname; the download URL is
+# https://github.com/$repo/releases/download/$tag/$archive.
 # Private releases: set GH_TOKEN or GITHUB_TOKEN. The token is written to a
-# mode-600 curl config and never printed.
+# mode-600 curl config and never printed. jq is not required.
 
 repo="${REPOBOX_REPO:-abhirupghosh/repobox}"
 bindir="${REPOBOX_BINDIR:-${HOME}/.local/bin}"
 tag="${1:-${REPOBOX_RELEASE:-latest}}"
+have_token=0
 
 usage() {
   cat <<'EOF'
@@ -24,29 +27,26 @@ Environment:
   GITHUB_TOKEN     fallback token (same as GH_TOKEN)
 
 The token is sent only as an HTTP Authorization header and is never printed.
+jq is not required. "latest" follows GitHub's release redirect.
 EOF
 }
 
-if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
   usage
   exit 0
 fi
 
-if [[ "$#" -gt 1 ]]; then
+if [ "$#" -gt 1 ]; then
   usage >&2
   exit 2
 fi
 
-command -v curl >/dev/null || {
+command -v curl >/dev/null 2>&1 || {
   echo "curl is required" >&2
   exit 1
 }
-command -v tar >/dev/null || {
+command -v tar >/dev/null 2>&1 || {
   echo "tar is required" >&2
-  exit 1
-}
-command -v jq >/dev/null || {
-  echo "jq is required" >&2
   exit 1
 }
 
@@ -71,16 +71,18 @@ esac
 target="${rust_arch}-${rust_os}"
 
 token=""
-if [[ -n "${GH_TOKEN:-}" ]]; then
+if [ -n "${GH_TOKEN:-}" ]; then
   token="$GH_TOKEN"
-elif [[ -n "${GITHUB_TOKEN:-}" ]]; then
+  have_token=1
+elif [ -n "${GITHUB_TOKEN:-}" ]; then
   token="$GITHUB_TOKEN"
+  have_token=1
 fi
 
-temporary_directory="$(mktemp -d)"
+temporary_directory="$(mktemp -d "${TMPDIR:-/tmp}/repobox-install.XXXXXX")"
 trap 'rm -rf -- "$temporary_directory"' EXIT
 auth_config="$temporary_directory/curl.cfg"
-touch "$auth_config"
+(umask 077 && touch "$auth_config")
 chmod 600 "$auth_config"
 {
   printf 'silent\n'
@@ -91,100 +93,152 @@ chmod 600 "$auth_config"
   printf 'retry = "3"\n'
   printf 'retry-all-errors\n'
   printf 'user-agent = "repobox-install"\n'
-  if [[ -n "$token" ]]; then
+  if [ -n "$token" ]; then
     printf 'header = "Authorization: Bearer %s"\n' "$token"
   fi
 } >"$auth_config"
-
-api() {
-  local extra_header="$1"
-  local url="$2"
-  local output_file="$3"
-  local args=(
-    --config "$auth_config"
-    --header "X-GitHub-Api-Version: 2022-11-28"
-  )
-  if [[ -n "$extra_header" ]]; then
-    args+=(--header "$extra_header")
-  fi
-  curl "${args[@]}" --output "$output_file" --write-out '%{http_code}' "$url"
-}
+token=""
+unset GH_TOKEN GITHUB_TOKEN || true
 
 fail_http() {
-  local status="$1"
-  local what="$2"
-  if [[ "$status" == "404" && -z "$token" ]]; then
-    echo "$what not found (HTTP 404). If the repository is private, set GH_TOKEN or GITHUB_TOKEN." >&2
+  _status="$1"
+  _what="$2"
+  if [ "$_status" = "404" ] && [ "$have_token" -eq 0 ]; then
+    echo "$_what not found (HTTP 404). If the repository is private, set GH_TOKEN or GITHUB_TOKEN." >&2
   else
-    echo "$what failed (HTTP $status)." >&2
+    echo "$_what failed (HTTP $_status)." >&2
   fi
   exit 1
 }
 
-if [[ "$tag" == "latest" ]]; then
-  release_url="https://api.github.com/repos/${repo}/releases/latest"
+curl_fetch() {
+  _url="$1"
+  _output="$2"
+  curl --config "$auth_config" --output "$_output" --write-out '%{http_code}' "$_url"
+}
+
+looks_like_tag() {
+  case "$1" in
+    latest | tag | releases | login | '')
+      return 1
+      ;;
+    v[0-9]* | [0-9]*.[0-9]*)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+tag_from_release_url() {
+  _url="$1"
+  while [ -n "$_url" ] && [ "${_url%/}" != "$_url" ]; do
+    _url="${_url%/}"
+  done
+  _last="${_url##*/}"
+  _rest="${_url%/*}"
+  _penult="${_rest##*/}"
+  if [ "$_penult" = "tag" ] && looks_like_tag "$_last"; then
+    printf '%s\n' "$_last"
+    return 0
+  fi
+  return 1
+}
+
+resolve_latest_tag() {
+  _writeout="$temporary_directory/latest.writeout"
+  curl --config "$auth_config" --output /dev/null \
+    --write-out '%{http_code}\n%{url_effective}\n' \
+    "https://github.com/${repo}/releases/latest" >"$_writeout"
+  _status="$(awk 'NR==1 { print; exit }' "$_writeout")"
+  _effective="$(awk 'NR==2 { print; exit }' "$_writeout")"
+  if _resolved="$(tag_from_release_url "$_effective")"; then
+    printf '%s\n' "$_resolved"
+    return 0
+  fi
+  if [ "$_status" != "200" ]; then
+    fail_http "$_status" "Looking up GitHub release latest"
+  fi
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "could not resolve latest from GitHub redirect and python3 is not available; pass an explicit tag" >&2
+    exit 1
+  fi
+
+  _release_json="$temporary_directory/release.json"
+  _status="$(
+    curl --config "$auth_config" \
+      --header "Accept: application/vnd.github+json" \
+      --header "X-GitHub-Api-Version: 2022-11-28" \
+      --output "$_release_json" \
+      --write-out '%{http_code}' \
+      "https://api.github.com/repos/${repo}/releases/latest"
+  )"
+  if [ "$_status" != "200" ]; then
+    fail_http "$_status" "Looking up GitHub release latest"
+  fi
+  python3 -c 'import json,sys; t=json.load(sys.stdin).get("tag_name") or ""; sys.exit(1) if not t else print(t)' <"$_release_json"
+}
+
+if [ "$tag" = "latest" ]; then
+  tag="$(resolve_latest_tag)"
 else
-  if [[ "$tag" != v* ]]; then
-    tag="v${tag}"
-  fi
-  release_url="https://api.github.com/repos/${repo}/releases/tags/${tag}"
+  case "$tag" in
+    v*) ;;
+    *) tag="v${tag}" ;;
+  esac
 fi
 
-release_json="$temporary_directory/release.json"
-status="$(api "Accept: application/vnd.github+json" "$release_url" "$release_json")"
-if [[ "$status" != "200" ]]; then
-  fail_http "$status" "Looking up GitHub release ${tag}"
-fi
-
-tag="$(jq -er '.tag_name' "$release_json")"
-archive_name="repobox-${tag}-${target}.tar.gz"
-asset_id="$(jq -er --arg name "$archive_name" '
-  .assets[] | select(.name == $name) | .id | tostring
-' "$release_json")" || {
-  echo "release ${tag} has no archive ${archive_name}" >&2
+if ! looks_like_tag "$tag"; then
+  echo "could not resolve a release tag (got: ${tag})" >&2
   exit 1
-}
+fi
 
-sums_id="$(jq -r '[.assets[] | select(.name == "SHA256SUMS") | .id | tostring] | first // empty' "$release_json")"
-
+archive_name="repobox-${tag}-${target}.tar.gz"
+archive_url="https://github.com/${repo}/releases/download/${tag}/${archive_name}"
 archive_path="$temporary_directory/$archive_name"
-status="$(api "Accept: application/octet-stream" \
-  "https://api.github.com/repos/${repo}/releases/assets/${asset_id}" \
-  "$archive_path")"
-if [[ "$status" != "200" ]]; then
+
+status="$(curl_fetch "$archive_url" "$archive_path")"
+if [ "$status" != "200" ]; then
   fail_http "$status" "Downloading ${archive_name}"
 fi
 
-if [[ -n "$sums_id" ]]; then
-  sums_path="$temporary_directory/SHA256SUMS"
-  status="$(api "Accept: application/octet-stream" \
-    "https://api.github.com/repos/${repo}/releases/assets/${sums_id}" \
-    "$sums_path")"
-  if [[ "$status" != "200" ]]; then
-    fail_http "$status" "Downloading SHA256SUMS"
-  fi
+sums_path="$temporary_directory/SHA256SUMS"
+sums_url="https://github.com/${repo}/releases/download/${tag}/SHA256SUMS"
+status="$(curl_fetch "$sums_url" "$sums_path")"
+if [ "$status" = "404" ]; then
+  echo "SHA256SUMS not present in release ${tag}; skipping checksum verification." >&2
+elif [ "$status" != "200" ]; then
+  fail_http "$status" "Downloading SHA256SUMS"
+else
   expected="$(awk -v filename="$archive_name" '$2 == filename { print $1; count++ } END { if (count != 1) exit 1 }' "$sums_path")" || {
     echo "SHA256SUMS has no single checksum for ${archive_name}" >&2
     exit 1
   }
   if command -v sha256sum >/dev/null 2>&1; then
-    actual="$(sha256sum "$archive_path" | awk '{print $1}')"
+    actual="$(sha256sum "$archive_path")"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$archive_path")"
   else
-    actual="$(shasum -a 256 "$archive_path" | awk '{print $1}')"
+    echo "sha256sum or shasum is required to verify SHA256SUMS" >&2
+    exit 1
   fi
-  if [[ "$actual" != "$expected" ]]; then
+  actual="${actual%% *}"
+  if [ "$actual" != "$expected" ]; then
     echo "SHA-256 mismatch for ${archive_name}" >&2
     exit 1
   fi
-else
-  echo "SHA256SUMS not present in release ${tag}; skipping checksum verification." >&2
 fi
 
 extract_dir="$temporary_directory/extract"
 mkdir -p -- "$extract_dir"
 tar -xzf "$archive_path" -C "$extract_dir"
-binary="$(find "$extract_dir" -type f -name repobox | awk 'NR==1 { print; exit }')"
-if [[ -z "$binary" || ! -f "$binary" ]]; then
+binary="$extract_dir/repobox-${tag}-${target}/repobox"
+if [ ! -f "$binary" ]; then
+  binary="$(find "$extract_dir" -type f -name repobox | awk 'NR==1 { print; exit }')"
+fi
+if [ ! -f "$binary" ]; then
   echo "archive ${archive_name} did not contain a repobox binary" >&2
   exit 1
 fi
