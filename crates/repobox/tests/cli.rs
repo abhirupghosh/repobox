@@ -254,7 +254,43 @@ fn json_version_uses_the_stable_envelope() {
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["schema_version"], 1);
     assert_eq!(value["command"], "version");
-    assert_eq!(value["data"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(value["data"]["version"], env!("REPOBOX_VERSION"));
+    assert!(
+        env!("REPOBOX_VERSION").contains(env!("CARGO_PKG_VERSION")),
+        "embedded --version must include the package version"
+    );
+    if env!("REPOBOX_GIT_SHA").is_empty() {
+        assert_eq!(value["data"].get("git_sha"), None);
+    } else {
+        assert_eq!(value["data"]["git_sha"], env!("REPOBOX_GIT_SHA"));
+        assert!(
+            env!("REPOBOX_VERSION").contains(env!("REPOBOX_GIT_SHA")),
+            "embedded --version must include the compile-time git sha"
+        );
+    }
+}
+
+#[test]
+fn plain_version_embeds_package_version_and_compile_time_git_sha() {
+    let output = Command::cargo_bin("repobox")
+        .unwrap()
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(env!("REPOBOX_VERSION")),
+        "plain --version stdout {stdout:?} must match the compile-time embed"
+    );
+    assert!(
+        stdout.contains(env!("CARGO_PKG_VERSION")),
+        "plain --version stdout {stdout:?} must include the package version"
+    );
 }
 
 #[test]

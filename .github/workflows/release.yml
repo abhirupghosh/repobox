@@ -31,6 +31,8 @@ jobs:
       commit: ${{ steps.release.outputs.commit }}
       tag: ${{ steps.release.outputs.tag }}
       version: ${{ steps.release.outputs.version }}
+      publish_crates: ${{ steps.publish.outputs.crates }}
+      publish_homebrew: ${{ steps.publish.outputs.homebrew }}
     steps:
       - name: Validate trusted dispatch and input shape
         shell: bash
@@ -115,6 +117,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Validated $tag at $tag_commit for workspace version $version."
       - name: Validate PlanetScale OAuth release approval
+        id: oauth
         shell: bash
         env:
           PLANETSCALE_OAUTH_RELEASE_MODE: ${{ vars.PLANETSCALE_OAUTH_RELEASE_MODE }}
@@ -123,32 +126,54 @@ jobs:
 
           case "$PLANETSCALE_OAUTH_RELEASE_MODE" in
             dedicated_client)
+              echo 'oauth=true' >> "$GITHUB_OUTPUT"
               echo 'OAuth release mode: dedicated Repobox client.'
               ;;
             planetscale_approved)
+              echo 'oauth=true' >> "$GITHUB_OUTPUT"
               echo 'OAuth release mode: PlanetScale-approved public CLI client use.'
               ;;
+            "")
+              echo 'oauth=false' >> "$GITHUB_OUTPUT"
+              echo 'PLANETSCALE_OAUTH_RELEASE_MODE is unset; crates.io publication will be skipped.'
+              ;;
             *)
-              echo '::error::PLANETSCALE_OAUTH_RELEASE_MODE must be dedicated_client or planetscale_approved.'
+              echo '::error::PLANETSCALE_OAUTH_RELEASE_MODE must be dedicated_client or planetscale_approved when set.'
               exit 1
               ;;
           esac
-      - name: Validate required publication credentials
+      - name: Detect optional publication credentials
+        id: publish
         shell: bash
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          OAUTH_READY: ${{ steps.oauth.outputs.oauth }}
         run: |
           set -euo pipefail
 
-          if [[ -z "$CARGO_REGISTRY_TOKEN" ]]; then
-            echo '::error::CARGO_REGISTRY_TOKEN is required for a release.'
-            exit 1
+          publish_crates=false
+          publish_homebrew=false
+          if [[ -n "$CARGO_REGISTRY_TOKEN" ]]; then
+            if [[ "$OAUTH_READY" != true ]]; then
+              echo '::error::CARGO_REGISTRY_TOKEN is set but PLANETSCALE_OAUTH_RELEASE_MODE is not dedicated_client or planetscale_approved.'
+              exit 1
+            fi
+            publish_crates=true
+            echo 'crates.io publication: enabled'
+          else
+            echo 'CARGO_REGISTRY_TOKEN is unset; skipping crates.io and publishing a GitHub Release with GITHUB_TOKEN only.'
           fi
-          if [[ -z "$HOMEBREW_TAP_TOKEN" ]]; then
-            echo '::error::HOMEBREW_TAP_TOKEN is required for a release.'
-            exit 1
+          if [[ -n "$HOMEBREW_TAP_TOKEN" ]]; then
+            publish_homebrew=true
+            echo 'Homebrew publication: enabled'
+          else
+            echo 'HOMEBREW_TAP_TOKEN is unset; skipping Homebrew tap update.'
           fi
+          {
+            echo "crates=$publish_crates"
+            echo "homebrew=$publish_homebrew"
+          } >> "$GITHUB_OUTPUT"
       - name: Validate publishable workspace packages
         run: cargo package --workspace --locked --no-verify
 
@@ -378,6 +403,7 @@ jobs:
             exit 1
           fi
       - name: Reject Homebrew downgrade
+        if: needs.preflight.outputs.publish_homebrew == 'true'
         shell: bash
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
@@ -555,6 +581,7 @@ jobs:
 
   crates-io:
     name: Publish crates.io packages
+    if: needs.preflight.outputs.publish_crates == 'true'
     needs:
       - preflight
       - release-stage
@@ -803,6 +830,7 @@ jobs:
   github-release:
     name: Publish GitHub release
     needs: [preflight, release-assets, release-stage, crates-io]
+    if: always() && !cancelled() && needs.preflight.result == 'success' && needs.release-assets.result == 'success' && needs.release-stage.result == 'success' && (needs.crates-io.result == 'success' || needs.crates-io.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -990,6 +1018,7 @@ jobs:
 
   homebrew:
     name: Audit, test, and update Homebrew tap
+    if: needs.preflight.outputs.publish_homebrew == 'true'
     needs: [preflight, github-release]
     runs-on: macos-15
     env:
