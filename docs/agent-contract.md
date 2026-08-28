@@ -85,6 +85,7 @@ All help pages include concrete examples. Long prose is available through `repob
   Git branch.
 - `stack up` accepts repeatable `--local SERVICE`, `--shared SERVICE`,
   `--branch SERVICE`, `--hosted SERVICE`, and `--off SERVICE` mode selections.
+  The exact token `modal` is reserved as a whole-stack runtime selector.
   `--write` grants the separately confirmed, one-invocation shared-Postgres
   app-role escalation; it is not a persistent setting.
 - Stack resolution is `flag > environment > guard > manifest`. `REPOBOX_LOCAL`
@@ -512,6 +513,11 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 | `image_digest_unresolved` | 3 | The image tag could not be resolved to a digest. | Pin `image.digest` in the manifest, or confirm the tag exists and is reachable. |
 | `image_registry_unauthenticated` | 4 | The registry rejected credentials while resolving or inspecting the image. | Re-authenticate with the registry, then retry `repobox stack up`. |
 | `image_build_arg_mismatch` | 2 | A `build_arg: true` value differs from the image config, or the image config has no baked value and the manifest declares no expectation. | Rebuild and republish the image with the current build arguments, or select a digest whose baked `Config.Env` / `org.repobox.build_arg.*` values match. |
+| `hosted_runtime_required` | 2 | `--hosted BINDING` was given without a hosted runtime selector. | Pass `--hosted modal` to select the whole-stack Modal runtime, or drop `--hosted BINDING` until railway hosted bindings ship. |
+| `hosted_runtime_mixed_with_bindings` | 2 | `--hosted modal` was combined with leftover `--hosted BINDING` values. | Use `--hosted modal` alone; leftover `--hosted BINDING` cannot share a Modal sandbox. |
+| `hosted_runtime_name_collides_with_binding` | 2 | A workspace binding is named `modal` and `--hosted modal` was selected. | Rename the workspace binding named `modal`, or drop `--hosted modal`. |
+| `hosted_share_unsupported` | 2 | `--share` was requested with the Modal hosted runtime. | Drop `--share`; Modal already publishes encrypted tunnels. |
+| `hosted_shared_postgres_refused` | 2 | Postgres would be shared under `--hosted modal`, by flag or manifest default. | Re-run with `--branch postgres` for host Xata, or `--local postgres` for in-sandbox Postgres; shared preprod Postgres is refused under `--hosted modal`. |
 
 ## Compatibility
 
