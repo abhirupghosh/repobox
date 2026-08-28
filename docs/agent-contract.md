@@ -181,9 +181,16 @@ No ANSI reaches a non-TTY stream. JSON mode never emits ANSI.
 ### Stack payloads
 
 `stack up --dry-run --json` emits a `stack_plan` and exits without mutating
-providers or local state. `stack status --json` emits a `stack_status`. Their
-committed schemas are [stack-plan-v1.json](schemas/stack-plan-v1.json) and
-[stack-status-v1.json](schemas/stack-status-v1.json). Every resolved binding
+providers or local state. `stack status --json` emits a `stack_status`.
+`stack list --json` (without `--remote`) emits a one-shot SuccessEnvelope whose
+data is `{workspace, environment, running}` — a cold workspace is success with
+`running: false`, not `stack_not_running`. `running` is `LiveExact` native
+supervisors or workloads, or live Compose/image inspect (`docker compose ps`), not leftover
+cleanup journals or recorded image digests. Their committed schemas are
+[stack-plan-v1.json](schemas/stack-plan-v1.json),
+[stack-status-v1.json](schemas/stack-status-v1.json), and
+[stack-list-v1.json](schemas/stack-list-v1.json). `stack list --remote` is the
+Xata branch listing and is not this payload. Every resolved binding
 carries `mode` and `mode_source` (`flag`, `env`, `guard`, or `manifest`), and
 may carry a `guard` object whose `code` is one of the stable stack error codes.
 

@@ -546,6 +546,72 @@ fn stack_requires_workspace_manifest() {
     );
 }
 
+#[test]
+fn stack_list_requires_workspace_manifest() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = isolated_command(directory.path())
+        .args(["stack", "list", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(output.stdout.is_empty());
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_stack_error(
+        output.status.code().expect("process exited normally"),
+        &error,
+        3,
+        repobox_core::stack_errors::StackErrorCode::WorkspaceManifestNotFound,
+    );
+}
+
+#[test]
+fn stack_list_reports_a_cold_workspace_as_not_running() {
+    let repository = workspace_only_checkout();
+    let output = isolated_command(repository.path())
+        .env_remove("REPOBOX_ENV")
+        .env_remove("REPOBOX_LOCAL")
+        .env_remove("REPOBOX_BRANCH")
+        .args([
+            "stack",
+            "list",
+            "--environment",
+            "sandbox-demo",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["command"], "stack list");
+    assert_eq!(
+        value["data"],
+        serde_json::json!({
+            "workspace": "platform",
+            "environment": "sandbox-demo",
+            "running": false
+        })
+    );
+    assert!(value.get("event").is_none());
+}
+
+#[test]
+fn stack_list_remote_is_unchanged_without_xata_credentials() {
+    let repository = workspace_only_checkout();
+    let output = without_xata_credentials(repository.path())
+        .args(["stack", "list", "--remote", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(output.stdout.is_empty());
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "xata_api_key_missing");
+    assert_eq!(output.status.code(), Some(4));
+}
+
 /// A checkout that carries only `repobox.workspace.yml`, exactly like the repo
 /// root the P2-8 nightly reaper runs `stack prune` from.
 fn workspace_only_checkout() -> tempfile::TempDir {
@@ -1030,6 +1096,7 @@ fn committed_schema_snapshots_match_the_binary() {
         ("dry_run", "dry-run-v1.json"),
         ("stack_plan", "stack-plan-v1.json"),
         ("stack_status", "stack-status-v1.json"),
+        ("stack_list", "stack-list-v1.json"),
     ] {
         let expected: serde_json::Value = serde_json::from_slice(
             &fs::read(repository_root.join("docs/schemas").join(file)).unwrap(),
