@@ -3,10 +3,12 @@ set -eu
 
 # Downloads a GitHub Release archive for this host, verifies SHA-256 when
 # SHA256SUMS is present, and installs `repobox` into a user-writable bindir.
-# Archive names are built from uname; the download URL is
-# https://github.com/$repo/releases/download/$tag/$archive.
-# Private releases: set GH_TOKEN or GITHUB_TOKEN. The token is written to a
-# mode-600 curl config and never printed. jq is not required.
+# Archive names are built from uname.
+# Without a token (public repos): https://github.com/$repo/releases/download/$tag/$archive
+# With GH_TOKEN or GITHUB_TOKEN: GET the release JSON from the GitHub API,
+# pick the asset id, then GET /repos/$repo/releases/assets/$id with
+# Accept: application/octet-stream. python3 parses that JSON; jq is not used.
+# The token is written to a mode-600 curl config and never printed.
 
 repo="${REPOBOX_REPO:-abhirupghosh/repobox}"
 bindir="${REPOBOX_BINDIR:-${HOME}/.local/bin}"
@@ -26,8 +28,12 @@ Environment:
   GH_TOKEN         optional GitHub token for a private release
   GITHUB_TOKEN     fallback token (same as GH_TOKEN)
 
-The token is sent only as an HTTP Authorization header and is never printed.
-jq is not required. "latest" follows GitHub's release redirect.
+When a token is set, python3 is required to parse the GitHub release API
+response. The token is sent only as an HTTP Authorization header and is
+never printed. jq is not required.
+Without a token, archives are fetched from the public releases/download
+URL. "latest" uses the GitHub API when a token is set, otherwise GitHub's
+release redirect.
 EOF
 }
 
@@ -79,6 +85,13 @@ elif [ -n "${GITHUB_TOKEN:-}" ]; then
   have_token=1
 fi
 
+if [ "$have_token" -eq 1 ]; then
+  command -v python3 >/dev/null 2>&1 || {
+    echo "python3 is required when GH_TOKEN or GITHUB_TOKEN is set (used to parse the GitHub release API; jq is not used)." >&2
+    exit 1
+  }
+fi
+
 temporary_directory="$(mktemp -d "${TMPDIR:-/tmp}/repobox-install.XXXXXX")"
 trap 'rm -rf -- "$temporary_directory"' EXIT
 auth_config="$temporary_directory/curl.cfg"
@@ -114,7 +127,17 @@ fail_http() {
 curl_fetch() {
   _url="$1"
   _output="$2"
-  curl --config "$auth_config" --output "$_output" --write-out '%{http_code}' "$_url"
+  _accept="${3:-}"
+  if [ -n "$_accept" ]; then
+    curl --config "$auth_config" \
+      --header "Accept: ${_accept}" \
+      --header "X-GitHub-Api-Version: 2022-11-28" \
+      --output "$_output" \
+      --write-out '%{http_code}' \
+      "$_url"
+  else
+    curl --config "$auth_config" --output "$_output" --write-out '%{http_code}' "$_url"
+  fi
 }
 
 looks_like_tag() {
@@ -146,7 +169,48 @@ tag_from_release_url() {
   return 1
 }
 
+tag_from_release_json() {
+  python3 -c 'import json,sys; t=json.load(sys.stdin).get("tag_name") or ""; sys.exit(1) if not t else print(t)'
+}
+
+asset_id_by_name() {
+  _json="$1"
+  _name="$2"
+  python3 - "$_json" "$_name" <<'PY'
+import json, sys
+
+path, name = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as handle:
+    payload = json.load(handle)
+assets = payload.get("assets") if isinstance(payload, dict) else None
+if not isinstance(assets, list):
+    raise SystemExit(1)
+for asset in assets:
+    if not isinstance(asset, dict) or asset.get("name") != name:
+        continue
+    asset_id = asset.get("id")
+    if isinstance(asset_id, bool) or not isinstance(asset_id, int) or asset_id <= 0:
+        raise SystemExit(1)
+    print(asset_id)
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
 resolve_latest_tag() {
+  if [ "$have_token" -eq 1 ]; then
+    _release_json="$temporary_directory/latest.json"
+    _status="$(
+      curl_fetch "https://api.github.com/repos/${repo}/releases/latest" \
+        "$_release_json" "application/vnd.github+json"
+    )"
+    if [ "$_status" != "200" ]; then
+      fail_http "$_status" "Looking up GitHub release latest"
+    fi
+    tag_from_release_json <"$_release_json"
+    return 0
+  fi
+
   _writeout="$temporary_directory/latest.writeout"
   curl --config "$auth_config" --output /dev/null \
     --write-out '%{http_code}\n%{url_effective}\n' \
@@ -168,17 +232,32 @@ resolve_latest_tag() {
 
   _release_json="$temporary_directory/release.json"
   _status="$(
-    curl --config "$auth_config" \
-      --header "Accept: application/vnd.github+json" \
-      --header "X-GitHub-Api-Version: 2022-11-28" \
-      --output "$_release_json" \
-      --write-out '%{http_code}' \
-      "https://api.github.com/repos/${repo}/releases/latest"
+    curl_fetch "https://api.github.com/repos/${repo}/releases/latest" \
+      "$_release_json" "application/vnd.github+json"
   )"
   if [ "$_status" != "200" ]; then
     fail_http "$_status" "Looking up GitHub release latest"
   fi
-  python3 -c 'import json,sys; t=json.load(sys.stdin).get("tag_name") or ""; sys.exit(1) if not t else print(t)' <"$_release_json"
+  tag_from_release_json <"$_release_json"
+}
+
+download_asset_by_id() {
+  _asset_id="$1"
+  _output="$2"
+  _what="$3"
+  case "$_asset_id" in
+    *[!0-9]* | '')
+      echo "invalid GitHub release asset id for ${_what}" >&2
+      exit 1
+      ;;
+  esac
+  _status="$(
+    curl_fetch "https://api.github.com/repos/${repo}/releases/assets/${_asset_id}" \
+      "$_output" "application/octet-stream"
+  )"
+  if [ "$_status" != "200" ]; then
+    fail_http "$_status" "Downloading ${_what}"
+  fi
 }
 
 if [ "$tag" = "latest" ]; then
@@ -196,22 +275,51 @@ if ! looks_like_tag "$tag"; then
 fi
 
 archive_name="repobox-${tag}-${target}.tar.gz"
-archive_url="https://github.com/${repo}/releases/download/${tag}/${archive_name}"
 archive_path="$temporary_directory/$archive_name"
+sums_path="$temporary_directory/SHA256SUMS"
+got_sums=0
 
-status="$(curl_fetch "$archive_url" "$archive_path")"
-if [ "$status" != "200" ]; then
-  fail_http "$status" "Downloading ${archive_name}"
+if [ "$have_token" -eq 1 ]; then
+  release_json="$temporary_directory/release.json"
+  status="$(
+    curl_fetch "https://api.github.com/repos/${repo}/releases/tags/${tag}" \
+      "$release_json" "application/vnd.github+json"
+  )"
+  if [ "$status" != "200" ]; then
+    fail_http "$status" "Looking up GitHub release ${tag}"
+  fi
+
+  if ! archive_id="$(asset_id_by_name "$release_json" "$archive_name")"; then
+    echo "GitHub release ${tag} has no asset named ${archive_name}" >&2
+    exit 1
+  fi
+  download_asset_by_id "$archive_id" "$archive_path" "$archive_name"
+
+  if sums_id="$(asset_id_by_name "$release_json" "SHA256SUMS")"; then
+    download_asset_by_id "$sums_id" "$sums_path" "SHA256SUMS"
+    got_sums=1
+  else
+    echo "SHA256SUMS not present in release ${tag}; skipping checksum verification." >&2
+  fi
+else
+  archive_url="https://github.com/${repo}/releases/download/${tag}/${archive_name}"
+  status="$(curl_fetch "$archive_url" "$archive_path")"
+  if [ "$status" != "200" ]; then
+    fail_http "$status" "Downloading ${archive_name}"
+  fi
+
+  sums_url="https://github.com/${repo}/releases/download/${tag}/SHA256SUMS"
+  status="$(curl_fetch "$sums_url" "$sums_path")"
+  if [ "$status" = "404" ]; then
+    echo "SHA256SUMS not present in release ${tag}; skipping checksum verification." >&2
+  elif [ "$status" != "200" ]; then
+    fail_http "$status" "Downloading SHA256SUMS"
+  else
+    got_sums=1
+  fi
 fi
 
-sums_path="$temporary_directory/SHA256SUMS"
-sums_url="https://github.com/${repo}/releases/download/${tag}/SHA256SUMS"
-status="$(curl_fetch "$sums_url" "$sums_path")"
-if [ "$status" = "404" ]; then
-  echo "SHA256SUMS not present in release ${tag}; skipping checksum verification." >&2
-elif [ "$status" != "200" ]; then
-  fail_http "$status" "Downloading SHA256SUMS"
-else
+if [ "$got_sums" -eq 1 ]; then
   expected="$(awk -v filename="$archive_name" '$2 == filename { print $1; count++ } END { if (count != 1) exit 1 }' "$sums_path")" || {
     echo "SHA256SUMS has no single checksum for ${archive_name}" >&2
     exit 1

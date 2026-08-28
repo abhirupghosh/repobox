@@ -4,6 +4,19 @@ All notable changes to Repobox will be documented here.
 
 ## Unreleased
 
+### Fixed
+
+- Download private GitHub Release archives through the GitHub assets API when
+  `GH_TOKEN` or `GITHUB_TOKEN` is set (`GET /repos/.../releases/assets/{id}`
+  with `Accept: application/octet-stream`). The public `releases/download` URL
+  returns HTTP 404 for private assets even with a token. `python3` parses the
+  release JSON on that path; public downloads still use `releases/download`
+  and do not require `python3`.
+- Grant `contents: read` and `checks: write` to the Release workflow
+  `dependency-audit` job so `rustsec/audit-check` can post its check run
+  (matching CI). A missing check-run permission skipped GitHub Release
+  publication after the four binaries had already built.
+
 ## [0.2.0] - 2026-08-28
 
 ### Added
