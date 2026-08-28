@@ -1140,8 +1140,9 @@ fn native_authorized_slow_follow_does_not_backpressure_producer() {
 
 #[test]
 fn native_restart_recovery_reaps_descendants_after_old_leader_exit() {
+    // Redirect `>` truncates before write; publish via rename so readers never see an empty pidfile.
     let fixture = Fixture::new_with_stage(
-        "(trap '' TERM INT HUP; while :; do sleep 1; done) & echo $! > descendant.pid; while :; do sleep 1; done",
+        "(trap '' TERM INT HUP; while :; do sleep 1; done) & echo $! > descendant.pid.tmp && mv descendant.pid.tmp descendant.pid; while :; do sleep 1; done",
         Some("restart_gated_after_old_leader_exit"),
     );
     let state = fixture.start();

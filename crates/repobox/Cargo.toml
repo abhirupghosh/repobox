@@ -9,6 +9,7 @@ authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme = "../../README.md"
+build = "build.rs"
 keywords = ["development", "postgresql", "docker", "tui", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 
@@ -25,12 +26,12 @@ crossterm.workspace = true
 hex.workspace = true
 keyring.workspace = true
 ratatui.workspace = true
-repobox-core = { path = "../repobox-core", version = "0.1.0" }
-repobox-process = { path = "../repobox-process", version = "0.1.0" }
-repobox-provider-planetscale = { path = "../repobox-provider-planetscale", version = "0.1.0" }
-repobox-provider-xata = { path = "../repobox-provider-xata", version = "0.1.0" }
-repobox-runtime-compose = { path = "../repobox-runtime-compose", version = "0.1.0" }
-repobox-runtime-native = { path = "../repobox-runtime-native", version = "0.1.0" }
+repobox-core = { path = "../repobox-core", version = "0.2.0" }
+repobox-process = { path = "../repobox-process", version = "0.2.0" }
+repobox-provider-planetscale = { path = "../repobox-provider-planetscale", version = "0.2.0" }
+repobox-provider-xata = { path = "../repobox-provider-xata", version = "0.2.0" }
+repobox-runtime-compose = { path = "../repobox-runtime-compose", version = "0.2.0" }
+repobox-runtime-native = { path = "../repobox-runtime-native", version = "0.2.0" }
 reqwest.workspace = true
 rpassword.workspace = true
 schemars.workspace = true

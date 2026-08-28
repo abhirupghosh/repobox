@@ -5,7 +5,7 @@ use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 #[derive(Clone, Debug, Parser)]
 #[command(
     name = "repobox",
-    version,
+    version = env!("REPOBOX_VERSION"),
     about = "Persistent, branch-scoped development environments",
     long_about = "Repobox keeps application processes local while moving stateful services into persistent, branch-scoped remote environments. Every command is scriptable; add --json for stable machine-readable output.",
     disable_help_subcommand = true,
