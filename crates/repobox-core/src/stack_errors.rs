@@ -50,6 +50,7 @@ pub enum StackErrorCode {
     HostedRuntimeNameCollidesWithBinding,
     HostedShareUnsupported,
     HostedSharedPostgresRefused,
+    HostedSdkUnavailable,
 }
 
 impl StackErrorCode {
@@ -100,6 +101,7 @@ impl StackErrorCode {
         Self::HostedRuntimeNameCollidesWithBinding,
         Self::HostedShareUnsupported,
         Self::HostedSharedPostgresRefused,
+        Self::HostedSdkUnavailable,
     ];
 
     /// The stable `snake_case` value carried in a JSON error envelope.
@@ -152,6 +154,7 @@ impl StackErrorCode {
             }
             Self::HostedShareUnsupported => "hosted_share_unsupported",
             Self::HostedSharedPostgresRefused => "hosted_shared_postgres_refused",
+            Self::HostedSdkUnavailable => "hosted_sdk_unavailable",
         }
     }
 
@@ -182,7 +185,8 @@ impl StackErrorCode {
             | Self::HostedRuntimeMixedWithBindings
             | Self::HostedRuntimeNameCollidesWithBinding
             | Self::HostedShareUnsupported
-            | Self::HostedSharedPostgresRefused => ErrorKind::Usage,
+            | Self::HostedSharedPostgresRefused
+            | Self::HostedSdkUnavailable => ErrorKind::Usage,
             Self::SharedTemporalRefused
             | Self::MigrationAgainstSharedDataRefused
             | Self::RedisNeverShared
@@ -342,6 +346,9 @@ impl StackErrorCode {
             }
             Self::HostedSharedPostgresRefused => {
                 "Re-run with `--branch postgres` for host Xata, or `--local postgres` for in-sandbox Postgres; shared preprod Postgres is refused under `--hosted modal`."
+            }
+            Self::HostedSdkUnavailable => {
+                "Use `repobox stack up --hosted modal --dry-run --json --no-input` to inspect the hosted plan. Live Modal launch is not implemented in this increment; do not expect Compose or native processes on this machine."
             }
         }
     }

@@ -462,6 +462,42 @@ fn assert_stack_error(
 }
 
 #[test]
+fn live_hosted_modal_up_fails_closed_instead_of_launching_locally() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::copy(
+        workspace_fixture().join("repobox.workspace.yml"),
+        directory.path().join("repobox.workspace.yml"),
+    )
+    .unwrap();
+    let (status, envelope) = {
+        let output = isolated_command(directory.path())
+            .args([
+                "stack",
+                "up",
+                "--hosted",
+                "modal",
+                "--local",
+                "postgres",
+                "--json",
+                "--no-input",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.stdout.is_empty());
+        (
+            output.status.code().expect("process exited normally"),
+            serde_json::from_slice(&output.stderr).unwrap(),
+        )
+    };
+    assert_stack_error(
+        status,
+        &envelope,
+        2,
+        repobox_core::stack_errors::StackErrorCode::HostedSdkUnavailable,
+    );
+}
+
+#[test]
 fn stack_requires_workspace_manifest() {
     let directory = tempfile::tempdir().unwrap();
     let output = isolated_command(directory.path())
