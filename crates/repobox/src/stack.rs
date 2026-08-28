@@ -7777,6 +7777,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
                                 binding: recorded_binding,
                                 launch_token,
                             }),
+                            report_completed_exit: false,
                         },
                     )
                     .await;
@@ -8155,7 +8156,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 apply_workspace_branch_url(&context.config, &mut variables, &runtime);
                 redactor.add(runtime.as_str());
             }
-            crate::app::run_stack_process(
+            let child_exit = crate::app::run_stack_exec_process(
                 output,
                 repository,
                 &args.command,
@@ -8168,14 +8169,33 @@ pub(crate) async fn dispatch_with_workspace_branch(
                     detach: false,
                     spawned: None,
                     supervisor: None,
+                    report_completed_exit: true,
                 },
             )
             .await?;
+            // A result event means a completed child carrying exit_code.
+            // Interrupts must keep operation_interrupted with no result.
+            let Some(exit_code) = child_exit else {
+                return Err(repobox_process::operation_interrupted()
+                    .with_suggestion("Re-run `repobox stack exec`."));
+            };
+            let mut resource = serde_json::to_value(&plan).map_err(|error| {
+                RepoboxError::new(
+                    ErrorKind::Runtime,
+                    "output_encode_failed",
+                    error.to_string(),
+                )
+            })?;
+            resource["exit_code"] = serde_json::json!(exit_code);
             output.stream_mutation(
-                &plan,
+                &resource,
                 Some("repobox stack down".to_owned()),
                 Some("stop any processes started for this stack".to_owned()),
-            )
+            )?;
+            if exit_code != 0 {
+                std::process::exit(i32::from(exit_code));
+            }
+            Ok(())
         }
         StackCommand::Down(args) => {
             let environment =
