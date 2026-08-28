@@ -966,11 +966,34 @@ struct LogStreamOptions {
     output_lock: Option<std::sync::Arc<std::sync::Mutex<()>>>,
 }
 
+enum LogStreamFinish {
+    Interrupted,
+    Completed(std::process::ExitStatus),
+}
+
 async fn stream_log_child(
+    output: &Output,
+    stream: RuntimeLogStream,
+    options: LogStreamOptions,
+) -> Result<()> {
+    let failure_code = stream.failure_code;
+    let process_label = stream.process_label;
+    match finish_log_stream(output, stream, options).await? {
+        LogStreamFinish::Interrupted => Ok(()),
+        LogStreamFinish::Completed(status) if status.success() => Ok(()),
+        LogStreamFinish::Completed(status) => Err(RepoboxError::new(
+            ErrorKind::Runtime,
+            failure_code,
+            format!("{process_label} exited with {status}"),
+        )),
+    }
+}
+
+async fn finish_log_stream(
     output: &Output,
     mut stream: RuntimeLogStream,
     options: LogStreamOptions,
-) -> Result<()> {
+) -> Result<LogStreamFinish> {
     let stdout = stream.take_stdout().expect("logs stdout is piped");
     let stderr = stream.take_stderr().expect("logs stderr is piped");
     let (sender, mut receiver) = mpsc::unbounded_channel::<(bool, String)>();
@@ -1050,14 +1073,10 @@ async fn stream_log_child(
     if forced {
         return Err(native_runtime_forced_cleanup_incomplete(stream.control()));
     }
-    if interrupted || status.success() {
-        Ok(())
+    if interrupted {
+        Ok(LogStreamFinish::Interrupted)
     } else {
-        Err(RepoboxError::new(
-            ErrorKind::Runtime,
-            stream.failure_code,
-            format!("{} exited with {status}", stream.process_label),
-        ))
+        Ok(LogStreamFinish::Completed(status))
     }
 }
 
@@ -2527,7 +2546,7 @@ fn help(output: &Output, args: &HelpArgs) -> Result<()> {
         ),
         "exit-codes" => (
             "exit-codes",
-            "1 runtime, 2 usage, 3 not found, 4 authentication, 5 conflict, 6 permission. A caller-supplied name that resolves to nothing when looked up is not found (3) — a mode flag or command naming no binding, an unknown runtime instance, an undiscoverable manifest — including when the name arrived as a flag value such as `--local NAME`. Names the manifest declares about itself are a different case: an undeclared consumes target or template reference makes the manifest itself invalid, and manifest validation failures are usage (2), as are invocations malformed on their own terms such as an illegal mode for a binding's kind or conflicting mode flags. JSON errors use `{schema_version,error:{kind,code,message,suggestion}}`.",
+            "1 runtime, 2 usage, 3 not found, 4 authentication, 5 conflict, 6 permission. A caller-supplied name that resolves to nothing when looked up is not found (3) — a mode flag or command naming no binding, an unknown runtime instance, an undiscoverable manifest — including when the name arrived as a flag value such as `--local NAME`. Names the manifest declares about itself are a different case: an undeclared consumes target or template reference makes the manifest itself invalid, and manifest validation failures are usage (2), as are invocations malformed on their own terms such as an illegal mode for a binding's kind or conflicting mode flags. Exception: `stack exec` after a child that started and completed (including non-zero, including Unix signal death as 128+signal) emits a JSONL result event carrying that child's exit_code and then terminates with the same code; there is no error envelope. A result event means the process exit is the child's code; an error envelope on stderr is a repobox kind (still 1-6). Spawn and setup failures stay native_runtime_failed at exit 1 with no result. JSON errors use `{schema_version,error:{kind,code,message,suggestion}}`.",
         ),
         "stack" => (
             "stack",
@@ -2746,6 +2765,9 @@ pub(crate) struct StackProcessOptions {
     pub(crate) detach: bool,
     pub(crate) spawned: Option<tokio::sync::oneshot::Sender<SpawnedStackProcess>>,
     pub(crate) supervisor: Option<StackSupervisorLaunch>,
+    /// When true, a child that started and completed (including non-zero) is
+    /// reported as `Ok(Some(code))` instead of `native_runtime_failed`.
+    pub(crate) report_completed_exit: bool,
 }
 
 #[derive(Clone)]
@@ -2785,8 +2807,73 @@ pub(crate) async fn run_stack_process(
     cancellation: &OperationCancellation,
     options: StackProcessOptions,
 ) -> Result<()> {
+    run_stack_child(
+        output,
+        working_directory,
+        argv,
+        variables,
+        redactor,
+        cancellation,
+        options,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Run one `stack exec` child and, when that child started and completed,
+/// return its wait status as an exit code instead of mapping a non-zero
+/// status onto `native_runtime_failed`.
+///
+/// Spawn and setup failures still error with no completed code. Interrupts
+/// still return `Ok(None)`, matching [`run_stack_process`]. Unix signal
+/// death with no wait-status code uses the conventional 128+signal mapping.
+pub(crate) async fn run_stack_exec_process(
+    output: &Output,
+    working_directory: &Path,
+    argv: &[String],
+    variables: &BTreeMap<String, String>,
+    redactor: repobox_core::redaction::SecretRedactor,
+    cancellation: &OperationCancellation,
+    options: StackProcessOptions,
+) -> Result<Option<u8>> {
+    run_stack_child(
+        output,
+        working_directory,
+        argv,
+        variables,
+        redactor,
+        cancellation,
+        options,
+    )
+    .await
+}
+
+fn completed_child_exit_code(status: std::process::ExitStatus) -> u8 {
+    if let Some(code) = status.code() {
+        return u8::try_from(code).unwrap_or(1);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128u8.saturating_add(u8::try_from(signal).unwrap_or(u8::MAX));
+        }
+    }
+    1
+}
+
+async fn run_stack_child(
+    output: &Output,
+    working_directory: &Path,
+    argv: &[String],
+    variables: &BTreeMap<String, String>,
+    redactor: repobox_core::redaction::SecretRedactor,
+    cancellation: &OperationCancellation,
+    options: StackProcessOptions,
+) -> Result<Option<u8>> {
+    let report_completed_exit = options.report_completed_exit;
     if let Some(supervisor) = options.supervisor {
-        return spawn_stack_supervisor(
+        spawn_stack_supervisor(
             working_directory,
             argv,
             variables,
@@ -2795,7 +2882,8 @@ pub(crate) async fn run_stack_process(
             options.spawned,
             supervisor,
         )
-        .await;
+        .await?;
+        return Ok(None);
     }
     let (program, arguments) = argv.split_first().ok_or_else(|| {
         RepoboxError::new(
@@ -2880,7 +2968,7 @@ pub(crate) async fn run_stack_process(
     }
     if options.detach {
         drop(child);
-        return Ok(());
+        return Ok(None);
     }
     let stream = RuntimeLogStream::new(
         child,
@@ -2891,7 +2979,9 @@ pub(crate) async fn run_stack_process(
         "stack exec process",
     )
     .await?;
-    stream_log_child(
+    let failure_code = stream.failure_code;
+    let process_label = stream.process_label;
+    match finish_log_stream(
         output,
         stream,
         LogStreamOptions {
@@ -2901,7 +2991,19 @@ pub(crate) async fn run_stack_process(
             output_lock: Some(options.output_lock),
         },
     )
-    .await
+    .await?
+    {
+        LogStreamFinish::Interrupted => Ok(None),
+        LogStreamFinish::Completed(status) if report_completed_exit => {
+            Ok(Some(completed_child_exit_code(status)))
+        }
+        LogStreamFinish::Completed(status) if status.success() => Ok(None),
+        LogStreamFinish::Completed(status) => Err(RepoboxError::new(
+            ErrorKind::Runtime,
+            failure_code,
+            format!("{process_label} exited with {status}"),
+        )),
+    }
 }
 
 async fn spawn_stack_supervisor(
@@ -6809,5 +6911,20 @@ services:
             "native connect mutated the process current directory"
         );
         accept.abort();
+    }
+
+    #[test]
+    fn completed_child_exit_code_maps_wait_status_and_signals() {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            super::completed_child_exit_code(std::process::ExitStatus::from_raw(7 << 8)),
+            7
+        );
+        assert_eq!(
+            super::completed_child_exit_code(std::process::ExitStatus::from_raw(
+                nix::libc::SIGTERM
+            )),
+            128 + 15
+        );
     }
 }

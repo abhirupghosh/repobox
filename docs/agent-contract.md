@@ -210,6 +210,8 @@ project.
 | 5 | conflict | Treat existing/in-progress/destructive-state conflict explicitly. |
 | 6 | permission | Fix provider token grants; blind retries will not help. |
 
+The 0–6 table is the frozen `ErrorKind` mapping. One exception: after a `stack exec` child that started and completed — including a non-zero wait status, including Unix signal death mapped as `128+signal` — Repobox emits a JSONL `result` event that carries `exit_code` and then terminates with that same code. There is no error envelope in that case. Distinguisher for agents: a `result` event means the process exit is the child's code; an error envelope on stderr means a Repobox kind (still 1–6). Spawn and setup failures still use `native_runtime_failed` at exit 1 with no `result`. Interrupts keep their existing interrupt codes. `stack up` local launches still map a non-zero child onto `native_runtime_failed`.
+
 ## Authentication
 
 Never pass the service-token secret in argv. For CI or an agent process:
