@@ -762,7 +762,7 @@ const HOSTED_MODAL_COMPUTE_WARNING: &str =
     "compute is the Modal sandbox, not this laptop and not live preprod processes";
 
 /// Intercept reserved `--hosted modal` after clap parse and before flag validation.
-fn take_hosted_runtime(
+pub(crate) fn take_hosted_runtime(
     config: &WorkspaceConfig,
     args: &mut StackUpArgs,
 ) -> Result<Option<HostedRuntimeSelector>> {
@@ -809,7 +809,7 @@ fn take_hosted_runtime(
 ///
 /// PR1 owns parse/plan only. Dry-run is the supported invocation; a real `stack
 /// up` with the Modal selector refuses before any local process is started.
-fn refuse_unimplemented_hosted_launch(
+pub(crate) fn refuse_unimplemented_hosted_launch(
     dry_run: bool,
     hosted_runtime: Option<HostedRuntimeSelector>,
 ) -> Result<()> {
@@ -1985,8 +1985,9 @@ fn apply_hosted_runtime_to_table(
             .bindings
             .get(&binding.wire.name)
             .and_then(|config| config.local.as_ref())
-            .map(|recipe| (recipe.url.clone(), recipe.health.clone()))
-            .unwrap_or((None, None));
+            .map_or((None, None), |recipe| {
+                (recipe.url.clone(), recipe.health.clone())
+            });
         binding.wire.mode = BindingMode::Local;
         binding.wire.mode_source = ModeSource::Guard;
         binding.wire.url = url;
