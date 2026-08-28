@@ -291,6 +291,7 @@
         "resource": "postgres"
       }
     ],
+    "runtime": null,
     "warnings": [],
     "workspace": "platform",
     "workspace_id": "<uuid>"

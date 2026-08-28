@@ -116,14 +116,14 @@ async fn stack_command(
     command: StackCommand,
     cancellation: &OperationCancellation,
 ) -> Result<()> {
-    stack_command_with_factory(
+    Box::pin(stack_command_with_factory(
         cli,
         output,
         repository,
         command,
         cancellation,
         &ProductionRemoteStackFactory,
-    )
+    ))
     .await
 }
 
@@ -262,6 +262,11 @@ async fn stack_command_with_factory(
         || matches!(&command, StackCommand::Prune(_));
     if !remote_registry {
         let workspace = crate::stack::WorkspaceContext::load(repository)?;
+        if let StackCommand::Up(args) = &command {
+            let mut peek = args.clone();
+            let hosted = crate::stack::take_hosted_runtime(&workspace.config, &mut peek)?;
+            crate::stack::refuse_unimplemented_hosted_launch(cli.dry_run, hosted)?;
+        }
         if !crate::stack::command_requests_workspace_branch(&workspace.config, &command) {
             return crate::stack::dispatch(cli, output, repository, command, cancellation).await;
         }
@@ -6200,7 +6205,7 @@ services:
 
         let factory = CountingRemoteFactory::new(false, "");
         let repository = tempfile::tempdir().unwrap();
-        let local = stack_command_with_factory(
+        let local = Box::pin(stack_command_with_factory(
             &Cli {
                 dry_run: false,
                 json: false,
@@ -6218,7 +6223,7 @@ services:
             }),
             &OperationCancellation::default(),
             &factory,
-        )
+        ))
         .await;
         assert_eq!(local.unwrap_err().code, "workspace_manifest_not_found");
         assert_eq!(factory.credential_loads.load(Ordering::SeqCst), 0);
@@ -6297,7 +6302,7 @@ services:
 
         for (dry_run, yes) in [(false, true), (true, false)] {
             let allowed = CountingRemoteFactory::new(false, "");
-            let result = stack_command_with_factory(
+            let result = Box::pin(stack_command_with_factory(
                 &Cli {
                     dry_run,
                     json: false,
@@ -6314,7 +6319,7 @@ services:
                 }),
                 &OperationCancellation::default(),
                 &allowed,
-            )
+            ))
             .await;
             assert!(result.is_ok());
             assert_eq!(allowed.credential_loads.load(Ordering::SeqCst), 1);
@@ -6367,7 +6372,7 @@ services:
             )
             .unwrap();
             let refused = CountingRemoteFactory::new(false, "");
-            let error = stack_command_with_factory(
+            let error = Box::pin(stack_command_with_factory(
                 &Cli {
                     dry_run: true,
                     json: false,
@@ -6385,7 +6390,7 @@ services:
                 }),
                 &OperationCancellation::default(),
                 &refused,
-            )
+            ))
             .await
             .unwrap_err();
             assert_eq!(error.code, "provider_operation_unsupported");
@@ -6409,7 +6414,7 @@ services:
         };
         let factory = CountingRemoteFactory::new(false, "");
         let repository = tempfile::tempdir().unwrap();
-        let result = stack_command_with_factory(
+        let result = Box::pin(stack_command_with_factory(
             &cli,
             &Output::new(false, ColorChoice::Never),
             repository.path(),
@@ -6418,7 +6423,7 @@ services:
             }),
             &OperationCancellation::default(),
             &factory,
-        )
+        ))
         .await;
         assert_eq!(result.unwrap_err().code, "confirmation_required");
         assert_eq!(factory.credential_loads.load(Ordering::SeqCst), 0);
@@ -6477,7 +6482,7 @@ services:
                 command: None,
             };
             let routed = CountingRemoteFactory::new(interactive, response);
-            let decision = stack_command_with_factory(
+            let decision = Box::pin(stack_command_with_factory(
                 &decision_cli,
                 &Output::new(false, ColorChoice::Never),
                 repository.path(),
@@ -6486,7 +6491,7 @@ services:
                 }),
                 &OperationCancellation::default(),
                 &routed,
-            )
+            ))
             .await;
             if let Some(code) = expected_code {
                 assert_eq!(decision.unwrap_err().code, code);
@@ -6681,7 +6686,7 @@ services:
         dry_run: bool,
         factory: &CountingRemoteFactory,
     ) -> repobox_core::Result<()> {
-        stack_command_with_factory(
+        Box::pin(stack_command_with_factory(
             &Cli {
                 dry_run,
                 json: false,
@@ -6698,7 +6703,7 @@ services:
             }),
             &OperationCancellation::default(),
             factory,
-        )
+        ))
         .await
     }
 
