@@ -185,7 +185,7 @@ providers or local state. `stack status --json` emits a `stack_status`.
 `stack list --json` (without `--remote`) emits a one-shot SuccessEnvelope whose
 data is `{workspace, environment, running}` — a cold workspace is success with
 `running: false`, not `stack_not_running`. `running` is `LiveExact` native
-supervisors or live Compose/image inspect (`docker compose ps`), not leftover
+supervisors or workloads, or live Compose/image inspect (`docker compose ps`), not leftover
 cleanup journals or recorded image digests. Their committed schemas are
 [stack-plan-v1.json](schemas/stack-plan-v1.json),
 [stack-status-v1.json](schemas/stack-status-v1.json), and
