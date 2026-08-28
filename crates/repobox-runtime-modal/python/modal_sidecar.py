@@ -14,6 +14,24 @@ def fail(message: str) -> None:
     raise SystemExit(1)
 
 
+def recover_sandbox_id(request: dict) -> str | None:
+    import modal
+
+    name = request.get("sandbox_name")
+    if not isinstance(name, str) or not name:
+        return None
+    try:
+        for sandbox in modal.Sandbox.list():
+            if getattr(sandbox, "name", None) == name:
+                return sandbox.object_id
+    except Exception:
+        pass
+    try:
+        return modal.Sandbox.from_name("repobox-hosted", name).object_id
+    except Exception:
+        return None
+
+
 def main() -> None:
     if len(sys.argv) < 2:
         fail("sidecar verb required")
@@ -44,10 +62,16 @@ def main() -> None:
         emit({"ok": True, "verb": "create", "sandbox_id": sandbox.object_id, "sandbox_name": request.get("sandbox_name")})
         return
     if verb == "terminate":
-        sandbox_id = request.get("sandbox_id")
+        sandbox_id = request.get("sandbox_id") or recover_sandbox_id(request)
         if not sandbox_id:
-            fail("terminate requires sandbox_id")
-        modal.Sandbox.from_id(sandbox_id).terminate()
+            emit({"ok": True, "verb": "terminate", "sandbox_id": None})
+            return
+        try:
+            modal.Sandbox.from_id(sandbox_id).terminate()
+        except Exception as exc:  # noqa: BLE001 - already-gone is success
+            message = str(exc).lower()
+            if "not found" not in message and "notexist" not in message:
+                fail(f"terminate failed: {exc}")
         emit({"ok": True, "verb": "terminate", "sandbox_id": sandbox_id})
         return
     fail(f"unsupported sidecar verb: {verb}")

@@ -1,12 +1,15 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::{ErrorKind, RepoboxError, Result};
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 const SIDECAR_PATH_ENV: &str = "REPOBOX_MODAL_SIDECAR";
+const EMBEDDED_SIDECAR: &str = include_str!("../python/modal_sidecar.py");
 pub const TTL_SECONDS: u64 = 21_600;
 pub const IDLE_TIMEOUT_SECONDS: u64 = 7_200;
 
@@ -73,17 +76,117 @@ fn sidecar_command(verb: &str) -> Result<Command> {
             path.display()
         )));
     }
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("python/modal_sidecar.py");
-    if !script.is_file() {
-        return Err(StackErrorCode::HostedSdkUnavailable.error(format!(
-            "hosted Modal sidecar `{}` is missing",
-            script.display()
-        )));
-    }
+    let script = resolve_sidecar_script()?;
     let mut command = Command::new("uv");
     command
         .args(["run", "--with", "modal", "--python", "3.12"])
         .arg(script)
         .arg(verb);
     Ok(command)
+}
+
+fn resolve_sidecar_script() -> Result<PathBuf> {
+    resolve_sidecar_script_from(&sidecar_search_paths(), &embedded_sidecar_cache_dir())
+}
+
+fn sidecar_search_paths() -> Vec<PathBuf> {
+    let mut paths = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/modal_sidecar.py")];
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(parent) = executable.parent()
+    {
+        paths.push(parent.join("modal_sidecar.py"));
+        paths.push(parent.join("python/modal_sidecar.py"));
+        if let Some(prefix) = parent.parent() {
+            paths.push(prefix.join("share/repobox/python/modal_sidecar.py"));
+        }
+    }
+    paths
+}
+
+fn embedded_sidecar_cache_dir() -> PathBuf {
+    if let Some(cache) = std::env::var_os("XDG_CACHE_HOME") {
+        return PathBuf::from(cache).join("repobox/modal-sidecar");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".cache/repobox/modal-sidecar");
+    }
+    std::env::temp_dir().join("repobox-modal-sidecar")
+}
+
+fn resolve_sidecar_script_from(candidates: &[PathBuf], cache_dir: &Path) -> Result<PathBuf> {
+    if let Some(path) = candidates.iter().find(|path| path.is_file()) {
+        return Ok(path.clone());
+    }
+    materialize_embedded_sidecar(cache_dir)
+}
+
+fn materialize_embedded_sidecar(directory: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(directory).map_err(sidecar_cache_error)?;
+    let digest = Sha256::digest(EMBEDDED_SIDECAR.as_bytes());
+    let path = directory.join(format!("modal_sidecar-{}.py", hex::encode(&digest[..16])));
+    if path.is_file() {
+        return Ok(path);
+    }
+    let temporary = path.with_extension("py.tmp");
+    let written = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        file.write_all(EMBEDDED_SIDECAR.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, &path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written.map_err(sidecar_cache_error)?;
+    Ok(path)
+}
+
+fn sidecar_cache_error(error: std::io::Error) -> repobox_core::RepoboxError {
+    StackErrorCode::HostedSdkUnavailable
+        .error(format!("could not cache the hosted Modal sidecar: {error}"))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{
+        EMBEDDED_SIDECAR, materialize_embedded_sidecar, resolve_sidecar_script,
+        resolve_sidecar_script_from,
+    };
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    #[test]
+    fn source_tree_sidecar_is_preferred_when_present() {
+        let script = resolve_sidecar_script().expect("resolve sidecar");
+        assert_eq!(
+            script,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/modal_sidecar.py")
+        );
+    }
+
+    #[test]
+    fn packaged_install_materializes_embedded_sidecar_when_search_paths_miss() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("does-not-exist.py");
+        let cache = directory.path().join("cache");
+        let path = resolve_sidecar_script_from(&[missing], &cache).expect("materialize sidecar");
+        assert!(path.starts_with(&cache));
+        let contents = fs::read_to_string(&path).unwrap();
+        assert_eq!(contents, EMBEDDED_SIDECAR);
+        assert!(contents.contains("Sandbox.create"));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let again = materialize_embedded_sidecar(&cache).expect("reuse materialized sidecar");
+        assert_eq!(again, path);
+    }
 }
