@@ -57,7 +57,7 @@ Ship a new workspace crate `repobox-runtime-modal` that implements object-safe `
 | Crate | Phase C change |
 |---|---|
 | **`crates/repobox-runtime-modal`** (new workspace member, next to native/compose) | Owns `ModalRuntime` (`RuntimeDriver` only), sidecar spawn, allowlist constant, record IO, checkout lock, Python sidecar. Layout: `src/lib.rs` (`ModalRuntime`, `HostedRuntimeSelector`, error helpers), `src/driver.rs`, `src/sidecar.rs`, `src/record.rs`, `src/lock.rs`, `src/allowlist.rs`, `src/ready.rs`, `python/modal_sidecar.py`, `python/allowlist.py`, `python/image.py` (certified bake, PR4). |
-| **`repobox-core`** | Additive `StackErrorCode` rows, additive `GuardCode::HostedModalForcesLocalCode`, and a typed `runtime: Option<HostedRuntimeInfo>` field on `StackPlan` / `StackStatus` using `RequiredNull` (same additive-null pattern as `image_digest`; regenerate `docs/schemas/stack-plan-v1.json` and `stack-status-v1.json` in PR1; `schema_version` stays 1). `HostedRuntimeInfo` is `{driver, location, sandbox_id?, sandbox_name?}`. Optional `RepoboxPaths` hosted helper is allowed; no Modal SDK, no Python. `RuntimeDriver` method set **unchanged** so `runtime.rs` object-safety test stays valid. |
+| **`repobox-core`** | Additive `StackErrorCode` rows, additive `GuardCode::HostedModalForcesLocalCode`, and one typed `runtime: Option<HostedRuntimeInfo>` field on **both** `StackPlan` and `StackStatus` using `RequiredNull` (same additive-null pattern as `image_digest`; regenerate `docs/schemas/stack-plan-v1.json` and `stack-status-v1.json` in PR1; `schema_version` stays 1). `HostedRuntimeInfo` is `{driver, location, sandbox_id, sandbox_name, gateway_url, minio_url}` — ids and URLs are `RequiredNull` optionals, never omitted keys. PR1 dry-run fills `driver=modal` and `location=sandbox` with the four optionals JSON `null`. PR4 fills `sandbox_id`/`sandbox_name` plus https `gateway_url` (`:8080`) and `minio_url` (`:9000`), still no query strings. Plan and status share this type; do not grow a second runtime object. Optional `RepoboxPaths` hosted helper is allowed; no Modal SDK, no Python. `RuntimeDriver` method set **unchanged** so `runtime.rs` object-safety test stays valid. |
 | **`repobox-process`** | **Untouched in v1.** `RuntimeLogStream` continues to own a `Child`. `RuntimeLogDriver` / `NativeControlDriver` stay native+compose. Do not introduce `Child \| Hosted`, `RuntimeExecDriver`, or `HostedIoDriver` in this phase (the last is the documented follow-up seam, not v1). |
 | **`crates/repobox`** | Depends on the new crate. Surgical `stack.rs`: `extract_hosted_runtime` before `validate_explicit_mode_flags` (~763), hosted dispatch for start/stop/url/logs/exec, prune union. `stack_errors.rs` + `docs/agent-contract.md` + `tests/contract_docs.rs` for new codes. `secrets.rs` stays in the bin crate and is reused, not moved. `cli.rs` clap structs stay (`hosted: Vec<String>`, `ArgAction::Append`); help string and `value_name` name the reserved selector; EXAMPLES gain one line. |
 | **`repobox-provider-xata`** | Host-side Xata fork/delete stays here. Sidecar never speaks Xata. |
@@ -106,7 +106,7 @@ After clap parse and **before** `validate_explicit_mode_flags` (`stack.rs` ~763)
 - Redis/temporal/minio follow existing guards and run in-sandbox (the certified supervisor already boots them).
 - Plan `warnings` includes one row: compute is the Modal sandbox, not this laptop and not live preprod processes.
 
-The hosted fact is still the additive stack-level `runtime` object (`RequiredNull` on `StackPlan`/`StackStatus`): `{driver: "modal", location: "sandbox", sandbox_id?, sandbox_name?}`.
+The hosted fact is still the additive stack-level `runtime` object (`RequiredNull` on `StackPlan`/`StackStatus`): the single `HostedRuntimeInfo` type from §3.
 
 `--runtime` is **not** added in v1. When P4 railway hosted bindings ship, a follow-up ADR decides that grammar; the reserved token `modal` stays reserved regardless.
 
@@ -142,7 +142,7 @@ Host-side observation uses workspace `reqwest` 0.13 (already a workspace dep), n
 
 Warm expect 45–60s; cold budget 45 min (internal, no new CLI flag). Timeout → `hosted_not_ready_timeout`. Never treat `Sandbox.create` return or the first tunnel URL as ready.
 
-Additive `stack_status.runtime` `{driver, location, sandbox_id, gateway_url, minio_url}` is allowed (status schema has no `additionalProperties: false`). Binding `url` fields get the gateway, not per-process loopback.
+`stack status --json` uses the same `HostedRuntimeInfo` as the plan (`runtime` on `StackStatus`). After PR4 the optionals are populated; before tunnels they stay JSON `null`. Binding `url` fields get the gateway, not per-process loopback. Do not invent a second status-only runtime shape.
 
 ## 6. Image strategy (bake vs boot; snapshot-mutation abort)
 
