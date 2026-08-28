@@ -156,6 +156,12 @@ The presenter allows at most one frame in flight and caps repaint frequency at r
 
 ## Hosted compute seam
 
+Modal hosted stacks (`repobox stack up --hosted modal`) are specified by
+[ADR 0001](decisions/0001-runtime-modal.md): one sandbox per stack, reserved
+`--hosted modal` selector, XDG records, host-side 000/502-not-ready. That ADR
+is the binding decision for crate `repobox-runtime-modal`; this section remains
+the trait-level seam.
+
 Core's object-safe `RuntimeDriver` is the extension point for later E2B, Modal, or similar
 execution. Every driver exposes a stable instance identity, and orchestration may address runtime
 adapters as `Box<dyn RuntimeDriver>` without importing their concrete types. The core boundary stays
