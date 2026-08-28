@@ -17,29 +17,35 @@ Docker Compose. On the PlanetScale environments surface:
 
 ## Install
 
-Before the first tagged release, build from source:
+Linux and macOS (x86_64 and arm64) GitHub Release archives, with SHA-256 checksums. From a clone:
+
+```sh
+./scripts/install.sh          # latest tagged release
+./scripts/install.sh v0.2.0   # a specific tag
+```
+
+The default bindir is `~/.local/bin` (`REPOBOX_BINDIR` overrides it). The script verifies `SHA256SUMS` when that asset is present.
+
+Releases are private while this repository is private. Set `GH_TOKEN` or `GITHUB_TOKEN` so the script can authorize the download; the token is sent as an HTTP header and is never printed.
+
+`repobox --version` and `repobox --json --version` report the package version plus the compile-time git SHA (and a `-dirty` suffix if tracked files differed at build time). Two 0.2.0 binaries are therefore distinguishable.
+
+To build from source instead:
 
 ```sh
 git clone https://github.com/abhirupghosh/repobox.git
 cd repobox
-cargo install --path crates/repobox --locked
-```
-
-Note that `cargo install --path` overwrites `~/.cargo/bin/repobox` with a binary reporting the same `0.1.0` version string as the one it replaces, so `--version` cannot tell a source build from a stale install. To pin a known ref and keep the binary distinguishable, build instead of install:
-
-```sh
-git checkout <40-char sha>
 cargo build --release --locked --package repobox   # -> target/release/repobox
 ```
 
-Neither of the following works yet — there is no tagged release, no Homebrew tap, and no `repobox` crate on crates.io. They describe the intended distribution once one is cut:
+`cargo install --path crates/repobox --locked` still overwrites `~/.cargo/bin/repobox`; `--version` now tells you which SHA you installed.
+
+crates.io and Homebrew publication is optional and is skipped until those tokens exist. Intended once cut:
 
 ```sh
 cargo install repobox --locked
 brew install abhirupghosh/tap/repobox
 ```
-
-Release archives will cover Linux and macOS on x86_64 and arm64 with SHA-256 checksums and provenance attestations.
 
 ## Quick start
 
@@ -98,7 +104,7 @@ adds `repobox stack up/down/status/url/exec/logs/restart`, plus `stack list --re
 `stack prune` over branch-scoped sandboxes. Xata is the provider for preprod and ephemeral
 sandbox branches; PlanetScale stays the production control plane and backs `repobox pull`.
 
-`stack` ships in no tagged release. Get it with the pinned build above — `git checkout <40-char sha>` then `cargo build --release --locked --package repobox`, and invoke `target/release/repobox` explicitly. A consuming repo must commit that SHA; see the adoption standard below.
+`stack` ships in the tagged GitHub Release. Install with `scripts/install.sh` (or a source build) and confirm `repobox --version` includes the git SHA you pinned. A consuming repo must still commit that SHA; see the adoption standard below.
 
 - [Sandboxed stacks quickstart](docs/stack-quickstart.md) — **start here**: getting a binary with `stack`, agent entry, a worked manifest, and executed commands with exit codes
 - [Sandboxed stacks](docs/features/sandboxed-stacks.md) — design, scope, and phase gates
@@ -144,12 +150,12 @@ repobox job resume EXACT_UUID --yes --json --no-input
 
 ## Project status
 
-The offline v0.1 implementation and test suite are complete. A credentialed
-PlanetScale diagnostic run completed with full cleanup and exposed recovery
-defects that are now covered by the release candidate. A first public tag
-remains gated on rerunning the complete [live PlanetScale
-smoke](docs/live-smoke.md) from that candidate, resolving the OAuth-client
-authorization decision, and configuring publication credentials.
+The offline v0.1 implementation and test suite are complete. v0.2.0 is the
+first tagged GitHub Release (private while this repository is private), with
+linux/mac x86_64 and arm64 archives. crates.io and Homebrew stay optional
+until publication credentials exist. A public crates.io cut remains gated on
+rerunning the complete [live PlanetScale smoke](docs/live-smoke.md), resolving
+the OAuth-client authorization decision, and configuring those credentials.
 
 Hosted application execution on Modal, E2B, or similar providers is a planned runtime adapter, not a v0.1 claim. The initial architecture keeps that seam without adding a daemon or hosted control plane.
 

@@ -81,10 +81,11 @@ async fn main() -> ExitCode {
         .any(|value| value == "--version" || value == "-V");
     if json_requested && version_requested {
         let output = Output::new(true, cli::ColorChoice::Never);
-        if let Err(error) = output.data(
-            "version",
-            &serde_json::json!({"version": env!("CARGO_PKG_VERSION")}),
-        ) {
+        let mut version = serde_json::json!({"version": env!("REPOBOX_VERSION")});
+        if !env!("REPOBOX_GIT_SHA").is_empty() {
+            version["git_sha"] = serde_json::json!(env!("REPOBOX_GIT_SHA"));
+        }
+        if let Err(error) = output.data("version", &version) {
             output.print_error(&error);
             return ExitCode::from(error.exit_code());
         }
