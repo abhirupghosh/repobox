@@ -8209,11 +8209,13 @@ secrets:
         let dump_pid_path = temp.path().join("dump-child.pid");
         let restore_pid_path = temp.path().join("restore-child.pid");
 
+        // Redirect `>` truncates before write; publish via rename so readers never see an empty pidfile.
         let mut dump_command = Command::new("sh");
         dump_command
             .args([
                 "-c",
-                "trap '' PIPE; sleep 30 & child=$!; printf '%s' \"$child\" > \"$1\"; \
+                "trap '' PIPE; sleep 30 & child=$!; \
+                 printf '%s' \"$child\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; \
                  while printf 'SELECT 1;\\n'; do :; done; wait \"$child\"",
                 "sh",
             ])
@@ -8225,7 +8227,9 @@ secrets:
         restore_command
             .args([
                 "-c",
-                "sleep 30 & child=$!; printf '%s' \"$child\" > \"$1\"; wait \"$child\"",
+                "sleep 30 & child=$!; \
+                 printf '%s' \"$child\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; \
+                 wait \"$child\"",
                 "sh",
             ])
             .arg(&restore_pid_path)
@@ -8240,20 +8244,48 @@ secrets:
         let copy = tokio::spawn(async move {
             stream_database_copy(dump, restore, &target, &operation_cancellation).await
         });
+        let mut pidfiles_published = false;
         for _ in 0..100 {
             if dump_pid_path.is_file() && restore_pid_path.is_file() {
+                pidfiles_published = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert!(
+            pidfiles_published,
+            "timed out waiting for copy-child pidfiles {} and {}",
+            dump_pid_path.display(),
+            restore_pid_path.display()
+        );
         let dump_pid = std::fs::read_to_string(&dump_pid_path)
-            .unwrap()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "dump pidfile {} should exist after wait: {error}",
+                    dump_pid_path.display()
+                )
+            })
             .parse::<i32>()
-            .unwrap();
+            .unwrap_or_else(|error| {
+                panic!(
+                    "dump pidfile {} should contain a pid: {error}",
+                    dump_pid_path.display()
+                )
+            });
         let restore_pid = std::fs::read_to_string(&restore_pid_path)
-            .unwrap()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "restore pidfile {} should exist after wait: {error}",
+                    restore_pid_path.display()
+                )
+            })
             .parse::<i32>()
-            .unwrap();
+            .unwrap_or_else(|error| {
+                panic!(
+                    "restore pidfile {} should contain a pid: {error}",
+                    restore_pid_path.display()
+                )
+            });
 
         cancellation.cancel();
         let error = copy.await.unwrap().unwrap_err();
