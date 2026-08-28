@@ -184,7 +184,7 @@ No ANSI reaches a non-TTY stream. JSON mode never emits ANSI.
 providers or local state. `stack status --json` emits a `stack_status`.
 `stack list --json` (without `--remote`) emits a one-shot SuccessEnvelope whose
 data is `{workspace, environment, running}` — a cold workspace is success with
-`running: false`, not `stack_not_running`. `running` is LiveExact native
+`running: false`, not `stack_not_running`. `running` is `LiveExact` native
 supervisors or live Compose/image inspect (`docker compose ps`), not leftover
 cleanup journals or recorded image digests. Their committed schemas are
 [stack-plan-v1.json](schemas/stack-plan-v1.json),

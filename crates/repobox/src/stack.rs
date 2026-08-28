@@ -4451,7 +4451,7 @@ fn read_stack_state_if_present(path: &Path) -> Result<Option<PersistedStackState
     }
 }
 
-/// Native `running` from LiveExact process liveness.
+/// Native `running` from `LiveExact` process liveness.
 ///
 /// Incomplete cleanup journals and recorded image digests are leftover
 /// metadata, not a live stack. Compose-only and image-only stacks persist no

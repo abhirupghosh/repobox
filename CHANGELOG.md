@@ -13,7 +13,7 @@ All notable changes to Repobox will be documented here.
 
 ### Fixed
 
-- Bare `stack list` reports `running: true` when a LiveExact native supervisor
+- Bare `stack list` reports `running: true` when a `LiveExact` native supervisor
   is alive or a persisted Compose/image runtime reports `docker compose ps`
   state `running`. Incomplete cleanup journals and recorded image digests stay
   leftover metadata.
