@@ -3177,7 +3177,7 @@ fn collect_service_config_rewrites(
             continue;
         };
         if let Some(storage_tier) = &tier_override.storage {
-            let name = "storage.tier".to_owned();
+            let name = "infrastructure.storage.tier".to_owned();
             let value = serde_yaml_ng::Value::String(storage_tier.clone());
             if rewrites
                 .insert(name.clone(), value.clone())
@@ -3197,27 +3197,65 @@ fn apply_service_config_rewrite(
     rewrite: &str,
     value: serde_yaml_ng::Value,
 ) -> Result<()> {
-    let root = document.as_mapping_mut().ok_or_else(|| {
-        RepoboxError::new(
+    fn child_mapping<'a>(
+        parent: &'a mut serde_yaml_ng::Value,
+        segment: &str,
+        rewrite: &str,
+    ) -> Result<&'a mut serde_yaml_ng::Value> {
+        let mapping = parent.as_mapping_mut().ok_or_else(|| {
+            RepoboxError::new(
+                ErrorKind::Usage,
+                "service_config_rewrite_invalid",
+                format!("cannot apply `{rewrite}` because `{segment}` is not a YAML mapping"),
+            )
+            .with_suggestion(
+                "Fix the committed deploy configuration, then retry the stack command.",
+            )
+        })?;
+        let child = mapping
+            .entry(serde_yaml_ng::Value::String(segment.to_owned()))
+            .or_insert_with(|| serde_yaml_ng::Value::Mapping(serde_yaml_ng::Mapping::default()));
+        if child.as_mapping().is_none() {
+            return Err(RepoboxError::new(
+                ErrorKind::Usage,
+                "service_config_rewrite_invalid",
+                format!("cannot apply `{rewrite}` because `{segment}` is not a YAML mapping"),
+            )
+            .with_suggestion(
+                "Fix the committed deploy configuration, then retry the stack command.",
+            ));
+        }
+        Ok(child)
+    }
+
+    if document.as_mapping().is_none() {
+        return Err(RepoboxError::new(
             ErrorKind::Usage,
             "service_config_invalid",
             "committed service configuration must contain a YAML mapping at its root",
         )
-        .with_suggestion("Fix the committed deploy configuration, then retry the stack command.")
-    })?;
-    let storage_key = serde_yaml_ng::Value::String("storage".to_owned());
-    let storage = root
-        .entry(storage_key)
-        .or_insert_with(|| serde_yaml_ng::Value::Mapping(serde_yaml_ng::Mapping::default()));
-    let storage = storage.as_mapping_mut().ok_or_else(|| {
+        .with_suggestion("Fix the committed deploy configuration, then retry the stack command."));
+    }
+
+    let mut current = document;
+    let mut segments = rewrite.split('.');
+    let leaf = segments
+        .next_back()
+        .expect("service config rewrite paths contain a key");
+    for segment in segments {
+        current = child_mapping(current, segment, rewrite)?;
+    }
+    let mapping = current.as_mapping_mut().ok_or_else(|| {
         RepoboxError::new(
             ErrorKind::Usage,
             "service_config_rewrite_invalid",
-            format!("cannot apply `{rewrite}` because `storage` is not a YAML mapping"),
+            format!(
+                "cannot apply `{rewrite}` because the parent of `{leaf}` is not a YAML mapping"
+            ),
         )
         .with_suggestion("Fix the committed deploy configuration, then retry the stack command.")
     })?;
-    storage.insert(serde_yaml_ng::Value::String("tier".to_owned()), value);
+    mapping.insert(serde_yaml_ng::Value::String(leaf.to_owned()), value);
     Ok(())
 }
 
@@ -10883,7 +10921,7 @@ services:
         let source = repository.join(SERVICE_CONFIG_SOURCE_FILE);
         fs::write(
             &source,
-            "storage:\n  tier: customer\n  access_key: ${S3_ACCESS_KEY}\nlogging:\n  level: info\n",
+            "infrastructure:\n  database:\n    tier: customer\n  storage:\n    tier: customer\n    access_key: ${S3_ACCESS_KEY}\nlogging:\n  level: info\n",
         )
         .expect("write committed service config");
         source
@@ -12769,7 +12807,7 @@ services:
         .expect("generate service config");
 
         assert_eq!(plan.target_path, state.join(SERVICE_CONFIG_OUTPUT_FILE));
-        assert_eq!(plan.rewrite_names, vec!["storage.tier"]);
+        assert_eq!(plan.rewrite_names, vec!["infrastructure.storage.tier"]);
         assert!(!plan.target_path.starts_with(&backend));
         assert!(!plan.target_path.starts_with(&frontend));
         assert_eq!(
@@ -12780,11 +12818,20 @@ services:
             &fs::read_to_string(&plan.target_path).expect("read generated service config"),
         )
         .expect("parse generated service config");
-        assert_eq!(generated["storage"]["tier"].as_str(), Some("platform"));
         assert_eq!(
-            generated["storage"]["access_key"].as_str(),
+            generated["infrastructure"]["storage"]["tier"].as_str(),
+            Some("platform")
+        );
+        assert_eq!(
+            generated["infrastructure"]["storage"]["access_key"].as_str(),
             Some("${S3_ACCESS_KEY}")
         );
+        assert_eq!(
+            generated["infrastructure"]["database"]["tier"].as_str(),
+            Some("customer")
+        );
+        assert_eq!(generated["logging"]["level"].as_str(), Some("info"));
+        assert!(generated.get("storage").is_none());
     }
 
     #[test]
@@ -12803,7 +12850,14 @@ services:
             &fs::read_to_string(&plan.target_path).expect("read generated service config"),
         )
         .expect("parse generated service config");
-        assert_eq!(generated["storage"]["tier"].as_str(), Some("customer"));
+        assert_eq!(
+            generated["infrastructure"]["storage"]["tier"].as_str(),
+            Some("customer")
+        );
+        assert_eq!(
+            generated["infrastructure"]["database"]["tier"].as_str(),
+            Some("customer")
+        );
     }
 
     #[test]
@@ -12821,7 +12875,7 @@ services:
             prepare_service_config(&table, &mut attachments, &source, &state_root, &state, true)
                 .expect("plan generated service config");
 
-        assert_eq!(plan.rewrite_names, vec!["storage.tier"]);
+        assert_eq!(plan.rewrite_names, vec!["infrastructure.storage.tier"]);
         assert_eq!(plan.target_path, state.join(SERVICE_CONFIG_OUTPUT_FILE));
         assert_eq!(
             attachments.values.get(SERVICE_CONFIG_ENV),
@@ -13123,6 +13177,27 @@ services:
             assert_eq!(error.code, "service_config_invalid");
             assert!(!state.exists());
         }
+    }
+
+    #[test]
+    fn generated_config_refuses_non_mapping_rewrite_ancestor() {
+        let directory = tempdir().expect("generated config tempdir");
+        let backend = directory.path().join("workspace/backend");
+        let source = write_source_service_config(&backend);
+        fs::write(
+            &source,
+            "infrastructure: not-a-mapping\nlogging:\n  level: info\n",
+        )
+        .expect("replace source config");
+        let state_root = directory.path().join("xdg-state");
+        let state = state_root.join("environment");
+        let table = generated_config_table(BindingMode::Off);
+
+        let error = generate_service_config(&table, &source, &state_root, &state)
+            .expect_err("non-mapping rewrite ancestor must be refused");
+
+        assert_eq!(error.code, "service_config_rewrite_invalid");
+        assert!(!state.join(SERVICE_CONFIG_OUTPUT_FILE).exists());
     }
 
     #[test]
