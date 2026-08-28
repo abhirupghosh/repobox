@@ -14,8 +14,8 @@ use repobox_core::provider::{DatabaseProvider, ObservedBranch};
 use repobox_core::redaction::SecretRedactor;
 use repobox_core::stack::{
     BindingHealth, BindingKind, BindingMode, EnvAssignment, EnvLayer, GuardApplication, GuardCode,
-    IsolationPlan, ModeSource, StackBinding, StackPlan, StackStatus, StackStatusBinding,
-    StackWarning,
+    HostedRuntimeInfo, IsolationPlan, ModeSource, StackBinding, StackPlan, StackStatus,
+    StackStatusBinding, StackWarning,
 };
 use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::workspace::{
@@ -28,6 +28,7 @@ use repobox_runtime_compose::{
     ComposeRuntime, GeneratedComposeSpec, GeneratedHealthcheck, GeneratedService,
     ImageBindingService, generate_project,
 };
+use repobox_runtime_modal::{HostedRuntimeSelector, extract_hosted_runtime};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -132,6 +133,7 @@ pub(crate) struct BindingTable {
     reachability: StateReachability,
     guard_outcomes: Vec<GuardOutcome>,
     overridden_guards: Vec<GuardOutcome>,
+    hosted_runtime: Option<HostedRuntimeSelector>,
 }
 
 /// Process-private closure of bindings needed by locally executed code.
@@ -754,6 +756,85 @@ fn runtime_group_descriptors(
             }),
     );
     Ok(instances)
+}
+
+const HOSTED_MODAL_COMPUTE_WARNING: &str =
+    "compute is the Modal sandbox, not this laptop and not live preprod processes";
+
+/// Intercept reserved `--hosted modal` after clap parse and before flag validation.
+fn take_hosted_runtime(
+    config: &WorkspaceConfig,
+    args: &mut StackUpArgs,
+) -> Result<Option<HostedRuntimeSelector>> {
+    let (selector, remaining) = extract_hosted_runtime(&args.hosted)?;
+    args.hosted = remaining;
+    match selector {
+        Some(HostedRuntimeSelector::Modal) => {
+            if !args.hosted.is_empty() {
+                return Err(
+                    StackErrorCode::HostedRuntimeMixedWithBindings.error(format!(
+                        "`--hosted modal` cannot be combined with leftover `--hosted` binding(s): {}",
+                        args.hosted.join(", ")
+                    )),
+                );
+            }
+            if config.bindings.contains_key("modal") || config.state.contains_key("modal") {
+                return Err(StackErrorCode::HostedRuntimeNameCollidesWithBinding.error(
+                    "workspace binding named `modal` collides with the reserved `--hosted modal` runtime selector",
+                ));
+            }
+            if args.share.is_some() {
+                return Err(StackErrorCode::HostedShareUnsupported.error(
+                    "`--hosted modal` cannot be combined with `--share`; Modal already publishes encrypted tunnels",
+                ));
+            }
+            if postgres_would_be_shared(config, args) {
+                return Err(StackErrorCode::HostedSharedPostgresRefused.error(
+                    "`--hosted modal` refuses shared Postgres (explicit `--shared postgres` or manifest default)",
+                ));
+            }
+            Ok(Some(HostedRuntimeSelector::Modal))
+        }
+        None if !args.hosted.is_empty() => Err(StackErrorCode::HostedRuntimeRequired.error(
+            format!(
+                "`--hosted {}` requires a hosted runtime; pass `--hosted modal` for the whole-stack Modal runtime",
+                args.hosted.join(", ")
+            ),
+        )),
+        None => Ok(None),
+    }
+}
+
+fn postgres_would_be_shared(config: &WorkspaceConfig, args: &StackUpArgs) -> bool {
+    let Some(postgres) = config.state.get("postgres") else {
+        return false;
+    };
+    if args.shared.iter().any(|name| name == "postgres") {
+        return true;
+    }
+    if args
+        .local
+        .iter()
+        .chain(args.branch.iter())
+        .chain(args.off.iter())
+        .any(|name| name == "postgres")
+    {
+        return false;
+    }
+    workspace_mode_to_wire(postgres.default_mode) == BindingMode::Shared
+}
+
+fn hosted_runtime_info(selector: HostedRuntimeSelector) -> HostedRuntimeInfo {
+    match selector {
+        HostedRuntimeSelector::Modal => HostedRuntimeInfo {
+            driver: "modal".to_owned(),
+            location: "sandbox".to_owned(),
+            sandbox_id: None,
+            sandbox_name: None,
+            gateway_url: None,
+            minio_url: None,
+        },
+    }
 }
 
 /// Validate only the five explicit mode vectors parsed by `stack up`.
@@ -1514,7 +1595,18 @@ fn resolve_modes(
     selections: &ModeSelections,
     confirmed: bool,
 ) -> Result<BindingTable> {
-    let table = resolve_selected_modes(manifest, environment, selections)?;
+    resolve_modes_with_hosted_runtime(manifest, environment, selections, confirmed, None)
+}
+
+fn resolve_modes_with_hosted_runtime(
+    manifest: &WorkspaceConfig,
+    environment: &str,
+    selections: &ModeSelections,
+    confirmed: bool,
+    hosted_runtime: Option<HostedRuntimeSelector>,
+) -> Result<BindingTable> {
+    let mut table = resolve_selected_modes(manifest, environment, selections)?;
+    apply_hosted_runtime_to_table(manifest, &mut table, hosted_runtime);
     finish_mode_resolution(manifest, table, selections, confirmed)
 }
 
@@ -1636,6 +1728,7 @@ fn resolve_selected_modes(
         reachability: StateReachability::default(),
         guard_outcomes: Vec::new(),
         overridden_guards: Vec::new(),
+        hosted_runtime: None,
     };
     table.reachability = compute_state_reachability(&table)?;
     Ok(table)
@@ -1857,11 +1950,47 @@ fn local_state_compose_environment<'a>(
         .collect())
 }
 
-/// Apply the role- and dependency-derived guard layer after mode selection.
-///
-/// Flags and environment selections keep their documented precedence over
-/// guards. An explicit guarded `--shared` selection is the sole escalation:
-/// it is refused until the caller also supplies the global `--yes` flag.
+/// Stamp the reserved hosted runtime and force in-sandbox code to local.
+fn apply_hosted_runtime_to_table(
+    manifest: &WorkspaceConfig,
+    table: &mut BindingTable,
+    hosted_runtime: Option<HostedRuntimeSelector>,
+) {
+    table.hosted_runtime = hosted_runtime;
+    if hosted_runtime != Some(HostedRuntimeSelector::Modal) {
+        return;
+    }
+    for binding in &mut table.bindings {
+        if binding.wire.kind != BindingKind::Code || binding.wire.mode == BindingMode::Off {
+            continue;
+        }
+        let requested_mode = binding.wire.mode;
+        let (url, health) = manifest
+            .bindings
+            .get(&binding.wire.name)
+            .and_then(|config| config.local.as_ref())
+            .map(|recipe| (recipe.url.clone(), recipe.health.clone()))
+            .unwrap_or((None, None));
+        binding.wire.mode = BindingMode::Local;
+        binding.wire.mode_source = ModeSource::Guard;
+        binding.wire.url = url;
+        binding.wire.health = health;
+        binding.wire.guard = Some(GuardApplication {
+            code: GuardCode::HostedModalForcesLocalCode,
+            forced_mode: BindingMode::Local,
+            requested_mode: Some(requested_mode),
+            reason: HOSTED_MODAL_COMPUTE_WARNING.to_owned(),
+            override_command: None,
+        });
+    }
+    table.guard_outcomes.push(GuardOutcome {
+        guard: GuardCode::HostedModalForcesLocalCode,
+        forced_mode: Some(BindingMode::Local),
+        reason: HOSTED_MODAL_COMPUTE_WARNING.to_owned(),
+        severity: GuardSeverity::Warn,
+    });
+}
+
 fn apply_guards(
     table: &mut BindingTable,
     selections: &ModeSelections,
@@ -3600,6 +3729,7 @@ fn stack_plan(
             .into_iter()
             .map(|plan| plan.target_path.display().to_string())
             .collect(),
+        runtime: table.hosted_runtime.map(hosted_runtime_info),
     }
 }
 
@@ -3634,6 +3764,7 @@ pub(crate) fn stack_status_from_table(
         environment: table.environment.clone(),
         bindings,
         isolation: table.isolation.clone(),
+        runtime: table.hosted_runtime.map(hosted_runtime_info),
     }
 }
 
@@ -7488,6 +7619,8 @@ pub(crate) async fn dispatch_with_workspace_branch(
     let context = WorkspaceContext::load(repository)?;
     match command {
         StackCommand::Up(args) => {
+            let mut args = args;
+            let hosted_runtime = take_hosted_runtime(&context.config, &mut args)?;
             validate_explicit_mode_flags(&context.config, &args)?;
             let environment = selected_environment(
                 repository,
@@ -7497,7 +7630,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
             .await?;
             let flags = explicit_mode_selections(&args)?;
             let environment_selections = environment_mode_selections_from_os()?;
-            let mut table = resolve_modes(
+            let mut table = resolve_modes_with_hosted_runtime(
                 &context.config,
                 &environment,
                 &ModeSelections {
@@ -7505,6 +7638,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
                     env: environment_selections,
                 },
                 cli.yes,
+                hosted_runtime,
             )?;
             validate_write_escalation_mode(&table, args.write)?;
             require_write_escalation_approval(cli, args.write)?;
@@ -10320,10 +10454,12 @@ services:
         merge_side_bundles, parse_image_build_args, pin_image_bindings, plan_service_config,
         planned_stack_environment, prepare_service_config, reject_shared_migration,
         resolve_image_build_arg_values, resolve_modes, resolve_modes_with_activity_counters,
-        resolve_stack_environment, resolved_environment_assignments, stack_plan,
-        stack_status_from_table, validate_explicit_mode_flags, validate_write_escalation_mode,
+        resolve_modes_with_hosted_runtime, resolve_stack_environment,
+        resolved_environment_assignments, stack_plan, stack_status_from_table, take_hosted_runtime,
+        validate_explicit_mode_flags, validate_write_escalation_mode,
     };
-    use crate::cli::{EnvironmentSelector, StackUpArgs};
+    use crate::cli::{EnvironmentSelector, ShareMode, StackUpArgs};
+    use repobox_runtime_modal::{HostedRuntimeSelector, extract_hosted_runtime};
 
     const WORKSPACE_FIXTURE: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -10675,6 +10811,7 @@ services:
             },
             guard_outcomes: Vec::new(),
             overridden_guards: Vec::new(),
+            hosted_runtime: None,
         }
     }
 
@@ -11515,6 +11652,7 @@ services:
                     namespace: "test".to_owned(),
                     namespace_env: BTreeMap::new(),
                 },
+                runtime: None,
             },
             processes,
             runtimes: Vec::new(),
@@ -12730,6 +12868,151 @@ services:
         args.off.push("blob".to_owned());
 
         validate_explicit_mode_flags(&context.config, &args).expect("legal modes validate");
+    }
+
+    #[test]
+    fn hosted_modal_token_is_stripped_from_binding_names() {
+        let hosted = ["modal", "search", "modal"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let (selector, remaining) = extract_hosted_runtime(&hosted).expect("extract");
+        assert_eq!(selector, Some(HostedRuntimeSelector::Modal));
+        assert_eq!(remaining, ["search"]);
+    }
+
+    #[test]
+    fn hosted_modal_alone_is_accepted() {
+        let context = workspace();
+        let mut args = args();
+        args.hosted.push("modal".to_owned());
+        args.local.push("postgres".to_owned());
+        let selector = take_hosted_runtime(&context.config, &mut args).expect("hosted modal");
+        assert_eq!(selector, Some(HostedRuntimeSelector::Modal));
+        assert!(args.hosted.is_empty());
+        validate_explicit_mode_flags(&context.config, &args).expect("remaining flags validate");
+    }
+
+    #[test]
+    fn hosted_binding_without_runtime_fails_closed() {
+        let context = workspace();
+        let mut args = args();
+        args.hosted.push("api".to_owned());
+        let error = take_hosted_runtime(&context.config, &mut args).unwrap_err();
+        assert_catalog_error(error, StackErrorCode::HostedRuntimeRequired);
+    }
+
+    #[test]
+    fn hosted_modal_mixed_with_bindings_fails_closed() {
+        let context = workspace();
+        let mut args = args();
+        args.hosted = vec!["modal".to_owned(), "api".to_owned()];
+        let error = take_hosted_runtime(&context.config, &mut args).unwrap_err();
+        assert_catalog_error(error, StackErrorCode::HostedRuntimeMixedWithBindings);
+    }
+
+    #[test]
+    fn hosted_modal_collides_with_binding_named_modal() {
+        let mut context = workspace();
+        let api = context.config.bindings.get("api").expect("api").clone();
+        context.config.bindings.insert("modal".to_owned(), api);
+        let mut args = args();
+        args.hosted.push("modal".to_owned());
+        args.local.push("postgres".to_owned());
+        let error = take_hosted_runtime(&context.config, &mut args).unwrap_err();
+        assert_catalog_error(error, StackErrorCode::HostedRuntimeNameCollidesWithBinding);
+    }
+
+    #[test]
+    fn hosted_modal_refuses_share() {
+        let context = workspace();
+        let mut args = args();
+        args.hosted.push("modal".to_owned());
+        args.local.push("postgres".to_owned());
+        args.share = Some(ShareMode::Tailscale);
+        let error = take_hosted_runtime(&context.config, &mut args).unwrap_err();
+        assert_catalog_error(error, StackErrorCode::HostedShareUnsupported);
+    }
+
+    #[test]
+    fn hosted_modal_refuses_implicit_shared_postgres() {
+        let context = workspace();
+        let mut args = args();
+        args.hosted.push("modal".to_owned());
+        let error = take_hosted_runtime(&context.config, &mut args).unwrap_err();
+        assert_catalog_error(error, StackErrorCode::HostedSharedPostgresRefused);
+    }
+
+    #[test]
+    fn hosted_modal_refuses_explicit_shared_postgres() {
+        let context = workspace();
+        let mut args = args();
+        args.hosted.push("modal".to_owned());
+        args.shared.push("postgres".to_owned());
+        let error = take_hosted_runtime(&context.config, &mut args).unwrap_err();
+        assert_catalog_error(error, StackErrorCode::HostedSharedPostgresRefused);
+    }
+
+    #[test]
+    fn hosted_modal_dry_run_plan_names_sandbox_runtime() {
+        let context = workspace();
+        let mut args = args();
+        args.hosted.push("modal".to_owned());
+        args.local.push("postgres".to_owned());
+        let hosted_runtime = take_hosted_runtime(&context.config, &mut args).expect("hosted modal");
+        validate_explicit_mode_flags(&context.config, &args).expect("flags");
+        let flags = explicit_mode_selections(&args).expect("selections");
+        let table = resolve_modes_with_hosted_runtime(
+            &context.config,
+            "feature/modal",
+            &ModeSelections {
+                flags,
+                env: BTreeMap::new(),
+            },
+            false,
+            hosted_runtime,
+        )
+        .expect("resolve hosted modal");
+        let plan = stack_plan(&context, &table, "up", Vec::new(), None);
+        let runtime = plan.runtime.as_ref().expect("hosted plan runtime");
+        assert_eq!(runtime.driver, "modal");
+        assert_eq!(runtime.location, "sandbox");
+        assert_eq!(runtime.sandbox_id, None);
+        assert_eq!(runtime.sandbox_name, None);
+        assert_eq!(runtime.gateway_url, None);
+        assert_eq!(runtime.minio_url, None);
+        let json = serde_json::to_value(&plan).expect("serialize plan");
+        assert_eq!(json["runtime"]["driver"], "modal");
+        assert_eq!(json["runtime"]["location"], "sandbox");
+        for key in ["sandbox_id", "sandbox_name", "gateway_url", "minio_url"] {
+            assert!(
+                json["runtime"][key].is_null(),
+                "{key} must serialize as null"
+            );
+        }
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|warning| warning.code == "hosted_modal_forces_local_code")
+        );
+        for binding in &plan.bindings {
+            if binding.kind == BindingKind::Code && binding.mode != BindingMode::Off {
+                assert_eq!(binding.mode, BindingMode::Local);
+                assert_eq!(binding.mode_source, ModeSource::Guard);
+                assert_eq!(
+                    binding.guard.as_ref().map(|guard| guard.code),
+                    Some(GuardCode::HostedModalForcesLocalCode)
+                );
+            }
+        }
+        let status = stack_status_from_table(&table, &BTreeMap::new());
+        assert_eq!(
+            status
+                .runtime
+                .as_ref()
+                .map(|runtime| runtime.driver.as_str()),
+            Some("modal")
+        );
     }
 
     #[test]

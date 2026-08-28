@@ -272,7 +272,7 @@ pub struct LogsArgs {
 pub enum StackCommand {
     /// Resolve bindings and start the sandbox stack.
     #[command(
-        after_long_help = "EXAMPLES:\n  repobox stack up\n  repobox stack up --local web --local api --branch postgres\n  repobox stack up --image api --branch postgres --dry-run --json --no-input\n  repobox stack up --shared redis --share tailscale --detach --yes --json --no-input"
+        after_long_help = "EXAMPLES:\n  repobox stack up\n  repobox stack up --local web --local api --branch postgres\n  repobox stack up --image api --branch postgres --dry-run --json --no-input\n  repobox stack up --shared redis --share tailscale --detach --yes --json --no-input\n  repobox stack up --hosted modal --dry-run --json --no-input"
     )]
     Up(StackUpArgs),
     /// Stop the sandbox stack and release its bindings.
@@ -332,8 +332,10 @@ pub struct StackUpArgs {
     #[arg(long, value_name = "BINDING", value_delimiter = ',', action = ArgAction::Append)]
     pub branch: Vec<String>,
 
-    /// Run SERVICE as a hosted sandbox. Repeatable.
-    #[arg(long, value_name = "BINDING", action = ArgAction::Append)]
+    /// Repeatable. Exact token `modal` is a reserved whole-stack runtime selector
+    /// (stripped after clap parse). Any other value is a binding name and, until
+    /// P4 railway hosted bindings, fails closed with `hosted_runtime_required`.
+    #[arg(long, value_name = "BINDING|modal", action = ArgAction::Append)]
     pub hosted: Vec<String>,
 
     /// Leave SERVICE out of the stack. Repeatable.
@@ -748,6 +750,23 @@ mod tests {
         assert_eq!(args.hosted, ["search"]);
         assert_eq!(args.off, ["mailer"]);
         assert_eq!(args.image, ["worker"]);
+        let hosted = stack_up_arg("hosted");
+        let names = hosted
+            .get_value_names()
+            .expect("hosted value_name")
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["BINDING|modal"]);
+        assert!(matches!(hosted.get_action(), ArgAction::Append));
+    }
+
+    #[test]
+    fn stack_up_hosted_modal_token_is_still_accumulated_by_clap() {
+        let args = up_args(&[
+            "repobox", "stack", "up", "--hosted", "modal", "--hosted", "search",
+        ]);
+        assert_eq!(args.hosted, ["modal", "search"]);
     }
 
     #[test]
