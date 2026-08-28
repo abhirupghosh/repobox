@@ -9,7 +9,7 @@ All notable changes to Repobox will be documented here.
 ### Added
 
 - Compile-time git SHA (12-character `rev-parse --short=12 HEAD`, with a `-dirty` suffix when tracked files differ) in `repobox --version` and `repobox --json --version`, so otherwise identical package versions are distinguishable.
-- `scripts/install.sh` downloads the matching private GitHub Release archive for the host, verifies SHA-256 when `SHA256SUMS` is present, and installs into a user-writable bindir. `GH_TOKEN` / `GITHUB_TOKEN` are sent as an Authorization header and never printed.
+- `scripts/install.sh` is POSIX `sh` (no `jq`): it constructs the host archive name from `uname`, downloads `https://github.com/$repo/releases/download/$tag/$archive`, verifies SHA-256 when `SHA256SUMS` is present, and installs into a user-writable bindir. `GH_TOKEN` / `GITHUB_TOKEN` are sent via a mode-600 curl config and never printed.
 - `stack` workspace surface: `up`/`down`/`status`/`url`/`exec`/`logs`/`restart`, plus `stack list --remote` and `stack prune`, driven by `repobox.workspace.yml`.
 - Rust workspace with strict core contracts, a direct PlanetScale PostgreSQL provider, and an in-memory Docker Compose runtime adapter.
 - `init`, `run`, `stop`, `pull`, status/logs, auth, environment, service, durable job, config, telemetry, update, doctor, completion, agent-context, and workflow help commands.
