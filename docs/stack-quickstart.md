@@ -468,7 +468,7 @@ deliberately not reproduced here; they are whatever your bundle holds.)
 
 ### Dated expectations
 
-Observed 2026-08-27 against `d5cad80`, `--release`, Linux, against the manifest above.
+Observed 2026-08-27 against `d5cad80`, `--release`, Linux, against the manifest above — except `stack list`, observed 2026-08-28 against `16ec1eb` (this branch; `d5cad80` answered `stack_not_implemented` at exit 1).
 
 | Command (all with `--json --no-input --repo <ws>`) | Exit | Emits | Observed |
 |---|---:|---|---|
@@ -477,7 +477,7 @@ Observed 2026-08-27 against `d5cad80`, `--release`, Linux, against the manifest 
 | `stack up --dry-run` (all-shared) | 0 | 4 JSONL events | `provider_calls: []`, `instances: []`; < 0.02 s |
 | `stack up --local api --branch postgres --dry-run` | 0 | 4 JSONL events | 5 `provider_calls`, 4 `environment_variables`, 2 runtime instances; < 0.02 s |
 | `stack up --local api --branch postgres` (no `--yes`) | 2 | error, `workspace_branch_confirmation_required` | refuses before any provider call |
-| `stack list` | 0 | one envelope, `running: false` when nothing is up | workspace + environment + running |
+| `stack list` | 0 | one envelope, `running: false` when nothing is up | this branch (`16ec1eb`); workspace + environment + running |
 | `stack list --remote`, no Xata key | 4 | error, `xata_api_key_missing` | — |
 | `stack down` / `url` / `logs` / `restart`, nothing up | 3 | error, `stack_not_running` | — |
 
