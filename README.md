@@ -17,14 +17,14 @@ Docker Compose. On the PlanetScale environments surface:
 
 ## Install
 
-Linux and macOS (x86_64 and arm64) GitHub Release archives, with SHA-256 checksums. From a clone:
+Linux and macOS (x86_64 and arm64) GitHub Release archives, with SHA-256 checksums. POSIX `sh`, no `jq`. From a clone:
 
 ```sh
 ./scripts/install.sh          # latest tagged release
 ./scripts/install.sh v0.2.0   # a specific tag
 ```
 
-The default bindir is `~/.local/bin` (`REPOBOX_BINDIR` overrides it). The script verifies `SHA256SUMS` when that asset is present.
+The default bindir is `~/.local/bin` (`REPOBOX_BINDIR` overrides it). The script constructs the host archive name from `uname`, downloads it from the GitHub Release, and verifies `SHA256SUMS` when that asset is present.
 
 Releases are private while this repository is private. Set `GH_TOKEN` or `GITHUB_TOKEN` so the script can authorize the download; the token is sent as an HTTP header and is never printed.
 

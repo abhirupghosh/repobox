@@ -57,7 +57,7 @@ The tagged path is the GitHub Release. `stack` ships in v0.2.0; see
 > UNTESTED against v0.2.0 — GitHub Release assets are produced when the tag is cut.
 
 ```sh
-# From a clone. Private repo: export GH_TOKEN or GITHUB_TOKEN first (never printed).
+# POSIX sh; no jq. From a clone. Private repo: export GH_TOKEN or GITHUB_TOKEN first (never printed).
 ./scripts/install.sh v0.2.0
 ```
 
