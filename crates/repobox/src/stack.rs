@@ -805,6 +805,22 @@ fn take_hosted_runtime(
     }
 }
 
+/// Live `--hosted modal` must not fall through to Compose or native supervisors.
+///
+/// PR1 owns parse/plan only. Dry-run is the supported invocation; a real `stack
+/// up` with the Modal selector refuses before any local process is started.
+fn refuse_unimplemented_hosted_launch(
+    dry_run: bool,
+    hosted_runtime: Option<HostedRuntimeSelector>,
+) -> Result<()> {
+    if dry_run || hosted_runtime != Some(HostedRuntimeSelector::Modal) {
+        return Ok(());
+    }
+    Err(StackErrorCode::HostedSdkUnavailable.error(
+        "`--hosted modal` selected the Modal runtime, but live sandbox launch is not implemented in this increment; refusing to start Compose or native processes on this machine",
+    ))
+}
+
 fn postgres_would_be_shared(config: &WorkspaceConfig, args: &StackUpArgs) -> bool {
     let Some(postgres) = config.state.get("postgres") else {
         return false;
@@ -7621,6 +7637,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
         StackCommand::Up(args) => {
             let mut args = args;
             let hosted_runtime = take_hosted_runtime(&context.config, &mut args)?;
+            refuse_unimplemented_hosted_launch(cli.dry_run, hosted_runtime)?;
             validate_explicit_mode_flags(&context.config, &args)?;
             let environment = selected_environment(
                 repository,
@@ -10452,11 +10469,12 @@ services:
         environment_mode_selections, expand_templates, explicit_mode_selections,
         generate_service_config, image_binding_services, image_inspect_is_raw_manifest,
         merge_side_bundles, parse_image_build_args, pin_image_bindings, plan_service_config,
-        planned_stack_environment, prepare_service_config, reject_shared_migration,
-        resolve_image_build_arg_values, resolve_modes, resolve_modes_with_activity_counters,
-        resolve_modes_with_hosted_runtime, resolve_stack_environment,
-        resolved_environment_assignments, stack_plan, stack_status_from_table, take_hosted_runtime,
-        validate_explicit_mode_flags, validate_write_escalation_mode,
+        planned_stack_environment, prepare_service_config, refuse_unimplemented_hosted_launch,
+        reject_shared_migration, resolve_image_build_arg_values, resolve_modes,
+        resolve_modes_with_activity_counters, resolve_modes_with_hosted_runtime,
+        resolve_stack_environment, resolved_environment_assignments, stack_plan,
+        stack_status_from_table, take_hosted_runtime, validate_explicit_mode_flags,
+        validate_write_escalation_mode,
     };
     use crate::cli::{EnvironmentSelector, ShareMode, StackUpArgs};
     use repobox_runtime_modal::{HostedRuntimeSelector, extract_hosted_runtime};
@@ -12951,6 +12969,17 @@ services:
         args.shared.push("postgres".to_owned());
         let error = take_hosted_runtime(&context.config, &mut args).unwrap_err();
         assert_catalog_error(error, StackErrorCode::HostedSharedPostgresRefused);
+    }
+
+    #[test]
+    fn hosted_modal_live_up_fails_closed_before_local_launch() {
+        let error = refuse_unimplemented_hosted_launch(false, Some(HostedRuntimeSelector::Modal))
+            .expect_err("live hosted modal must not launch locally");
+        assert_catalog_error(error, StackErrorCode::HostedSdkUnavailable);
+        refuse_unimplemented_hosted_launch(true, Some(HostedRuntimeSelector::Modal))
+            .expect("dry-run hosted modal is allowed");
+        refuse_unimplemented_hosted_launch(false, None)
+            .expect("non-hosted live up is not this refusal");
     }
 
     #[test]

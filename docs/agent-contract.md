@@ -518,6 +518,7 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 | `hosted_runtime_name_collides_with_binding` | 2 | A workspace binding is named `modal` and `--hosted modal` was selected. | Rename the workspace binding named `modal`, or drop `--hosted modal`. |
 | `hosted_share_unsupported` | 2 | `--share` was requested with the Modal hosted runtime. | Drop `--share`; Modal already publishes encrypted tunnels. |
 | `hosted_shared_postgres_refused` | 2 | Postgres would be shared under `--hosted modal`, by flag or manifest default. | Re-run with `--branch postgres` for host Xata, or `--local postgres` for in-sandbox Postgres; shared preprod Postgres is refused under `--hosted modal`. |
+| `hosted_sdk_unavailable` | 2 | `--hosted modal` selected the Modal runtime but live sandbox launch is not implemented. | Use `repobox stack up --hosted modal --dry-run --json --no-input` to inspect the hosted plan. Live Modal launch is not implemented in this increment; do not expect Compose or native processes on this machine. |
 
 ## Compatibility
 
