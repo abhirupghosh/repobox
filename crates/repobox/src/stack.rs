@@ -8173,6 +8173,12 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 },
             )
             .await?;
+            // A result event means a completed child carrying exit_code.
+            // Interrupts must keep operation_interrupted with no result.
+            let Some(exit_code) = child_exit else {
+                return Err(repobox_process::operation_interrupted()
+                    .with_suggestion("Re-run `repobox stack exec`."));
+            };
             let mut resource = serde_json::to_value(&plan).map_err(|error| {
                 RepoboxError::new(
                     ErrorKind::Runtime,
@@ -8180,15 +8186,13 @@ pub(crate) async fn dispatch_with_workspace_branch(
                     error.to_string(),
                 )
             })?;
-            if let Some(exit_code) = child_exit {
-                resource["exit_code"] = serde_json::json!(exit_code);
-            }
+            resource["exit_code"] = serde_json::json!(exit_code);
             output.stream_mutation(
                 &resource,
                 Some("repobox stack down".to_owned()),
                 Some("stop any processes started for this stack".to_owned()),
             )?;
-            if let Some(exit_code) = child_exit.filter(|code| *code != 0) {
+            if exit_code != 0 {
                 std::process::exit(i32::from(exit_code));
             }
             Ok(())
