@@ -8427,11 +8427,20 @@ pub(crate) async fn dispatch_with_workspace_branch(
         StackCommand::Down(args) => {
             let environment =
                 selected_environment(repository, args.environment.as_deref(), false).await?;
-            if hosted_modal_runtime(&context, &environment).has_records()? {
-                return terminate_hosted_modal_stub(cli, output, &context, &environment).await;
+            let hosted_records = hosted_modal_runtime(&context, &environment).has_records()?;
+            if hosted_records {
+                terminate_hosted_modal_stub(cli, output, &context, &environment).await?;
             }
             let state_path = stack_state_path(&context, &environment);
-            let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
+            let state = match with_stack_lock(&state_path, || read_stack_state(&state_path)) {
+                Ok(state) => state,
+                Err(error)
+                    if hosted_records && error.code == StackErrorCode::StackNotRunning.code() =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
             let invocation_identity = state.invocation_identity();
             let registered = registered_process_state(state.clone());
             for process in &registered.processes {
