@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Local running inventory for `repobox stack list` without `--remote`.\n\n`running` is this workspace and environment's local supervised stack:\nLiveExact native supervisors or live Compose/image inspect. Incomplete\ncleanup journals and recorded image digests are leftover metadata. A cold\nworkspace is success with `running: false`. Remote Xata listing stays on\n`stack list --remote`.",
+  "description": "Local running inventory for `repobox stack list` without `--remote`.\n\n`running` is this workspace and environment's local supervised stack:\n`LiveExact` native supervisors or live Compose/image inspect. Incomplete\ncleanup journals and recorded image digests are leftover metadata. A cold\nworkspace is success with `running: false`. Remote Xata listing stays on\n`stack list --remote`.",
   "properties": {
     "environment": {
       "type": "string"
