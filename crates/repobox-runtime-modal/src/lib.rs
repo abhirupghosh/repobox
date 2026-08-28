@@ -93,11 +93,16 @@ impl ModalRuntime {
         for (launch_id, path, record) in
             list_hosted_records(&self.paths, self.workspace_id, &self.environment)?
         {
-            invoke(
+            let response = invoke(
                 "terminate",
                 &sidecar_request(&launch_id, &record, record.sandbox_id.clone()),
             )
             .await?;
+            if !terminate_response_proves_identity(&response) {
+                return Err(StackErrorCode::HostedSdkUnavailable.error(
+                    "hosted Modal terminate did not prove a sandbox_id; the record was kept",
+                ));
+            }
             delete_hosted_record(&path)?;
             deleted.push(launch_id);
         }
@@ -128,12 +133,7 @@ impl ModalRuntime {
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned);
                 let Some(sandbox_id) = sandbox_id else {
-                    if invoke("terminate", &sidecar_request(&launch_id, &record, None))
-                        .await
-                        .is_ok()
-                    {
-                        let _ = delete_hosted_record(&path);
-                    }
+                    let _ = terminate_and_delete_if_proven(&launch_id, &path, &record, None).await;
                     return Err(StackErrorCode::HostedSdkUnavailable
                         .error("Modal sidecar create did not return a sandbox_id"));
                 };
@@ -145,15 +145,13 @@ impl ModalRuntime {
                     record.sandbox_name = name.to_owned();
                 }
                 if let Err(error) = write_hosted_record(&path, &record) {
-                    if invoke(
-                        "terminate",
-                        &sidecar_request(&launch_id, &record, record.sandbox_id.clone()),
+                    let _ = terminate_and_delete_if_proven(
+                        &launch_id,
+                        &path,
+                        &record,
+                        record.sandbox_id.clone(),
                     )
-                    .await
-                    .is_ok()
-                    {
-                        let _ = delete_hosted_record(&path);
-                    }
+                    .await;
                     return Err(error);
                 }
                 Ok(HostedLaunch {
@@ -163,19 +161,38 @@ impl ModalRuntime {
                 })
             }
             Err(error) => {
-                if invoke(
-                    "terminate",
-                    &sidecar_request(&launch_id, &record, record.sandbox_id.clone()),
+                let _ = terminate_and_delete_if_proven(
+                    &launch_id,
+                    &path,
+                    &record,
+                    record.sandbox_id.clone(),
                 )
-                .await
-                .is_ok()
-                {
-                    let _ = delete_hosted_record(&path);
-                }
+                .await;
                 Err(error)
             }
         }
     }
+}
+
+async fn terminate_and_delete_if_proven(
+    launch_id: &str,
+    path: &Path,
+    record: &HostedRecord,
+    sandbox_id: Option<String>,
+) -> Result<()> {
+    let response = invoke("terminate", &sidecar_request(launch_id, record, sandbox_id)).await?;
+    if !terminate_response_proves_identity(&response) {
+        return Err(StackErrorCode::HostedSdkUnavailable
+            .error("hosted Modal terminate did not prove a sandbox_id; the record was kept"));
+    }
+    delete_hosted_record(path)
+}
+
+fn terminate_response_proves_identity(response: &serde_json::Value) -> bool {
+    response
+        .get("sandbox_id")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|id| !id.is_empty())
 }
 
 fn sidecar_request(
@@ -235,7 +252,9 @@ impl RuntimeDriver for ModalRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::{HostedRuntimeSelector, extract_hosted_runtime};
+    use super::{
+        HostedRuntimeSelector, extract_hosted_runtime, terminate_response_proves_identity,
+    };
 
     #[test]
     fn extract_strips_every_exact_modal_token() {
@@ -246,6 +265,27 @@ mod tests {
         let (selector, remaining) = extract_hosted_runtime(&hosted).expect("extract");
         assert_eq!(selector, Some(HostedRuntimeSelector::Modal));
         assert_eq!(remaining, ["search", "api"]);
+    }
+
+    #[test]
+    fn terminate_response_without_sandbox_id_does_not_prove_identity() {
+        assert!(!terminate_response_proves_identity(&serde_json::json!({
+            "ok": true,
+            "verb": "terminate",
+            "sandbox_id": null
+        })));
+        assert!(!terminate_response_proves_identity(&serde_json::json!({
+            "ok": true,
+            "verb": "terminate"
+        })));
+        assert!(!terminate_response_proves_identity(&serde_json::json!({
+            "ok": true,
+            "sandbox_id": ""
+        })));
+        assert!(terminate_response_proves_identity(&serde_json::json!({
+            "ok": true,
+            "sandbox_id": "sb-1"
+        })));
     }
 
     #[test]
