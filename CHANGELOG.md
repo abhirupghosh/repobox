@@ -14,9 +14,9 @@ All notable changes to Repobox will be documented here.
 ### Fixed
 
 - Bare `stack list` reports `running: true` when a `LiveExact` native supervisor
-  is alive or a persisted Compose/image runtime reports `docker compose ps`
-  state `running`. Incomplete cleanup journals and recorded image digests stay
-  leftover metadata.
+  or workload is alive, or a persisted Compose/image runtime reports
+  `docker compose ps` state `running`. Incomplete cleanup journals and recorded
+  image digests stay leftover metadata.
 - Download private GitHub Release archives through the GitHub assets API when
   `GH_TOKEN` or `GITHUB_TOKEN` is set (`GET /repos/.../releases/assets/{id}`
   with `Accept: application/octet-stream`). The public `releases/download` URL

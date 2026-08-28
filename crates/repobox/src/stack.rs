@@ -4487,7 +4487,7 @@ fn read_stack_state_if_present(path: &Path) -> Result<Option<PersistedStackState
     }
 }
 
-/// Native `running` from `LiveExact` process liveness.
+/// Native `running` from `LiveExact` supervisor or workload liveness.
 ///
 /// Incomplete cleanup journals and recorded image digests are leftover
 /// metadata, not a live stack. Compose-only and image-only stacks persist no
@@ -4497,11 +4497,25 @@ fn local_supervised_stack_is_running(state: &PersistedStackState) -> Result<bool
         if matches!(
             observe_persisted_supervisor(process)?,
             PersistedSupervisorObservation::LiveExact
-        ) {
+        ) || persisted_workload_is_live_exact(process)?
+        {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn persisted_workload_is_live_exact(process: &PersistedProcessState) -> Result<bool> {
+    let Some(pid) = process.workload_pid else {
+        return Ok(false);
+    };
+    let Some(expected) = process.workload_start_identity.as_deref() else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        observed_process_start_identity(pid)?,
+        Some(observed) if observed == expected
+    ))
 }
 
 async fn runtime_inspect_is_running(
@@ -11167,6 +11181,56 @@ services:
         assert!(
             !super::local_supervised_stack_is_running(&leftover)
                 .expect("incomplete cleanup without a live supervisor is not running")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_running_includes_orphaned_live_exact_workloads() {
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exec sleep 60")
+            .spawn()
+            .expect("spawn orphaned workload");
+        let pid = child.id();
+        let identity = match super::process_start_identity(pid) {
+            Ok(identity) => identity,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("workload identity: {error}");
+            }
+        };
+        let status = super::sanitize_status(stack_status_from_table(
+            &status_table_with_private_metadata(),
+            &BTreeMap::new(),
+        ));
+        let state = super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-00000000000c".to_owned(),
+            launch_complete: true,
+            status,
+            processes: vec![super::PersistedProcessState {
+                binding: "api".to_owned(),
+                launch_token_sha256: "0".repeat(64),
+                phase: super::PersistedProcessPhase::Running,
+                supervisor_pid: Some(4242),
+                process_group_id: Some(4242),
+                supervisor_start_identity: Some("linux-starttime:123".to_owned()),
+                workload_pid: Some(pid),
+                workload_start_identity: Some(identity),
+                started_at_unix_ms: Some(1),
+                native_control: None,
+            }],
+            runtimes: Vec::new(),
+            recorded_at_unix_ms: 2,
+        };
+        let running = super::local_supervised_stack_is_running(&state);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            running.expect("orphaned LiveExact workload is still a running stack"),
+            "a live workload must keep stack list running after the supervisor is gone"
         );
     }
 
