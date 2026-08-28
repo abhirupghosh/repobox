@@ -269,6 +269,20 @@ pub struct StackStatus {
     pub runtime: Option<HostedRuntimeInfo>,
 }
 
+/// Local running inventory for `repobox stack list` without `--remote`.
+///
+/// `running` is this workspace and environment's local supervised stack:
+/// `LiveExact` native supervisors or workloads, or live Compose/image inspect. Incomplete
+/// cleanup journals and recorded image digests are leftover metadata. A cold
+/// workspace is success with `running: false`. Remote Xata listing stays on
+/// `stack list --remote`.
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct StackList {
+    pub workspace: String,
+    pub environment: String,
+    pub running: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,6 +293,23 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string()
+    }
+
+    #[test]
+    fn stack_list_serializes_the_local_inventory_shape() {
+        let list = StackList {
+            workspace: "demo".to_string(),
+            environment: "sandbox-demo".to_string(),
+            running: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&list).unwrap(),
+            serde_json::json!({
+                "workspace": "demo",
+                "environment": "sandbox-demo",
+                "running": false
+            })
+        );
     }
 
     #[test]
