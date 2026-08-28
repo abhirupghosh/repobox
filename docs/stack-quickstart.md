@@ -30,7 +30,7 @@ comes from being on the other one.
 |---|---|---|
 | Manifest | `.repobox.yml` | `repobox.workspace.yml` |
 | Scope | one repository | a multi-repo workspace |
-| Commands | `init`, `run`, `stop`, `pull`, `status`, `logs`, `env`, `service`, `job` | `stack up`, `down`, `status`, `url`, `exec`, `logs`, `restart`, plus `stack list --remote` and `stack prune` |
+| Commands | `init`, `run`, `stop`, `pull`, `status`, `logs`, `env`, `service`, `job` | `stack up`, `down`, `status`, `url`, `exec`, `logs`, `restart`, `list`, plus `stack list --remote` and `stack prune` |
 | Data control plane | PlanetScale | Xata (preprod and ephemeral sandbox branches) |
 | Unit of isolation | the Git branch's data environment | workspace + environment → a namespace |
 | Bridge between them | none — `repobox.workspace.yml` is a separate strict document with **no migration** from `.repobox.yml` ([configuration.md](configuration.md#workspace-manifest)) | |
@@ -477,7 +477,7 @@ Observed 2026-08-27 against `d5cad80`, `--release`, Linux, against the manifest 
 | `stack up --dry-run` (all-shared) | 0 | 4 JSONL events | `provider_calls: []`, `instances: []`; < 0.02 s |
 | `stack up --local api --branch postgres --dry-run` | 0 | 4 JSONL events | 5 `provider_calls`, 4 `environment_variables`, 2 runtime instances; < 0.02 s |
 | `stack up --local api --branch postgres` (no `--yes`) | 2 | error, `workspace_branch_confirmation_required` | refuses before any provider call |
-| `stack list` | 1 | error, `stack_not_implemented` | — |
+| `stack list` | 0 | one envelope, `running: false` when nothing is up | workspace + environment + running |
 | `stack list --remote`, no Xata key | 4 | error, `xata_api_key_missing` | — |
 | `stack down` / `url` / `logs` / `restart`, nothing up | 3 | error, `stack_not_running` | — |
 
@@ -501,7 +501,6 @@ or flag. Never invent a recovery, and never retry a `2` unchanged.
 | `workspace_manifest_not_found` | 3 | No `repobox.workspace.yml` at or above `--repo`. Discovery walks upward only. | Point `--repo` at the workspace root, not at a member. |
 | `config_not_found` | 3 | You called `stack list --remote` or `stack prune` — registry verbs — in a tree with neither a manifest nor a `.repobox.yml`. `stack prune` reaches this only once confirmed: a bare `stack prune` answers `confirmation_required` at exit 2 first, because confirmation gating precedes registry resolution (observed both ways). | You are being routed to the v0.1 surface. Check you meant a stack verb. |
 | `stack_not_running` | 3 | No durable state for this workspace **and this environment**. | `stack up`, or check which branch you are on. |
-| `stack_not_implemented` | 1 | Bare `stack list`. `stack list --remote` is a different, implemented command. | Use `--remote`. |
 | `workspace_branch_confirmation_required` | 2 | A branch-creating `stack up` was not approved. | Read the dry-run `provider_calls`, then re-run with `--yes`. |
 | `confirmation_required` + `guard redis_never_shared` | 2 | A guard refused a mode you asked for — here, shared preprod Redis is passwordless and off-network. | Take the guard seriously; `--yes` overrides it if you truly mean it. |
 | `write_escalation_invalid_mode` | 2 | `--write` is available only when postgres resolves to shared *and reachable*, so it fails on an all-shared default with no local consumer. | Add a local code binding, e.g. `--write --local api`, or drop `--write`. |
@@ -516,18 +515,20 @@ or flag. Never invent a recovery, and never retry a `2` unchanged.
 
 This page does not keep its own limitations list. The authoritative one, verified against this same
 ref, is the **§4 seed table in the [adoption standard](adoption-standard.md)** — "§4 — Not yet:
-gated, stubbed, and broken". It covers bare `repobox stack list`, `--hosted <binding>`,
+gated, stubbed, and broken". It covers `--hosted <binding>`,
 `--share tailscale`, the nightly reaper's variable gate, and `off.tier_override.storage`, each with
 its issue link or an explicit `no issue — do not promise this`. Read it there; a copy here would be
 a second thing to keep true.
 
-Two of those rows are things you will trip over inside this quickstart, so know their shape:
+One of those rows is a thing you will trip over inside this quickstart, so know its shape:
 
 - **`--hosted <binding>` does not fail cleanly.** Executed here it answered
   `unknown_template_reference` on `{url}` at exit 2 — a confusing message for "hosted execution is
   deferred". Do not read it as a manifest bug in your `publishes` block.
-- **Bare `stack list` is not the same command as `stack list --remote`.** The first is unimplemented
-  (exit 1); the second is implemented and merely needs a credential (exit 4 without one).
+
+**Bare `stack list` is not the same command as `stack list --remote`.** The first is the local
+running inventory for this workspace and environment (exit 0, `running: false` when nothing is
+up). The second lists Xata sandbox branches and needs a credential (exit 4 without one).
 
 And one thing that is *not* a gate, despite reading like one: `--image` is fully shipped. It refuses
 only because the example manifest declares no `image:` block. Manifest prerequisites are

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Local running inventory for `repobox stack list` without `--remote`.\n\n`running` is this workspace and environment's local supervised stack:\npersisted state plus process liveness. A cold workspace is success with\n`running: false`. Remote Xata listing stays on `stack list --remote`.",
+  "properties": {
+    "environment": {
+      "type": "string"
+    },
+    "running": {
+      "type": "boolean"
+    },
+    "workspace": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "workspace",
+    "environment",
+    "running"
+  ],
+  "title": "StackList",
+  "type": "object"
+}
