@@ -4,8 +4,13 @@ All notable changes to Repobox will be documented here.
 
 ## Unreleased
 
+## [0.2.0] - 2026-08-28
+
 ### Added
 
+- Compile-time git SHA (12-character `rev-parse --short=12 HEAD`) in `repobox --version` and `repobox --json --version`, so otherwise identical package versions are distinguishable.
+- `scripts/install.sh` is POSIX `sh` (no `jq`): it constructs the host archive name from `uname`, downloads `https://github.com/$repo/releases/download/$tag/$archive`, verifies SHA-256 when `SHA256SUMS` is present, and installs into a user-writable bindir. `GH_TOKEN` / `GITHUB_TOKEN` are sent via a mode-600 curl config and never printed.
+- `stack` workspace surface: `up`/`down`/`status`/`url`/`exec`/`logs`/`restart`, plus `stack list --remote` and `stack prune`, driven by `repobox.workspace.yml`.
 - Rust workspace with strict core contracts, a direct PlanetScale PostgreSQL provider, and an in-memory Docker Compose runtime adapter.
 - `init`, `run`, `stop`, `pull`, status/logs, auth, environment, service, durable job, config, telemetry, update, doctor, completion, agent-context, and workflow help commands.
 - Grok-inspired event-driven setup/dashboard TUIs with dirty/coalesced rendering, synchronized terminal updates, dedicated buffered output, and bounded log state.
@@ -16,7 +21,7 @@ All notable changes to Repobox will be documented here.
 - Versioned JSON/JSONL envelopes, schema snapshots, mutation undo metadata, stable exits, recursive agent-context manifest, and concrete help examples for every command.
 - Additive `config schema --workspace` output and a committed workspace-manifest
   schema snapshot.
-- Linux/macOS x86_64/arm64 CI and release workflows, checksums, attestations, crates.io publication, and Homebrew tap automation.
+- Linux/macOS x86_64/arm64 CI and release workflows, checksums, attestations, optional crates.io publication, and optional Homebrew tap automation. A GitHub Release of the four archives can be produced with `GITHUB_TOKEN` alone.
 - Architecture, configuration, agent-contract, feature-specification, security, and live-provider-smoke documentation.
 
 ### Changed
@@ -26,15 +31,16 @@ All notable changes to Repobox will be documented here.
   detection, and detected `docker-compose.services.yml` and `.yaml` by default.
 - Widened the public, externally implementable `DatabaseProvider` trait with stable defaults for
   provider-specific operations and a required branch creation timestamp. Under D6, this public and
-  wire-contract break ships in the next pre-1.0 minor release, 0.2.0; the coordinated release owns
-  the workspace version bump.
+  wire-contract break ships in this pre-1.0 minor release.
 - Moved canonical GitHub source and Homebrew distribution ownership to the
   `abhirupghosh` organization.
 - Extended provider readiness budgets to tolerate observed PlanetScale
   transitions and reuse pending databases and branches during exact job resume.
 - Hardened the manual release workflow with immutable action references,
   commit-bound manifests, publication preflight checks, crate checksum
-  verification, and auditable OAuth-client authorization.
+  verification, and auditable OAuth-client authorization. crates.io and
+  Homebrew stay optional; missing registry or tap tokens skip those
+  publishers instead of blocking the GitHub Release.
 
 ### Fixed
 

@@ -254,7 +254,73 @@ fn json_version_uses_the_stable_envelope() {
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["schema_version"], 1);
     assert_eq!(value["command"], "version");
-    assert_eq!(value["data"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(value["data"]["version"], env!("REPOBOX_VERSION"));
+    assert!(
+        env!("REPOBOX_VERSION").contains(env!("CARGO_PKG_VERSION")),
+        "embedded --version must include the package version"
+    );
+    if env!("REPOBOX_GIT_SHA").is_empty() {
+        assert_eq!(value["data"].get("git_sha"), None);
+    } else {
+        let git_sha = env!("REPOBOX_GIT_SHA");
+        assert_eq!(value["data"]["git_sha"], git_sha);
+        assert!(
+            git_sha.len() == 12
+                && git_sha
+                    .chars()
+                    .all(|character| character.is_ascii_hexdigit()),
+            "embedded git sha must be the 12-char HEAD hex, not a dirty suffix: {git_sha:?}"
+        );
+        assert!(
+            env!("REPOBOX_VERSION").contains(git_sha),
+            "embedded --version must include the compile-time git sha"
+        );
+        assert!(
+            !env!("REPOBOX_VERSION").contains("-dirty"),
+            "embedded --version must not advertise a dirty suffix"
+        );
+    }
+}
+
+#[test]
+fn plain_version_embeds_package_version_and_compile_time_git_sha() {
+    let output = Command::cargo_bin("repobox")
+        .unwrap()
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(env!("REPOBOX_VERSION")),
+        "plain --version stdout {stdout:?} must match the compile-time embed"
+    );
+    assert!(
+        stdout.contains(env!("CARGO_PKG_VERSION")),
+        "plain --version stdout {stdout:?} must include the package version"
+    );
+    assert!(
+        !stdout.contains("-dirty"),
+        "plain --version stdout {stdout:?} must not advertise a dirty suffix"
+    );
+    if !env!("REPOBOX_GIT_SHA").is_empty() {
+        let git_sha = env!("REPOBOX_GIT_SHA");
+        assert!(
+            git_sha.len() == 12
+                && git_sha
+                    .chars()
+                    .all(|character| character.is_ascii_hexdigit()),
+            "embedded git sha must be the 12-char HEAD hex, not a dirty suffix: {git_sha:?}"
+        );
+        assert!(
+            stdout.contains(git_sha),
+            "plain --version stdout {stdout:?} must include the compile-time git sha"
+        );
+    }
 }
 
 #[test]
@@ -1502,9 +1568,10 @@ state: {}",
 fn stack_down_recovers_descendants_after_workload_exit() {
     let repository = lifecycle_workspace();
     let manifest_path = repository.path().join("repobox.workspace.yml");
+    // Redirect `>` truncates before write; publish via rename so readers never see an empty pidfile.
     let manifest = fs::read_to_string(&manifest_path).unwrap().replace(
         "trap 'exit 0' TERM INT; while :; do sleep 1; done",
-        "(trap '' TERM INT; while :; do sleep 1; done) & echo $! > descendant.pid; wait",
+        "(trap '' TERM INT; while :; do sleep 1; done) & echo $! > descendant.pid.tmp && mv descendant.pid.tmp descendant.pid; wait",
     );
     fs::write(manifest_path, manifest).unwrap();
     let state = start_lifecycle_stack(repository.path());
