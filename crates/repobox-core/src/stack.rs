@@ -272,8 +272,10 @@ pub struct StackStatus {
 /// Local running inventory for `repobox stack list` without `--remote`.
 ///
 /// `running` is this workspace and environment's local supervised stack:
-/// persisted state plus process liveness. A cold workspace is success with
-/// `running: false`. Remote Xata listing stays on `stack list --remote`.
+/// LiveExact native supervisors or live Compose/image inspect. Incomplete
+/// cleanup journals and recorded image digests are leftover metadata. A cold
+/// workspace is success with `running: false`. Remote Xata listing stays on
+/// `stack list --remote`.
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct StackList {
     pub workspace: String,
