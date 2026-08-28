@@ -2924,7 +2924,15 @@ name = "repobox-runtime-modal"
 version = "0.2.0"
 dependencies = [
  "async-trait",
+ "chrono",
+ "hex",
  "repobox-core",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -1,15 +1,25 @@
-//! Hosted Modal runtime selector and PR1 skeleton `RuntimeDriver`.
-//!
-//! Launch, records, sidecar, and bake land in later PRs. This crate only
-//! intercepts the reserved `--hosted modal` token and exposes an empty driver.
+//! Hosted Modal runtime: reserved `--hosted modal` selector and stub lifecycle.
+
+mod lock;
+mod record;
+mod sidecar;
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use repobox_core::Result;
+use repobox_core::paths::RepoboxPaths;
 use repobox_core::runtime::{RuntimeDetection, RuntimeDriver, RuntimeStatus};
 use repobox_core::stack_errors::StackErrorCode;
+use uuid::Uuid;
+
+use lock::CheckoutLock;
+use record::{delete_hosted_record, list_hosted_records};
+use sidecar::{IDLE_TIMEOUT_SECONDS, TTL_SECONDS, invoke};
+
+pub use lock::CheckoutLock as HostedCheckoutLock;
+pub use record::{HostedRecord, record_path, write_hosted_record};
 
 /// Exact `--hosted` token reserved as a whole-stack runtime selector.
 pub const HOSTED_RUNTIME_TOKEN_MODAL: &str = "modal";
@@ -21,8 +31,6 @@ pub enum HostedRuntimeSelector {
 }
 
 /// Strip every exact `modal` token from `--hosted` values.
-///
-/// Remaining values are binding names. This function does not validate them.
 pub fn extract_hosted_runtime(
     hosted: &[String],
 ) -> Result<(Option<HostedRuntimeSelector>, Vec<String>)> {
@@ -38,22 +46,136 @@ pub fn extract_hosted_runtime(
     Ok((selector, remaining))
 }
 
-fn hosted_launch_is_pr2() -> repobox_core::RepoboxError {
-    StackErrorCode::ProviderOperationUnsupported
-        .error("Modal sandbox launch is not implemented in PR1; start/stop land in PR2")
-}
-
-/// Whole-stack Modal runtime. Create/terminate are PR2.
 pub struct ModalRuntime {
     instance: String,
+    checkout: PathBuf,
+    workspace_id: Uuid,
+    environment: String,
+    paths: RepoboxPaths,
+}
+
+pub struct HostedLaunch {
+    pub launch_id: String,
+    pub record_path: PathBuf,
+    pub record: HostedRecord,
 }
 
 impl ModalRuntime {
-    pub fn new(instance: impl Into<String>) -> Self {
+    pub fn for_workspace(
+        checkout: PathBuf,
+        workspace_id: Uuid,
+        environment: impl Into<String>,
+        paths: RepoboxPaths,
+    ) -> Self {
+        let environment = environment.into();
         Self {
-            instance: instance.into(),
+            instance: format!("modal:{environment}"),
+            checkout,
+            workspace_id,
+            environment,
+            paths,
         }
     }
+
+    pub fn has_records(&self) -> Result<bool> {
+        Ok(!list_hosted_records(&self.paths, self.workspace_id, &self.environment)?.is_empty())
+    }
+
+    pub async fn launch_stub(&self) -> Result<HostedLaunch> {
+        let lock = CheckoutLock::acquire(&self.paths, &self.checkout)?;
+        self.create_reserved_sandbox().await.inspect_err(|_| {
+            let _ = lock.release();
+        })
+    }
+
+    pub async fn terminate_stub(&self) -> Result<Vec<String>> {
+        let mut deleted = Vec::new();
+        for (launch_id, path, record) in
+            list_hosted_records(&self.paths, self.workspace_id, &self.environment)?
+        {
+            if let Some(sandbox_id) = record.sandbox_id.clone() {
+                invoke(
+                    "terminate",
+                    &sidecar_request(&launch_id, &record, Some(sandbox_id)),
+                )
+                .await?;
+            }
+            delete_hosted_record(&path)?;
+            deleted.push(launch_id);
+        }
+        CheckoutLock::release_checkout(&self.paths, &self.checkout)?;
+        Ok(deleted)
+    }
+
+    async fn create_reserved_sandbox(&self) -> Result<HostedLaunch> {
+        let launch_id = Uuid::new_v4().to_string();
+        let sandbox_name = format!("rbx-{launch_id}");
+        let mut record =
+            HostedRecord::reservation(&sandbox_name, self.workspace_id, &self.environment);
+        let path = record_path(
+            &self.paths,
+            self.workspace_id,
+            &self.environment,
+            &launch_id,
+        );
+        write_hosted_record(&path, &record)?;
+        if let Err(error) = invoke("reserve", &sidecar_request(&launch_id, &record, None)).await {
+            let _ = delete_hosted_record(&path);
+            return Err(error);
+        }
+        match invoke("create", &sidecar_request(&launch_id, &record, None)).await {
+            Ok(created) => {
+                record.sandbox_id = Some(
+                    created
+                        .get("sandbox_id")
+                        .and_then(|value| value.as_str())
+                        .ok_or_else(|| {
+                            StackErrorCode::HostedSdkUnavailable
+                                .error("Modal sidecar create did not return a sandbox_id")
+                        })?
+                        .to_owned(),
+                );
+                if let Some(name) = created.get("sandbox_name").and_then(|value| value.as_str()) {
+                    record.sandbox_name = name.to_owned();
+                }
+                if let Err(error) = write_hosted_record(&path, &record) {
+                    let _ = invoke(
+                        "terminate",
+                        &sidecar_request(&launch_id, &record, record.sandbox_id.clone()),
+                    )
+                    .await;
+                    let _ = delete_hosted_record(&path);
+                    return Err(error);
+                }
+                Ok(HostedLaunch {
+                    launch_id,
+                    record_path: path,
+                    record,
+                })
+            }
+            Err(error) => {
+                let _ = delete_hosted_record(&path);
+                Err(error)
+            }
+        }
+    }
+}
+
+fn sidecar_request(
+    launch_id: &str,
+    record: &HostedRecord,
+    sandbox_id: Option<String>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "launch_id": launch_id,
+        "sandbox_name": record.sandbox_name,
+        "sandbox_id": sandbox_id,
+        "workspace_id": record.workspace_id,
+        "environment": record.environment,
+        "host_id": record.host_id,
+        "timeout_seconds": TTL_SECONDS,
+        "idle_timeout_seconds": IDLE_TIMEOUT_SECONDS,
+    })
 }
 
 #[async_trait]
@@ -75,21 +197,22 @@ impl RuntimeDriver for ModalRuntime {
 
     async fn status(&self) -> Result<RuntimeStatus> {
         Ok(RuntimeStatus {
-            running: false,
+            running: self.has_records()?,
             services: Vec::new(),
         })
     }
 
     async fn start(&self, _environment: &BTreeMap<String, String>, _detach: bool) -> Result<()> {
-        Err(hosted_launch_is_pr2())
+        self.launch_stub().await.map(|_| ())
     }
 
     async fn stop(&self) -> Result<()> {
-        Err(hosted_launch_is_pr2())
+        self.terminate_stub().await.map(|_| ())
     }
 
     async fn restart(&self, _service: Option<&str>) -> Result<()> {
-        Err(hosted_launch_is_pr2())
+        Err(StackErrorCode::ProviderOperationUnsupported
+            .error("hosted Modal restart is not implemented in this increment"))
     }
 }
 
