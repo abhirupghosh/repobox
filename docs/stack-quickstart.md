@@ -51,10 +51,26 @@ The one place the split leaks into error messages is registry resolution. `stack
 
 ## Get a binary that has `stack`
 
-**There is no release to install.** repobox has zero tagged releases — no Homebrew tap and no
-crates.io package either, as the [README's Install section](../README.md#install) records — and
-`stack` appears nowhere in [CHANGELOG.md](../CHANGELOG.md). A `repobox` already on `PATH` therefore
-predates the subtree entirely:
+The tagged path is the GitHub Release. `stack` ships in v0.2.0; see
+[CHANGELOG.md](../CHANGELOG.md) and the [README Install section](../README.md#install).
+
+> UNTESTED against v0.2.0 — GitHub Release assets are produced when the tag is cut.
+
+```sh
+# From a clone. Private repo: export GH_TOKEN or GITHUB_TOKEN first (never printed).
+./scripts/install.sh v0.2.0
+```
+
+Default bindir is `~/.local/bin`. Confirm the SHA before trusting PATH:
+
+```sh
+repobox --version
+repobox --json --version
+```
+
+A current binary prints `repobox 0.2.0 (<12-char git sha>)`, and JSON `data.version` is the same
+string. A stale 0.1.0 on PATH still answers `unrecognized subcommand 'stack'` and still prints
+`repobox 0.1.0` with no SHA — **`--version` now tells them apart.**
 
 ```sh
 repobox stack --help
@@ -68,16 +84,13 @@ error: unrecognized subcommand 'stack'
 Usage: repobox [OPTIONS] [COMMAND]
 ```
 
-Exit 2. That installed binary reports `repobox 0.1.0` — and so does a fresh source build of `main`,
-because the version string has not moved. **`--version` cannot tell them apart.** Neither can
-`which`. The only reliable signal is whether `stack` is in `--help`.
+Exit 2 — observed from a stale PATH 0.1.0. Do not `cargo install --path` over that binary unless
+you intend to replace it; `--version` will then show the new SHA.
 
-For the same reason, do not `cargo install --path`: it overwrites `~/.cargo/bin/repobox` with a
-binary that looks identical to the one it replaced. Build to a distinct path and invoke that path.
+### Source-build recipe
 
-### The recipe
-
-Rust 1.97.1, pinned by `rust-toolchain.toml`.
+Rust 1.97.1, pinned by `rust-toolchain.toml`. The command blocks below this section were executed
+on 2026-08-27 against this exact ref.
 
 ```sh
 git clone https://github.com/abhirupghosh/repobox.git
@@ -105,16 +118,17 @@ export REPOBOX_NO_UPDATE_CHECK=1
 repobox 0.1.0
 ```
 
-Exit 0 — the same string the stale install prints. `REPOBOX_NO_UPDATE_CHECK=1` suppresses the
-release check, which has nothing to find and costs a network round trip on every invocation.
+Exit 0. That d5cad80 source build predates the compile-time SHA embed, so it still prints the
+bare package version. A v0.2.0 binary prints `repobox 0.2.0 (<sha>)` instead.
+`REPOBOX_NO_UPDATE_CHECK=1` suppresses the release check.
 
 ### Pinning the ref
 
-Because acquisition is "build this SHA", the SHA is the interface.
+`--version` now carries the compile-time SHA. Pinning remains the interface for command evidence.
 
-- **Pin a 40-character commit, never a branch or a tag.** `main` moves; a build from `main` on
-  Tuesday is not the tool you documented on Monday. Any CI job that builds repobox should check out
-  a SHA for the same reason.
+- **Pin a 40-character commit, never a branch.** `main` moves; a build from `main` on Tuesday is
+  not the tool you documented on Monday. A tag is a convenient install selector; `.repobox-pin`
+  is still the SHA.
 - **A consuming repo commits that SHA** as `.repobox-pin`, names who bumps it, and re-runs its
   command evidence in the bump PR — see the adoption standard,
   [§1](adoption-standard.md#1--what-repobox-can-do-for-this-repo-today) and
