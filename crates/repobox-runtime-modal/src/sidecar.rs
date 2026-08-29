@@ -12,6 +12,7 @@ use crate::allowlist::SECRET_FILE_ENV;
 
 const SIDECAR_PATH_ENV: &str = "REPOBOX_MODAL_SIDECAR";
 const EMBEDDED_SIDECAR: &str = include_str!("../python/modal_sidecar.py");
+const EMBEDDED_IMAGE: &str = include_str!("../python/image.py");
 pub const TTL_SECONDS: u64 = 21_600;
 pub const IDLE_TIMEOUT_SECONDS: u64 = 7_200;
 
@@ -36,6 +37,7 @@ pub async fn invoke_with_secret_file(
         command.env(SECRET_FILE_ENV, path);
     }
     command
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -150,6 +152,7 @@ fn materialize_embedded_sidecar(directory: &Path) -> Result<PathBuf> {
     let digest = Sha256::digest(EMBEDDED_SIDECAR.as_bytes());
     let path = directory.join(format!("modal_sidecar-{}.py", hex::encode(&digest[..16])));
     if path.is_file() {
+        write_embedded_image(directory)?;
         return Ok(path);
     }
     let temporary = directory.join(format!(
@@ -180,7 +183,33 @@ fn materialize_embedded_sidecar(directory: &Path) -> Result<PathBuf> {
         let _ = std::fs::remove_file(&temporary);
     }
     written.map_err(sidecar_cache_error)?;
+    write_embedded_image(directory)?;
     Ok(path)
+}
+
+fn write_embedded_image(directory: &Path) -> Result<()> {
+    let path = directory.join("image.py");
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(EMBEDDED_IMAGE) {
+        return Ok(());
+    }
+    let temporary = directory.join(format!("image-{}.tmp", uuid::Uuid::new_v4()));
+    let written = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        file.write_all(EMBEDDED_IMAGE.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, &path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written.map_err(sidecar_cache_error)
 }
 
 fn sidecar_cache_error(error: std::io::Error) -> repobox_core::RepoboxError {
@@ -191,7 +220,7 @@ fn sidecar_cache_error(error: std::io::Error) -> repobox_core::RepoboxError {
 #[cfg(all(test, unix))]
 mod tests {
     use super::{
-        EMBEDDED_SIDECAR, materialize_embedded_sidecar, resolve_sidecar_script,
+        EMBEDDED_IMAGE, EMBEDDED_SIDECAR, materialize_embedded_sidecar, resolve_sidecar_script,
         resolve_sidecar_script_from,
     };
     use std::fs;
@@ -217,6 +246,14 @@ mod tests {
         let contents = fs::read_to_string(&path).unwrap();
         assert_eq!(contents, EMBEDDED_SIDECAR);
         assert!(contents.contains("Sandbox.create"));
+        assert!(contents.contains("encrypted_ports=[8080, 9000]"));
+        let image = cache.join("image.py");
+        assert_eq!(fs::read_to_string(&image).unwrap(), EMBEDDED_IMAGE);
+        assert!(
+            fs::read_to_string(&image)
+                .unwrap()
+                .contains("IGNORE_PATTERNS")
+        );
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600

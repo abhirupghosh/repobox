@@ -170,7 +170,7 @@ Streams write one JSON object per line. `sequence` increases within the command 
 {"schema_version":1,"sequence":2,"timestamp":"2026-07-22T00:00:01Z","event":"log","data":{"service":"web","stream":"stdout","line":"ready"}}
 ```
 
-`--hosted modal` mutation streams also emit secret-free hosted events. `hosted_secret_plan` data is `{allowlisted_names, count}` — names only, never values. Companion events already on this path: `hosted_runtime` `{provider, sandbox_id, sandbox_name, workspace_id, host_id}`, `hosted_record_written` `{path_basename, launch_id, mode}`, `hosted_record_deleted` `{launch_id}`, and `hosted_checkout_lock` `{held}`.
+`--hosted modal` mutation streams also emit secret-free hosted events. `hosted_secret_plan` data is `{allowlisted_names, count}` — names only, never values. `hosted_image` data is `{cache_hit, db_mode, stack}` — no layer contents. `hosted_tunnel` data is `{port, role, url}` with https URLs and no query strings. Companion events already on this path: `hosted_runtime` `{provider, sandbox_id, sandbox_name, workspace_id, host_id}`, `hosted_record_written` `{path_basename, launch_id, mode}`, `hosted_record_deleted` `{launch_id}`, and `hosted_checkout_lock` `{held}`.
 
 Diagnostics, progress, warnings, update notices, and errors use stderr. JSON errors have this minimum shape:
 
@@ -532,6 +532,7 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 | `hosted_record_permission` | 2 | The hosted Modal record could not be written with mode 0600. | Ensure the XDG hosted record directory is writable by this user, then retry `repobox stack up --hosted modal`. |
 | `hosted_secret_not_allowlisted` | 2 | A secret name is not on the hosted Modal allowlist (or a frontend `.npmrc` env-ref names one that cannot be injected). | Remove the non-allowlisted secret or restore an env-ref whose name is in the hosted SECRET_ALLOWLIST, then retry `repobox stack up --hosted modal`. |
 | `hosted_npmrc_literal_credential` | 2 | The discoverable frontend `.npmrc` has a literal `_authToken`, `_auth`, or `_password` value. | Replace literal `_authToken`/`_auth`/`_password` values in the frontend `.npmrc` with `${NPM_TOKEN}`, then retry `repobox stack up --hosted modal`. |
+| `hosted_start_script_missing` | 2 | The checkout has no `scripts/modal_neura_start.sh`, so the certified hosted image cannot boot. | Add `scripts/modal_neura_start.sh` to the checkout (platform artifact), then retry `repobox stack up --hosted modal`. |
 
 ## Compatibility
 
