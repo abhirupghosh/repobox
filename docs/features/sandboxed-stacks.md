@@ -153,7 +153,7 @@ plan  environment=fix/outbox-dedup  workspace=platform
   redis      local    redis://127.0.0.1:16379/0        (source: guard: never shared)
   temporal   local    127.0.0.1:17233                  (source: guard: local worker in scope)
   nats       off      NEURA_NATS_URL=""             (source: default)
-  blob       skipped  storage.tier=platform            (source: default)
+  blob       skipped  infrastructure.storage.tier=platform  (source: default)
 
   isolation  namespace=rbx-3f9a1c22-fix-outbox-dedup-9b41
 ```
@@ -401,7 +401,7 @@ from manifest strings. On Linux the resulting layout is
 environment discriminator prevents distinct names that sanitize to the same slug from sharing
 durable state. Other platforms use the platform state directory selected by `RepoboxPaths`.
 
-- **`generated-config/neura.config.yaml`** — a copy of the committed `neura.config.deploy.yaml` with per-dependency tier rewrites applied (e.g. `storage.tier: platform` when blob is `off`), exported as `NEURA_CONFIG_PATH`. repobox drives the tier system the repo already has (`Tier = customer | docker | platform`) rather than inventing a parallel abstraction.
+- **`generated-config/neura.config.yaml`** — a copy of the committed `neura.config.deploy.yaml` with per-dependency tier rewrites applied (e.g. `infrastructure.storage.tier: platform` when blob is `off`), exported as `NEURA_CONFIG_PATH`. repobox drives the tier system the repo already has (`Tier = customer | docker | platform`) rather than inventing a parallel abstraction.
 - **`stack/state.json`** and its adjacent persistent lock files — durable supervised-process lifecycle state.
 - **`compose.generated.yml`** (Phase 3) — only the containerized local services.
 
@@ -453,7 +453,7 @@ The manifest already carries `namespace_env: REDIS_KEY_PREFIX`, so the day a pas
 
 ### 4.3 Blob storage — skipped by default, prefixed when shared
 
-Default is `off`: the generated config sets `storage.tier: platform`, which skips S3 validation entirely at boot. Login and reads do not touch S3.
+Default is `off`: the generated config sets `infrastructure.storage.tier: platform`, which skips S3 validation entirely at boot. Login and reads do not touch S3.
 
 `--shared blob` points at the preprod bucket with `S3_KEY_PREFIX=sandboxes/<namespace>/`. `neura.config.deploy.yaml:87` already reads `${S3_KEY_PREFIX:-pepper-kb}`, so this is zero provisioning and zero app change. `--local blob` runs the MinIO wrapper on `:16900` and rewrites `S3_ENDPOINT_URL` / `KB_STORAGE_PRESIGN_ENDPOINT`.
 

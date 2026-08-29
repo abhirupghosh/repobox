@@ -516,7 +516,7 @@ or flag. Never invent a recovery, and never retry a `2` unchanged.
 This page does not keep its own limitations list. The authoritative one, verified against this same
 ref, is the **§4 seed table in the [adoption standard](adoption-standard.md)** — "§4 — Not yet:
 gated, stubbed, and broken". It covers `--hosted <binding>`,
-`--share tailscale`, the nightly reaper's variable gate, and `off.tier_override.storage`, each with
+`--share tailscale`, and the nightly reaper's variable gate, each with
 its issue link or an explicit `no issue — do not promise this`. Read it there; a copy here would be
 a second thing to keep true.
 
