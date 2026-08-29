@@ -379,6 +379,35 @@ fn hosted_secret_plan_event_is_documented_names_only() {
 }
 
 #[test]
+fn hosted_image_and_tunnel_events_are_documented_secret_free() {
+    let contract = agent_contract();
+    assert!(
+        contract.contains("`hosted_image`"),
+        "agent contract must name the hosted_image event"
+    );
+    assert!(
+        contract.contains("{cache_hit, db_mode, stack}"),
+        "hosted_image data must be documented as cache_hit, db_mode, and stack"
+    );
+    assert!(
+        contract.contains("no layer contents"),
+        "hosted_image must omit layer contents"
+    );
+    assert!(
+        contract.contains("`hosted_tunnel`"),
+        "agent contract must name the hosted_tunnel event"
+    );
+    assert!(
+        contract.contains("{port, role, url}"),
+        "hosted_tunnel data must be documented as port, role, and url"
+    );
+    assert!(
+        contract.contains("https URLs and no query strings"),
+        "hosted_tunnel URLs must be documented as https without query strings"
+    );
+}
+
+#[test]
 fn stack_error_table_rejects_wrong_exit_code() {
     let contract = replace_table_cell(&agent_contract(), "workspace_manifest_not_found", 2, " 2 ");
     let error = validate_stack_error_table(&contract).unwrap_err();

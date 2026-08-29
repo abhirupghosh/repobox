@@ -55,6 +55,7 @@ pub enum StackErrorCode {
     HostedRecordPermission,
     HostedSecretNotAllowlisted,
     HostedNpmrcLiteralCredential,
+    HostedStartScriptMissing,
 }
 
 impl StackErrorCode {
@@ -110,6 +111,7 @@ impl StackErrorCode {
         Self::HostedRecordPermission,
         Self::HostedSecretNotAllowlisted,
         Self::HostedNpmrcLiteralCredential,
+        Self::HostedStartScriptMissing,
     ];
 
     /// The stable `snake_case` value carried in a JSON error envelope.
@@ -167,6 +169,7 @@ impl StackErrorCode {
             Self::HostedRecordPermission => "hosted_record_permission",
             Self::HostedSecretNotAllowlisted => "hosted_secret_not_allowlisted",
             Self::HostedNpmrcLiteralCredential => "hosted_npmrc_literal_credential",
+            Self::HostedStartScriptMissing => "hosted_start_script_missing",
         }
     }
 
@@ -202,7 +205,8 @@ impl StackErrorCode {
             | Self::HostedCheckoutLockHeld
             | Self::HostedRecordPermission
             | Self::HostedSecretNotAllowlisted
-            | Self::HostedNpmrcLiteralCredential => ErrorKind::Usage,
+            | Self::HostedNpmrcLiteralCredential
+            | Self::HostedStartScriptMissing => ErrorKind::Usage,
             Self::SharedTemporalRefused
             | Self::MigrationAgainstSharedDataRefused
             | Self::RedisNeverShared
@@ -377,6 +381,9 @@ impl StackErrorCode {
             }
             Self::HostedNpmrcLiteralCredential => {
                 "Replace literal `_authToken`/`_auth`/`_password` values in the frontend `.npmrc` with `${NPM_TOKEN}`, then retry `repobox stack up --hosted modal`."
+            }
+            Self::HostedStartScriptMissing => {
+                "Add `scripts/modal_neura_start.sh` to the checkout (platform artifact), then retry `repobox stack up --hosted modal`."
             }
         }
     }
