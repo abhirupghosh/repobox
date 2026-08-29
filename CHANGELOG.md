@@ -13,6 +13,9 @@ All notable changes to Repobox will be documented here.
 
 ### Fixed
 
+- `off.tier_override.storage` rewrites `infrastructure.storage.tier` (the key
+  the Neura app reads) instead of a root-level `storage.tier` the config
+  loader discards. Sibling keys under `infrastructure` stay intact.
 - Bare `stack list` reports `running: true` when a `LiveExact` native supervisor
   or workload is alive, or a persisted Compose/image runtime reports
   `docker compose ps` state `running`. Incomplete cleanup journals and recorded
