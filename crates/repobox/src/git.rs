@@ -54,6 +54,65 @@ pub async fn is_repository(path: &Path) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+/// Default branch of `repository`: origin/HEAD, then current branch, then
+/// local `init.defaultBranch`, then `main`. Ignores global git config.
+pub async fn default_branch(repository: &Path) -> String {
+    if let Ok(head) = git(
+        repository,
+        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+    )
+    .await
+        && let Some(branch) = head.rsplit('/').next()
+        && !branch.is_empty()
+    {
+        return branch.to_owned();
+    }
+    if let Ok(branch) = git(repository, &["branch", "--show-current"]).await
+        && !branch.is_empty()
+    {
+        return branch;
+    }
+    if let Ok(branch) = git(
+        repository,
+        &["config", "--local", "--get", "init.defaultBranch"],
+    )
+    .await
+        && !branch.is_empty()
+    {
+        return branch;
+    }
+    "main".to_owned()
+}
+
+/// `origin` remote as `owner/repo` when that shape is obvious, otherwise `None`.
+pub async fn origin_repo_slug(repository: &Path) -> Option<String> {
+    parse_repo_slug(
+        &git(repository, &["remote", "get-url", "origin"])
+            .await
+            .ok()?,
+    )
+}
+
+pub(crate) fn parse_repo_slug(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let without_git = url.strip_suffix(".git").unwrap_or(url);
+    if let Some(scheme_end) = without_git.find("://") {
+        let rest = &without_git[scheme_end + 3..];
+        let path = rest.split_once('/')?.1.trim_matches('/');
+        return (!path.is_empty()).then(|| path.to_owned());
+    }
+    if let Some((_, path)) = without_git.rsplit_once(':') {
+        let path = path.trim_matches('/');
+        if !path.is_empty() {
+            return Some(path.to_owned());
+        }
+    }
+    Some(without_git.trim_matches('/').to_owned())
+}
+
 async fn git(repository: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
         .current_dir(repository)

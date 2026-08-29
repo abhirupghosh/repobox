@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use repobox_core::workspace::WorkspaceConfig;
+use repobox_core::workspace::{StampRunnerConfig, WorkspaceConfig};
 use serde_yaml_ng::Value;
 
 /// The copyable reference manifest: a complete, valid document a reader is
@@ -86,6 +86,27 @@ fn documented_manifest(document: &str) -> String {
     manifest.to_owned()
 }
 
+const NEURA_FIXTURE: &str =
+    "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml";
+
+/// A fenced YAML block that documents an optional fragment, not a full
+/// copyable workspace. Those fences must stay out of any `workspace:`+`state:`
+/// example so old deny_unknown_fields parsers can still load the copyable
+/// manifests.
+fn documented_optional_fragment(document: &str, key: &str) -> String {
+    let source = fs::read_to_string(repository_root().join(document))
+        .unwrap_or_else(|error| panic!("read {document}: {error}"));
+    source
+        .split("```yaml\n")
+        .skip(1)
+        .filter_map(|fence| fence.split_once("```").map(|(body, _)| body))
+        .find(|body| {
+            body.contains(key) && !body.contains("\nworkspace:\n") && !body.contains("\nstate:\n")
+        })
+        .unwrap_or_else(|| panic!("{document} has no optional `{key}` fragment"))
+        .to_owned()
+}
+
 /// A reader who copies a manifest we present as copyable must get a workspace
 /// repobox loads, not a parse error naming a field the schema retired.
 #[test]
@@ -136,5 +157,45 @@ fn every_documented_local_state_block_uses_the_current_field_names() {
                 allowed.iter().collect::<Vec<_>>()
             );
         }
+    }
+}
+
+#[test]
+fn copyable_manifests_and_the_neura_fixture_omit_stamp_runner() {
+    for document in COPYABLE_MANIFEST_DOCS {
+        let manifest = documented_manifest(document);
+        assert!(
+            !manifest.contains("stamp_runner"),
+            "{document} copyable workspace:+state: fence must omit stamp_runner"
+        );
+        WorkspaceConfig::from_yaml(&manifest).expect("copyable manifest stays loadable");
+    }
+    let fixture = fs::read_to_string(repository_root().join(NEURA_FIXTURE))
+        .unwrap_or_else(|error| panic!("read {NEURA_FIXTURE}: {error}"));
+    assert!(
+        !fixture.contains("stamp_runner"),
+        "committed Neura fixture must omit stamp_runner"
+    );
+}
+
+#[test]
+fn stamp_runner_is_documented_as_its_own_fragment() {
+    let fragment = documented_optional_fragment(REFERENCE_DOC, "stamp_runner:");
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DocumentedStampRunner {
+        stamp_runner: StampRunnerConfig,
+    }
+    let parsed: DocumentedStampRunner = serde_yaml_ng::from_str(&fragment)
+        .unwrap_or_else(|error| panic!("stamp_runner fragment must parse: {error}"));
+    assert!(!parsed.stamp_runner.member.is_empty());
+    assert!(!parsed.stamp_runner.package.is_empty());
+
+    for unknown in ["uv_package: demo", "interpreter: python", "argv: [python]"] {
+        let invalid = format!("member: backend\npackage: demo-api\n{unknown}\n");
+        assert!(
+            serde_yaml_ng::from_str::<StampRunnerConfig>(&invalid).is_err(),
+            "unknown inner field must fail: {unknown}"
+        );
     }
 }

@@ -598,13 +598,15 @@ exit 0
         "[project]\nname='fixture'\nversion='0'\n",
     )
     .unwrap();
-    fs::create_dir_all(repository.join("apps/api")).unwrap();
     fs::write(
-        repository.join("apps/api/pyproject.toml"),
-        "[project]\nname = \"neura-api\"\nversion = \"0\"\n",
+        repository.join("uv.lock"),
+        "version = 1\n\n[[package]]\nname = \"neura-api\"\nsource = { editable = \".\" }\n",
     )
     .unwrap();
-    fs::write(repository.join("uv.lock"), "version = 1\n").unwrap();
+    assert!(
+        !repository.join("apps/api/pyproject.toml").is_file(),
+        "omitted-key discovery must succeed without apps/api/pyproject.toml"
+    );
     fs::write(repository.join("neura.config.deploy.yaml"), "{}\n").unwrap();
 }
 
