@@ -476,6 +476,47 @@ mod tests {
     }
 
     #[test]
+    fn image_bake_copies_certified_ignore_patterns_and_skips_secrets() {
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/image.py");
+        let output = python3()
+            .args([
+                "-c",
+                "import importlib.util, json, sys; spec = importlib.util.spec_from_file_location('image', sys.argv[1]); module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module); print(json.dumps({'ignore': module.IGNORE_PATTERNS, 'apt': list(module.APT_PACKAGES), 'pg': module.PG_MAJOR}, separators=(',', ':')), end='')",
+                script.to_str().expect("utf-8 image path"),
+            ])
+            .output()
+            .expect("python3 can load image.py");
+        assert!(
+            output.status.success(),
+            "image.py import failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("image.py json");
+        let ignore = parsed["ignore"]
+            .as_array()
+            .expect("ignore")
+            .iter()
+            .filter_map(|value| value.as_str())
+            .collect::<Vec<_>>();
+        assert!(ignore.contains(&"**/.modal-neura-sandbox*.json"));
+        assert!(ignore.contains(&"**/.git/**"));
+        let apt = parsed["apt"]
+            .as_array()
+            .expect("apt")
+            .iter()
+            .filter_map(|value| value.as_str())
+            .collect::<Vec<_>>();
+        assert!(apt.contains(&"nginx"));
+        assert!(apt.contains(&"redis-server"));
+        assert_eq!(parsed["pg"], "18");
+        let source = fs::read_to_string(&script).expect("read image.py");
+        assert!(!source.contains("Secret.from_dict"));
+        assert!(!source.contains("_authToken"));
+        assert!(!source.contains("dev_login_url"));
+    }
+
+    #[test]
     fn frontend_root_prefers_env_then_member_then_sibling() {
         let checkout = PathBuf::from("/tmp/workspace/backend");
         assert_eq!(

@@ -6,6 +6,13 @@ All notable changes to Repobox will be documented here.
 
 ### Added
 
+- `--hosted modal` bakes the certified image (`python/image.py`), boots
+  `bash /workspace/start.sh`, publishes encrypted tunnels on 8080 and 9000,
+  and writes `/tmp/public-url` plus `/tmp/minio-public-url` immediately after
+  create. JSONL `hosted_image` reports `{cache_hit, db_mode, stack}` with no
+  layer contents; `hosted_tunnel` reports https URLs without query strings.
+  Missing `scripts/modal_neura_start.sh` fails `hosted_start_script_missing`.
+  Sandbox size matches the certified harness (`cpu=4`, `memory=8192`).
 - `--hosted modal` injects allowlisted Infisical `/api` and `/frontend` names
   into the stub sandbox through a mode-0600 `REPOBOX_MODAL_SECRET_FILE`. Literal
   frontend `.npmrc` `_authToken`/`_auth`/`_password` values are refused.
