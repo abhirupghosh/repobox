@@ -351,6 +351,23 @@
       ],
       "type": "object"
     },
+    "StampRunnerConfig": {
+      "additionalProperties": false,
+      "description": "Member and locked uv package used to run identity stamps.\n\nBoth fields are required when the block is present. Path confinement and\n`uv.lock` package proof happen at stamp time, not during parse.",
+      "properties": {
+        "member": {
+          "type": "string"
+        },
+        "package": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "member",
+        "package"
+      ],
+      "type": "object"
+    },
     "StateBindingConfig": {
       "additionalProperties": false,
       "description": "A stateful dependency binding (for example `postgres`, `redis`, or `blob`).",
@@ -719,6 +736,17 @@
     },
     "secrets": {
       "$ref": "#/$defs/SecretsConfig"
+    },
+    "stamp_runner": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StampRunnerConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional identity-stamp runner: which member and locked uv package\nexecute branch identity checks. Omitted on workspaces that never stamp,\nand on Neura manifests that still rely on the stamp-time compatibility\npath. Not a parse-time default."
     },
     "state": {
       "additionalProperties": {

@@ -1811,6 +1811,7 @@ fn committed_schema_snapshots_match_the_binary() {
         ("stack_plan", "stack-plan-v1.json"),
         ("stack_status", "stack-status-v1.json"),
         ("stack_list", "stack-list-v1.json"),
+        ("workspace_config", "workspace-config-v1.json"),
     ] {
         let expected: serde_json::Value = serde_json::from_slice(
             &fs::read(repository_root.join("docs/schemas").join(file)).unwrap(),
@@ -1837,6 +1838,316 @@ fn init_dry_run_writes_nothing() {
     assert!(!repository.path().join(".repobox.yml").exists());
     assert!(!repository.path().join("CLAUDE.md").exists());
     assert!(!repository.path().join("AGENTS.md").exists());
+}
+
+fn git_init(repository: &Path) {
+    assert!(
+        std::process::Command::new("git")
+            .args(["-c", "init.defaultBranch=main", "init"])
+            .current_dir(repository)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+fn workspace_init_command(repository: &Path) -> Command {
+    let mut command = isolated_command(repository);
+    command
+        .env_remove("REPOBOX_LOCAL")
+        .env_remove("REPOBOX_BRANCH")
+        .env_remove("REPOBOX_IMAGE");
+    command
+}
+
+fn assert_workspace_init_stack_plan(value: &serde_json::Value) {
+    assert!(
+        value["data"]["stack_plan"].is_object(),
+        "workspace init must return one stack-up dry-run plan: {value}"
+    );
+    assert_eq!(value["data"]["stack_plan"]["operation"], "up");
+}
+
+#[test]
+fn init_workspace_json_no_input_writes_a_loadable_manifest() {
+    let repository = tempfile::tempdir().unwrap();
+    git_init(repository.path());
+    let output = workspace_init_command(repository.path())
+        .args(["init", "--workspace", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let manifest = repository.path().join("repobox.workspace.yml");
+    assert!(manifest.is_file());
+    let loaded = repobox_core::workspace::WorkspaceConfig::load(&manifest)
+        .expect("init --workspace must write a loadable manifest");
+    loaded.validate().expect("written skeleton must validate");
+    assert_eq!(
+        loaded.workspace.id.to_string(),
+        value["data"]["workspace_id"].as_str().unwrap()
+    );
+    assert_eq!(loaded.data.base_environment, "preprod");
+    assert_eq!(loaded.members.len(), 1);
+    assert_eq!(loaded.members[0].path, PathBuf::from("."));
+    assert_eq!(loaded.members[0].git.base_branch, "main");
+    assert!(loaded.bindings.is_empty());
+    assert!(loaded.state.is_empty());
+    assert_workspace_init_stack_plan(&value);
+}
+
+#[test]
+fn init_workspace_without_force_conflicts_on_a_second_run() {
+    let repository = tempfile::tempdir().unwrap();
+    git_init(repository.path());
+    workspace_init_command(repository.path())
+        .args(["init", "--workspace", "--json", "--no-input"])
+        .assert()
+        .success();
+    let before = fs::read(repository.path().join("repobox.workspace.yml")).unwrap();
+    let output = workspace_init_command(repository.path())
+        .args(["init", "--workspace", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5));
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["kind"], "conflict");
+    assert_eq!(error["error"]["code"], "config_already_exists");
+    let suggestion = error["error"]["suggestion"].as_str().unwrap();
+    assert!(
+        suggestion.contains("config validate") && suggestion.contains("init --workspace --force"),
+        "{suggestion}"
+    );
+    assert_eq!(
+        fs::read(repository.path().join("repobox.workspace.yml")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn init_workspace_force_overwrites_an_existing_manifest() {
+    let repository = tempfile::tempdir().unwrap();
+    git_init(repository.path());
+    let manifest = repository.path().join("repobox.workspace.yml");
+    workspace_init_command(repository.path())
+        .args(["init", "--workspace", "--json", "--no-input"])
+        .assert()
+        .success();
+    let first = repobox_core::workspace::WorkspaceConfig::load(&manifest).unwrap();
+    let output = workspace_init_command(repository.path())
+        .args(["init", "--workspace", "--force", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let loaded = repobox_core::workspace::WorkspaceConfig::load(&manifest)
+        .expect("init --workspace --force must write a loadable manifest");
+    loaded
+        .validate()
+        .expect("overwritten skeleton must validate");
+    assert_ne!(loaded.workspace.id, first.workspace.id);
+    assert_eq!(
+        loaded.workspace.id.to_string(),
+        value["data"]["workspace_id"].as_str().unwrap()
+    );
+    assert_workspace_init_stack_plan(&value);
+}
+
+#[test]
+fn init_workspace_dry_run_writes_nothing() {
+    let repository = tempfile::tempdir().unwrap();
+    git_init(repository.path());
+    let output = workspace_init_command(repository.path())
+        .args(["init", "--workspace", "--dry-run", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["data"]["dry_run"], true);
+    assert_workspace_init_stack_plan(&value);
+    assert!(!repository.path().join("repobox.workspace.yml").exists());
+    assert!(!repository.path().join(".repobox.yml").exists());
+}
+
+#[test]
+fn init_help_contains_examples_including_workspace() {
+    Command::cargo_bin("repobox")
+        .unwrap()
+        .args(["init", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::function(|stdout: &str| {
+            stdout.lines().any(|line| line == "EXAMPLES:")
+        }))
+        .stdout(predicate::str::contains("repobox init --workspace"));
+}
+
+#[test]
+fn init_workspace_returns_up_plan_with_leftover_repobox_local() {
+    let repository = tempfile::tempdir().unwrap();
+    git_init(repository.path());
+    let output = isolated_command(repository.path())
+        .env("REPOBOX_LOCAL", "web")
+        .args(["init", "--workspace", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_workspace_init_stack_plan(&value);
+}
+
+#[test]
+fn init_workspace_without_git_does_not_report_success() {
+    let repository = tempfile::tempdir().unwrap();
+    for extra in [Vec::<&str>::new(), vec!["--dry-run"]] {
+        let output = workspace_init_command(repository.path())
+            .args(["init", "--workspace", "--json", "--no-input"])
+            .args(&extra)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "extra={extra:?} stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"]["kind"], "usage");
+        assert_eq!(error["error"]["code"], "git_metadata_unavailable");
+        assert!(!repository.path().join("repobox.workspace.yml").exists());
+        assert!(!error["data"]["stack_plan"].is_object());
+    }
+}
+
+#[test]
+fn config_validate_discovers_and_accepts_a_workspace_manifest() {
+    let repository = tempfile::tempdir().unwrap();
+    git_init(repository.path());
+    workspace_init_command(repository.path())
+        .args(["init", "--workspace", "--json", "--no-input"])
+        .assert()
+        .success();
+
+    for arguments in [
+        vec!["config", "validate", "--json", "--no-input"],
+        vec![
+            "config",
+            "validate",
+            "repobox.workspace.yml",
+            "--json",
+            "--no-input",
+        ],
+    ] {
+        let output = isolated_command(repository.path())
+            .args(&arguments)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["data"]["valid"], true, "{arguments:?}");
+        assert_eq!(value["data"]["version"], 1, "{arguments:?}");
+        let path = value["data"]["path"].as_str().unwrap();
+        assert!(
+            path.ends_with("repobox.workspace.yml"),
+            "{arguments:?}: {path}"
+        );
+    }
+}
+
+#[test]
+fn config_validate_still_discovers_a_project_config() {
+    let repository = fake_repository();
+    isolated_command(repository.path())
+        .args([
+            "init",
+            "--organization",
+            "acme",
+            "--yes",
+            "--no-input",
+            "--json",
+        ])
+        .assert()
+        .success();
+    let output = isolated_command(repository.path())
+        .args(["config", "validate", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["data"]["valid"], true);
+    let path = value["data"]["path"].as_str().unwrap();
+    assert!(path.ends_with(".repobox.yml"), "{path}");
+}
+
+#[test]
+fn config_not_found_with_a_workspace_does_not_suggest_bare_init() {
+    let repository = tempfile::tempdir().unwrap();
+    git_init(repository.path());
+    workspace_init_command(repository.path())
+        .args(["init", "--workspace", "--json", "--no-input"])
+        .assert()
+        .success();
+    let output = isolated_command(repository.path())
+        .args(["config", "view", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "config_not_found");
+    let suggestion = error["error"]["suggestion"].as_str().unwrap();
+    assert!(
+        suggestion.contains("config validate") || suggestion.contains("init --workspace --force"),
+        "{suggestion}"
+    );
+    assert!(!suggestion.contains("then `repobox init`"), "{suggestion}");
+}
+
+#[test]
+fn init_without_workspace_does_not_loop_when_a_workspace_exists() {
+    let repository = tempfile::tempdir().unwrap();
+    git_init(repository.path());
+    workspace_init_command(repository.path())
+        .args(["init", "--workspace", "--json", "--no-input"])
+        .assert()
+        .success();
+    let output = isolated_command(repository.path())
+        .args(["init", "--organization", "acme", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5));
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "wrong_config_surface");
+    let suggestion = error["error"]["suggestion"].as_str().unwrap();
+    assert!(
+        suggestion.contains("init --workspace --force"),
+        "{suggestion}"
+    );
+    assert!(!suggestion.contains("`repobox init`"), "{suggestion}");
 }
 
 const STACK_TEST_WORKSPACE_ID: &str = "8d7ae74e-346e-4e25-842d-8ac16e724abb";
