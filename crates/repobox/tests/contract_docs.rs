@@ -362,6 +362,23 @@ fn stack_error_codes_are_documented() {
 }
 
 #[test]
+fn hosted_secret_plan_event_is_documented_names_only() {
+    let contract = agent_contract();
+    assert!(
+        contract.contains("`hosted_secret_plan`"),
+        "agent contract must name the hosted_secret_plan event"
+    );
+    assert!(
+        contract.contains("{allowlisted_names, count}"),
+        "hosted_secret_plan data must be documented as allowlisted_names and count"
+    );
+    assert!(
+        contract.contains("names only, never values"),
+        "hosted_secret_plan must be documented as names only"
+    );
+}
+
+#[test]
 fn stack_error_table_rejects_wrong_exit_code() {
     let contract = replace_table_cell(&agent_contract(), "workspace_manifest_not_found", 2, " 2 ");
     let error = validate_stack_error_table(&contract).unwrap_err();
