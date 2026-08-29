@@ -13,8 +13,9 @@ All notable changes to Repobox will be documented here.
   Neura is not required (old binaries `deny_unknown_fields`).
 - `repobox init --workspace` scaffolds `repobox.workspace.yml`, returns one
   `stack up` dry-run plan, and does not need PlanetScale `--organization`.
-  `config validate` and `repobox help config` load the workspace manifest.
-  `EXAMPLES:` includes `repobox init --workspace`.
+  Planner failure fails the command before a write. `config validate` and
+  `repobox help config` load the workspace manifest. `EXAMPLES:` includes
+  `repobox init --workspace`.
 - `docs/agent-onboarding.md`: recipe for agents to draft a workspace
   manifest, iterate dry-run plans, and write a 1.2.0 `TESTING-WITH-REPOBOX.md`.
 
