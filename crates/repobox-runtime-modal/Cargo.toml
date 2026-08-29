@@ -8,6 +8,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
+exclude = ["python/__pycache__", "python/**/*.pyc"]
 
 [dependencies]
 async-trait.workspace = true

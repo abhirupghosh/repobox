@@ -6,6 +6,10 @@ All notable changes to Repobox will be documented here.
 
 ### Added
 
+- `--hosted modal` injects allowlisted Infisical `/api` and `/frontend` names
+  into the stub sandbox through a mode-0600 `REPOBOX_MODAL_SECRET_FILE`. Literal
+  frontend `.npmrc` `_authToken`/`_auth`/`_password` values are refused.
+  JSONL `hosted_secret_plan` lists allowlisted names and a count, never values.
 - Bare `repobox stack list` reports this workspace and environment's local
   running inventory (`workspace`, `environment`, `running`) as a one-shot
   SuccessEnvelope. A cold workspace succeeds with `running: false`.
