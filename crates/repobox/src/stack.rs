@@ -29,7 +29,10 @@ use repobox_runtime_compose::{
     ComposeRuntime, GeneratedComposeSpec, GeneratedHealthcheck, GeneratedService,
     ImageBindingService, generate_project,
 };
-use repobox_runtime_modal::{HostedRuntimeSelector, ModalRuntime, extract_hosted_runtime};
+use repobox_runtime_modal::{
+    HostedRuntimeSelector, ModalRuntime, extract_hosted_runtime, hosted_frontend_root,
+    overlay_secret_allowlist, refuse_frontend_npmrc, write_hosted_secret_file,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -40,7 +43,8 @@ use crate::environment::OperationCancellation;
 use crate::output::Output;
 use crate::secrets::{
     INFISICAL_WRAPPER_PASSPHRASE, InfisicalSource, RailwaySource, SharedAppRoleInfisicalSource,
-    materialize_bundle_cancellable, materialize_ordered_infisical,
+    materialize_bundle_cancellable, materialize_hosted_infisical_bundles,
+    materialize_ordered_infisical,
 };
 use crate::stamp::{StampIdentity, StampRunner};
 use crate::supervisor::{
@@ -815,16 +819,45 @@ fn hosted_modal_runtime(context: &WorkspaceContext, environment: &str) -> ModalR
     )
 }
 
+const HOSTED_SECRET_BUNDLE_FILE_ENV: &str = "REPOBOX_MODAL_SECRET_BUNDLE_FILE";
+const HOSTED_FRONTEND_ROOT_ENV: &str = "NEURA_MODAL_FRONTEND_ROOT";
+
 async fn launch_hosted_modal_stub(
     output: &Output,
     context: &WorkspaceContext,
     table: &BindingTable,
+    cancellation: &OperationCancellation,
 ) -> Result<()> {
-    let launch = hosted_modal_runtime(context, &table.environment)
-        .launch_stub()
-        .await?;
-    let plan = stack_plan(context, table, "up", Vec::new(), None);
+    refuse_frontend_npmrc(&resolve_hosted_frontend_root(context))?;
+    let overlay = overlay_secret_allowlist(&hosted_secret_bundle(cancellation).await?);
+    let secret_file = write_hosted_secret_file(&context.paths, &overlay)?;
+    let launch = match hosted_modal_runtime(context, &table.environment)
+        .launch_stub_with_secrets(Some(&secret_file))
+        .await
+    {
+        Ok(launch) => launch,
+        Err(error) => {
+            let _ = fs::remove_file(&secret_file);
+            return Err(error);
+        }
+    };
+    let _ = fs::remove_file(&secret_file);
+    let allowlisted_names = overlay.keys().cloned().collect::<Vec<_>>();
+    let plan = stack_plan(
+        context,
+        table,
+        "up",
+        hosted_secret_assignments(&allowlisted_names),
+        None,
+    );
     output.stream("plan", &plan)?;
+    output.stream(
+        "hosted_secret_plan",
+        &serde_json::json!({
+            "allowlisted_names": allowlisted_names,
+            "count": allowlisted_names.len(),
+        }),
+    )?;
     output.stream("hosted_checkout_lock", &serde_json::json!({ "held": true }))?;
     output.stream(
         "hosted_record_written",
@@ -849,6 +882,55 @@ async fn launch_hosted_modal_stub(
         Some("repobox stack down".to_owned()),
         Some("terminate the hosted Modal sandbox".to_owned()),
     )
+}
+
+fn resolve_hosted_frontend_root(context: &WorkspaceContext) -> PathBuf {
+    let env_override = env::var_os(HOSTED_FRONTEND_ROOT_ENV).map(PathBuf::from);
+    let member_path = context
+        .config
+        .members
+        .iter()
+        .find(|member| member.name == "frontend")
+        .map(|member| member.path.as_path());
+    hosted_frontend_root(
+        &context.workspace_root,
+        env_override.as_deref(),
+        member_path,
+    )
+}
+
+async fn hosted_secret_bundle(
+    cancellation: &OperationCancellation,
+) -> Result<BTreeMap<String, String>> {
+    if let Some(path) = env::var_os(HOSTED_SECRET_BUNDLE_FILE_ENV) {
+        return read_injected_secret_bundle(&PathBuf::from(path));
+    }
+    materialize_hosted_infisical_bundles(&InfisicalSource, cancellation).await
+}
+
+fn read_injected_secret_bundle(path: &Path) -> Result<BTreeMap<String, String>> {
+    let bytes = fs::read(path).map_err(|error| {
+        StackErrorCode::SecretBundleFailed.error(format!(
+            "could not read the hosted secret bundle file: {error}"
+        ))
+    })?;
+    serde_json::from_slice(&bytes).map_err(|_| {
+        StackErrorCode::SecretBundleFailed
+            .error("hosted secret bundle file was not a JSON object of string names and values")
+    })
+}
+
+fn hosted_secret_assignments(names: &[String]) -> Vec<EnvAssignment> {
+    names
+        .iter()
+        .map(|name| EnvAssignment {
+            name: name.clone(),
+            layer: EnvLayer::Base,
+            source: "infisical:preprod".to_owned(),
+            build_arg: false,
+            secret: true,
+        })
+        .collect()
 }
 
 async fn terminate_hosted_modal_stub(
@@ -7919,7 +8001,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 );
             }
             if hosted_runtime == Some(HostedRuntimeSelector::Modal) {
-                return launch_hosted_modal_stub(output, &context, &table).await;
+                return launch_hosted_modal_stub(output, &context, &table, cancellation).await;
             }
             let state_path = stack_state_path(&context, &table.environment);
             ensure_process_lifecycle_supported()?;
