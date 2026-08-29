@@ -54,10 +54,7 @@ pub struct WorkspaceInitResult {
     pub workspace_id: uuid::Uuid,
     pub workspace_name: String,
     pub dry_run: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stack_plan: Option<StackPlan>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stack_error: Option<RepoboxError>,
+    pub stack_plan: StackPlan,
 }
 
 pub async fn detect(repository: &Path) -> Result<RuntimeDetection> {
@@ -280,6 +277,13 @@ pub async fn initialize_workspace(
     let yaml = quote_yaml_1_1_ambiguous_scalars(&config.to_yaml()?);
     WorkspaceConfig::from_yaml(&yaml)?;
     let paths = RepoboxPaths::discover()?;
+    let context = WorkspaceContext {
+        workspace_root: repository.clone(),
+        manifest_path: config_path.clone(),
+        config: config.clone(),
+        paths,
+    };
+    let stack_plan = stack::plan_stack_up(&context, &repository).await?;
 
     if !dry_run {
         let temporary = config_path.with_extension("yml.repobox.tmp");
@@ -287,24 +291,12 @@ pub async fn initialize_workspace(
         fs::rename(temporary, &config_path)?;
     }
 
-    let context = WorkspaceContext {
-        workspace_root: repository.clone(),
-        manifest_path: config_path.clone(),
-        config: config.clone(),
-        paths,
-    };
-    let (stack_plan, stack_error) = match stack::plan_stack_up(&context, &repository).await {
-        Ok(plan) => (Some(plan), None),
-        Err(error) => (None, Some(error)),
-    };
-
     Ok(WorkspaceInitResult {
         config_path,
         workspace_id: config.workspace.id,
         workspace_name,
         dry_run,
         stack_plan,
-        stack_error,
     })
 }
 

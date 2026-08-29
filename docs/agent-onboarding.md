@@ -307,11 +307,12 @@ REPOBOX_NO_UPDATE_CHECK=1 "$REPOBOX" init --workspace --dry-run --json --no-inpu
 ```
 
 Exit 0. Envelope `data` carries `config_path`, `workspace_id`,
-`workspace_name`, `dry_run: true`, and one `stack_plan` (or `stack_error` if
-planning failed on the empty skeleton). Confirm `dry_run` is true and that
-`$OWNER/repobox.workspace.yml` still does not exist. That exit 0 is the empty
-scaffold starting nothing. It is **not** evidence this repo owns a workspace —
-you already decided that in step 2.
+`workspace_name`, `dry_run: true`, and one `stack_plan`. A planner failure
+is a failed command (non-zero exit, no written manifest), not a success
+envelope. Confirm `dry_run` is true and that `$OWNER/repobox.workspace.yml`
+still does not exist. That exit 0 is the empty scaffold starting nothing. It
+is **not** evidence this repo owns a workspace — you already decided that in
+step 2.
 
 Then write:
 

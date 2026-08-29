@@ -950,8 +950,7 @@ async fn run_with_settings(
         redactor.add(password);
     }
     let command = runner_command(
-        &resolved.root,
-        &resolved.package,
+        &resolved,
         direct_url,
         request,
         operation,
@@ -1036,8 +1035,7 @@ fn finish_runner_cleanup(
 }
 
 fn runner_command(
-    root: &Path,
-    package: &str,
+    runner: &ResolvedStampRunner,
     direct_url: &Url,
     request: &StampRequest,
     operation: Operation,
@@ -1048,9 +1046,9 @@ fn runner_command(
     let mut command = Command::new("uv");
     command
         .args(["run", "--frozen", "--project"])
-        .arg(root)
+        .arg(&runner.root)
         .arg("--package")
-        .arg(package)
+        .arg(&runner.package)
         .args(["python", "-"])
         .current_dir(private_cwd)
         .env_clear()
@@ -2295,9 +2293,11 @@ mod tests {
             std::fs::read_to_string("tests/fixtures/neura-workspace/repobox.workspace.yml")
                 .unwrap();
         if let Some((member, package)) = stamp_runner {
-            manifest.push_str(&format!(
+            use std::fmt::Write as _;
+            let _ = write!(
+                manifest,
                 "\nstamp_runner:\n  member: {member}\n  package: {package}\n"
-            ));
+            );
         }
         std::fs::write(root.join("repobox.workspace.yml"), manifest).unwrap();
         std::fs::write(
@@ -2547,8 +2547,10 @@ esac
         let secret_url = Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap();
         let success = test_settings(temp.path(), &bin, "success");
         let command = runner_command(
-            Path::new("/managed/backend"),
-            "neura-api",
+            &ResolvedStampRunner {
+                root: PathBuf::from("/managed/backend"),
+                package: "neura-api".to_owned(),
+            },
             &secret_url,
             &request(),
             Operation::RuntimeRole,
@@ -3084,8 +3086,7 @@ esac
         assert_eq!(resolved.root, root.canonicalize().unwrap());
 
         let command = runner_command(
-            &resolved.root,
-            &resolved.package,
+            &resolved,
             &Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap(),
             &request(),
             Operation::Verify,

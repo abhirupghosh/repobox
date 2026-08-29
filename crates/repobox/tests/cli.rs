@@ -1934,6 +1934,30 @@ fn init_workspace_returns_up_plan_with_leftover_repobox_local() {
 }
 
 #[test]
+fn init_workspace_without_git_does_not_report_success() {
+    let repository = tempfile::tempdir().unwrap();
+    for extra in [Vec::<&str>::new(), vec!["--dry-run"]] {
+        let output = workspace_init_command(repository.path())
+            .args(["init", "--workspace", "--json", "--no-input"])
+            .args(&extra)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "extra={extra:?} stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"]["kind"], "usage");
+        assert_eq!(error["error"]["code"], "git_metadata_unavailable");
+        assert!(!repository.path().join("repobox.workspace.yml").exists());
+        assert!(!error["data"]["stack_plan"].is_object());
+    }
+}
+
+#[test]
 fn config_validate_discovers_and_accepts_a_workspace_manifest() {
     let repository = tempfile::tempdir().unwrap();
     git_init(repository.path());
