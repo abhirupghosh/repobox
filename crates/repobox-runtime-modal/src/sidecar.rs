@@ -127,10 +127,14 @@ fn materialize_embedded_sidecar(directory: &Path) -> Result<PathBuf> {
     if path.is_file() {
         return Ok(path);
     }
-    let temporary = path.with_extension("py.tmp");
+    let temporary = directory.join(format!(
+        "modal_sidecar-{}.tmp-{}",
+        hex::encode(&digest[..16]),
+        uuid::Uuid::new_v4()
+    ));
     let written = (|| {
         let mut options = std::fs::OpenOptions::new();
-        options.create(true).truncate(true).write(true);
+        options.create_new(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -139,7 +143,13 @@ fn materialize_embedded_sidecar(directory: &Path) -> Result<PathBuf> {
         let mut file = options.open(&temporary)?;
         file.write_all(EMBEDDED_SIDECAR.as_bytes())?;
         file.sync_all()?;
-        std::fs::rename(&temporary, &path)
+        match std::fs::rename(&temporary, &path) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = std::fs::remove_file(&temporary);
+                if path.is_file() { Ok(()) } else { Err(error) }
+            }
+        }
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
@@ -188,5 +198,32 @@ mod tests {
         );
         let again = materialize_embedded_sidecar(&cache).expect("reuse materialized sidecar");
         assert_eq!(again, path);
+    }
+
+    #[test]
+    fn concurrent_materialize_does_not_share_a_temp_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = directory.path().join("cache");
+        let workers = (0..8)
+            .map(|_| {
+                let cache = cache.clone();
+                std::thread::spawn(move || materialize_embedded_sidecar(&cache))
+            })
+            .collect::<Vec<_>>();
+        let mut paths = Vec::new();
+        for worker in workers {
+            paths.push(worker.join().expect("thread").expect("materialize sidecar"));
+        }
+        let first = &paths[0];
+        for path in &paths {
+            assert_eq!(path, first);
+            assert_eq!(fs::read_to_string(path).unwrap(), EMBEDDED_SIDECAR);
+        }
+        let leftovers = fs::read_dir(&cache)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .count();
+        assert_eq!(leftovers, 0);
     }
 }

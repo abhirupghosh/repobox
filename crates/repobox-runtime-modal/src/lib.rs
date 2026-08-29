@@ -83,9 +83,15 @@ impl ModalRuntime {
 
     pub async fn launch_stub(&self) -> Result<HostedLaunch> {
         let lock = CheckoutLock::acquire(&self.paths, &self.checkout)?;
-        self.create_reserved_sandbox().await.inspect_err(|_| {
-            let _ = lock.release();
-        })
+        match self.create_reserved_sandbox().await {
+            Ok(launch) => Ok(launch),
+            Err(error) => {
+                if self.has_records().ok() == Some(false) {
+                    let _ = lock.release();
+                }
+                Err(error)
+            }
+        }
     }
 
     pub async fn terminate_stub(&self) -> Result<Vec<String>> {
