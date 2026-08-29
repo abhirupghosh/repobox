@@ -21,7 +21,7 @@ use sidecar::{IDLE_TIMEOUT_SECONDS, TTL_SECONDS, invoke, invoke_with_secret_file
 
 pub use allowlist::{
     SECRET_ALLOWLIST, SECRET_FILE_ENV, hosted_frontend_root, insert_database_url,
-    overlay_secret_allowlist, refuse_frontend_npmrc, write_hosted_secret_file,
+    overlay_secret_allowlist, refuse_frontend_npmrc, refuse_npmrc_tree, write_hosted_secret_file,
 };
 pub use lock::CheckoutLock as HostedCheckoutLock;
 pub use record::{HostedRecord, record_path, write_hosted_record};
@@ -119,6 +119,10 @@ impl ModalRuntime {
         secret_file: Option<&Path>,
     ) -> Result<HostedLaunch> {
         ensure_hosted_start_script(&self.checkout)?;
+        refuse_npmrc_tree(&self.checkout)?;
+        if self.frontend_root != self.checkout {
+            refuse_npmrc_tree(&self.frontend_root)?;
+        }
         let lock = CheckoutLock::acquire(&self.paths, &self.checkout)?;
         match self.create_reserved_sandbox(secret_file).await {
             Ok(launch) => Ok(launch),
