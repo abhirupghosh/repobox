@@ -24,6 +24,16 @@ IGNORE_PATTERNS = [
     "docs/prototypes/**",
     "thoughts/**",
     "**/.modal-neura-sandbox*.json",
+    "**/.env",
+    "**/.env.*",
+    "**/.netrc",
+    "**/.pgpass",
+    "**/.git-credentials",
+    "**/.aws/credentials",
+    "**/.aws/config",
+    "**/.ssh/**",
+    "**/.docker/config.json",
+    "**/credentials.json",
 ]
 
 GATE_SQL_FILENAMES = ("sandbox_rls_gate.sql", "sandbox_tenant_probe.sql")

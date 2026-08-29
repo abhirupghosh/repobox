@@ -501,6 +501,15 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(ignore.contains(&"**/.modal-neura-sandbox*.json"));
         assert!(ignore.contains(&"**/.git/**"));
+        assert!(ignore.contains(&"**/.env"));
+        assert!(ignore.contains(&"**/.env.*"));
+        assert!(ignore.contains(&"**/.aws/credentials"));
+        assert!(ignore.contains(&"**/.netrc"));
+        assert!(ignore.contains(&"**/credentials.json"));
+        assert!(
+            !ignore.iter().any(|pattern| pattern.contains(".npmrc")),
+            "env-ref frontend .npmrc must remain in the image for bun install"
+        );
         let apt = parsed["apt"]
             .as_array()
             .expect("apt")
