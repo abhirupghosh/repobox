@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use repobox_core::config::{self, RepoboxConfig};
 use repobox_core::paths::RepoboxPaths;
+use repobox_core::workspace;
 use repobox_core::{ErrorKind, RepoboxError, Result};
 
 use crate::git;
@@ -19,6 +20,11 @@ impl ProjectContext {
     pub fn load(start: &Path) -> Result<Self> {
         let start = canonical_directory(start)?;
         let config_path = config::discover(&start).ok_or_else(|| {
+            let suggestion = if workspace::discover(&start).is_some() {
+                "This tree has a `repobox.workspace.yml`; use `repobox config validate` or `repobox init --workspace --force`, not `repobox init`."
+            } else {
+                "Run `repobox config detect --json` to inspect the repository, then `repobox init`."
+            };
             RepoboxError::new(
                 ErrorKind::NotFound,
                 "config_not_found",
@@ -28,9 +34,7 @@ impl ProjectContext {
                     start.display()
                 ),
             )
-            .with_suggestion(
-                "Run `repobox config detect --json` to inspect the repository, then `repobox init`.",
-            )
+            .with_suggestion(suggestion)
         })?;
         let repository = config_path
             .parent()
