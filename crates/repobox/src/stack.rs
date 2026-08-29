@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::cli::{Cli, StackCommand, StackUpArgs};
+use crate::cli::{Cli, EnvironmentSelector, StackCommand, StackUpArgs};
 use crate::credentials::{CredentialStore, derive_stable_secret};
 use crate::environment::OperationCancellation;
 use crate::output::Output;
@@ -7925,6 +7925,51 @@ fn apply_workspace_branch_url(
             variables.insert(name.clone(), url.as_str().to_owned());
         }
     }
+}
+
+/// Plan `stack up --dry-run` against an already-loaded workspace.
+///
+/// Used by `repobox init --workspace` to return one planner result without
+/// looping. Init plans against empty flag/env selections so leftover
+/// `REPOBOX_LOCAL`/`REPOBOX_BRANCH`/`REPOBOX_IMAGE` cannot fail a skeleton
+/// that has no bindings. The live `stack up --dry-run` path stays the source
+/// of truth for flag handling, streaming, and confirmation.
+pub(crate) async fn plan_stack_up(
+    context: &WorkspaceContext,
+    repository: &Path,
+) -> Result<StackPlan> {
+    let args = StackUpArgs {
+        environment: EnvironmentSelector::default(),
+        local: Vec::new(),
+        shared: Vec::new(),
+        branch: Vec::new(),
+        hosted: Vec::new(),
+        off: Vec::new(),
+        image: Vec::new(),
+        write: false,
+        detach: false,
+        no_tui: false,
+        share: None,
+    };
+    validate_explicit_mode_flags(&context.config, &args)?;
+    let environment = selected_environment(repository, None, true).await?;
+    let mut table = resolve_modes(
+        &context.config,
+        &environment,
+        &ModeSelections::default(),
+        false,
+    )?;
+    validate_write_escalation_mode(&table, false)?;
+    let (attachments, generated_config) = prepare_stack_attachments(context, &table, true)?;
+    pin_image_bindings(&context.config, &mut table)?;
+    enforce_pinned_image_build_args(&context.config, &table, None, None)?;
+    Ok(stack_plan(
+        context,
+        &table,
+        "up",
+        planned_stack_environment(&context.config, &table, &attachments, false)?,
+        generated_config.as_ref(),
+    ))
 }
 
 /// Dispatch a `repobox stack` subcommand.

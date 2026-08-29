@@ -3,11 +3,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use repobox_core::config::{
-    AgentConfig, BootstrapConfig, BootstrapMode, ComposeConfig, DatabaseEnvConfig, GitConfig,
+    self, AgentConfig, BootstrapConfig, BootstrapMode, ComposeConfig, DatabaseEnvConfig, GitConfig,
     LocalServiceConfig, NativeConfig, RemoteServiceConfig, RepoboxConfig, RuntimeConfig,
     ServiceConfig, ServiceKind,
 };
+use repobox_core::paths::RepoboxPaths;
 use repobox_core::runtime::{DetectedServiceKind, RuntimeDetection};
+use repobox_core::stack::StackPlan;
+use repobox_core::workspace::{
+    BackendSecretPaths, MemberConfig, SecretPaths, SecretSource, SecretsConfig,
+    WORKSPACE_FILE_NAME, WORKSPACE_VERSION, WorkspaceConfig, WorkspaceDataConfig,
+    WorkspaceIdentity,
+};
 use repobox_core::{ErrorKind, RepoboxError, Result};
 use repobox_runtime_compose::detect_repository;
 use serde::Serialize;
@@ -16,6 +23,7 @@ use sha2::{Digest, Sha256};
 use crate::agent_guides;
 use crate::cli::{BootstrapChoice, InitArgs, InitRuntime};
 use crate::git;
+use crate::stack::{self, WorkspaceContext};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct InitResult {
@@ -40,6 +48,18 @@ pub struct InitializedService {
     pub bootstrap: String,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkspaceInitResult {
+    pub config_path: PathBuf,
+    pub workspace_id: uuid::Uuid,
+    pub workspace_name: String,
+    pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stack_plan: Option<StackPlan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stack_error: Option<RepoboxError>,
+}
+
 pub async fn detect(repository: &Path) -> Result<RuntimeDetection> {
     detect_repository(repository).await
 }
@@ -55,7 +75,8 @@ pub async fn initialize(
     } else {
         start.to_path_buf()
     };
-    let config_path = repository.join(repobox_core::config::CONFIG_FILE_NAME);
+    let config_path = repository.join(config::CONFIG_FILE_NAME);
+    refuse_wrong_config_surface(&repository, false)?;
     if config_path.exists() && !args.force {
         return Err(RepoboxError::new(
             ErrorKind::Conflict,
@@ -211,6 +232,193 @@ pub async fn initialize(
     })
 }
 
+pub async fn initialize_workspace(
+    start: &Path,
+    args: &InitArgs,
+    dry_run: bool,
+) -> Result<WorkspaceInitResult> {
+    refuse_workspace_incompatible_flags(args)?;
+    let in_git = git::is_repository(start).await;
+    let repository = if in_git {
+        git::repository_root(start).await?
+    } else {
+        start.to_path_buf()
+    };
+    refuse_wrong_config_surface(&repository, true)?;
+    let config_path = repository.join(WORKSPACE_FILE_NAME);
+    if config_path.exists() && !args.force {
+        return Err(RepoboxError::new(
+            ErrorKind::Conflict,
+            "config_already_exists",
+            format!("{} already exists", config_path.display()),
+        )
+        .with_suggestion(
+            "Use `repobox config validate`, or rerun `repobox init --workspace --force`.",
+        ));
+    }
+
+    let workspace_name = normalize_name(
+        repository
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("workspace"),
+    );
+    let base_branch = if in_git {
+        git::default_branch(&repository).await
+    } else {
+        "main".to_owned()
+    };
+    let repo = if in_git {
+        git::origin_repo_slug(&repository)
+            .await
+            .unwrap_or_else(|| workspace_name.clone())
+    } else {
+        workspace_name.clone()
+    };
+    let config = scaffold_workspace(&workspace_name, repo, base_branch);
+    config.validate()?;
+    let yaml = quote_yaml_1_1_ambiguous_scalars(&config.to_yaml()?);
+    WorkspaceConfig::from_yaml(&yaml)?;
+    let paths = RepoboxPaths::discover()?;
+
+    if !dry_run {
+        let temporary = config_path.with_extension("yml.repobox.tmp");
+        fs::write(&temporary, yaml)?;
+        fs::rename(temporary, &config_path)?;
+    }
+
+    let context = WorkspaceContext {
+        workspace_root: repository.clone(),
+        manifest_path: config_path.clone(),
+        config: config.clone(),
+        paths,
+    };
+    let (stack_plan, stack_error) = match stack::plan_stack_up(&context, &repository).await {
+        Ok(plan) => (Some(plan), None),
+        Err(error) => (None, Some(error)),
+    };
+
+    Ok(WorkspaceInitResult {
+        config_path,
+        workspace_id: config.workspace.id,
+        workspace_name,
+        dry_run,
+        stack_plan,
+        stack_error,
+    })
+}
+
+fn refuse_workspace_incompatible_flags(args: &InitArgs) -> Result<()> {
+    if !args.workspace {
+        return Ok(());
+    }
+    if !matches!(args.runtime, InitRuntime::Auto)
+        || !args.database.is_empty()
+        || !args.command.is_empty()
+    {
+        return Err(RepoboxError::new(
+            ErrorKind::Usage,
+            "workspace_init_incompatible_flags",
+            "`init --workspace` cannot be combined with `--runtime`, `--database`, or a trailing native command",
+        )
+        .with_suggestion("Run `repobox init --workspace --json --no-input` on its own."));
+    }
+    Ok(())
+}
+
+fn refuse_wrong_config_surface(repository: &Path, workspace: bool) -> Result<()> {
+    let project_config = repository.join(config::CONFIG_FILE_NAME);
+    let workspace_config = repository.join(WORKSPACE_FILE_NAME);
+    if workspace && project_config.exists() {
+        return Err(RepoboxError::new(
+            ErrorKind::Conflict,
+            "wrong_config_surface",
+            format!(
+                "{} already exists; `init --workspace` writes {WORKSPACE_FILE_NAME}",
+                project_config.display()
+            ),
+        )
+        .with_suggestion("Remove `.repobox.yml` or run `repobox init` without `--workspace`."));
+    }
+    if !workspace && workspace_config.exists() {
+        return Err(RepoboxError::new(
+            ErrorKind::Conflict,
+            "wrong_config_surface",
+            format!(
+                "{} already exists; `repobox init` writes {}",
+                workspace_config.display(),
+                config::CONFIG_FILE_NAME
+            ),
+        )
+        .with_suggestion(
+            "This tree already has a workspace manifest; use `repobox config validate` or `repobox init --workspace --force`.",
+        ));
+    }
+    Ok(())
+}
+
+fn scaffold_workspace(name: &str, repo: String, base_branch: String) -> WorkspaceConfig {
+    WorkspaceConfig {
+        version: WORKSPACE_VERSION,
+        workspace: WorkspaceIdentity {
+            id: uuid::Uuid::new_v4(),
+            name: name.to_owned(),
+        },
+        members: vec![MemberConfig {
+            name: name.to_owned(),
+            repo,
+            path: PathBuf::from("."),
+            git: GitConfig { base_branch },
+        }],
+        data: WorkspaceDataConfig {
+            base_environment: "preprod".to_owned(),
+        },
+        bindings: BTreeMap::new(),
+        state: BTreeMap::new(),
+        secrets: SecretsConfig {
+            source: SecretSource::Infisical,
+            paths: SecretPaths {
+                backend: BackendSecretPaths::single("/app"),
+                frontend: "/frontend".to_owned(),
+                tooling: "/repobox".to_owned(),
+            },
+            generated_stable: Vec::new(),
+            overrides: BTreeMap::new(),
+            bundle_divergence: BTreeMap::new(),
+        },
+        stamp_runner: None,
+    }
+}
+
+fn quote_yaml_1_1_ambiguous_scalars(yaml: &str) -> String {
+    let mut quoted = yaml
+        .lines()
+        .map(|line| {
+            let Some((prefix, value)) = line.split_once(": ") else {
+                return line.to_owned();
+            };
+            let trimmed = value.trim();
+            if is_yaml_1_1_ambiguous(trimmed) && !trimmed.starts_with(['\'', '"']) {
+                format!("{prefix}: \"{trimmed}\"")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if yaml.ends_with('\n') {
+        quoted.push('\n');
+    }
+    quoted
+}
+
+fn is_yaml_1_1_ambiguous(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "y" | "n" | "yes" | "no" | "true" | "false" | "on" | "off" | "null" | "~"
+    ) || value == "18"
+}
+
 fn resolve_runtime(args: &InitArgs, detection: &RuntimeDetection) -> Result<InitRuntime> {
     match args.runtime {
         InitRuntime::Auto if detection.driver == "compose" => Ok(InitRuntime::Compose),
@@ -320,6 +528,10 @@ fn env_prefix(service: &str) -> String {
 mod tests {
     use super::*;
 
+    fn quoted_yaml_scalar(yaml: &str, key: &str, value: &str) -> bool {
+        yaml.contains(&format!("{key}: \"{value}\"")) || yaml.contains(&format!("{key}: '{value}'"))
+    }
+
     #[test]
     fn parses_explicit_database_mappings() {
         let mappings =
@@ -342,5 +554,50 @@ mod tests {
         assert!(first.len() <= 63);
         assert!(second.len() <= 63);
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn workspace_skeleton_validates_and_round_trips() {
+        let config = scaffold_workspace("demo", "acme/demo".to_owned(), "main".to_owned());
+        config.validate().expect("skeleton must validate");
+        let yaml = quote_yaml_1_1_ambiguous_scalars(&config.to_yaml().unwrap());
+        let loaded = WorkspaceConfig::from_yaml(&yaml).expect("skeleton YAML must load");
+        assert_eq!(loaded.workspace.name, "demo");
+        assert_eq!(loaded.members.len(), 1);
+        assert_eq!(loaded.members[0].path, PathBuf::from("."));
+        assert_eq!(loaded.members[0].git.base_branch, "main");
+        assert_eq!(loaded.data.base_environment, "preprod");
+        assert!(loaded.bindings.is_empty());
+        assert!(loaded.state.is_empty());
+        assert!(matches!(loaded.secrets.source, SecretSource::Infisical));
+        assert_eq!(loaded.secrets.paths.frontend, "/frontend");
+        assert_eq!(loaded.secrets.paths.tooling, "/repobox");
+        assert_eq!(loaded.secrets.paths.backend.descriptors()[0].path, "/app");
+    }
+
+    #[test]
+    fn workspace_skeleton_quotes_yaml_1_1_ambiguous_scalars() {
+        let mut config = scaffold_workspace("off", "acme/off".to_owned(), "18".to_owned());
+        config.data.base_environment = "null".to_owned();
+        let yaml = quote_yaml_1_1_ambiguous_scalars(&config.to_yaml().unwrap());
+        assert!(quoted_yaml_scalar(&yaml, "name", "off"), "{yaml}");
+        assert!(quoted_yaml_scalar(&yaml, "base_branch", "18"), "{yaml}");
+        assert!(
+            quoted_yaml_scalar(&yaml, "base_environment", "null"),
+            "{yaml}"
+        );
+        WorkspaceConfig::from_yaml(&yaml).expect("quoted skeleton still loads");
+    }
+
+    #[test]
+    fn origin_repo_slugs_cover_ssh_and_https() {
+        assert_eq!(
+            git::parse_repo_slug("nina.v@example.com:abhirupghosh/repobox.git").as_deref(),
+            Some("abhirupghosh/repobox")
+        );
+        assert_eq!(
+            git::parse_repo_slug("https://github.com/abhirupghosh/repobox.git").as_deref(),
+            Some("abhirupghosh/repobox")
+        );
     }
 }

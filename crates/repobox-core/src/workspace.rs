@@ -70,6 +70,32 @@ pub struct WorkspaceConfig {
     pub bindings: BTreeMap<String, BindingConfig>,
     pub state: BTreeMap<String, StateBindingConfig>,
     pub secrets: SecretsConfig,
+    /// Optional identity-stamp runner: which member and locked uv package
+    /// execute branch identity checks. Omitted on workspaces that never stamp,
+    /// and on Neura manifests that still rely on the stamp-time compatibility
+    /// path. Not a parse-time default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp_runner: Option<StampRunnerConfig>,
+}
+
+/// Member and locked uv package used to run identity stamps.
+///
+/// Both fields are required when the block is present. Path confinement and
+/// `uv.lock` package proof happen at stamp time, not during parse.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StampRunnerConfig {
+    pub member: String,
+    pub package: String,
+}
+
+impl StampRunnerConfig {
+    /// Compatibility member name reconstructed only in stamp.rs locals when
+    /// `stamp_runner` is omitted. Never written back onto [`WorkspaceConfig`].
+    pub const IMPLICIT_MEMBER: &'static str = "backend";
+    /// Compatibility uv `--package` reconstructed only in stamp.rs locals when
+    /// `stamp_runner` is omitted. Never written back onto [`WorkspaceConfig`].
+    pub const IMPLICIT_PACKAGE: &'static str = "neura-api";
 }
 
 /// Stable identity that namespaces all durable local state for the workspace.
@@ -563,6 +589,15 @@ impl BackendSecretPaths {
     pub fn descriptors(&self) -> &[BackendSecretPath] {
         &self.0
     }
+
+    /// One Infisical path with no required keys or overrides.
+    pub fn single(path: impl Into<String>) -> Self {
+        Self(vec![BackendSecretPath {
+            path: path.into(),
+            required_keys: Vec::new(),
+            allow_overrides: Vec::new(),
+        }])
+    }
 }
 
 impl<'de> Deserialize<'de> for BackendSecretPaths {
@@ -694,6 +729,9 @@ impl WorkspaceConfig {
                 ));
             }
         }
+        if let Some(runner) = &self.stamp_runner {
+            validate_stamp_runner(runner, &member_names)?;
+        }
         let binding_names: BTreeSet<&str> = self.bindings.keys().map(String::as_str).collect();
         if let Some(name) = self
             .state
@@ -803,6 +841,47 @@ impl WorkspaceConfig {
         validate_bundle_divergence(&self.secrets, &self.members)?;
         Ok(())
     }
+}
+
+fn validate_stamp_runner(runner: &StampRunnerConfig, member_names: &BTreeSet<&str>) -> Result<()> {
+    if runner.member.trim().is_empty() || runner.member.trim() != runner.member {
+        return Err(invalid_stamp_runner("stamp_runner.member cannot be empty"));
+    }
+    if !member_names.contains(runner.member.as_str()) {
+        return Err(RepoboxError::new(
+            ErrorKind::Usage,
+            "unknown_member_reference",
+            format!("stamp_runner names unknown member `{}`", runner.member),
+        )
+        .with_suggestion("Reference a member declared in members[] by name."));
+    }
+    if !valid_stamp_package_name(&runner.package) {
+        return Err(invalid_stamp_runner(
+            "stamp_runner.package must be a single argv-safe distribution name",
+        ));
+    }
+    Ok(())
+}
+
+fn valid_stamp_package_name(package: &str) -> bool {
+    if package.is_empty() || package.trim() != package {
+        return false;
+    }
+    if matches!(package, "." | "..") || package.starts_with('-') {
+        return false;
+    }
+    !package.contains(['/', '\\'])
+        && !package.contains('\0')
+        && !package
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+}
+
+fn invalid_stamp_runner(message: impl Into<String>) -> RepoboxError {
+    RepoboxError::new(ErrorKind::Usage, "invalid_stamp_runner", message.into())
+        .with_suggestion(
+            "Set stamp_runner.member to a declared members[] name and stamp_runner.package to the locked uv package, without path separators or a leading dash.",
+        )
 }
 
 /// A divergent secret is handed to exactly one member, so the member has to
@@ -1039,6 +1118,38 @@ mod tests {
                 .expect("serialize recipe")
                 .contains("environment")
         );
+    }
+
+    #[test]
+    fn stamp_runner_schema_is_closed_and_omitted_from_required() {
+        let schema = WorkspaceConfig::json_schema();
+        let required = schema["required"]
+            .as_array()
+            .expect("WorkspaceConfig.required");
+        assert_eq!(
+            required
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "version",
+                "workspace",
+                "members",
+                "data",
+                "bindings",
+                "state",
+                "secrets"
+            ]
+        );
+        assert!(schema["properties"].get("stamp_runner").is_some());
+        let def = &schema["$defs"]["StampRunnerConfig"];
+        assert_eq!(def["additionalProperties"], false);
+        assert_eq!(def["required"], serde_json::json!(["member", "package"]));
+        assert!(def["properties"].get("member").is_some());
+        assert!(def["properties"].get("package").is_some());
+        assert!(def["properties"].get("driver").is_none());
+        assert!(def["properties"].get("argv").is_none());
+        assert!(def["properties"].get("interpreter").is_none());
     }
 
     #[test]

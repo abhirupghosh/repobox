@@ -254,6 +254,18 @@ local, hosted, image, or off execution, and uses `publishes`/`consumes` to wire
 endpoints. `env` supports literal `value` or deterministic `generated` values;
 `build_arg: true` marks values that must be present during a build.
 
+An optional `stamp_runner:` block names which workspace member and locked uv
+package run branch identity stamps. Both fields are required when the block is
+present. `member` must match a `members[]` name; `package` is the argv-safe uv
+`--package` value and must be a locked editable package at that member's
+confined root. Workspaces that never stamp omit the block.
+
+```yaml
+stamp_runner:
+  member: backend
+  package: neura-api
+```
+
 An optional `image:` block lets a code binding that would otherwise be `shared`
 run locally from preprod's published artifact:
 
