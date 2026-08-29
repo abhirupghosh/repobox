@@ -51,6 +51,8 @@ pub enum StackErrorCode {
     HostedShareUnsupported,
     HostedSharedPostgresRefused,
     HostedSdkUnavailable,
+    HostedCheckoutLockHeld,
+    HostedRecordPermission,
 }
 
 impl StackErrorCode {
@@ -102,6 +104,8 @@ impl StackErrorCode {
         Self::HostedShareUnsupported,
         Self::HostedSharedPostgresRefused,
         Self::HostedSdkUnavailable,
+        Self::HostedCheckoutLockHeld,
+        Self::HostedRecordPermission,
     ];
 
     /// The stable `snake_case` value carried in a JSON error envelope.
@@ -155,6 +159,8 @@ impl StackErrorCode {
             Self::HostedShareUnsupported => "hosted_share_unsupported",
             Self::HostedSharedPostgresRefused => "hosted_shared_postgres_refused",
             Self::HostedSdkUnavailable => "hosted_sdk_unavailable",
+            Self::HostedCheckoutLockHeld => "hosted_checkout_lock_held",
+            Self::HostedRecordPermission => "hosted_record_permission",
         }
     }
 
@@ -186,7 +192,9 @@ impl StackErrorCode {
             | Self::HostedRuntimeNameCollidesWithBinding
             | Self::HostedShareUnsupported
             | Self::HostedSharedPostgresRefused
-            | Self::HostedSdkUnavailable => ErrorKind::Usage,
+            | Self::HostedSdkUnavailable
+            | Self::HostedCheckoutLockHeld
+            | Self::HostedRecordPermission => ErrorKind::Usage,
             Self::SharedTemporalRefused
             | Self::MigrationAgainstSharedDataRefused
             | Self::RedisNeverShared
@@ -348,7 +356,13 @@ impl StackErrorCode {
                 "Re-run with `--branch postgres` for host Xata, or `--local postgres` for in-sandbox Postgres; shared preprod Postgres is refused under `--hosted modal`."
             }
             Self::HostedSdkUnavailable => {
-                "Use `repobox stack up --hosted modal --dry-run --json --no-input` to inspect the hosted plan. Live Modal launch is not implemented in this increment; do not expect Compose or native processes on this machine."
+                "Install uv with Python 3.12 so `uv run --with modal --python 3.12` can start the Modal sidecar, then retry `repobox stack up --hosted modal`."
+            }
+            Self::HostedCheckoutLockHeld => {
+                "Wait for the in-flight `repobox stack up --hosted modal` from this checkout to finish, or run `repobox stack down` to release the checkout lock, then retry."
+            }
+            Self::HostedRecordPermission => {
+                "Ensure the XDG hosted record directory is writable by this user, then retry `repobox stack up --hosted modal`."
             }
         }
     }

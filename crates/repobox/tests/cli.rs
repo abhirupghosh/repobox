@@ -461,51 +461,438 @@ fn assert_stack_error(
     assert_eq!(envelope["error"]["suggestion"], code.suggestion());
 }
 
-#[test]
-fn live_hosted_modal_up_fails_closed_instead_of_launching_locally() {
+fn fake_modal_sidecar(repository: &Path) -> PathBuf {
+    let bin = repository.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let path = bin.join("modal-sidecar");
+    fs::write(
+        &path,
+        r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+verb = sys.argv[1]
+request = json.load(sys.stdin)
+Path(__file__).with_suffix(".log").write_text(
+    Path(__file__).with_suffix(".log").read_text() + json.dumps({"verb": verb, **request}) + "\n"
+    if Path(__file__).with_suffix(".log").exists()
+    else json.dumps({"verb": verb, **request}) + "\n"
+)
+if verb == "reserve":
+    print(json.dumps({"ok": True, "verb": "reserve", "launch_id": request.get("launch_id"), "sandbox_name": request.get("sandbox_name")}))
+elif verb == "create":
+    print(json.dumps({"ok": True, "verb": "create", "sandbox_id": "sb-stub", "sandbox_name": request.get("sandbox_name")}))
+elif verb == "terminate":
+    print(json.dumps({"ok": True, "verb": "terminate", "sandbox_id": request.get("sandbox_id")}))
+else:
+    print(json.dumps({"ok": False, "error": "unsupported verb"}))
+    sys.exit(1)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn fake_modal_sidecar_create_fails(repository: &Path) -> PathBuf {
+    let bin = repository.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let path = bin.join("modal-sidecar-create-fails");
+    fs::write(
+        &path,
+        r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+verb = sys.argv[1]
+request = json.load(sys.stdin)
+Path(__file__).with_suffix(".log").write_text(
+    Path(__file__).with_suffix(".log").read_text() + json.dumps({"verb": verb, **request}) + "\n"
+    if Path(__file__).with_suffix(".log").exists()
+    else json.dumps({"verb": verb, **request}) + "\n"
+)
+if verb == "reserve":
+    print(json.dumps({"ok": True, "verb": "reserve", "launch_id": request.get("launch_id"), "sandbox_name": request.get("sandbox_name")}))
+elif verb == "create":
+    print(json.dumps({"ok": False, "error": "create failed after Modal may have started"}))
+    sys.exit(1)
+elif verb == "terminate":
+    print(json.dumps({"ok": True, "verb": "terminate", "sandbox_id": None}))
+else:
+    print(json.dumps({"ok": False, "error": "unsupported verb"}))
+    sys.exit(1)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn fake_sidecar_log(sidecar: &Path) -> Vec<serde_json::Value> {
+    let log = sidecar.with_extension("log");
+    let Ok(contents) = fs::read_to_string(log) else {
+        return Vec::new();
+    };
+    contents
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_str(line).expect("sidecar log json"))
+        .collect()
+}
+
+fn plant_local_stack_state(hosted_record: &Path) {
+    let state_path = hosted_record
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .expect("hosted record lives under workspace state")
+        .join("stack/state.json");
+    fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+    fs::write(
+        &state_path,
+        r#"{
+  "state_version": 2,
+  "invocation_id": "00000000-0000-4000-8000-000000000099",
+  "launch_complete": true,
+  "status": {
+    "workspace": "platform",
+    "environment": "feature/modal",
+    "bindings": [],
+    "isolation": { "namespace": "test", "namespace_env": {} },
+    "runtime": null
+  },
+  "processes": [],
+  "runtimes": [],
+  "recorded_at_unix_ms": 1
+}"#,
+    )
+    .unwrap();
+}
+
+fn hosted_workspace() -> tempfile::TempDir {
     let directory = tempfile::tempdir().unwrap();
     fs::copy(
         workspace_fixture().join("repobox.workspace.yml"),
         directory.path().join("repobox.workspace.yml"),
     )
     .unwrap();
-    let (status, envelope) = {
-        let output = isolated_command(directory.path())
-            .args([
-                "stack",
-                "up",
-                "--hosted",
-                "modal",
-                "--local",
-                "postgres",
-                "--json",
-                "--no-input",
-            ])
-            .output()
-            .unwrap();
-        assert!(output.stdout.is_empty());
-        (
-            output.status.code().expect("process exited normally"),
-            serde_json::from_slice(&output.stderr).unwrap(),
-        )
+    directory
+}
+
+fn hosted_modal_up_args() -> [&'static str; 12] {
+    [
+        "stack",
+        "up",
+        "--hosted",
+        "modal",
+        "--local",
+        "postgres",
+        "--environment",
+        "feature/modal",
+        "--detach",
+        "--yes",
+        "--json",
+        "--no-input",
+    ]
+}
+
+fn hosted_record_files(repository: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let workspaces = isolated_paths(repository).state_dir.join("workspaces");
+    let Ok(entries) = fs::read_dir(&workspaces) else {
+        return found;
     };
+    for workspace in entries.flatten() {
+        let Ok(environments) = fs::read_dir(workspace.path()) else {
+            continue;
+        };
+        for environment in environments.flatten() {
+            let directory = environment.path().join("hosted/modal");
+            let Ok(records) = fs::read_dir(directory) else {
+                continue;
+            };
+            for record in records.flatten() {
+                if record.path().extension().and_then(|ext| ext.to_str()) == Some("json") {
+                    found.push(record.path());
+                }
+            }
+        }
+    }
+    found
+}
+
+fn event_names(events: &[serde_json::Value]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|event| event["event"].as_str())
+        .collect()
+}
+
+#[test]
+fn live_hosted_modal_up_launches_stub_without_compose() {
+    let directory = hosted_workspace();
+    let sidecar = fake_modal_sidecar(directory.path());
+    let output = isolated_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args(hosted_modal_up_args())
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = jsonl_events(&output.stdout);
+    let names = event_names(&events);
+    assert!(names.contains(&"hosted_runtime"));
+    assert!(names.contains(&"hosted_record_written"));
+    assert!(names.contains(&"hosted_checkout_lock"));
+    let records = hosted_record_files(directory.path());
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        fs::metadata(&records[0]).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&records[0]).unwrap()).unwrap();
+    assert_eq!(record["provider"], "modal");
+    assert_eq!(record["sandbox_id"], "sb-stub");
+    assert_eq!(record["tunnels"], serde_json::json!({}));
+    assert!(record.get("xata").is_none());
+    assert!(
+        !directory
+            .path()
+            .join(".modal-neura-sandbox.json")
+            .exists()
+    );
+}
+
+#[test]
+fn live_hosted_modal_up_fails_when_checkout_lock_is_held() {
+    let directory = hosted_workspace();
+    let sidecar = fake_modal_sidecar(directory.path());
+    isolated_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args(hosted_modal_up_args())
+        .assert()
+        .success();
+    let output = isolated_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args(hosted_modal_up_args())
+        .output()
+        .unwrap();
+    assert!(output.stdout.is_empty());
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_stack_error(
-        status,
+        output.status.code().expect("process exited normally"),
+        &envelope,
+        2,
+        repobox_core::stack_errors::StackErrorCode::HostedCheckoutLockHeld,
+    );
+}
+
+#[test]
+fn live_hosted_modal_keeps_lock_when_create_cleanup_is_unproven() {
+    let directory = hosted_workspace();
+    let sidecar = fake_modal_sidecar_create_fails(directory.path());
+    let output = isolated_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args(hosted_modal_up_args())
+        .output()
+        .unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_stack_error(
+        output.status.code().expect("process exited normally"),
         &envelope,
         2,
         repobox_core::stack_errors::StackErrorCode::HostedSdkUnavailable,
+    );
+    assert_eq!(hosted_record_files(directory.path()).len(), 1);
+    let retry = isolated_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args(hosted_modal_up_args())
+        .output()
+        .unwrap();
+    let retry_envelope: serde_json::Value = serde_json::from_slice(&retry.stderr).unwrap();
+    assert_stack_error(
+        retry.status.code().expect("process exited normally"),
+        &retry_envelope,
+        2,
+        repobox_core::stack_errors::StackErrorCode::HostedCheckoutLockHeld,
+    );
+}
+
+#[test]
+fn live_hosted_modal_down_deletes_records() {
+    let directory = hosted_workspace();
+    let sidecar = fake_modal_sidecar(directory.path());
+    isolated_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args(hosted_modal_up_args())
+        .assert()
+        .success();
+    assert_eq!(hosted_record_files(directory.path()).len(), 1);
+    let output = isolated_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args([
+            "stack",
+            "down",
+            "--environment",
+            "feature/modal",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = jsonl_events(&output.stdout);
+    let names = event_names(&events);
+    assert!(names.contains(&"hosted_record_deleted"));
+    assert!(hosted_record_files(directory.path()).is_empty());
+    assert!(
+        !directory
+            .path()
+            .join(".modal-neura-sandbox.json")
+            .exists()
+    );
+}
+
+#[test]
+fn live_hosted_modal_down_terminates_reservation_without_sandbox_id() {
+    let directory = hosted_workspace();
+    let sidecar = fake_modal_sidecar(directory.path());
+    isolated_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args(hosted_modal_up_args())
+        .assert()
+        .success();
+    let records = hosted_record_files(directory.path());
+    assert_eq!(records.len(), 1);
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&records[0]).unwrap()).unwrap();
+    record["sandbox_id"] = serde_json::Value::Null;
+    fs::write(&records[0], serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    let output = isolated_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args([
+            "stack",
+            "down",
+            "--environment",
+            "feature/modal",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_stack_error(
+        output.status.code().expect("process exited normally"),
+        &envelope,
+        2,
+        repobox_core::stack_errors::StackErrorCode::HostedSdkUnavailable,
+    );
+    assert_eq!(hosted_record_files(directory.path()).len(), 1);
+    let terminate = fake_sidecar_log(&sidecar)
+        .into_iter()
+        .find(|entry| entry["verb"] == "terminate")
+        .expect("terminate invoked");
+    assert!(terminate["sandbox_id"].is_null());
+    assert!(
+        terminate["sandbox_name"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("rbx-")
+    );
+}
+
+#[test]
+fn live_hosted_modal_down_also_clears_coexisting_local_stack_state() {
+    let directory = hosted_workspace();
+    let sidecar = fake_modal_sidecar(directory.path());
+    isolated_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args(hosted_modal_up_args())
+        .assert()
+        .success();
+    let records = hosted_record_files(directory.path());
+    assert_eq!(records.len(), 1);
+    let state_path = records[0]
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .unwrap()
+        .join("stack/state.json");
+    plant_local_stack_state(&records[0]);
+    assert!(state_path.exists());
+    let output = isolated_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args([
+            "stack",
+            "down",
+            "--environment",
+            "feature/modal",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = jsonl_events(&output.stdout);
+    let names = event_names(&events);
+    assert!(names.contains(&"hosted_record_deleted"));
+    assert!(hosted_record_files(directory.path()).is_empty());
+    assert!(
+        !state_path.exists(),
+        "local stack/state.json must be removed on the same stack down"
+    );
+}
+
+#[test]
+fn live_hosted_modal_up_fails_when_uv_is_missing() {
+    let directory = hosted_workspace();
+    let output = isolated_command(directory.path())
+        .env("PATH", directory.path().join("bin"))
+        .env_remove("REPOBOX_MODAL_SIDECAR")
+        .args(hosted_modal_up_args())
+        .output()
+        .unwrap();
+    assert!(output.stdout.is_empty());
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_stack_error(
+        output.status.code().expect("process exited normally"),
+        &envelope,
+        2,
+        repobox_core::stack_errors::StackErrorCode::HostedSdkUnavailable,
+    );
+    assert!(
+        envelope["error"]["suggestion"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("uv")
+    );
+    assert!(
+        !envelope["error"]["suggestion"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unimplemented")
     );
 }
 
 #[test]
 fn live_hosted_modal_branch_postgres_fails_closed_before_xata() {
-    let directory = tempfile::tempdir().unwrap();
-    fs::copy(
-        workspace_fixture().join("repobox.workspace.yml"),
-        directory.path().join("repobox.workspace.yml"),
-    )
-    .unwrap();
+    let directory = hosted_workspace();
     let output = without_xata_credentials(directory.path())
+        .env("PATH", directory.path().join("bin"))
+        .env_remove("REPOBOX_MODAL_SIDECAR")
         .args([
             "stack",
             "up",
@@ -513,6 +900,9 @@ fn live_hosted_modal_branch_postgres_fails_closed_before_xata() {
             "modal",
             "--branch",
             "postgres",
+            "--environment",
+            "feature/modal",
+            "--detach",
             "--json",
             "--no-input",
         ])
@@ -527,6 +917,40 @@ fn live_hosted_modal_branch_postgres_fails_closed_before_xata() {
         repobox_core::stack_errors::StackErrorCode::HostedSdkUnavailable,
     );
     assert_ne!(envelope["error"]["code"], "xata_api_key_missing");
+}
+
+#[test]
+fn live_hosted_modal_branch_postgres_launches_stub_without_xata() {
+    let directory = hosted_workspace();
+    let sidecar = fake_modal_sidecar(directory.path());
+    let output = without_xata_credentials(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args([
+            "stack",
+            "up",
+            "--hosted",
+            "modal",
+            "--branch",
+            "postgres",
+            "--environment",
+            "feature/modal",
+            "--detach",
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = jsonl_events(&output.stdout);
+    let names = event_names(&events);
+    assert!(names.contains(&"hosted_runtime"));
+    assert_eq!(hosted_record_files(directory.path()).len(), 1);
 }
 
 #[test]
