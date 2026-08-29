@@ -25,8 +25,3 @@ SECRET_ALLOWLIST = {
     "GITHUB_TOKEN",
     "NPM_TOKEN",
 }
-
-if __name__ == "__main__":
-    import json
-
-    print(json.dumps(sorted(SECRET_ALLOWLIST), separators=(",", ":")))
