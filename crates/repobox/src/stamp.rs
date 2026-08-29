@@ -4,13 +4,16 @@
 
 use std::ffi::OsString;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
 
 use repobox_core::identity::validate_environment_name;
 use repobox_core::redaction::SecretRedactor;
+use repobox_core::workspace::{
+    StampRunnerConfig, WORKSPACE_FILE_NAME, WorkspaceConfig, discover as discover_workspace,
+};
 use repobox_core::{ErrorKind, RepoboxError, Result};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -935,7 +938,7 @@ async fn run_with_settings(
     settings: &RunnerSettings,
 ) -> Result<RunnerResponse> {
     cancellation.check()?;
-    let root = backend_workspace_root(repository)?;
+    let resolved = resolve_stamp_runner(repository)?;
     require_uv(settings.path())?;
     let private_cwd = PrivateRunnerDirectory::create()?;
     let mut redactor = SecretRedactor::default();
@@ -947,7 +950,7 @@ async fn run_with_settings(
         redactor.add(password);
     }
     let command = runner_command(
-        &root,
+        &resolved,
         direct_url,
         request,
         operation,
@@ -1032,7 +1035,7 @@ fn finish_runner_cleanup(
 }
 
 fn runner_command(
-    root: &Path,
+    runner: &ResolvedStampRunner,
     direct_url: &Url,
     request: &StampRequest,
     operation: Operation,
@@ -1043,8 +1046,10 @@ fn runner_command(
     let mut command = Command::new("uv");
     command
         .args(["run", "--frozen", "--project"])
-        .arg(root)
-        .args(["--package", "neura-api", "python", "-"])
+        .arg(&runner.root)
+        .arg("--package")
+        .arg(&runner.package)
+        .args(["python", "-"])
         .current_dir(private_cwd)
         .env_clear()
         .stdin(Stdio::piped())
@@ -1109,70 +1114,172 @@ impl Drop for PrivateRunnerDirectory {
     }
 }
 
-fn backend_workspace_root(repository: &Path) -> Result<PathBuf> {
-    let manifest = repobox_core::workspace::discover(repository).ok_or_else(|| {
+struct ResolvedStampRunner {
+    root: PathBuf,
+    package: String,
+}
+
+#[derive(Deserialize)]
+struct UvLock {
+    #[serde(default)]
+    package: Vec<UvLockPackage>,
+}
+
+#[derive(Deserialize)]
+struct UvLockPackage {
+    name: String,
+    #[serde(default)]
+    source: Option<UvLockSource>,
+}
+
+#[derive(Deserialize)]
+struct UvLockSource {
+    #[serde(default)]
+    editable: Option<String>,
+}
+
+fn resolve_stamp_runner(repository: &Path) -> Result<ResolvedStampRunner> {
+    let manifest = discover_workspace(repository).ok_or_else(|| {
         RepoboxError::new(
             ErrorKind::Usage,
             "identity_stamp_workspace_missing",
-            "a workspace manifest is required to locate the managed backend asyncpg runtime",
+            "a workspace manifest is required to locate the managed identity-stamp runtime",
         )
-        .with_suggestion(
-            "Run from a workspace containing repobox.workspace.yml and a backend member.",
-        )
+        .with_suggestion(format!(
+            "Run from a workspace containing {WORKSPACE_FILE_NAME}, or set stamp_runner.member and stamp_runner.package."
+        ))
     })?;
-    let workspace = repobox_core::workspace::WorkspaceConfig::load(&manifest)?;
-    let parent = manifest.parent().expect("workspace manifest has parent");
-    let candidates = workspace
+    let workspace = WorkspaceConfig::load(&manifest)?;
+    let runner = workspace.stamp_runner.clone().unwrap_or(StampRunnerConfig {
+        member: StampRunnerConfig::IMPLICIT_MEMBER.to_owned(),
+        package: StampRunnerConfig::IMPLICIT_PACKAGE.to_owned(),
+    });
+    let matches = workspace
         .members
         .iter()
-        .map(|member| parent.join(&member.path))
-        .filter(|root| {
-            root.join("pyproject.toml").is_file()
-                && root.join("uv.lock").is_file()
-                && std::fs::read_to_string(root.join("apps/api/pyproject.toml"))
-                    .is_ok_and(|package| package.contains("name = \"neura-api\""))
-        })
+        .filter(|member| member.name == runner.member)
         .collect::<Vec<_>>();
-    let [root] = candidates.as_slice() else {
+    let [member] = matches.as_slice() else {
         return Err(RepoboxError::new(
             ErrorKind::Usage,
             "identity_stamp_backend_member_missing",
-            "the workspace must resolve exactly one member with the locked neura-api runtime",
+            format!(
+                "the workspace must resolve exactly one member named `{}` for stamp_runner.member",
+                runner.member
+            ),
         )
         .with_suggestion(
-            "Declare one member containing pyproject.toml, uv.lock, and apps/api/pyproject.toml for neura-api.",
+            "Set stamp_runner.member to a declared members[] name and stamp_runner.package to that member's locked uv package.",
         ));
     };
-    for path in [
-        root.join("pyproject.toml"),
-        root.join("uv.lock"),
-        root.join("apps/api/pyproject.toml"),
-    ] {
-        if !path.is_file() {
-            return Err(RepoboxError::new(
-                ErrorKind::Usage,
-                "identity_stamp_backend_runtime_missing",
-                format!(
-                    "managed backend prerequisite is missing: {}",
-                    path.display()
-                ),
-            )
-            .with_suggestion(
-                "Install the locked neura-api workspace before requesting branch credentials.",
-            ));
+    let parent = manifest.parent().expect("workspace manifest has parent");
+    let workspace_root = canonical_directory(parent, "workspace root")?;
+    let root = confined_member_root(&workspace_root, &member.path)?;
+    for name in ["pyproject.toml", "uv.lock"] {
+        if !root.join(name).is_file() {
+            return Err(runtime_missing(format!(
+                "stamp_runner.member `{}` is missing {name} at its confined root",
+                runner.member
+            )));
         }
     }
-    let package = std::fs::read_to_string(root.join("apps/api/pyproject.toml"))
-        .map_err(backend_runtime_read_error)?;
-    if !package.contains("name = \"neura-api\"") {
-        return Err(RepoboxError::new(
-            ErrorKind::Usage,
-            "identity_stamp_backend_runtime_missing",
-            "the backend package is not neura-api",
-        )
-        .with_suggestion("Use the locked neura-api workspace for branch identity checks."));
+    prove_locked_editable_package(&root, &runner.package)?;
+    Ok(ResolvedStampRunner {
+        root,
+        package: runner.package,
+    })
+}
+
+fn confined_member_root(workspace_root: &Path, member_path: &Path) -> Result<PathBuf> {
+    if member_path.is_absolute()
+        || member_path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
+    {
+        return Err(runtime_missing(
+            "stamp_runner.member path escapes the workspace root",
+        ));
     }
-    Ok(root.clone())
+    let member_root =
+        canonical_directory(&workspace_root.join(member_path), "stamp_runner.member")?;
+    if !member_root.starts_with(workspace_root) {
+        return Err(runtime_missing(
+            "the canonical stamp_runner.member path escapes the workspace root",
+        ));
+    }
+    Ok(member_root)
+}
+
+fn prove_locked_editable_package(member_root: &Path, package: &str) -> Result<()> {
+    let raw =
+        std::fs::read_to_string(member_root.join("uv.lock")).map_err(backend_runtime_read_error)?;
+    let lock: UvLock = toml::from_str(&raw)
+        .map_err(|_| runtime_missing("stamp_runner.member uv.lock is not valid TOML"))?;
+    let matches = lock
+        .package
+        .iter()
+        .filter(|entry| entry.name == package)
+        .collect::<Vec<_>>();
+    let [entry] = matches.as_slice() else {
+        return Err(runtime_missing(format!(
+            "stamp_runner.package `{package}` is not a unique locked package"
+        )));
+    };
+    let Some(editable) = entry
+        .source
+        .as_ref()
+        .and_then(|source| source.editable.as_deref())
+        .filter(|path| !path.is_empty())
+    else {
+        return Err(runtime_missing(format!(
+            "stamp_runner.package `{package}` is not a locked editable package"
+        )));
+    };
+    let editable_path = Path::new(editable);
+    if editable_path.is_absolute()
+        || editable_path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
+    {
+        return Err(runtime_missing(format!(
+            "stamp_runner.package `{package}` editable source escapes the member root"
+        )));
+    }
+    let editable_root =
+        canonical_directory(&member_root.join(editable_path), "stamp_runner.package")?;
+    if !editable_root.starts_with(member_root) {
+        return Err(runtime_missing(format!(
+            "the canonical stamp_runner.package `{package}` editable source escapes the member root"
+        )));
+    }
+    Ok(())
+}
+
+fn canonical_directory(path: &Path, label: &str) -> Result<PathBuf> {
+    let canonical = path.canonicalize().map_err(|error| {
+        runtime_missing(format!(
+            "could not resolve {label} {}: {error}",
+            path.display()
+        ))
+    })?;
+    if !canonical.is_dir() {
+        return Err(runtime_missing(format!(
+            "{label} {} is not a directory",
+            path.display()
+        )));
+    }
+    Ok(canonical)
+}
+
+fn runtime_missing(message: impl Into<String>) -> RepoboxError {
+    RepoboxError::new(
+        ErrorKind::Usage,
+        "identity_stamp_backend_runtime_missing",
+        message.into(),
+    )
+    .with_suggestion(
+        "Restore pyproject.toml and uv.lock at the confined stamp_runner.member root, and set stamp_runner.package to a locked editable uv package.",
+    )
 }
 
 fn backend_runtime_read_error(error: std::io::Error) -> RepoboxError {
@@ -1182,7 +1289,7 @@ fn backend_runtime_read_error(error: std::io::Error) -> RepoboxError {
         error.to_string(),
     )
     .with_suggestion(
-        "Restore readable locked neura-api workspace metadata before requesting credentials.",
+        "Restore readable pyproject.toml and uv.lock at the confined stamp_runner.member root before requesting credentials.",
     )
 }
 
@@ -2162,25 +2269,48 @@ mod tests {
         ));
     }
 
+    fn editable_lock(package: &str, editable: &str) -> String {
+        format!(
+            "version = 1\n\n[[package]]\nname = \"{package}\"\nsource = {{ editable = \"{editable}\" }}\n"
+        )
+    }
+
     #[cfg(unix)]
     fn runner_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        runner_fixture_with("neura-api", None, Some(("neura-api", ".")))
+    }
+
+    #[cfg(unix)]
+    fn runner_fixture_with(
+        expected_package: &str,
+        stamp_runner: Option<(&str, &str)>,
+        lock_package: Option<(&str, &str)>,
+    ) -> (tempfile::TempDir, PathBuf, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("workspace");
-        std::fs::create_dir_all(root.join("apps/api")).unwrap();
-        std::fs::copy(
-            "tests/fixtures/neura-workspace/repobox.workspace.yml",
-            root.join("repobox.workspace.yml"),
-        )
-        .unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let mut manifest =
+            std::fs::read_to_string("tests/fixtures/neura-workspace/repobox.workspace.yml")
+                .unwrap();
+        if let Some((member, package)) = stamp_runner {
+            use std::fmt::Write as _;
+            let _ = write!(
+                manifest,
+                "\nstamp_runner:\n  member: {member}\n  package: {package}\n"
+            );
+        }
+        std::fs::write(root.join("repobox.workspace.yml"), manifest).unwrap();
         std::fs::write(
             root.join("pyproject.toml"),
-            "[tool.uv.workspace]\nmembers=[]\n",
+            "[project]\nname = \"fixture-workspace\"\nversion = \"0\"\n",
         )
         .unwrap();
-        std::fs::write(root.join("uv.lock"), "version = 1\n").unwrap();
         std::fs::write(
-            root.join("apps/api/pyproject.toml"),
-            "[project]\nname = \"neura-api\"\nversion = \"0.0.0\"\n",
+            root.join("uv.lock"),
+            lock_package.map_or_else(
+                || "version = 1\n".to_owned(),
+                |(package, editable)| editable_lock(package, editable),
+            ),
         )
         .unwrap();
         let fake_site_packages = temp.path().join("site-packages");
@@ -2317,7 +2447,7 @@ async def connect(*, dsn, ssl, timeout):
             r#"#!/bin/sh
 set -eu
 [ "$1" = run ] && [ "$2" = --frozen ] && [ "$3" = --project ]
-[ "$5" = --package ] && [ "$6" = neura-api ] && [ "$7" = python ] && [ "$8" = - ]
+[ "$5" = --package ] && [ "$6" = __PACKAGE__ ] && [ "$7" = python ] && [ "$8" = - ]
 [ -z "${REPOBOX_FORBIDDEN_PARENT+x}" ]
 mode=${UV_CACHE_DIR##*/}
 case "$mode" in
@@ -2350,7 +2480,8 @@ case "$mode" in
     ;;
   *) exit 9 ;;
 esac
-"#,
+"#
+            .replace("__PACKAGE__", expected_package),
         )
         .unwrap();
         let mut permissions = std::fs::metadata(&uv).unwrap().permissions();
@@ -2416,7 +2547,10 @@ esac
         let secret_url = Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap();
         let success = test_settings(temp.path(), &bin, "success");
         let command = runner_command(
-            Path::new("/managed/backend"),
+            &ResolvedStampRunner {
+                root: PathBuf::from("/managed/backend"),
+                package: "neura-api".to_owned(),
+            },
             &secret_url,
             &request(),
             Operation::RuntimeRole,
@@ -2467,7 +2601,7 @@ esac
             let arg = arg.to_string_lossy();
             !arg.contains("runtime-password") && !arg.contains("secret")
         }));
-        assert!(backend_workspace_root(Path::new("/definitely/missing")).is_err());
+        assert!(resolve_stamp_runner(Path::new("/definitely/missing")).is_err());
         assert!(
             runtime_url(
                 &Url::parse("postgresql://xata:admin@db.example/xata").unwrap(),
@@ -2611,7 +2745,7 @@ esac
             .is_err()
         );
         std::fs::remove_file(root.join("uv.lock")).unwrap();
-        assert!(
+        assert_eq!(
             run_with_settings(
                 &root,
                 &secret_url,
@@ -2622,15 +2756,34 @@ esac
                 &success,
             )
             .await
-            .is_err()
+            .unwrap_err()
+            .code,
+            "identity_stamp_backend_runtime_missing"
         );
         std::fs::write(root.join("uv.lock"), "version = 1\n").unwrap();
+        assert_eq!(
+            run_with_settings(
+                &root,
+                &secret_url,
+                &request(),
+                Operation::Verify,
+                None,
+                &OperationCancellation::default(),
+                &success,
+            )
+            .await
+            .unwrap_err()
+            .code,
+            "identity_stamp_backend_runtime_missing"
+        );
+        std::fs::write(root.join("uv.lock"), editable_lock("neura-api", ".")).unwrap();
+        std::fs::create_dir_all(root.join("apps/api")).unwrap();
         std::fs::write(
             root.join("apps/api/pyproject.toml"),
             "[project]\nname = \"other\"\n",
         )
         .unwrap();
-        assert!(
+        assert_eq!(
             run_with_settings(
                 &root,
                 &secret_url,
@@ -2641,7 +2794,15 @@ esac
                 &success,
             )
             .await
-            .is_err()
+            .unwrap()
+            .status,
+            "matching"
+        );
+        assert!(
+            !root.join("repobox.workspace.yml").exists() || {
+                let yaml = std::fs::read_to_string(root.join("repobox.workspace.yml")).unwrap();
+                !yaml.contains("stamp_runner")
+            }
         );
     }
 
@@ -2779,5 +2940,274 @@ esac
             // An elevated role is refused before it can be granted anything.
             assert!(!calls.contains("identity:grant"));
         }
+    }
+
+    fn assert_names_stamp_runner(error: &RepoboxError) {
+        let suggestion = error.suggestion.as_deref().expect("suggestion");
+        assert!(
+            suggestion.contains("stamp_runner.member")
+                && suggestion.contains("stamp_runner.package"),
+            "{suggestion}"
+        );
+        assert!(
+            !suggestion.contains("apps/api"),
+            "suggestion must not name apps/api: {suggestion}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn omitted_stamp_runner_uses_lock_proved_implicit_package() {
+        let (temp, root, bin) = runner_fixture();
+        assert!(!root.join("apps/api/pyproject.toml").exists());
+        let yaml = std::fs::read_to_string(root.join("repobox.workspace.yml")).unwrap();
+        assert!(!yaml.contains("stamp_runner"));
+        let resolved = resolve_stamp_runner(&root).unwrap();
+        assert_eq!(resolved.package, StampRunnerConfig::IMPLICIT_PACKAGE);
+        assert_eq!(resolved.root, root.canonicalize().unwrap());
+
+        let secret_url = Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap();
+        let response = run_with_settings(
+            &root,
+            &secret_url,
+            &request(),
+            Operation::Verify,
+            None,
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "success"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status, "matching");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn omitted_stamp_runner_without_backend_member_is_missing() {
+        let (temp, root, bin) = runner_fixture();
+        let yaml = std::fs::read_to_string(root.join("repobox.workspace.yml"))
+            .unwrap()
+            .replace("{ name: backend,", "{ name: app,")
+            .replace("member: backend", "member: app");
+        std::fs::write(root.join("repobox.workspace.yml"), yaml).unwrap();
+        let error = run_with_settings(
+            &root,
+            &Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap(),
+            &request(),
+            Operation::Verify,
+            None,
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "success"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "identity_stamp_backend_member_missing");
+        assert_names_stamp_runner(&error);
+        assert!(
+            !error.message.contains("apps/api") && !error.message.contains("neura-api"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unproven_implicit_or_explicit_package_fails_before_spawn() {
+        let secret_url = Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap();
+        let (temp, root, bin) = runner_fixture_with("neura-api", None, None);
+        let missing_lock_package = run_with_settings(
+            &root,
+            &secret_url,
+            &request(),
+            Operation::Verify,
+            None,
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "success"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            missing_lock_package.code,
+            "identity_stamp_backend_runtime_missing"
+        );
+        assert_names_stamp_runner(&missing_lock_package);
+
+        std::fs::write(
+            root.join("uv.lock"),
+            "version = 1\n\n[[package]]\nname = \"neura-api\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
+        )
+        .unwrap();
+        let registry = run_with_settings(
+            &root,
+            &secret_url,
+            &request(),
+            Operation::Verify,
+            None,
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "success"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(registry.code, "identity_stamp_backend_runtime_missing");
+
+        let (temp, root, bin) = runner_fixture_with(
+            "custom-api",
+            Some(("backend", "custom-api")),
+            Some(("neura-api", ".")),
+        );
+        let explicit_missing = run_with_settings(
+            &root,
+            &secret_url,
+            &request(),
+            Operation::Verify,
+            None,
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "success"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            explicit_missing.code,
+            "identity_stamp_backend_runtime_missing"
+        );
+        assert_names_stamp_runner(&explicit_missing);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_stamp_runner_package_is_passed_to_uv() {
+        let (temp, root, bin) = runner_fixture_with(
+            "custom-api",
+            Some(("backend", "custom-api")),
+            Some(("custom-api", ".")),
+        );
+        let resolved = resolve_stamp_runner(&root).unwrap();
+        assert_eq!(resolved.package, "custom-api");
+        assert_eq!(resolved.root, root.canonicalize().unwrap());
+
+        let command = runner_command(
+            &resolved,
+            &Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap(),
+            &request(),
+            Operation::Verify,
+            None,
+            &test_settings(temp.path(), &bin, "success").environment,
+            Path::new("/private/empty"),
+        );
+        let args = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            args,
+            [
+                "run".to_owned(),
+                "--frozen".to_owned(),
+                "--project".to_owned(),
+                resolved.root.to_string_lossy().into_owned(),
+                "--package".to_owned(),
+                "custom-api".to_owned(),
+                "python".to_owned(),
+                "-".to_owned(),
+            ]
+        );
+
+        let response = run_with_settings(
+            &root,
+            &Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap(),
+            &request(),
+            Operation::Verify,
+            None,
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "success"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status, "matching");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_member_root_artifacts_name_stamp_runner() {
+        let (temp, root, bin) = runner_fixture();
+        std::fs::remove_file(root.join("pyproject.toml")).unwrap();
+        let error = run_with_settings(
+            &root,
+            &Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap(),
+            &request(),
+            Operation::Verify,
+            None,
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "success"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "identity_stamp_backend_runtime_missing");
+        assert_names_stamp_runner(&error);
+        assert!(!error.message.contains("apps/api"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn escaping_stamp_runner_member_path_is_refused_before_spawn() {
+        let (temp, root, bin) = runner_fixture_with(
+            "neura-api",
+            Some(("frontend", "neura-api")),
+            Some(("neura-api", ".")),
+        );
+        let sibling = temp.path().join("neura-frontend");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(
+            sibling.join("pyproject.toml"),
+            "[project]\nname = \"frontend\"\nversion = \"0\"\n",
+        )
+        .unwrap();
+        std::fs::write(sibling.join("uv.lock"), editable_lock("neura-api", ".")).unwrap();
+
+        let error = run_with_settings(
+            &root,
+            &Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap(),
+            &request(),
+            Operation::Verify,
+            None,
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "success"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "identity_stamp_backend_runtime_missing");
+        assert_names_stamp_runner(&error);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lock_dependency_mention_is_not_package_proof() {
+        let (temp, root, bin) = runner_fixture();
+        std::fs::write(
+            root.join("uv.lock"),
+            r#"version = 1
+
+[[package]]
+name = "other"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "neura-api" },
+]
+"#,
+        )
+        .unwrap();
+        let error = run_with_settings(
+            &root,
+            &Url::parse("postgresql://xata:admin-secret@db.example/xata").unwrap(),
+            &request(),
+            Operation::Verify,
+            None,
+            &OperationCancellation::default(),
+            &test_settings(temp.path(), &bin, "success"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "identity_stamp_backend_runtime_missing");
     }
 }

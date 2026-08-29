@@ -449,6 +449,24 @@ fn stack_help_topic_exists() {
 }
 
 #[test]
+fn config_help_topic_names_both_manifests_and_workspace_init() {
+    let output = Command::cargo_bin("repobox")
+        .unwrap()
+        .args(["help", "config", "--json", "--no-input"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["data"]["topic"], "config");
+    let text = value["data"]["text"].as_str().unwrap();
+    assert!(text.contains(".repobox.yml"), "{text}");
+    assert!(text.contains("repobox.workspace.yml"), "{text}");
+    assert!(text.contains("init --workspace"), "{text}");
+    assert!(text.contains("config validate"), "{text}");
+}
+
+#[test]
 fn unknown_help_topic_is_not_found() {
     let output = Command::cargo_bin("repobox")
         .unwrap()
