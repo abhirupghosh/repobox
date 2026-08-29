@@ -91,7 +91,7 @@ const NEURA_FIXTURE: &str =
 
 /// A fenced YAML block that documents an optional fragment, not a full
 /// copyable workspace. Those fences must stay out of any `workspace:`+`state:`
-/// example so old deny_unknown_fields parsers can still load the copyable
+/// example so old `deny_unknown_fields` parsers can still load the copyable
 /// manifests.
 fn documented_optional_fragment(document: &str, key: &str) -> String {
     let source = fs::read_to_string(repository_root().join(document))
@@ -180,12 +180,12 @@ fn copyable_manifests_and_the_neura_fixture_omit_stamp_runner() {
 
 #[test]
 fn stamp_runner_is_documented_as_its_own_fragment() {
-    let fragment = documented_optional_fragment(REFERENCE_DOC, "stamp_runner:");
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct DocumentedStampRunner {
         stamp_runner: StampRunnerConfig,
     }
+    let fragment = documented_optional_fragment(REFERENCE_DOC, "stamp_runner:");
     let parsed: DocumentedStampRunner = serde_yaml_ng::from_str(&fragment)
         .unwrap_or_else(|error| panic!("stamp_runner fragment must parse: {error}"));
     assert!(!parsed.stamp_runner.member.is_empty());
