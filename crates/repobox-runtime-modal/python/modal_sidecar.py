@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
+from pathlib import Path
 
 
 def emit(payload: dict) -> None:
@@ -80,6 +82,46 @@ def load_secret_dict() -> dict[str, str]:
     return {key: value for key, value in payload.items() if accepted_from_dict(key)}
 
 
+def https_without_query(url: str) -> str:
+    cleaned = url.split("?", 1)[0].split("#", 1)[0].strip()
+    if not cleaned.startswith("https://"):
+        fail("hosted tunnel is not https without query")
+    return cleaned
+
+
+def load_build_image():
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    from image import build_image
+
+    return build_image
+
+
+def wait_and_write_public_urls(sandbox) -> tuple[str, str]:
+    gateway = ""
+    minio = ""
+    for _ in range(120):
+        tunnels = sandbox.tunnels()
+        if tunnels.get(8080):
+            gateway = https_without_query(tunnels[8080].url)
+        if tunnels.get(9000):
+            minio = https_without_query(tunnels[9000].url)
+        if gateway and minio:
+            break
+        time.sleep(1)
+    if not gateway or not minio:
+        fail("Modal did not return https tunnels for 8080 and 9000")
+    proc = sandbox.exec(
+        "bash",
+        "-c",
+        f"printf '%s' {gateway!r} > /tmp/public-url && "
+        f"printf '%s' {minio!r} > /tmp/minio-public-url",
+    )
+    proc.wait()
+    return gateway, minio
+
+
 def recover_sandbox_id(request: dict) -> str:
     import modal
 
@@ -120,18 +162,35 @@ def main() -> None:
     except ImportError as exc:
         fail(f"modal sdk unavailable: {exc}")
     if verb == "create":
+        repo_root = Path(str(request.get("repo_root") or ""))
+        frontend_root = Path(str(request.get("frontend_root") or ""))
+        db_mode = str(request.get("db_mode") or "postgres")
+        stack = str(request.get("stack") or "full")
+        image = load_build_image()(modal, repo_root, frontend_root, db_mode, stack)
         sandbox = modal.Sandbox.create(
-            "bash", "-c", "exec sleep infinity",
+            "bash", "/workspace/start.sh",
             app=modal.App.lookup("repobox-hosted", create_if_missing=True),
-            image=modal.Image.debian_slim(python_version="3.12"),
+            image=image,
             secrets=[modal.Secret.from_dict(load_secret_dict())],
+            encrypted_ports=[8080, 9000],
             timeout=int(request.get("timeout_seconds") or 21600),
             idle_timeout=int(request.get("idle_timeout_seconds") or 7200),
-            cpu=1, memory=512, name=request.get("sandbox_name"),
+            # Certified bake size from modal_neura_sandbox.py; PR2 stub used 1/512.
+            cpu=4, memory=8192, name=request.get("sandbox_name"),
             tags={"purpose": "repobox-hosted", "workspace_id": str(request.get("workspace_id") or ""),
                   "host_id": str(request.get("host_id") or ""), "environment": str(request.get("environment") or "")},
         )
-        emit({"ok": True, "verb": "create", "sandbox_id": sandbox.object_id, "sandbox_name": request.get("sandbox_name")})
+        gateway, minio = wait_and_write_public_urls(sandbox)
+        emit({
+            "ok": True,
+            "verb": "create",
+            "sandbox_id": sandbox.object_id,
+            "sandbox_name": request.get("sandbox_name"),
+            "cache_hit": False,
+            "db_mode": db_mode,
+            "stack": stack,
+            "tunnels": {"8080": gateway, "9000": minio},
+        })
         return
     if verb == "terminate":
         sandbox_id = request.get("sandbox_id")
