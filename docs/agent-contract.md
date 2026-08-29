@@ -525,7 +525,9 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 | `hosted_runtime_name_collides_with_binding` | 2 | A workspace binding is named `modal` and `--hosted modal` was selected. | Rename the workspace binding named `modal`, or drop `--hosted modal`. |
 | `hosted_share_unsupported` | 2 | `--share` was requested with the Modal hosted runtime. | Drop `--share`; Modal already publishes encrypted tunnels. |
 | `hosted_shared_postgres_refused` | 2 | Postgres would be shared under `--hosted modal`, by flag or manifest default. | Re-run with `--branch postgres` for host Xata, or `--local postgres` for in-sandbox Postgres; shared preprod Postgres is refused under `--hosted modal`. |
-| `hosted_sdk_unavailable` | 2 | `--hosted modal` selected the Modal runtime but live sandbox launch is not implemented. | Use `repobox stack up --hosted modal --dry-run --json --no-input` to inspect the hosted plan. Live Modal launch is not implemented in this increment; do not expect Compose or native processes on this machine. |
+| `hosted_sdk_unavailable` | 2 | `--hosted modal` selected the Modal runtime but uv, Python 3.12, or the Modal SDK is missing. | Install uv with Python 3.12 so `uv run --with modal --python 3.12` can start the Modal sidecar, then retry `repobox stack up --hosted modal`. |
+| `hosted_checkout_lock_held` | 2 | Another hosted Modal launch already holds the checkout lock for this worktree. | Wait for the in-flight `repobox stack up --hosted modal` from this checkout to finish, or run `repobox stack down` to release the checkout lock, then retry. |
+| `hosted_record_permission` | 2 | The hosted Modal record could not be written with mode 0600. | Ensure the XDG hosted record directory is writable by this user, then retry `repobox stack up --hosted modal`. |
 
 ## Compatibility
 

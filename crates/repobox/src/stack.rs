@@ -29,7 +29,7 @@ use repobox_runtime_compose::{
     ComposeRuntime, GeneratedComposeSpec, GeneratedHealthcheck, GeneratedService,
     ImageBindingService, generate_project,
 };
-use repobox_runtime_modal::{HostedRuntimeSelector, extract_hosted_runtime};
+use repobox_runtime_modal::{HostedRuntimeSelector, ModalRuntime, extract_hosted_runtime};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -806,20 +806,93 @@ pub(crate) fn take_hosted_runtime(
     }
 }
 
-/// Live `--hosted modal` must not fall through to Compose or native supervisors.
-///
-/// PR1 owns parse/plan only. Dry-run is the supported invocation; a real `stack
-/// up` with the Modal selector refuses before any local process is started.
-pub(crate) fn refuse_unimplemented_hosted_launch(
-    dry_run: bool,
-    hosted_runtime: Option<HostedRuntimeSelector>,
+fn hosted_modal_runtime(context: &WorkspaceContext, environment: &str) -> ModalRuntime {
+    ModalRuntime::for_workspace(
+        context.workspace_root.clone(),
+        context.config.workspace.id,
+        environment,
+        context.paths.clone(),
+    )
+}
+
+async fn launch_hosted_modal_stub(
+    output: &Output,
+    context: &WorkspaceContext,
+    table: &BindingTable,
 ) -> Result<()> {
-    if dry_run || hosted_runtime != Some(HostedRuntimeSelector::Modal) {
-        return Ok(());
+    let launch = hosted_modal_runtime(context, &table.environment)
+        .launch_stub()
+        .await?;
+    let plan = stack_plan(context, table, "up", Vec::new(), None);
+    output.stream("plan", &plan)?;
+    output.stream("hosted_checkout_lock", &serde_json::json!({ "held": true }))?;
+    output.stream(
+        "hosted_record_written",
+        &serde_json::json!({
+            "path_basename": launch.record_path.file_name().and_then(|name| name.to_str()),
+            "launch_id": launch.launch_id,
+            "mode": "0600",
+        }),
+    )?;
+    output.stream(
+        "hosted_runtime",
+        &serde_json::json!({
+            "provider": "modal",
+            "sandbox_id": launch.record.sandbox_id,
+            "sandbox_name": launch.record.sandbox_name,
+            "workspace_id": launch.record.workspace_id,
+            "host_id": launch.record.host_id,
+        }),
+    )?;
+    output.stream_mutation(
+        &plan,
+        Some("repobox stack down".to_owned()),
+        Some("terminate the hosted Modal sandbox".to_owned()),
+    )
+}
+
+async fn terminate_hosted_modal_stub(
+    cli: &Cli,
+    output: &Output,
+    context: &WorkspaceContext,
+    environment: &str,
+) -> Result<()> {
+    let deleted = if cli.dry_run {
+        Vec::new()
+    } else {
+        hosted_modal_runtime(context, environment)
+            .terminate_stub()
+            .await?
+    };
+    for launch_id in &deleted {
+        output.stream(
+            "hosted_record_deleted",
+            &serde_json::json!({ "launch_id": launch_id }),
+        )?;
     }
-    Err(StackErrorCode::HostedSdkUnavailable.error(
-        "`--hosted modal` selected the Modal runtime, but live sandbox launch is not implemented in this increment; refusing to start Compose or native processes on this machine",
-    ))
+    if !cli.dry_run {
+        output.stream(
+            "hosted_checkout_lock",
+            &serde_json::json!({ "held": false }),
+        )?;
+    }
+    output.mutation(
+        "stack down",
+        &serde_json::json!({
+            "workspace": context.config.workspace.name,
+            "environment": environment,
+            "stopped": !cli.dry_run,
+        }),
+        if cli.dry_run {
+            "hosted stack shutdown validated; no sandbox was terminated"
+        } else {
+            "hosted Modal sandbox terminated"
+        },
+        Some(format!(
+            "repobox stack up --hosted modal --environment {environment} --detach --yes"
+        )),
+        Some("relaunch the hosted Modal stub".to_owned()),
+    )
 }
 
 fn postgres_would_be_shared(config: &WorkspaceConfig, args: &StackUpArgs) -> bool {
@@ -7796,7 +7869,6 @@ pub(crate) async fn dispatch_with_workspace_branch(
         StackCommand::Up(args) => {
             let mut args = args;
             let hosted_runtime = take_hosted_runtime(&context.config, &mut args)?;
-            refuse_unimplemented_hosted_launch(cli.dry_run, hosted_runtime)?;
             validate_explicit_mode_flags(&context.config, &args)?;
             let environment = selected_environment(
                 repository,
@@ -7845,6 +7917,9 @@ pub(crate) async fn dispatch_with_workspace_branch(
                     Some("repobox stack down".to_owned()),
                     Some("stop the planned stack processes".to_owned()),
                 );
+            }
+            if hosted_runtime == Some(HostedRuntimeSelector::Modal) {
+                return launch_hosted_modal_stub(output, &context, &table).await;
             }
             let state_path = stack_state_path(&context, &table.environment);
             ensure_process_lifecycle_supported()?;
@@ -8510,8 +8585,20 @@ pub(crate) async fn dispatch_with_workspace_branch(
         StackCommand::Down(args) => {
             let environment =
                 selected_environment(repository, args.environment.as_deref(), false).await?;
+            let hosted_records = hosted_modal_runtime(&context, &environment).has_records()?;
+            if hosted_records {
+                terminate_hosted_modal_stub(cli, output, &context, &environment).await?;
+            }
             let state_path = stack_state_path(&context, &environment);
-            let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
+            let state = match with_stack_lock(&state_path, || read_stack_state(&state_path)) {
+                Ok(state) => state,
+                Err(error)
+                    if hosted_records && error.code == StackErrorCode::StackNotRunning.code() =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
             let invocation_identity = state.invocation_identity();
             let registered = registered_process_state(state.clone());
             for process in &registered.processes {
@@ -10658,12 +10745,11 @@ services:
         environment_mode_selections, expand_templates, explicit_mode_selections,
         generate_service_config, image_binding_services, image_inspect_is_raw_manifest,
         merge_side_bundles, parse_image_build_args, pin_image_bindings, plan_service_config,
-        planned_stack_environment, prepare_service_config, refuse_unimplemented_hosted_launch,
-        reject_shared_migration, resolve_image_build_arg_values, resolve_modes,
-        resolve_modes_with_activity_counters, resolve_modes_with_hosted_runtime,
-        resolve_stack_environment, resolved_environment_assignments, stack_plan,
-        stack_status_from_table, take_hosted_runtime, validate_explicit_mode_flags,
-        validate_write_escalation_mode,
+        planned_stack_environment, prepare_service_config, reject_shared_migration,
+        resolve_image_build_arg_values, resolve_modes, resolve_modes_with_activity_counters,
+        resolve_modes_with_hosted_runtime, resolve_stack_environment,
+        resolved_environment_assignments, stack_plan, stack_status_from_table, take_hosted_runtime,
+        validate_explicit_mode_flags, validate_write_escalation_mode,
     };
     use crate::cli::{EnvironmentSelector, ShareMode, StackUpArgs};
     use repobox_runtime_modal::{HostedRuntimeSelector, extract_hosted_runtime};
@@ -13493,17 +13579,6 @@ services:
         args.shared.push("postgres".to_owned());
         let error = take_hosted_runtime(&context.config, &mut args).unwrap_err();
         assert_catalog_error(error, StackErrorCode::HostedSharedPostgresRefused);
-    }
-
-    #[test]
-    fn hosted_modal_live_up_fails_closed_before_local_launch() {
-        let error = refuse_unimplemented_hosted_launch(false, Some(HostedRuntimeSelector::Modal))
-            .expect_err("live hosted modal must not launch locally");
-        assert_catalog_error(error, StackErrorCode::HostedSdkUnavailable);
-        refuse_unimplemented_hosted_launch(true, Some(HostedRuntimeSelector::Modal))
-            .expect("dry-run hosted modal is allowed");
-        refuse_unimplemented_hosted_launch(false, None)
-            .expect("non-hosted live up is not this refusal");
     }
 
     #[test]
