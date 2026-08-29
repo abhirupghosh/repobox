@@ -113,8 +113,14 @@ pub fn hosted_frontend_root(
 
 pub fn refuse_frontend_npmrc(frontend_root: &Path) -> Result<()> {
     let npmrc = frontend_root.join(".npmrc");
-    let Ok(text) = fs::read_to_string(&npmrc) else {
-        return Ok(());
+    let text = match fs::read_to_string(&npmrc) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(StackErrorCode::HostedRecordPermission.error(format!(
+                "could not read frontend `.npmrc` to inspect credentials: {error}"
+            )));
+        }
     };
     for (key, value) in npmrc_credential_values(&text) {
         match env_ref_name(&value) {
@@ -238,26 +244,44 @@ mod tests {
         bundle.keys().map(String::as_str).collect()
     }
 
+    fn python3() -> Command {
+        let mut command = Command::new("python3");
+        command.env("PYTHONDONTWRITEBYTECODE", "1");
+        command
+    }
+
+    fn quoted_python_set_names(source: &str) -> Vec<String> {
+        let mut names = source
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim().trim_end_matches(',');
+                let name = line.strip_prefix('"')?.strip_suffix('"')?;
+                name.chars()
+                    .all(|character| {
+                        character == '_'
+                            || character.is_ascii_uppercase()
+                            || character.is_ascii_digit()
+                    })
+                    .then(|| name.to_owned())
+            })
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        names
+    }
+
     #[test]
     fn rust_and_python_secret_allowlists_match() {
         let mut names = SECRET_ALLOWLIST.to_vec();
         names.sort_unstable();
         let rust = serde_json::to_string(&names).expect("serialize rust allowlist");
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/allowlist.py");
-        let output = Command::new("python3")
-            .arg(&script)
-            .output()
-            .expect("python3 can dump python/allowlist.py");
-        assert!(
-            output.status.success(),
-            "python allowlist dump failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let python = String::from_utf8(output.stdout).expect("utf-8 python allowlist json");
-        assert_eq!(python.trim(), rust);
+        let python_source = fs::read_to_string(&script).expect("read python/allowlist.py");
+        let python = serde_json::to_string(&quoted_python_set_names(&python_source))
+            .expect("serialize python allowlist");
+        assert_eq!(python, rust);
 
         let sidecar = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/modal_sidecar.py");
-        let sidecar_output = Command::new("python3")
+        let sidecar_output = python3()
             .args([
                 "-c",
                 "import importlib.util, json, sys; spec = importlib.util.spec_from_file_location('modal_sidecar', sys.argv[1]); module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module); print(json.dumps(sorted(module.SECRET_ALLOWLIST), separators=(',', ':')), end='')",
@@ -278,7 +302,7 @@ mod tests {
     #[test]
     fn python_sidecar_from_dict_keeps_allowlist_and_database_url_only() {
         let sidecar = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/modal_sidecar.py");
-        let output = Command::new("python3")
+        let output = python3()
             .args([
                 "-c",
                 "import importlib.util, json, sys; spec = importlib.util.spec_from_file_location('modal_sidecar', sys.argv[1]); module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module); names = ['NPM_TOKEN', 'DATABASE_URL', 'MODAL_TOKEN_SECRET', 'RAILWAY_TOKEN', 'UNRELATED']; print(json.dumps({name: module.accepted_from_dict(name) for name in names}, separators=(',', ':'), sort_keys=True), end='')",
@@ -436,6 +460,19 @@ mod tests {
     fn missing_npmrc_is_skipped() {
         let directory = tempfile::tempdir().unwrap();
         refuse_frontend_npmrc(directory.path()).expect("no npmrc");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_npmrc_is_not_treated_as_absent() {
+        let directory = tempfile::tempdir().unwrap();
+        let npmrc = directory.path().join(".npmrc");
+        fs::write(&npmrc, "//npm.pkg.github.com/:_authToken=should-not-skip\n").unwrap();
+        fs::set_permissions(&npmrc, fs::Permissions::from_mode(0o000)).unwrap();
+        let error = refuse_frontend_npmrc(directory.path()).unwrap_err();
+        fs::set_permissions(&npmrc, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(error.code, StackErrorCode::HostedRecordPermission.code());
+        assert!(!error.message.contains("should-not-skip"));
     }
 
     #[test]

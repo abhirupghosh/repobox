@@ -206,7 +206,17 @@ pub async fn materialize_hosted_infisical_bundles<S: SecretBundleSource>(
     for path in [API_BUNDLE_PATH, FRONTEND_BUNDLE_PATH] {
         let variables =
             fetch_with_cancellation(source, HOSTED_SECRET_ENVIRONMENT, path, cancellation).await?;
-        merged.extend(variables);
+        for (name, value) in variables {
+            if let Some(existing) = merged.get(&name) {
+                if existing != &value {
+                    return Err(StackErrorCode::SecretBundleFailed.error(format!(
+                        "Infisical paths `{API_BUNDLE_PATH}` and `{path}` conflict on variable `{name}`"
+                    )));
+                }
+                continue;
+            }
+            merged.insert(name, value);
+        }
     }
     Ok(merged)
 }
@@ -927,6 +937,67 @@ mod tests {
         .await
         .unwrap();
         assert!(empty.is_empty());
+    }
+
+    #[tokio::test]
+    async fn hosted_infisical_refuses_divergent_overlapping_values() {
+        let source = OrderedFakeSource {
+            bundles: BTreeMap::from([
+                (
+                    "/api".to_owned(),
+                    BTreeMap::from([("NPM_TOKEN".to_owned(), "api-npm-fixture".to_owned())]),
+                ),
+                (
+                    "/frontend".to_owned(),
+                    BTreeMap::from([("NPM_TOKEN".to_owned(), "frontend-npm-fixture".to_owned())]),
+                ),
+            ]),
+            calls: Mutex::new(Vec::new()),
+            cancel_after_first: None,
+        };
+        let error =
+            materialize_hosted_infisical_bundles(&source, &OperationCancellation::default())
+                .await
+                .unwrap_err();
+        assert_eq!(error.code, "secret_bundle_failed");
+        assert!(error.message.contains("NPM_TOKEN"));
+        assert!(error.message.contains("/api"));
+        assert!(error.message.contains("/frontend"));
+        assert!(!error.message.contains("api-npm-fixture"));
+        assert!(!error.message.contains("frontend-npm-fixture"));
+    }
+
+    #[tokio::test]
+    async fn hosted_infisical_keeps_identical_overlapping_values() {
+        let source = OrderedFakeSource {
+            bundles: BTreeMap::from([
+                (
+                    "/api".to_owned(),
+                    BTreeMap::from([("NPM_TOKEN".to_owned(), "shared-npm-fixture".to_owned())]),
+                ),
+                (
+                    "/frontend".to_owned(),
+                    BTreeMap::from([
+                        ("NPM_TOKEN".to_owned(), "shared-npm-fixture".to_owned()),
+                        (
+                            "WORKOS_COOKIE_NAME".to_owned(),
+                            "allowlisted-cookie".to_owned(),
+                        ),
+                    ]),
+                ),
+            ]),
+            calls: Mutex::new(Vec::new()),
+            cancel_after_first: None,
+        };
+        let bundle =
+            materialize_hosted_infisical_bundles(&source, &OperationCancellation::default())
+                .await
+                .unwrap();
+        assert_eq!(
+            bundle.keys().cloned().collect::<Vec<_>>(),
+            ["NPM_TOKEN", "WORKOS_COOKIE_NAME"]
+        );
+        assert_eq!(bundle["NPM_TOKEN"], "shared-npm-fixture");
     }
 
     #[test]
