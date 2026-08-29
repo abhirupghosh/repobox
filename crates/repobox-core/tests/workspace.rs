@@ -1,7 +1,9 @@
 use std::fs;
 
 use repobox_core::ErrorKind;
-use repobox_core::workspace::{self, BindingMode, SecretSource, StateEnvBinding, WorkspaceConfig};
+use repobox_core::workspace::{
+    self, BindingMode, SecretSource, StampRunnerConfig, StateEnvBinding, WorkspaceConfig,
+};
 use tempfile::tempdir;
 use uuid::Uuid;
 
@@ -75,10 +77,27 @@ fn parses_neura_manifest_fixture() {
     assert_eq!(config.state["blob"].default_mode, BindingMode::Off);
     assert_eq!(config.state["nats"].default_mode, BindingMode::Off);
 
-    // Round-trips through to_yaml/from_yaml with no loss.
+    assert_eq!(config.stamp_runner, None);
+    assert!(
+        !FIXTURE.contains("stamp_runner"),
+        "committed Neura fixture must omit stamp_runner"
+    );
+    assert!(
+        !FIXTURE.contains("stamp_runners"),
+        "committed Neura fixture must omit stamp_runners"
+    );
+
+    // Round-trips through to_yaml/from_yaml with no loss, and must not emit the
+    // omitted optional key (including as null) — old deny_unknown_fields
+    // parsers still have to load this text.
     let yaml = config.to_yaml().expect("serializes back to YAML");
+    assert!(
+        !yaml.contains("stamp_runner"),
+        "to_yaml must not emit stamp_runner when it is omitted: {yaml}"
+    );
     let reparsed = WorkspaceConfig::from_yaml(&yaml).expect("re-parses");
     assert_eq!(config, reparsed);
+    assert_eq!(reparsed.stamp_runner, None);
 }
 
 #[test]
@@ -277,4 +296,109 @@ fn rejects_invalid_state_env_name() {
     );
     let error = WorkspaceConfig::from_yaml(&manifest).expect_err("invalid state env name rejected");
     assert_eq!(error.code, "invalid_environment_variable");
+}
+
+fn with_stamp_runner(member: &str, package: &str) -> String {
+    format!("{BASE_MANIFEST}\nstamp_runner:\n  member: {member:?}\n  package: {package:?}\n")
+}
+
+#[test]
+fn stamp_runner_is_optional_and_round_trips_when_present() {
+    let config = WorkspaceConfig::from_yaml(&with_stamp_runner("backend", "demo-api"))
+        .expect("explicit stamp_runner parses");
+    let runner = config
+        .stamp_runner
+        .as_ref()
+        .expect("stamp_runner is present");
+    assert_eq!(runner.member, "backend");
+    assert_eq!(runner.package, "demo-api");
+
+    let yaml = config.to_yaml().expect("serializes");
+    assert!(yaml.contains("stamp_runner:"));
+    assert!(yaml.contains("member: backend"));
+    assert!(yaml.contains("package: demo-api"));
+    let reparsed = WorkspaceConfig::from_yaml(&yaml).expect("re-parses");
+    assert_eq!(config, reparsed);
+}
+
+#[test]
+fn omitted_stamp_runner_on_a_workspace_without_backend_still_parses() {
+    let manifest = BASE_MANIFEST
+        .replace("name: backend", "name: app")
+        .replace("member: backend", "member: app");
+    let config = WorkspaceConfig::from_yaml(&manifest)
+        .expect("omitted stamp_runner is not a parse-time default");
+    assert_eq!(config.stamp_runner, None);
+    assert_eq!(config.members[0].name, "app");
+    let yaml = config.to_yaml().expect("serializes");
+    assert!(!yaml.contains("stamp_runner"));
+}
+
+#[test]
+fn unknown_stamp_runners_key_and_unknown_inner_fields_fail_parse() {
+    assert_parse_rejected(&format!(
+        "{BASE_MANIFEST}\nstamp_runners:\n  member: backend\n  package: demo-api\n"
+    ));
+    assert_parse_rejected(&format!(
+        "{BASE_MANIFEST}\nstamp_runner:\n  member: backend\n  package: demo-api\n  uv_package: demo-api\n"
+    ));
+    assert_parse_rejected(&format!(
+        "{BASE_MANIFEST}\nstamp_runner:\n  member: backend\n  package: demo-api\n  interpreter: python\n"
+    ));
+    assert_parse_rejected(&format!(
+        "{BASE_MANIFEST}\nstamp_runner:\n  member: backend\n  package: demo-api\n  argv: [python]\n"
+    ));
+}
+
+#[test]
+fn stamp_runner_requires_both_member_and_package() {
+    assert_parse_rejected(&format!(
+        "{BASE_MANIFEST}\nstamp_runner:\n  member: backend\n"
+    ));
+    assert_parse_rejected(&format!(
+        "{BASE_MANIFEST}\nstamp_runner:\n  package: demo-api\n"
+    ));
+}
+
+#[test]
+fn stamp_runner_rejects_empty_or_unsafe_fields() {
+    for (member, package) in [
+        ("", "demo-api"),
+        ("   ", "demo-api"),
+        ("backend", ""),
+        ("backend", "   "),
+        ("backend", "demo/api"),
+        ("backend", "demo\\api"),
+        ("backend", "demo api"),
+        ("backend", "-demo-api"),
+        ("backend", "."),
+        ("backend", ".."),
+    ] {
+        let error = WorkspaceConfig::from_yaml(&with_stamp_runner(member, package))
+            .expect_err("unsafe stamp_runner is refused");
+        assert_eq!(error.code, "invalid_stamp_runner", "{member:?} {package:?}");
+        assert_eq!(error.kind, ErrorKind::Usage);
+    }
+}
+
+#[test]
+fn stamp_runner_unknown_member_uses_existing_reference_code() {
+    let error = WorkspaceConfig::from_yaml(&with_stamp_runner("ghost", "demo-api"))
+        .expect_err("unknown member is refused");
+    assert_eq!(error.code, "unknown_member_reference");
+    assert_eq!(error.kind, ErrorKind::Usage);
+}
+
+#[test]
+fn stamp_runner_config_parses_as_its_own_type() {
+    let runner: StampRunnerConfig =
+        serde_yaml_ng::from_str("member: backend\npackage: demo-api\n").expect("fragment parses");
+    assert_eq!(runner.member, "backend");
+    assert_eq!(runner.package, "demo-api");
+    assert!(
+        serde_yaml_ng::from_str::<StampRunnerConfig>(
+            "member: backend\npackage: demo-api\nargv: [python]\n"
+        )
+        .is_err()
+    );
 }

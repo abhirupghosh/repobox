@@ -16,7 +16,7 @@ use repobox_core::provider::DatabaseProvider;
 use repobox_core::runtime::RuntimeDriver;
 use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::state::EnvironmentStatus;
-use repobox_core::workspace::{StateBranchConfig, WorkspaceConfig};
+use repobox_core::workspace::{self, StateBranchConfig, WORKSPACE_FILE_NAME, WorkspaceConfig};
 use repobox_core::{ErrorKind, RepoboxError, Result};
 #[cfg(unix)]
 use repobox_process::configure_native_process_group;
@@ -480,6 +480,9 @@ async fn stop_project(
 }
 
 async fn init(cli: &Cli, output: &Output, repository: &Path, args: &InitArgs) -> Result<()> {
+    if args.workspace {
+        return init_workspace(cli, output, repository, args).await;
+    }
     let organization = if let Some(organization) = &args.organization {
         organization.clone()
     } else {
@@ -531,6 +534,34 @@ async fn init(cli: &Cli, output: &Output, repository: &Path, args: &InitArgs) ->
     }
 }
 
+async fn init_workspace(
+    cli: &Cli,
+    output: &Output,
+    repository: &Path,
+    args: &InitArgs,
+) -> Result<()> {
+    let result = initialize::initialize_workspace(repository, args, cli.dry_run).await?;
+    let message = format!(
+        "configured {}{}",
+        result.config_path.display(),
+        if cli.dry_run { " (dry run)" } else { "" }
+    );
+    if cli.dry_run {
+        output.human_or_data("init", &result, &message)
+    } else {
+        output.mutation(
+            "init",
+            &result,
+            &message,
+            None,
+            Some(
+                "workspace init writes a committed manifest; no atomic inverse is available"
+                    .to_owned(),
+            ),
+        )
+    }
+}
+
 async fn run_project(
     cli: &Cli,
     output: &Output,
@@ -552,6 +583,7 @@ async fn run_project(
                 database: vec![],
                 data: BootstrapChoice::Empty,
                 force: false,
+                workspace: false,
                 command: vec![],
             };
             init(cli, output, repository, &defaults).await?;
@@ -1853,14 +1885,15 @@ async fn config(
             output.data("config schema", &schema)
         }
         ConfigCommand::Validate(args) => {
-            let path = match args.path {
-                Some(path) => path,
-                None => ProjectContext::load(repository)?.config_path,
+            let path = config_validate_path(repository, args.path)?;
+            let version = if is_workspace_manifest_path(&path) {
+                WorkspaceConfig::load(&path)?.version
+            } else {
+                RepoboxConfig::load(&path)?.version
             };
-            let config = RepoboxConfig::load(&path)?;
             output.human_or_data(
                 "config validate",
-                &serde_json::json!({"valid": true, "path": path, "version": config.version}),
+                &serde_json::json!({"valid": true, "path": path, "version": version}),
                 &format!("{} is valid", path.display()),
             )
         }
@@ -1931,6 +1964,21 @@ async fn config(
             }
         }
     }
+}
+
+fn config_validate_path(repository: &Path, explicit: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return Ok(path);
+    }
+    if let Some(path) = workspace::discover(repository) {
+        return Ok(path);
+    }
+    Ok(ProjectContext::load(repository)?.config_path)
+}
+
+fn is_workspace_manifest_path(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name == WORKSPACE_FILE_NAME)
 }
 
 fn telemetry(cli: &Cli, output: &Output, command: TelemetryCommand) -> Result<()> {
@@ -2551,7 +2599,7 @@ fn help(output: &Output, args: &HelpArgs) -> Result<()> {
         ),
         "config" => (
             "config",
-            "`.repobox.yml` is strict and versioned. Use `config schema`, `config validate`, and RFC 7396 `config update --patch JSON`. Secrets never belong in the file.",
+            "`.repobox.yml` (project) and `repobox.workspace.yml` (workspace) are strict and versioned. Scaffold a workspace with `init --workspace`. Use `config schema`, `config schema --workspace`, `config validate` (discovers either file, or pass a path), and RFC 7396 `config update --patch JSON` for the project file. Secrets never belong in either file.",
         ),
         "exit-codes" => (
             "exit-codes",

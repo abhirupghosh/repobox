@@ -49,9 +49,9 @@ pub enum ColorChoice {
 
 #[derive(Clone, Debug, Subcommand)]
 pub enum Command {
-    /// Detect a repository and create .repobox.yml.
+    /// Detect a repository and create .repobox.yml, or scaffold a workspace manifest.
     #[command(
-        after_long_help = "EXAMPLES:\n  repobox init\n  repobox init --organization acme --database db=my-app --yes\n  repobox init --runtime native --organization acme -- node server.js"
+        after_long_help = "EXAMPLES:\n  repobox init\n  repobox init --organization acme --database db=my-app --yes\n  repobox init --runtime native --organization acme -- node server.js\n  repobox init --workspace"
     )]
     Init(InitArgs),
 
@@ -123,7 +123,7 @@ pub enum Command {
     /// Detect, validate, and update repository configuration.
     #[command(
         subcommand,
-        after_long_help = "EXAMPLES:\n  repobox config detect --json\n  repobox config validate"
+        after_long_help = "EXAMPLES:\n  repobox config detect --json\n  repobox config validate\n  repobox config validate repobox.workspace.yml"
     )]
     Config(ConfigCommand),
 
@@ -181,9 +181,13 @@ pub struct InitArgs {
     #[arg(long, default_value = "empty")]
     pub data: BootstrapChoice,
 
-    /// Replace an existing .repobox.yml.
+    /// Replace an existing `.repobox.yml` or `repobox.workspace.yml`.
     #[arg(long)]
     pub force: bool,
+
+    /// Scaffold `repobox.workspace.yml` instead of `.repobox.yml`.
+    #[arg(long, conflicts_with_all = ["runtime", "database", "command"])]
+    pub workspace: bool,
 
     /// Native command argv. Place after `--`.
     #[arg(last = true)]
@@ -614,9 +618,9 @@ pub enum ConfigCommand {
         after_long_help = "EXAMPLES:\n  repobox config schema --json\n  repobox config schema --workspace --json\n  repobox config schema --json | jq '.data'"
     )]
     Schema(ConfigSchemaArgs),
-    /// Validate a config file (defaults to discovered .repobox.yml).
+    /// Validate a project or workspace config file (defaults to discovered `repobox.workspace.yml` or `.repobox.yml`).
     #[command(
-        after_long_help = "EXAMPLES:\n  repobox config validate\n  repobox config validate ./fixtures/repobox.yml --json"
+        after_long_help = "EXAMPLES:\n  repobox config validate\n  repobox config validate ./fixtures/repobox.yml --json\n  repobox config validate repobox.workspace.yml"
     )]
     Validate(ConfigValidateArgs),
     /// Apply an RFC 7396 JSON Merge Patch atomically.
@@ -878,5 +882,37 @@ mod tests {
             "--no-input",
         ]);
         assert_eq!(args.local, ["web"]);
+    }
+
+    fn init_args(args: &[&str]) -> InitArgs {
+        match Cli::try_parse_from(args)
+            .expect("init invocation should parse")
+            .command
+        {
+            Some(Command::Init(args)) => args,
+            other => panic!("expected `init`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn init_workspace_flag_parses_without_organization_or_runtime() {
+        let args = init_args(&["repobox", "init", "--workspace"]);
+        assert!(args.workspace);
+        assert!(args.organization.is_none());
+        assert!(args.database.is_empty());
+        assert!(args.command.is_empty());
+    }
+
+    #[test]
+    fn init_workspace_conflicts_with_runtime_database_and_native_command() {
+        for args in [
+            &["repobox", "init", "--workspace", "--runtime", "native"][..],
+            &["repobox", "init", "--workspace", "--database", "db=app"][..],
+            &["repobox", "init", "--workspace", "--", "node", "server.js"][..],
+        ] {
+            let error = Cli::try_parse_from(args).expect_err("workspace init rejects v0.1 flags");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+            assert_eq!(error.exit_code(), 2);
+        }
     }
 }
