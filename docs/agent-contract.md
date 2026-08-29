@@ -170,6 +170,8 @@ Streams write one JSON object per line. `sequence` increases within the command 
 {"schema_version":1,"sequence":2,"timestamp":"2026-07-22T00:00:01Z","event":"log","data":{"service":"web","stream":"stdout","line":"ready"}}
 ```
 
+`--hosted modal` mutation streams also emit secret-free hosted events. `hosted_secret_plan` data is `{allowlisted_names, count}` — names only, never values. Companion events already on this path: `hosted_runtime` `{provider, sandbox_id, sandbox_name, workspace_id, host_id}`, `hosted_record_written` `{path_basename, launch_id, mode}`, `hosted_record_deleted` `{launch_id}`, and `hosted_checkout_lock` `{held}`.
+
 Diagnostics, progress, warnings, update notices, and errors use stderr. JSON errors have this minimum shape:
 
 ```json

@@ -260,8 +260,12 @@ impl RuntimeDriver for ModalRuntime {
         })
     }
 
-    async fn start(&self, _environment: &BTreeMap<String, String>, _detach: bool) -> Result<()> {
-        self.launch_stub_with_secrets(None).await.map(|_| ())
+    async fn start(&self, environment: &BTreeMap<String, String>, _detach: bool) -> Result<()> {
+        let overlay = overlay_secret_allowlist(environment);
+        let secret_file = write_hosted_secret_file(&self.paths, &overlay)?;
+        let result = self.launch_stub_with_secrets(Some(&secret_file)).await;
+        let _ = std::fs::remove_file(&secret_file);
+        result.map(|_| ())
     }
 
     async fn stop(&self) -> Result<()> {

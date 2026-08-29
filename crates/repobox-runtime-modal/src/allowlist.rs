@@ -255,6 +255,54 @@ mod tests {
         );
         let python = String::from_utf8(output.stdout).expect("utf-8 python allowlist json");
         assert_eq!(python.trim(), rust);
+
+        let sidecar = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/modal_sidecar.py");
+        let sidecar_output = Command::new("python3")
+            .args([
+                "-c",
+                "import importlib.util, json, sys; spec = importlib.util.spec_from_file_location('modal_sidecar', sys.argv[1]); module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module); print(json.dumps(sorted(module.SECRET_ALLOWLIST), separators=(',', ':')), end='')",
+                sidecar.to_str().expect("utf-8 sidecar path"),
+            ])
+            .output()
+            .expect("python3 can dump sidecar SECRET_ALLOWLIST");
+        assert!(
+            sidecar_output.status.success(),
+            "sidecar allowlist dump failed: {}",
+            String::from_utf8_lossy(&sidecar_output.stderr)
+        );
+        let sidecar_json =
+            String::from_utf8(sidecar_output.stdout).expect("utf-8 sidecar allowlist json");
+        assert_eq!(sidecar_json, rust);
+    }
+
+    #[test]
+    fn python_sidecar_from_dict_keeps_allowlist_and_database_url_only() {
+        let sidecar = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/modal_sidecar.py");
+        let output = Command::new("python3")
+            .args([
+                "-c",
+                "import importlib.util, json, sys; spec = importlib.util.spec_from_file_location('modal_sidecar', sys.argv[1]); module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module); names = ['NPM_TOKEN', 'DATABASE_URL', 'MODAL_TOKEN_SECRET', 'RAILWAY_TOKEN', 'UNRELATED']; print(json.dumps({name: module.accepted_from_dict(name) for name in names}, separators=(',', ':'), sort_keys=True), end='')",
+                sidecar.to_str().expect("utf-8 sidecar path"),
+            ])
+            .output()
+            .expect("python3 can evaluate sidecar accepted_from_dict");
+        assert!(
+            output.status.success(),
+            "sidecar accepted_from_dict failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let accepted: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("sidecar accepted json");
+        assert_eq!(
+            accepted,
+            serde_json::json!({
+                "DATABASE_URL": true,
+                "MODAL_TOKEN_SECRET": false,
+                "NPM_TOKEN": true,
+                "RAILWAY_TOKEN": false,
+                "UNRELATED": false
+            })
+        );
     }
 
     #[test]

@@ -26,6 +26,41 @@ DENY_EXACT = {
     "XATA_ORG_API_KEY",
 }
 
+try:
+    from allowlist import SECRET_ALLOWLIST
+except ImportError:
+    SECRET_ALLOWLIST = {
+        "WORKOS_API_KEY",
+        "WORKOS_CLIENT_ID",
+        "WORKOS_WEBHOOK_SECRET",
+        "WORKOS_SSO_REDIRECT_URI",
+        "WORKOS_SSO_PROVIDERS",
+        "SESSION_COOKIE_PASSWORD",
+        "INVITATION_TOKEN_HMAC_KEY",
+        "SEED_TOKEN_HMAC_KEY",
+        "BILLING_DEK_MASTER_KEY",
+        "SALESFORCE_OAUTH_STATE_HMAC_KEY",
+        "WORKOS_COOKIE_NAME",
+        "WORKOS_COOKIE_PASSWORD",
+        "NEXT_PUBLIC_WORKOS_REDIRECT_URI",
+        "PEPPER_API_URL",
+        "NEURA_API_BASE_URL",
+        "DEV_LOGIN_EMAIL",
+        "DEV_LOGIN_PASSWORD",
+        "E2E_TEST_EMAIL",
+        "E2E_TEST_PASSWORD",
+        "E2E_TEST_ORG_ID",
+        "HARNESS_REPO_TOKEN",
+        "GITHUB_TOKEN",
+        "NPM_TOKEN",
+    }
+
+
+def accepted_from_dict(name: str) -> bool:
+    if name in DENY_EXACT or name.startswith("RAILWAY_"):
+        return False
+    return name == "DATABASE_URL" or name in SECRET_ALLOWLIST
+
 
 def load_secret_dict() -> dict[str, str]:
     path = os.environ.get("REPOBOX_MODAL_SECRET_FILE")
@@ -42,11 +77,7 @@ def load_secret_dict() -> dict[str, str]:
             os.unlink(path)
         except OSError:
             pass
-    return {
-        key: value
-        for key, value in payload.items()
-        if key not in DENY_EXACT and not key.startswith("RAILWAY_")
-    }
+    return {key: value for key, value in payload.items() if accepted_from_dict(key)}
 
 
 def recover_sandbox_id(request: dict) -> str:
