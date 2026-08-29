@@ -493,6 +493,39 @@ else:
     path
 }
 
+fn fake_modal_sidecar_create_fails(repository: &Path) -> PathBuf {
+    let bin = repository.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let path = bin.join("modal-sidecar-create-fails");
+    fs::write(
+        &path,
+        r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+verb = sys.argv[1]
+request = json.load(sys.stdin)
+Path(__file__).with_suffix(".log").write_text(
+    Path(__file__).with_suffix(".log").read_text() + json.dumps({"verb": verb, **request}) + "\n"
+    if Path(__file__).with_suffix(".log").exists()
+    else json.dumps({"verb": verb, **request}) + "\n"
+)
+if verb == "reserve":
+    print(json.dumps({"ok": True, "verb": "reserve", "launch_id": request.get("launch_id"), "sandbox_name": request.get("sandbox_name")}))
+elif verb == "create":
+    print(json.dumps({"ok": False, "error": "create failed after Modal may have started"}))
+    sys.exit(1)
+elif verb == "terminate":
+    print(json.dumps({"ok": True, "verb": "terminate", "sandbox_id": None}))
+else:
+    print(json.dumps({"ok": False, "error": "unsupported verb"}))
+    sys.exit(1)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
 fn fake_sidecar_log(sidecar: &Path) -> Vec<serde_json::Value> {
     let log = sidecar.with_extension("log");
     let Ok(contents) = fs::read_to_string(log) else {
@@ -652,6 +685,37 @@ fn live_hosted_modal_up_fails_when_checkout_lock_is_held() {
     assert_stack_error(
         output.status.code().expect("process exited normally"),
         &envelope,
+        2,
+        repobox_core::stack_errors::StackErrorCode::HostedCheckoutLockHeld,
+    );
+}
+
+#[test]
+fn live_hosted_modal_keeps_lock_when_create_cleanup_is_unproven() {
+    let directory = hosted_workspace();
+    let sidecar = fake_modal_sidecar_create_fails(directory.path());
+    let output = isolated_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args(hosted_modal_up_args())
+        .output()
+        .unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_stack_error(
+        output.status.code().expect("process exited normally"),
+        &envelope,
+        2,
+        repobox_core::stack_errors::StackErrorCode::HostedSdkUnavailable,
+    );
+    assert_eq!(hosted_record_files(directory.path()).len(), 1);
+    let retry = isolated_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args(hosted_modal_up_args())
+        .output()
+        .unwrap();
+    let retry_envelope: serde_json::Value = serde_json::from_slice(&retry.stderr).unwrap();
+    assert_stack_error(
+        retry.status.code().expect("process exited normally"),
+        &retry_envelope,
         2,
         repobox_core::stack_errors::StackErrorCode::HostedCheckoutLockHeld,
     );
