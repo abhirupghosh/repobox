@@ -30,8 +30,8 @@ use repobox_runtime_compose::{
     ImageBindingService, generate_project,
 };
 use repobox_runtime_modal::{
-    HostedRuntimeSelector, ModalRuntime, extract_hosted_runtime, hosted_frontend_root,
-    overlay_secret_allowlist, refuse_frontend_npmrc, write_hosted_secret_file,
+    HostedRuntimeSelector, ModalRuntime, ensure_hosted_start_script, extract_hosted_runtime,
+    hosted_frontend_root, overlay_secret_allowlist, refuse_npmrc_tree, write_hosted_secret_file,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -828,10 +828,16 @@ async fn launch_hosted_modal_stub(
     table: &BindingTable,
     cancellation: &OperationCancellation,
 ) -> Result<()> {
-    refuse_frontend_npmrc(&resolve_hosted_frontend_root(context))?;
+    ensure_hosted_start_script(&context.workspace_root)?;
+    let frontend_root = resolve_hosted_frontend_root(context);
+    refuse_npmrc_tree(&context.workspace_root)?;
+    if frontend_root != context.workspace_root {
+        refuse_npmrc_tree(&frontend_root)?;
+    }
     let overlay = overlay_secret_allowlist(&hosted_secret_bundle(cancellation).await?);
     let secret_file = write_hosted_secret_file(&context.paths, &overlay)?;
     let launch = match hosted_modal_runtime(context, &table.environment)
+        .with_bake(resolve_hosted_frontend_root(context), hosted_db_mode(table))
         .launch_stub_with_secrets(Some(&secret_file))
         .await
     {
@@ -877,6 +883,26 @@ async fn launch_hosted_modal_stub(
             "host_id": launch.record.host_id,
         }),
     )?;
+    output.stream(
+        "hosted_image",
+        &serde_json::json!({
+            "cache_hit": launch.cache_hit,
+            "db_mode": launch.db_mode,
+            "stack": launch.stack,
+        }),
+    )?;
+    for (port, role) in [(8080_u16, "gateway"), (9000, "minio_presign")] {
+        if let Some(url) = launch.record.tunnels.get(&port.to_string()) {
+            output.stream(
+                "hosted_tunnel",
+                &serde_json::json!({
+                    "port": port,
+                    "role": role,
+                    "url": url,
+                }),
+            )?;
+        }
+    }
     output.stream_mutation(
         &plan,
         Some("repobox stack down".to_owned()),
@@ -918,6 +944,18 @@ fn read_injected_secret_bundle(path: &Path) -> Result<BTreeMap<String, String>> 
         StackErrorCode::SecretBundleFailed
             .error("hosted secret bundle file was not a JSON object of string names and values")
     })
+}
+
+fn hosted_db_mode(table: &BindingTable) -> &'static str {
+    if table
+        .bindings
+        .iter()
+        .any(|binding| binding.wire.name == "postgres" && binding.wire.mode == BindingMode::Branch)
+    {
+        "xata"
+    } else {
+        "postgres"
+    }
 }
 
 fn hosted_secret_assignments(names: &[String]) -> Vec<EnvAssignment> {
