@@ -53,6 +53,8 @@ pub enum StackErrorCode {
     HostedSdkUnavailable,
     HostedCheckoutLockHeld,
     HostedRecordPermission,
+    HostedSecretNotAllowlisted,
+    HostedNpmrcLiteralCredential,
 }
 
 impl StackErrorCode {
@@ -106,6 +108,8 @@ impl StackErrorCode {
         Self::HostedSdkUnavailable,
         Self::HostedCheckoutLockHeld,
         Self::HostedRecordPermission,
+        Self::HostedSecretNotAllowlisted,
+        Self::HostedNpmrcLiteralCredential,
     ];
 
     /// The stable `snake_case` value carried in a JSON error envelope.
@@ -161,6 +165,8 @@ impl StackErrorCode {
             Self::HostedSdkUnavailable => "hosted_sdk_unavailable",
             Self::HostedCheckoutLockHeld => "hosted_checkout_lock_held",
             Self::HostedRecordPermission => "hosted_record_permission",
+            Self::HostedSecretNotAllowlisted => "hosted_secret_not_allowlisted",
+            Self::HostedNpmrcLiteralCredential => "hosted_npmrc_literal_credential",
         }
     }
 
@@ -194,7 +200,9 @@ impl StackErrorCode {
             | Self::HostedSharedPostgresRefused
             | Self::HostedSdkUnavailable
             | Self::HostedCheckoutLockHeld
-            | Self::HostedRecordPermission => ErrorKind::Usage,
+            | Self::HostedRecordPermission
+            | Self::HostedSecretNotAllowlisted
+            | Self::HostedNpmrcLiteralCredential => ErrorKind::Usage,
             Self::SharedTemporalRefused
             | Self::MigrationAgainstSharedDataRefused
             | Self::RedisNeverShared
@@ -363,6 +371,12 @@ impl StackErrorCode {
             }
             Self::HostedRecordPermission => {
                 "Ensure the XDG hosted record directory is writable by this user, then retry `repobox stack up --hosted modal`."
+            }
+            Self::HostedSecretNotAllowlisted => {
+                "Remove the non-allowlisted secret or restore an env-ref whose name is in the hosted SECRET_ALLOWLIST, then retry `repobox stack up --hosted modal`."
+            }
+            Self::HostedNpmrcLiteralCredential => {
+                "Replace literal `_authToken`/`_auth`/`_password` values in the frontend `.npmrc` with `${NPM_TOKEN}`, then retry `repobox stack up --hosted modal`."
             }
         }
     }

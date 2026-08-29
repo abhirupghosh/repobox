@@ -1,5 +1,6 @@
 //! Hosted Modal runtime: reserved `--hosted modal` selector and stub lifecycle.
 
+mod allowlist;
 mod lock;
 mod record;
 mod sidecar;
@@ -16,8 +17,12 @@ use uuid::Uuid;
 
 use lock::CheckoutLock;
 use record::{delete_hosted_record, list_hosted_records};
-use sidecar::{IDLE_TIMEOUT_SECONDS, TTL_SECONDS, invoke};
+use sidecar::{IDLE_TIMEOUT_SECONDS, TTL_SECONDS, invoke, invoke_with_secret_file};
 
+pub use allowlist::{
+    SECRET_ALLOWLIST, SECRET_FILE_ENV, hosted_frontend_root, insert_database_url,
+    overlay_secret_allowlist, refuse_frontend_npmrc, write_hosted_secret_file,
+};
 pub use lock::CheckoutLock as HostedCheckoutLock;
 pub use record::{HostedRecord, record_path, write_hosted_record};
 
@@ -82,8 +87,15 @@ impl ModalRuntime {
     }
 
     pub async fn launch_stub(&self) -> Result<HostedLaunch> {
+        self.launch_stub_with_secrets(None).await
+    }
+
+    pub async fn launch_stub_with_secrets(
+        &self,
+        secret_file: Option<&Path>,
+    ) -> Result<HostedLaunch> {
         let lock = CheckoutLock::acquire(&self.paths, &self.checkout)?;
-        match self.create_reserved_sandbox().await {
+        match self.create_reserved_sandbox(secret_file).await {
             Ok(launch) => Ok(launch),
             Err(error) => {
                 if self.has_records().ok() == Some(false) {
@@ -116,7 +128,7 @@ impl ModalRuntime {
         Ok(deleted)
     }
 
-    async fn create_reserved_sandbox(&self) -> Result<HostedLaunch> {
+    async fn create_reserved_sandbox(&self, secret_file: Option<&Path>) -> Result<HostedLaunch> {
         let launch_id = Uuid::new_v4().to_string();
         let sandbox_name = format!("rbx-{launch_id}");
         let mut record =
@@ -132,7 +144,13 @@ impl ModalRuntime {
             let _ = delete_hosted_record(&path);
             return Err(error);
         }
-        match invoke("create", &sidecar_request(&launch_id, &record, None)).await {
+        match invoke_with_secret_file(
+            "create",
+            &sidecar_request(&launch_id, &record, None),
+            secret_file,
+        )
+        .await
+        {
             Ok(created) => {
                 let sandbox_id = created
                     .get("sandbox_id")
@@ -242,8 +260,12 @@ impl RuntimeDriver for ModalRuntime {
         })
     }
 
-    async fn start(&self, _environment: &BTreeMap<String, String>, _detach: bool) -> Result<()> {
-        self.launch_stub().await.map(|_| ())
+    async fn start(&self, environment: &BTreeMap<String, String>, _detach: bool) -> Result<()> {
+        let overlay = overlay_secret_allowlist(environment);
+        let secret_file = write_hosted_secret_file(&self.paths, &overlay)?;
+        let result = self.launch_stub_with_secrets(Some(&secret_file)).await;
+        let _ = std::fs::remove_file(&secret_file);
+        result.map(|_| ())
     }
 
     async fn stop(&self) -> Result<()> {

@@ -461,32 +461,45 @@ fn assert_stack_error(
     assert_eq!(envelope["error"]["suggestion"], code.suggestion());
 }
 
+const FAKE_SIDECAR_PRELUDE: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+verb = sys.argv[1]
+request = json.load(sys.stdin)
+secret_file = os.environ.get("REPOBOX_MODAL_SECRET_FILE")
+secret_names = []
+secret_mode = None
+if secret_file:
+    secret_mode = os.stat(secret_file).st_mode & 0o777
+    with open(secret_file, encoding="utf-8") as handle:
+        payload = json.load(handle)
+    if isinstance(payload, dict):
+        secret_names = sorted(payload)
+    os.unlink(secret_file)
+entry = {"verb": verb, **request, "secret_names": secret_names, "secret_mode": secret_mode}
+log = Path(__file__).with_suffix(".log")
+log.write_text((log.read_text() if log.exists() else "") + json.dumps(entry) + "\n")
+"#;
+
 fn fake_modal_sidecar(repository: &Path) -> PathBuf {
     let bin = repository.join("bin");
     fs::create_dir_all(&bin).unwrap();
     let path = bin.join("modal-sidecar");
     fs::write(
         &path,
-        r#"#!/usr/bin/env python3
-import json, sys
-from pathlib import Path
-verb = sys.argv[1]
-request = json.load(sys.stdin)
-Path(__file__).with_suffix(".log").write_text(
-    Path(__file__).with_suffix(".log").read_text() + json.dumps({"verb": verb, **request}) + "\n"
-    if Path(__file__).with_suffix(".log").exists()
-    else json.dumps({"verb": verb, **request}) + "\n"
-)
+        format!(
+            r#"{FAKE_SIDECAR_PRELUDE}
 if verb == "reserve":
-    print(json.dumps({"ok": True, "verb": "reserve", "launch_id": request.get("launch_id"), "sandbox_name": request.get("sandbox_name")}))
+    print(json.dumps({{"ok": True, "verb": "reserve", "launch_id": request.get("launch_id"), "sandbox_name": request.get("sandbox_name")}}))
 elif verb == "create":
-    print(json.dumps({"ok": True, "verb": "create", "sandbox_id": "sb-stub", "sandbox_name": request.get("sandbox_name")}))
+    print(json.dumps({{"ok": True, "verb": "create", "sandbox_id": "sb-stub", "sandbox_name": request.get("sandbox_name")}}))
 elif verb == "terminate":
-    print(json.dumps({"ok": True, "verb": "terminate", "sandbox_id": request.get("sandbox_id")}))
+    print(json.dumps({{"ok": True, "verb": "terminate", "sandbox_id": request.get("sandbox_id")}}))
 else:
-    print(json.dumps({"ok": False, "error": "unsupported verb"}))
+    print(json.dumps({{"ok": False, "error": "unsupported verb"}}))
     sys.exit(1)
-"#,
+"#
+        ),
     )
     .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -499,27 +512,20 @@ fn fake_modal_sidecar_create_fails(repository: &Path) -> PathBuf {
     let path = bin.join("modal-sidecar-create-fails");
     fs::write(
         &path,
-        r#"#!/usr/bin/env python3
-import json, sys
-from pathlib import Path
-verb = sys.argv[1]
-request = json.load(sys.stdin)
-Path(__file__).with_suffix(".log").write_text(
-    Path(__file__).with_suffix(".log").read_text() + json.dumps({"verb": verb, **request}) + "\n"
-    if Path(__file__).with_suffix(".log").exists()
-    else json.dumps({"verb": verb, **request}) + "\n"
-)
+        format!(
+            r#"{FAKE_SIDECAR_PRELUDE}
 if verb == "reserve":
-    print(json.dumps({"ok": True, "verb": "reserve", "launch_id": request.get("launch_id"), "sandbox_name": request.get("sandbox_name")}))
+    print(json.dumps({{"ok": True, "verb": "reserve", "launch_id": request.get("launch_id"), "sandbox_name": request.get("sandbox_name")}}))
 elif verb == "create":
-    print(json.dumps({"ok": False, "error": "create failed after Modal may have started"}))
+    print(json.dumps({{"ok": False, "error": "create failed after Modal may have started"}}))
     sys.exit(1)
 elif verb == "terminate":
-    print(json.dumps({"ok": True, "verb": "terminate", "sandbox_id": None}))
+    print(json.dumps({{"ok": True, "verb": "terminate", "sandbox_id": None}}))
 else:
-    print(json.dumps({"ok": False, "error": "unsupported verb"}))
+    print(json.dumps({{"ok": False, "error": "unsupported verb"}}))
     sys.exit(1)
-"#,
+"#
+        ),
     )
     .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -565,6 +571,19 @@ fn plant_local_stack_state(hosted_record: &Path) {
 }"#,
     )
     .unwrap();
+}
+
+fn plant_hosted_secret_bundle(repository: &Path, bundle: serde_json::Value) -> PathBuf {
+    let path = repository.join("hosted-secret-bundle.json");
+    fs::write(&path, serde_json::to_vec(&bundle).unwrap()).unwrap();
+    path
+}
+
+fn isolated_hosted_command(repository: &Path) -> Command {
+    let bundle = plant_hosted_secret_bundle(repository, serde_json::json!({}));
+    let mut command = isolated_command(repository);
+    command.env("REPOBOX_MODAL_SECRET_BUNDLE_FILE", bundle);
+    command
 }
 
 fn hosted_workspace() -> tempfile::TempDir {
@@ -630,7 +649,7 @@ fn event_names(events: &[serde_json::Value]) -> Vec<&str> {
 fn live_hosted_modal_up_launches_stub_without_compose() {
     let directory = hosted_workspace();
     let sidecar = fake_modal_sidecar(directory.path());
-    let output = isolated_command(directory.path())
+    let output = isolated_hosted_command(directory.path())
         .env("REPOBOX_MODAL_SIDECAR", &sidecar)
         .args(hosted_modal_up_args())
         .output()
@@ -646,6 +665,16 @@ fn live_hosted_modal_up_launches_stub_without_compose() {
     assert!(names.contains(&"hosted_runtime"));
     assert!(names.contains(&"hosted_record_written"));
     assert!(names.contains(&"hosted_checkout_lock"));
+    assert!(names.contains(&"hosted_secret_plan"));
+    let secret_plan = events
+        .iter()
+        .find(|event| event["event"] == "hosted_secret_plan")
+        .expect("hosted_secret_plan");
+    assert_eq!(secret_plan["data"]["count"], 0);
+    assert_eq!(
+        secret_plan["data"]["allowlisted_names"],
+        serde_json::json!([])
+    );
     let records = hosted_record_files(directory.path());
     assert_eq!(records.len(), 1);
     assert_eq!(
@@ -670,12 +699,12 @@ fn live_hosted_modal_up_launches_stub_without_compose() {
 fn live_hosted_modal_up_fails_when_checkout_lock_is_held() {
     let directory = hosted_workspace();
     let sidecar = fake_modal_sidecar(directory.path());
-    isolated_command(directory.path())
+    isolated_hosted_command(directory.path())
         .env("REPOBOX_MODAL_SIDECAR", &sidecar)
         .args(hosted_modal_up_args())
         .assert()
         .success();
-    let output = isolated_command(directory.path())
+    let output = isolated_hosted_command(directory.path())
         .env("REPOBOX_MODAL_SIDECAR", &sidecar)
         .args(hosted_modal_up_args())
         .output()
@@ -694,7 +723,7 @@ fn live_hosted_modal_up_fails_when_checkout_lock_is_held() {
 fn live_hosted_modal_keeps_lock_when_create_cleanup_is_unproven() {
     let directory = hosted_workspace();
     let sidecar = fake_modal_sidecar_create_fails(directory.path());
-    let output = isolated_command(directory.path())
+    let output = isolated_hosted_command(directory.path())
         .env("REPOBOX_MODAL_SIDECAR", &sidecar)
         .args(hosted_modal_up_args())
         .output()
@@ -707,7 +736,7 @@ fn live_hosted_modal_keeps_lock_when_create_cleanup_is_unproven() {
         repobox_core::stack_errors::StackErrorCode::HostedSdkUnavailable,
     );
     assert_eq!(hosted_record_files(directory.path()).len(), 1);
-    let retry = isolated_command(directory.path())
+    let retry = isolated_hosted_command(directory.path())
         .env("REPOBOX_MODAL_SIDECAR", &sidecar)
         .args(hosted_modal_up_args())
         .output()
@@ -725,13 +754,13 @@ fn live_hosted_modal_keeps_lock_when_create_cleanup_is_unproven() {
 fn live_hosted_modal_down_deletes_records() {
     let directory = hosted_workspace();
     let sidecar = fake_modal_sidecar(directory.path());
-    isolated_command(directory.path())
+    isolated_hosted_command(directory.path())
         .env("REPOBOX_MODAL_SIDECAR", &sidecar)
         .args(hosted_modal_up_args())
         .assert()
         .success();
     assert_eq!(hosted_record_files(directory.path()).len(), 1);
-    let output = isolated_command(directory.path())
+    let output = isolated_hosted_command(directory.path())
         .env("REPOBOX_MODAL_SIDECAR", &sidecar)
         .args([
             "stack",
@@ -765,7 +794,7 @@ fn live_hosted_modal_down_deletes_records() {
 fn live_hosted_modal_down_terminates_reservation_without_sandbox_id() {
     let directory = hosted_workspace();
     let sidecar = fake_modal_sidecar(directory.path());
-    isolated_command(directory.path())
+    isolated_hosted_command(directory.path())
         .env("REPOBOX_MODAL_SIDECAR", &sidecar)
         .args(hosted_modal_up_args())
         .assert()
@@ -776,7 +805,7 @@ fn live_hosted_modal_down_terminates_reservation_without_sandbox_id() {
         serde_json::from_slice(&fs::read(&records[0]).unwrap()).unwrap();
     record["sandbox_id"] = serde_json::Value::Null;
     fs::write(&records[0], serde_json::to_vec_pretty(&record).unwrap()).unwrap();
-    let output = isolated_command(directory.path())
+    let output = isolated_hosted_command(directory.path())
         .env("REPOBOX_MODAL_SIDECAR", &sidecar)
         .args([
             "stack",
@@ -813,7 +842,7 @@ fn live_hosted_modal_down_terminates_reservation_without_sandbox_id() {
 fn live_hosted_modal_down_also_clears_coexisting_local_stack_state() {
     let directory = hosted_workspace();
     let sidecar = fake_modal_sidecar(directory.path());
-    isolated_command(directory.path())
+    isolated_hosted_command(directory.path())
         .env("REPOBOX_MODAL_SIDECAR", &sidecar)
         .args(hosted_modal_up_args())
         .assert()
@@ -828,7 +857,7 @@ fn live_hosted_modal_down_also_clears_coexisting_local_stack_state() {
         .join("stack/state.json");
     plant_local_stack_state(&records[0]);
     assert!(state_path.exists());
-    let output = isolated_command(directory.path())
+    let output = isolated_hosted_command(directory.path())
         .env("REPOBOX_MODAL_SIDECAR", &sidecar)
         .args([
             "stack",
@@ -859,7 +888,7 @@ fn live_hosted_modal_down_also_clears_coexisting_local_stack_state() {
 #[test]
 fn live_hosted_modal_up_fails_when_uv_is_missing() {
     let directory = hosted_workspace();
-    let output = isolated_command(directory.path())
+    let output = isolated_hosted_command(directory.path())
         .env("PATH", directory.path().join("bin"))
         .env_remove("REPOBOX_MODAL_SIDECAR")
         .args(hosted_modal_up_args())
@@ -891,6 +920,10 @@ fn live_hosted_modal_up_fails_when_uv_is_missing() {
 fn live_hosted_modal_branch_postgres_fails_closed_before_xata() {
     let directory = hosted_workspace();
     let output = without_xata_credentials(directory.path())
+        .env(
+            "REPOBOX_MODAL_SECRET_BUNDLE_FILE",
+            plant_hosted_secret_bundle(directory.path(), serde_json::json!({})),
+        )
         .env("PATH", directory.path().join("bin"))
         .env_remove("REPOBOX_MODAL_SIDECAR")
         .args([
@@ -924,6 +957,10 @@ fn live_hosted_modal_branch_postgres_launches_stub_without_xata() {
     let directory = hosted_workspace();
     let sidecar = fake_modal_sidecar(directory.path());
     let output = without_xata_credentials(directory.path())
+        .env(
+            "REPOBOX_MODAL_SECRET_BUNDLE_FILE",
+            plant_hosted_secret_bundle(directory.path(), serde_json::json!({})),
+        )
         .env("REPOBOX_MODAL_SIDECAR", &sidecar)
         .args([
             "stack",
@@ -951,6 +988,180 @@ fn live_hosted_modal_branch_postgres_launches_stub_without_xata() {
     let names = event_names(&events);
     assert!(names.contains(&"hosted_runtime"));
     assert_eq!(hosted_record_files(directory.path()).len(), 1);
+}
+
+fn assert_no_secret_fixtures(output: &std::process::Output, extra: &[&str]) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for fixture in extra {
+        assert!(!stdout.contains(fixture), "stdout leaked a secret fixture");
+        assert!(!stderr.contains(fixture), "stderr leaked a secret fixture");
+    }
+}
+
+#[test]
+fn live_hosted_modal_secret_plan_filters_deny_list_and_unlinks_file() {
+    let directory = hosted_workspace();
+    let sidecar = fake_modal_sidecar(directory.path());
+    let bundle = serde_json::json!({
+        "WORKOS_API_KEY": "allowlisted-workos-fixture",
+        "NPM_TOKEN": "allowlisted-npm-fixture",
+        "MODAL_TOKEN_ID": "denied-modal-id-fixture",
+        "MODAL_TOKEN_SECRET": "denied-modal-secret-fixture",
+        "INFISICAL_TOKEN": "denied-infisical-token-fixture",
+        "RAILWAY_TOKEN": "denied-railway-token-fixture",
+        "XATA_ORG_API_KEY": "denied-xata-org-fixture",
+        "DATABASE_URL": "postgres://denied-bundle.example/db"
+    });
+    let fixtures = [
+        "allowlisted-workos-fixture",
+        "allowlisted-npm-fixture",
+        "denied-modal-id-fixture",
+        "denied-modal-secret-fixture",
+        "denied-infisical-token-fixture",
+        "denied-railway-token-fixture",
+        "denied-xata-org-fixture",
+        "postgres://denied-bundle.example/db",
+    ];
+    let output = isolated_command(directory.path())
+        .env(
+            "REPOBOX_MODAL_SECRET_BUNDLE_FILE",
+            plant_hosted_secret_bundle(directory.path(), bundle),
+        )
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args(hosted_modal_up_args())
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_no_secret_fixtures(&output, &fixtures);
+    let events = jsonl_events(&output.stdout);
+    let secret_plan = events
+        .iter()
+        .find(|event| event["event"] == "hosted_secret_plan")
+        .expect("hosted_secret_plan");
+    assert_eq!(
+        secret_plan["data"]["allowlisted_names"],
+        serde_json::json!(["NPM_TOKEN", "WORKOS_API_KEY"])
+    );
+    assert_eq!(secret_plan["data"]["count"], 2);
+    let plan = events
+        .iter()
+        .find(|event| event["event"] == "plan")
+        .expect("plan");
+    let assignments = plan["data"]["environment_variables"]
+        .as_array()
+        .expect("environment_variables");
+    let assignment_names: Vec<&str> = assignments
+        .iter()
+        .filter_map(|row| row["name"].as_str())
+        .collect();
+    assert_eq!(assignment_names, ["NPM_TOKEN", "WORKOS_API_KEY"]);
+    assert!(
+        assignments
+            .iter()
+            .all(|row| row["secret"].as_bool() == Some(true))
+    );
+    assert!(assignments.iter().all(|row| row.get("value").is_none()));
+    let create = fake_sidecar_log(&sidecar)
+        .into_iter()
+        .find(|entry| entry["verb"] == "create")
+        .expect("create invoked");
+    assert_eq!(
+        create["secret_names"],
+        serde_json::json!(["NPM_TOKEN", "WORKOS_API_KEY"])
+    );
+    assert_eq!(create["secret_mode"].as_u64(), Some(0o600));
+    let serialized = serde_json::to_string(&create).unwrap();
+    for fixture in fixtures {
+        assert!(!serialized.contains(fixture));
+    }
+    let cache = isolated_paths(directory.path())
+        .cache_dir
+        .join("hosted/modal");
+    if cache.exists() {
+        let leftovers = fs::read_dir(&cache)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("secrets-"))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+}
+
+#[test]
+fn live_hosted_modal_refuses_literal_npmrc_credential() {
+    let directory = hosted_workspace();
+    let sidecar = fake_modal_sidecar(directory.path());
+    let frontend = directory.path().join("frontend-checkout");
+    fs::create_dir_all(&frontend).unwrap();
+    fs::write(
+        frontend.join(".npmrc"),
+        "//npm.pkg.github.com/:_authToken=literal-fixture-not-a-credential\n",
+    )
+    .unwrap();
+    let output = isolated_hosted_command(directory.path())
+        .env("NEURA_MODAL_FRONTEND_ROOT", &frontend)
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args(hosted_modal_up_args())
+        .output()
+        .unwrap();
+    assert!(output.stdout.is_empty());
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_stack_error(
+        output.status.code().expect("process exited normally"),
+        &envelope,
+        2,
+        repobox_core::stack_errors::StackErrorCode::HostedNpmrcLiteralCredential,
+    );
+    assert_no_secret_fixtures(&output, &["literal-fixture-not-a-credential"]);
+    assert!(hosted_record_files(directory.path()).is_empty());
+}
+
+#[test]
+fn live_hosted_modal_accepts_npmrc_env_ref() {
+    let directory = hosted_workspace();
+    let sidecar = fake_modal_sidecar(directory.path());
+    let frontend = directory.path().join("frontend-checkout");
+    fs::create_dir_all(&frontend).unwrap();
+    fs::write(
+        frontend.join(".npmrc"),
+        "//npm.pkg.github.com/:_authToken=${NPM_TOKEN}\n# comment mentions _password=ignored\n",
+    )
+    .unwrap();
+    let output = isolated_command(directory.path())
+        .env("NEURA_MODAL_FRONTEND_ROOT", &frontend)
+        .env(
+            "REPOBOX_MODAL_SECRET_BUNDLE_FILE",
+            plant_hosted_secret_bundle(
+                directory.path(),
+                serde_json::json!({ "NPM_TOKEN": "allowlisted-npm-fixture" }),
+            ),
+        )
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args(hosted_modal_up_args())
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_no_secret_fixtures(&output, &["allowlisted-npm-fixture"]);
+    let events = jsonl_events(&output.stdout);
+    let secret_plan = events
+        .iter()
+        .find(|event| event["event"] == "hosted_secret_plan")
+        .expect("hosted_secret_plan");
+    assert_eq!(
+        secret_plan["data"]["allowlisted_names"],
+        serde_json::json!(["NPM_TOKEN"])
+    );
 }
 
 #[test]
