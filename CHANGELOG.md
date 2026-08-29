@@ -6,6 +6,18 @@ All notable changes to Repobox will be documented here.
 
 ### Added
 
+- Optional `stamp_runner: { member, package }` on `repobox.workspace.yml`.
+  Identity stamps no longer discover `neura-api` by scraping
+  `apps/api/pyproject.toml`. Omitted `stamp_runner` still stamps Neura
+  after a fail-closed `uv.lock` editable-package proof. Adding the key to
+  Neura is not required (old binaries `deny_unknown_fields`).
+- `repobox init --workspace` scaffolds `repobox.workspace.yml`, returns one
+  `stack up` dry-run plan, and does not need PlanetScale `--organization`.
+  `config validate` and `repobox help config` load the workspace manifest.
+  `EXAMPLES:` includes `repobox init --workspace`.
+- `docs/agent-onboarding.md`: recipe for agents to draft a workspace
+  manifest, iterate dry-run plans, and write a 1.2.0 `TESTING-WITH-REPOBOX.md`.
+
 - `--hosted modal` injects allowlisted Infisical `/api` and `/frontend` names
   into the stub sandbox through a mode-0600 `REPOBOX_MODAL_SECRET_FILE`. Literal
   frontend `.npmrc` `_authToken`/`_auth`/`_password` values are refused.
