@@ -31,8 +31,7 @@ use repobox_runtime_compose::{
 };
 use repobox_runtime_modal::{
     HostedRuntimeSelector, ModalRuntime, ensure_hosted_start_script, extract_hosted_runtime,
-    hosted_frontend_root, overlay_secret_allowlist, refuse_frontend_npmrc,
-    write_hosted_secret_file,
+    hosted_frontend_root, overlay_secret_allowlist, refuse_npmrc_tree, write_hosted_secret_file,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -830,7 +829,11 @@ async fn launch_hosted_modal_stub(
     cancellation: &OperationCancellation,
 ) -> Result<()> {
     ensure_hosted_start_script(&context.workspace_root)?;
-    refuse_frontend_npmrc(&resolve_hosted_frontend_root(context))?;
+    let frontend_root = resolve_hosted_frontend_root(context);
+    refuse_npmrc_tree(&context.workspace_root)?;
+    if frontend_root != context.workspace_root {
+        refuse_npmrc_tree(&frontend_root)?;
+    }
     let overlay = overlay_secret_allowlist(&hosted_secret_bundle(cancellation).await?);
     let secret_file = write_hosted_secret_file(&context.paths, &overlay)?;
     let launch = match hosted_modal_runtime(context, &table.environment)

@@ -34,6 +34,7 @@ IGNORE_PATTERNS = [
     "**/.ssh/**",
     "**/.docker/config.json",
     "**/credentials.json",
+    "**/.npmrc",
 ]
 
 GATE_SQL_FILENAMES = ("sandbox_rls_gate.sql", "sandbox_tenant_probe.sql")
@@ -111,6 +112,11 @@ def build_image(modal, repo_root: Path, frontend_root: Path, db_mode: str, stack
         .add_local_dir(frontend_root, "/workspace/neura-frontend", ignore=IGNORE_PATTERNS)
         .add_local_file(start_script(repo_root), "/workspace/start.sh")
     )
+    frontend_npmrc = frontend_root / ".npmrc"
+    if frontend_npmrc.is_file():
+        image = image.add_local_file(
+            frontend_npmrc, "/workspace/neura-frontend/.npmrc"
+        )
     for host_path, image_path in gate_sql_files(repo_root, stack):
         image = image.add_local_file(host_path, image_path)
     return image
