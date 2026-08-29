@@ -111,9 +111,75 @@ pub fn hosted_frontend_root(
         .join("neura-frontend")
 }
 
+const NPMRC_WALK_SKIP: &[&str] = &[
+    ".git",
+    ".next",
+    ".venv",
+    "node_modules",
+    "dist",
+    "target",
+    "__pycache__",
+    ".turbo",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".claude",
+];
+
 pub fn refuse_frontend_npmrc(frontend_root: &Path) -> Result<()> {
-    let npmrc = frontend_root.join(".npmrc");
-    let text = match fs::read_to_string(&npmrc) {
+    refuse_npmrc_file(&frontend_root.join(".npmrc"))
+}
+
+/// Refuse literal credentials in every `.npmrc` under `root`, not only the root file.
+pub fn refuse_npmrc_tree(root: &Path) -> Result<()> {
+    if !root.is_dir() {
+        return Ok(());
+    }
+    walk_npmrc_tree(root)
+}
+
+fn walk_npmrc_tree(dir: &Path) -> Result<()> {
+    refuse_npmrc_file(&dir.join(".npmrc"))?;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(StackErrorCode::HostedRecordPermission.error(format!(
+                "could not scan `{dir}` for `.npmrc` files: {error}",
+                dir = dir.display()
+            )));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            StackErrorCode::HostedRecordPermission.error(format!(
+                "could not scan `{dir}` for `.npmrc` files: {error}",
+                dir = dir.display()
+            ))
+        })?;
+        let file_type = entry.file_type().map_err(|error| {
+            StackErrorCode::HostedRecordPermission.error(format!(
+                "could not scan `{dir}` for `.npmrc` files: {error}",
+                dir = dir.display()
+            ))
+        })?;
+        if file_type.is_symlink() || !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        if NPMRC_WALK_SKIP
+            .iter()
+            .any(|skip| name.as_os_str() == std::ffi::OsStr::new(skip))
+        {
+            continue;
+        }
+        walk_npmrc_tree(&entry.path())?;
+    }
+    Ok(())
+}
+
+fn refuse_npmrc_file(npmrc: &Path) -> Result<()> {
+    let text = match fs::read_to_string(npmrc) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
@@ -227,7 +293,7 @@ fn secret_file_io(error: std::io::Error) -> RepoboxError {
 mod tests {
     use super::{
         SECRET_ALLOWLIST, env_ref_name, hosted_frontend_root, insert_database_url,
-        is_denied_secret, overlay_secret_allowlist, refuse_frontend_npmrc,
+        is_denied_secret, overlay_secret_allowlist, refuse_frontend_npmrc, refuse_npmrc_tree,
         write_hosted_secret_file,
     };
     use repobox_core::paths::RepoboxPaths;
@@ -462,6 +528,24 @@ mod tests {
         refuse_frontend_npmrc(directory.path()).expect("no npmrc");
     }
 
+    #[test]
+    fn nested_literal_npmrc_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let nested = directory.path().join("packages/pkg");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(
+            nested.join(".npmrc"),
+            "//npm.pkg.github.com/:_authToken=nested-literal-fixture\n",
+        )
+        .unwrap();
+        let error = refuse_npmrc_tree(directory.path()).unwrap_err();
+        assert_eq!(
+            error.code,
+            StackErrorCode::HostedNpmrcLiteralCredential.code()
+        );
+        assert!(!error.message.contains("nested-literal-fixture"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn unreadable_npmrc_is_not_treated_as_absent() {
@@ -473,6 +557,54 @@ mod tests {
         fs::set_permissions(&npmrc, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(error.code, StackErrorCode::HostedRecordPermission.code());
         assert!(!error.message.contains("should-not-skip"));
+    }
+
+    #[test]
+    fn image_bake_copies_certified_ignore_patterns_and_skips_secrets() {
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/image.py");
+        let output = python3()
+            .args([
+                "-c",
+                "import importlib.util, json, sys; spec = importlib.util.spec_from_file_location('image', sys.argv[1]); module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module); print(json.dumps({'ignore': module.IGNORE_PATTERNS, 'apt': list(module.APT_PACKAGES), 'pg': module.PG_MAJOR}, separators=(',', ':')), end='')",
+                script.to_str().expect("utf-8 image path"),
+            ])
+            .output()
+            .expect("python3 can load image.py");
+        assert!(
+            output.status.success(),
+            "image.py import failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("image.py json");
+        let ignore = parsed["ignore"]
+            .as_array()
+            .expect("ignore")
+            .iter()
+            .filter_map(|value| value.as_str())
+            .collect::<Vec<_>>();
+        assert!(ignore.contains(&"**/.modal-neura-sandbox*.json"));
+        assert!(ignore.contains(&"**/.git/**"));
+        assert!(ignore.contains(&"**/.env"));
+        assert!(ignore.contains(&"**/.env.*"));
+        assert!(ignore.contains(&"**/.aws/credentials"));
+        assert!(ignore.contains(&"**/.netrc"));
+        assert!(ignore.contains(&"**/credentials.json"));
+        assert!(ignore.contains(&"**/.npmrc"));
+        let apt = parsed["apt"]
+            .as_array()
+            .expect("apt")
+            .iter()
+            .filter_map(|value| value.as_str())
+            .collect::<Vec<_>>();
+        assert!(apt.contains(&"nginx"));
+        assert!(apt.contains(&"redis-server"));
+        assert_eq!(parsed["pg"], "18");
+        let source = fs::read_to_string(&script).expect("read image.py");
+        assert!(source.contains("/workspace/neura-frontend/.npmrc"));
+        assert!(!source.contains("Secret.from_dict"));
+        assert!(!source.contains("_authToken"));
+        assert!(!source.contains("dev_login_url"));
     }
 
     #[test]
