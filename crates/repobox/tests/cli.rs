@@ -492,7 +492,7 @@ fn fake_modal_sidecar(repository: &Path) -> PathBuf {
 if verb == "reserve":
     print(json.dumps({{"ok": True, "verb": "reserve", "launch_id": request.get("launch_id"), "sandbox_name": request.get("sandbox_name")}}))
 elif verb == "create":
-    print(json.dumps({{"ok": True, "verb": "create", "sandbox_id": "sb-stub", "sandbox_name": request.get("sandbox_name")}}))
+    print(json.dumps({{"ok": True, "verb": "create", "sandbox_id": "sb-stub", "sandbox_name": request.get("sandbox_name"), "cache_hit": False, "db_mode": request.get("db_mode") or "postgres", "stack": request.get("stack") or "full", "tunnels": {{"8080": "https://gateway.example.modal.host?drop=1", "9000": "https://minio.example.modal.host?drop=2"}}}}))
 elif verb == "terminate":
     print(json.dumps({{"ok": True, "verb": "terminate", "sandbox_id": request.get("sandbox_id")}}))
 else:
@@ -593,6 +593,9 @@ fn hosted_workspace() -> tempfile::TempDir {
         directory.path().join("repobox.workspace.yml"),
     )
     .unwrap();
+    let scripts = directory.path().join("scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    fs::write(scripts.join("modal_neura_start.sh"), "#!/bin/bash\n").unwrap();
     directory
 }
 
@@ -666,6 +669,8 @@ fn live_hosted_modal_up_launches_stub_without_compose() {
     assert!(names.contains(&"hosted_record_written"));
     assert!(names.contains(&"hosted_checkout_lock"));
     assert!(names.contains(&"hosted_secret_plan"));
+    assert!(names.contains(&"hosted_image"));
+    assert!(names.contains(&"hosted_tunnel"));
     let secret_plan = events
         .iter()
         .find(|event| event["event"] == "hosted_secret_plan")
@@ -675,6 +680,34 @@ fn live_hosted_modal_up_launches_stub_without_compose() {
         secret_plan["data"]["allowlisted_names"],
         serde_json::json!([])
     );
+    let image = events
+        .iter()
+        .find(|event| event["event"] == "hosted_image")
+        .expect("hosted_image");
+    assert_eq!(image["data"]["cache_hit"], false);
+    assert_eq!(image["data"]["db_mode"], "postgres");
+    assert_eq!(image["data"]["stack"], "full");
+    assert!(image["data"].get("layers").is_none());
+    let tunnels: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|event| event["event"] == "hosted_tunnel")
+        .collect();
+    assert_eq!(tunnels.len(), 2);
+    assert_eq!(tunnels[0]["data"]["port"], 8080);
+    assert_eq!(tunnels[0]["data"]["role"], "gateway");
+    assert_eq!(
+        tunnels[0]["data"]["url"],
+        "https://gateway.example.modal.host"
+    );
+    assert_eq!(tunnels[1]["data"]["port"], 9000);
+    assert_eq!(tunnels[1]["data"]["role"], "minio_presign");
+    assert_eq!(
+        tunnels[1]["data"]["url"],
+        "https://minio.example.modal.host"
+    );
+    let serialized_events = serde_json::to_string(&events).unwrap();
+    assert!(!serialized_events.contains('?'));
+    assert!(!serialized_events.contains("dev_login_url"));
     let records = hosted_record_files(directory.path());
     assert_eq!(records.len(), 1);
     assert_eq!(
@@ -685,8 +718,48 @@ fn live_hosted_modal_up_launches_stub_without_compose() {
         serde_json::from_slice(&fs::read(&records[0]).unwrap()).unwrap();
     assert_eq!(record["provider"], "modal");
     assert_eq!(record["sandbox_id"], "sb-stub");
-    assert_eq!(record["tunnels"], serde_json::json!({}));
+    assert_eq!(
+        record["tunnels"],
+        serde_json::json!({
+            "8080": "https://gateway.example.modal.host",
+            "9000": "https://minio.example.modal.host"
+        })
+    );
     assert!(record.get("xata").is_none());
+    assert!(record.get("dev_login_url").is_none());
+    let record_text = serde_json::to_string(&record).unwrap();
+    assert!(!record_text.contains('?'));
+    assert!(
+        !directory
+            .path()
+            .join(".modal-neura-sandbox.json")
+            .exists()
+    );
+}
+
+#[test]
+fn live_hosted_modal_up_fails_when_start_script_is_missing() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::copy(
+        workspace_fixture().join("repobox.workspace.yml"),
+        directory.path().join("repobox.workspace.yml"),
+    )
+    .unwrap();
+    let sidecar = fake_modal_sidecar(directory.path());
+    let output = isolated_hosted_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args(hosted_modal_up_args())
+        .output()
+        .unwrap();
+    assert!(output.stdout.is_empty());
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_stack_error(
+        output.status.code().expect("process exited normally"),
+        &envelope,
+        2,
+        repobox_core::stack_errors::StackErrorCode::HostedStartScriptMissing,
+    );
+    assert!(hosted_record_files(directory.path()).is_empty());
     assert!(
         !directory
             .path()
@@ -987,6 +1060,12 @@ fn live_hosted_modal_branch_postgres_launches_stub_without_xata() {
     let events = jsonl_events(&output.stdout);
     let names = event_names(&events);
     assert!(names.contains(&"hosted_runtime"));
+    let image = events
+        .iter()
+        .find(|event| event["event"] == "hosted_image")
+        .expect("hosted_image");
+    assert_eq!(image["data"]["db_mode"], "xata");
+    assert_eq!(image["data"]["stack"], "full");
     assert_eq!(hosted_record_files(directory.path()).len(), 1);
 }
 

@@ -28,6 +28,10 @@ pub use record::{HostedRecord, record_path, write_hosted_record};
 
 /// Exact `--hosted` token reserved as a whole-stack runtime selector.
 pub const HOSTED_RUNTIME_TOKEN_MODAL: &str = "modal";
+/// Certified supervisor entrypoint, mapped to `/workspace/start.sh` in the image.
+pub const HOSTED_START_SCRIPT: &str = "scripts/modal_neura_start.sh";
+const HOSTED_FRONTEND_ROOT_ENV: &str = "NEURA_MODAL_FRONTEND_ROOT";
+const HOSTED_STACK: &str = "full";
 
 /// Reserved runtime selector intercepted after clap parse.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,12 +61,17 @@ pub struct ModalRuntime {
     workspace_id: Uuid,
     environment: String,
     paths: RepoboxPaths,
+    frontend_root: PathBuf,
+    db_mode: String,
 }
 
 pub struct HostedLaunch {
     pub launch_id: String,
     pub record_path: PathBuf,
     pub record: HostedRecord,
+    pub cache_hit: bool,
+    pub db_mode: String,
+    pub stack: String,
 }
 
 impl ModalRuntime {
@@ -73,13 +82,28 @@ impl ModalRuntime {
         paths: RepoboxPaths,
     ) -> Self {
         let environment = environment.into();
+        let frontend_root = hosted_frontend_root(
+            &checkout,
+            std::env::var_os(HOSTED_FRONTEND_ROOT_ENV)
+                .map(PathBuf::from)
+                .as_deref(),
+            None,
+        );
         Self {
             instance: format!("modal:{environment}"),
             checkout,
             workspace_id,
             environment,
             paths,
+            frontend_root,
+            db_mode: "postgres".to_owned(),
         }
+    }
+
+    pub fn with_bake(mut self, frontend_root: PathBuf, db_mode: impl Into<String>) -> Self {
+        self.frontend_root = frontend_root;
+        self.db_mode = db_mode.into();
+        self
     }
 
     pub fn has_records(&self) -> Result<bool> {
@@ -94,6 +118,7 @@ impl ModalRuntime {
         &self,
         secret_file: Option<&Path>,
     ) -> Result<HostedLaunch> {
+        ensure_hosted_start_script(&self.checkout)?;
         let lock = CheckoutLock::acquire(&self.paths, &self.checkout)?;
         match self.create_reserved_sandbox(secret_file).await {
             Ok(launch) => Ok(launch),
@@ -113,7 +138,7 @@ impl ModalRuntime {
         {
             let response = invoke(
                 "terminate",
-                &sidecar_request(&launch_id, &record, record.sandbox_id.clone()),
+                &sidecar_request(self, &launch_id, &record, record.sandbox_id.clone()),
             )
             .await?;
             if !terminate_response_proves_identity(&response) {
@@ -140,13 +165,15 @@ impl ModalRuntime {
             &launch_id,
         );
         write_hosted_record(&path, &record)?;
-        if let Err(error) = invoke("reserve", &sidecar_request(&launch_id, &record, None)).await {
+        if let Err(error) =
+            invoke("reserve", &sidecar_request(self, &launch_id, &record, None)).await
+        {
             let _ = delete_hosted_record(&path);
             return Err(error);
         }
         match invoke_with_secret_file(
             "create",
-            &sidecar_request(&launch_id, &record, None),
+            &sidecar_request(self, &launch_id, &record, None),
             secret_file,
         )
         .await
@@ -157,7 +184,8 @@ impl ModalRuntime {
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned);
                 let Some(sandbox_id) = sandbox_id else {
-                    let _ = terminate_and_delete_if_proven(&launch_id, &path, &record, None).await;
+                    let _ = terminate_and_delete_if_proven(self, &launch_id, &path, &record, None)
+                        .await;
                     return Err(StackErrorCode::HostedSdkUnavailable
                         .error("Modal sidecar create did not return a sandbox_id"));
                 };
@@ -168,8 +196,20 @@ impl ModalRuntime {
                 {
                     record.sandbox_name = name.to_owned();
                 }
+                if let Err(error) = persist_create_tunnels(&mut record, &created) {
+                    let _ = terminate_and_delete_if_proven(
+                        self,
+                        &launch_id,
+                        &path,
+                        &record,
+                        record.sandbox_id.clone(),
+                    )
+                    .await;
+                    return Err(error);
+                }
                 if let Err(error) = write_hosted_record(&path, &record) {
                     let _ = terminate_and_delete_if_proven(
+                        self,
                         &launch_id,
                         &path,
                         &record,
@@ -182,10 +222,25 @@ impl ModalRuntime {
                     launch_id,
                     record_path: path,
                     record,
+                    cache_hit: created
+                        .get("cache_hit")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                    db_mode: created
+                        .get("db_mode")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(&self.db_mode)
+                        .to_owned(),
+                    stack: created
+                        .get("stack")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(HOSTED_STACK)
+                        .to_owned(),
                 })
             }
             Err(error) => {
                 let _ = terminate_and_delete_if_proven(
+                    self,
                     &launch_id,
                     &path,
                     &record,
@@ -198,13 +253,30 @@ impl ModalRuntime {
     }
 }
 
+/// Refuse launch when the platform supervisor script is not in the checkout.
+pub fn ensure_hosted_start_script(checkout: &Path) -> Result<PathBuf> {
+    let path = checkout.join(HOSTED_START_SCRIPT);
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(StackErrorCode::HostedStartScriptMissing.error(
+            "checkout is missing scripts/modal_neura_start.sh; hosted Modal bake cannot start",
+        ))
+    }
+}
+
 async fn terminate_and_delete_if_proven(
+    runtime: &ModalRuntime,
     launch_id: &str,
     path: &Path,
     record: &HostedRecord,
     sandbox_id: Option<String>,
 ) -> Result<()> {
-    let response = invoke("terminate", &sidecar_request(launch_id, record, sandbox_id)).await?;
+    let response = invoke(
+        "terminate",
+        &sidecar_request(runtime, launch_id, record, sandbox_id),
+    )
+    .await?;
     if !terminate_response_proves_identity(&response) {
         return Err(StackErrorCode::HostedSdkUnavailable
             .error("hosted Modal terminate did not prove a sandbox_id; the record was kept"));
@@ -220,6 +292,7 @@ fn terminate_response_proves_identity(response: &serde_json::Value) -> bool {
 }
 
 fn sidecar_request(
+    runtime: &ModalRuntime,
     launch_id: &str,
     record: &HostedRecord,
     sandbox_id: Option<String>,
@@ -233,7 +306,38 @@ fn sidecar_request(
         "host_id": record.host_id,
         "timeout_seconds": TTL_SECONDS,
         "idle_timeout_seconds": IDLE_TIMEOUT_SECONDS,
+        "repo_root": runtime.checkout,
+        "frontend_root": runtime.frontend_root,
+        "db_mode": runtime.db_mode,
+        "stack": HOSTED_STACK,
     })
+}
+
+fn https_without_query(raw: &str) -> Option<String> {
+    let stripped = raw.split(['?', '#']).next().unwrap_or("").trim();
+    (stripped.starts_with("https://") && !stripped.is_empty()).then(|| stripped.to_owned())
+}
+
+fn persist_create_tunnels(record: &mut HostedRecord, created: &serde_json::Value) -> Result<()> {
+    let Some(tunnels) = created
+        .get("tunnels")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Err(StackErrorCode::HostedSdkUnavailable
+            .error("Modal sidecar create did not return https tunnels for 8080 and 9000"));
+    };
+    for port in ["8080", "9000"] {
+        let Some(url) = tunnels
+            .get(port)
+            .and_then(serde_json::Value::as_str)
+            .and_then(https_without_query)
+        else {
+            return Err(StackErrorCode::HostedSdkUnavailable
+                .error("Modal sidecar create did not return https tunnels for 8080 and 9000"));
+        };
+        record.tunnels.insert(port.to_owned(), url);
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -281,8 +385,20 @@ impl RuntimeDriver for ModalRuntime {
 #[cfg(test)]
 mod tests {
     use super::{
-        HostedRuntimeSelector, extract_hosted_runtime, terminate_response_proves_identity,
+        HostedRuntimeSelector, extract_hosted_runtime, https_without_query, persist_create_tunnels,
+        terminate_response_proves_identity,
     };
+    use crate::record::HostedRecord;
+    use repobox_core::stack_errors::StackErrorCode;
+    use std::path::Path;
+    use uuid::Uuid;
+
+    #[test]
+    fn missing_start_script_is_hosted_start_script_missing() {
+        let error = super::ensure_hosted_start_script(Path::new("/tmp/does-not-exist-repobox"))
+            .unwrap_err();
+        assert_eq!(error.code, StackErrorCode::HostedStartScriptMissing.code());
+    }
 
     #[test]
     fn extract_strips_every_exact_modal_token() {
@@ -314,6 +430,48 @@ mod tests {
             "ok": true,
             "sandbox_id": "sb-1"
         })));
+    }
+
+    #[test]
+    fn https_without_query_strips_query_and_rejects_non_https() {
+        assert_eq!(
+            https_without_query("https://gateway.example.modal.host?x=1#frag").as_deref(),
+            Some("https://gateway.example.modal.host")
+        );
+        assert_eq!(https_without_query("http://insecure.example"), None);
+        assert_eq!(https_without_query(""), None);
+    }
+
+    #[test]
+    fn persist_create_tunnels_keeps_https_8080_and_9000_only() {
+        let mut record = HostedRecord::reservation("rbx-test", Uuid::nil(), "feature/modal");
+        persist_create_tunnels(
+            &mut record,
+            &serde_json::json!({
+                "tunnels": {
+                    "8080": "https://gateway.example.modal.host?drop=1",
+                    "9000": "https://minio.example.modal.host?drop=2",
+                    "22": "https://ignored.example.modal.host"
+                }
+            }),
+        )
+        .expect("tunnels");
+        assert_eq!(
+            record.tunnels.get("8080").map(String::as_str),
+            Some("https://gateway.example.modal.host")
+        );
+        assert_eq!(
+            record.tunnels.get("9000").map(String::as_str),
+            Some("https://minio.example.modal.host")
+        );
+        assert!(!record.tunnels.contains_key("22"));
+        assert!(
+            persist_create_tunnels(
+                &mut record,
+                &serde_json::json!({ "tunnels": { "8080": "https://only-gateway.example" } })
+            )
+            .is_err()
+        );
     }
 
     #[test]
