@@ -528,6 +528,8 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 | `hosted_sdk_unavailable` | 2 | `--hosted modal` selected the Modal runtime but uv, Python 3.12, or the Modal SDK is missing. | Install uv with Python 3.12 so `uv run --with modal --python 3.12` can start the Modal sidecar, then retry `repobox stack up --hosted modal`. |
 | `hosted_checkout_lock_held` | 2 | Another hosted Modal launch already holds the checkout lock for this worktree. | Wait for the in-flight `repobox stack up --hosted modal` from this checkout to finish, or run `repobox stack down` to release the checkout lock, then retry. |
 | `hosted_record_permission` | 2 | The hosted Modal record could not be written with mode 0600. | Ensure the XDG hosted record directory is writable by this user, then retry `repobox stack up --hosted modal`. |
+| `hosted_secret_not_allowlisted` | 2 | A secret name is not on the hosted Modal allowlist (or a frontend `.npmrc` env-ref names one that cannot be injected). | Remove the non-allowlisted secret or restore an env-ref whose name is in the hosted SECRET_ALLOWLIST, then retry `repobox stack up --hosted modal`. |
+| `hosted_npmrc_literal_credential` | 2 | The discoverable frontend `.npmrc` has a literal `_authToken`, `_auth`, or `_password` value. | Replace literal `_authToken`/`_auth`/`_password` values in the frontend `.npmrc` with `${NPM_TOKEN}`, then retry `repobox stack up --hosted modal`. |
 
 ## Compatibility
 

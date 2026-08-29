@@ -8,12 +8,22 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+use crate::allowlist::SECRET_FILE_ENV;
+
 const SIDECAR_PATH_ENV: &str = "REPOBOX_MODAL_SIDECAR";
 const EMBEDDED_SIDECAR: &str = include_str!("../python/modal_sidecar.py");
 pub const TTL_SECONDS: u64 = 21_600;
 pub const IDLE_TIMEOUT_SECONDS: u64 = 7_200;
 
 pub async fn invoke(verb: &str, request: &serde_json::Value) -> Result<serde_json::Value> {
+    invoke_with_secret_file(verb, request, None).await
+}
+
+pub async fn invoke_with_secret_file(
+    verb: &str,
+    request: &serde_json::Value,
+    secret_file: Option<&Path>,
+) -> Result<serde_json::Value> {
     let payload = serde_json::to_vec(request).map_err(|error| {
         RepoboxError::new(
             ErrorKind::Runtime,
@@ -22,10 +32,25 @@ pub async fn invoke(verb: &str, request: &serde_json::Value) -> Result<serde_jso
         )
     })?;
     let mut command = sidecar_command(verb)?;
+    if let Some(path) = secret_file {
+        command.env(SECRET_FILE_ENV, path);
+    }
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let result = run_sidecar(verb, command, &payload).await;
+    if let Some(path) = secret_file {
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+async fn run_sidecar(
+    verb: &str,
+    mut command: Command,
+    payload: &[u8],
+) -> Result<serde_json::Value> {
     let mut child = command.spawn().map_err(|error| {
         StackErrorCode::HostedSdkUnavailable.error(
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -36,7 +61,7 @@ pub async fn invoke(verb: &str, request: &serde_json::Value) -> Result<serde_jso
         )
     })?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&payload).await?;
+        stdin.write_all(payload).await?;
         stdin.shutdown().await?;
     }
     let output = child.wait_with_output().await?;

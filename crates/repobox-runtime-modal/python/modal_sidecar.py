@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 
 
@@ -12,6 +13,40 @@ def emit(payload: dict) -> None:
 def fail(message: str) -> None:
     emit({"ok": False, "error": message})
     raise SystemExit(1)
+
+
+DENY_EXACT = {
+    "MODAL_TOKEN_ID",
+    "MODAL_TOKEN_SECRET",
+    "INFISICAL_UNIVERSAL_AUTH_CLIENT_ID",
+    "INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET",
+    "INFISICAL_CLIENT_ID",
+    "INFISICAL_CLIENT_SECRET",
+    "INFISICAL_TOKEN",
+    "XATA_ORG_API_KEY",
+}
+
+
+def load_secret_dict() -> dict[str, str]:
+    path = os.environ.get("REPOBOX_MODAL_SECRET_FILE")
+    if not path:
+        return {}
+    payload: dict[str, str] = {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            loaded = json.load(handle)
+        if isinstance(loaded, dict):
+            payload = {str(key): str(value) for key, value in loaded.items()}
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return {
+        key: value
+        for key, value in payload.items()
+        if key not in DENY_EXACT and not key.startswith("RAILWAY_")
+    }
 
 
 def recover_sandbox_id(request: dict) -> str:
@@ -58,7 +93,7 @@ def main() -> None:
             "bash", "-c", "exec sleep infinity",
             app=modal.App.lookup("repobox-hosted", create_if_missing=True),
             image=modal.Image.debian_slim(python_version="3.12"),
-            secrets=[modal.Secret.from_dict({})],
+            secrets=[modal.Secret.from_dict(load_secret_dict())],
             timeout=int(request.get("timeout_seconds") or 21600),
             idle_timeout=int(request.get("idle_timeout_seconds") or 7200),
             cpu=1, memory=512, name=request.get("sandbox_name"),
