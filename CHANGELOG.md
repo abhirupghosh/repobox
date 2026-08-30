@@ -35,8 +35,50 @@ All notable changes to Repobox will be documented here.
   SuccessEnvelope. A cold workspace succeeds with `running: false`.
   `stack list --remote` is unchanged.
 
+- `--hosted modal` now injects the certified supervisor's non-Infisical boot
+  contract: `NEURA_MODAL_DB`, `NEURA_SANDBOX_DATA_MODE` and
+  `NEURA_SANDBOX_STACK` derived from the resolved binding modes, plus
+  `DEV_LOGIN_ENABLED` and per-launch `DEV_LOGIN_SECRET`, `MINIO_ROOT_USER`,
+  `MINIO_ROOT_PASSWORD` generated from the OS CSPRNG. Those seven names are
+  launcher-owned: a copy arriving from Infisical is discarded before they are
+  applied, so the vault cannot steer the sandbox's composition or hand it a
+  MinIO root password. Generating the MinIO credentials also replaces the
+  supervisor's `minioadmin`/`minioadmin` fallback on a publicly tunnelled port.
+  New JSONL `hosted_supervisor_contract` reports `{db_mode, data_mode, stack,
+  control_names}`; generated values are never emitted.
+- `hosted_secret_plan` now also reports `injected_names`, `injected_count`,
+  `control_names`, `sources`, and `bundle_divergence_frontend_names` — the
+  complete environment NAME list the sandbox receives, still names only.
+- Two hosted plan warnings name boot compositions the launcher cannot repair:
+  `hosted_seed_mode_superuser_role` (in-sandbox Postgres under the certified
+  supervisor's `seed` data mode leaves the app on the `postgres` superuser, and
+  the API refuses to start under a role that can bypass RLS) and
+  `hosted_xata_database_url_missing` (`--branch postgres` selects
+  `NEURA_MODAL_DB=xata` while host-side Xata provisioning is unwired).
+
 ### Fixed
 
+- `--hosted modal` composes the sandbox bundle from the **workspace manifest's
+  declared secret paths** instead of a hardcoded `preprod:[/api, /frontend]`:
+  `secrets.paths.backend` descriptors in declaration order with their
+  `required_keys` enforced fail-closed and `allow_overrides` honoured, then
+  `secrets.paths.frontend`, all at `data.base_environment`. Neura's declared
+  `/shared` path — and therefore `SESSION_COOKIE_PASSWORD`, which the certified
+  `start.sh` dereferences — now reaches the sandbox; before, it could not. A
+  name declared in `secrets.bundle_divergence` resolves to the frontend bundle's
+  copy, because one sandbox environment cannot carry both; an *undeclared*
+  disagreement still fails closed. The 23-name injection allowlist remains a
+  safety intersection on top, and control-plane credentials
+  (`MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET`, Infisical universal auth, `RAILWAY_*`,
+  `XATA_ORG_API_KEY`) remain excluded. A non-Infisical `secrets.source` under
+  `--hosted modal` fails closed with `hosted_secret_source_unsupported`.
+- The 0600 plaintext secret bundle is written as late as possible and removed on
+  every exit. The `.npmrc` tree scan and the checkout lock now run before the
+  write (and the caller-side duplicate scan is gone), an RAII guard unlinks the
+  file on every failure path, and it is removed as soon as the sidecar
+  invocation returns. Each `stack up` also sweeps `secrets-*.json` older than an
+  hour from the hosted cache directory, so a bundle stranded by a `SIGKILL` is
+  reaped; the directory is now created 0700.
 - `off.tier_override.storage` rewrites `infrastructure.storage.tier` (the key
   the Neura app reads) instead of a root-level `storage.tier` the config
   loader discards. Sibling keys under `infrastructure` stay intact.

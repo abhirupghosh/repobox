@@ -2,11 +2,14 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use repobox_core::paths::RepoboxPaths;
 use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::{ErrorKind, RepoboxError, Result};
 use uuid::Uuid;
+
+use crate::supervisor::is_supervisor_control;
 
 /// Env var carrying the path of the post-allowlist secret tempfile. Never argv.
 pub const SECRET_FILE_ENV: &str = "REPOBOX_MODAL_SECRET_FILE";
@@ -79,9 +82,38 @@ pub fn insert_database_url(
     ensure_from_dict_keys(overlay)
 }
 
+/// Compose the exact environment the sandbox receives.
+///
+/// The Infisical bundle is narrowed to the allowlist first, so the injection
+/// allowlist stays an intersection no manifest can widen.  The supervisor's
+/// launcher-owned control names are then applied on top, and any copy of those
+/// names that came out of the secret store is dropped first: a control name is
+/// the launcher's to set, never the vault's.
+pub fn compose_sandbox_env(
+    bundle: &BTreeMap<String, String>,
+    control: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    for name in control.keys() {
+        if !is_supervisor_control(name) {
+            return Err(StackErrorCode::HostedSecretNotAllowlisted.error(format!(
+                "hosted Modal supervisor variable `{name}` is not a launcher-owned control name"
+            )));
+        }
+    }
+    let mut environment = overlay_secret_allowlist(bundle);
+    environment.retain(|name, _| !is_supervisor_control(name));
+    for (name, value) in control {
+        environment.insert(name.clone(), value.clone());
+    }
+    ensure_from_dict_keys(&environment)?;
+    Ok(environment)
+}
+
 pub fn ensure_from_dict_keys(secrets: &BTreeMap<String, String>) -> Result<()> {
     for name in secrets.keys() {
-        if is_denied_secret(name) || (name != "DATABASE_URL" && !is_allowlisted(name)) {
+        let accepted =
+            name == "DATABASE_URL" || is_allowlisted(name) || is_supervisor_control(name);
+        if is_denied_secret(name) || !accepted {
             return Err(StackErrorCode::HostedSecretNotAllowlisted.error(format!(
                 "hosted Modal secret `{name}` is not allowlisted for sandbox injection"
             )));
@@ -245,13 +277,105 @@ fn env_ref_name(value: &str) -> Option<String> {
     Some(name.to_owned())
 }
 
+/// Where the post-allowlist plaintext bundle lives for the seconds between
+/// spawning the sidecar and the sidecar's own `os.unlink`.
+pub fn hosted_secret_directory(paths: &RepoboxPaths) -> PathBuf {
+    paths.cache_dir.join("hosted/modal")
+}
+
+/// Age past which a `secrets-*.json` cannot belong to a live launch.
+///
+/// The sidecar reads and unlinks the file in the first seconds of `create`
+/// (`python/modal_sidecar.py` `load_secret_dict`), long before the image bake
+/// finishes, so anything an hour old was orphaned by a killed process.
+const STALE_SECRET_FILE_AGE: Duration = Duration::from_hours(1);
+
+/// Remove orphaned plaintext bundles left behind by a killed launch.
+///
+/// Every in-process deletion path needs the repobox process to survive; a
+/// `SIGKILL` between the write and the sidecar's unlink defeats all of them.
+/// Best effort by construction: a sweep failure must never fail a launch.
+pub fn sweep_stale_hosted_secret_files(paths: &RepoboxPaths) -> usize {
+    let directory = hosted_secret_directory(paths);
+    let Ok(entries) = fs::read_dir(&directory) else {
+        return 0;
+    };
+    let mut swept = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with("secrets-")
+            || Path::new(name)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                != Some("json")
+        {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| {
+                SystemTime::now()
+                    .duration_since(modified)
+                    .is_ok_and(|age| age >= STALE_SECRET_FILE_AGE)
+            });
+        if stale && fs::remove_file(entry.path()).is_ok() {
+            swept += 1;
+        }
+    }
+    swept
+}
+
+/// A `0600` plaintext bundle that is removed when this value is dropped.
+///
+/// The guard exists so the file cannot outlive the call that needs it: every
+/// `?`, every panic, and every early return past the write site unlinks it.
+#[derive(Debug)]
+pub struct HostedSecretFile {
+    path: PathBuf,
+}
+
+impl HostedSecretFile {
+    /// Write the bundle as late as possible — immediately before the sidecar
+    /// that consumes it is spawned.
+    pub fn write(paths: &RepoboxPaths, secrets: &BTreeMap<String, String>) -> Result<Self> {
+        Ok(Self {
+            path: write_hosted_secret_file(paths, secrets)?,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Remove the file now, before the guard goes out of scope.
+    pub fn remove(self) {
+        drop(self);
+    }
+}
+
+impl Drop for HostedSecretFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 pub fn write_hosted_secret_file(
     paths: &RepoboxPaths,
     secrets: &BTreeMap<String, String>,
 ) -> Result<PathBuf> {
     ensure_from_dict_keys(secrets)?;
-    let directory = paths.cache_dir.join("hosted/modal");
+    let directory = hosted_secret_directory(paths);
     fs::create_dir_all(&directory).map_err(secret_file_io)?;
+    // The bundle is plaintext; the directory listing should not be world
+    // readable either. Applied after creation so a pre-existing directory is
+    // tightened too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&directory, fs::Permissions::from_mode(0o700));
+    }
     let path = directory.join(format!("secrets-{}.json", Uuid::new_v4()));
     let bytes = serde_json::to_vec(secrets).map_err(|error| {
         RepoboxError::new(
@@ -292,15 +416,20 @@ fn secret_file_io(error: std::io::Error) -> RepoboxError {
 #[cfg(test)]
 mod tests {
     use super::{
-        SECRET_ALLOWLIST, env_ref_name, hosted_frontend_root, insert_database_url,
-        is_denied_secret, overlay_secret_allowlist, refuse_frontend_npmrc, refuse_npmrc_tree,
-        write_hosted_secret_file,
+        HostedSecretFile, SECRET_ALLOWLIST, compose_sandbox_env, env_ref_name,
+        hosted_frontend_root, hosted_secret_directory, insert_database_url, is_denied_secret,
+        overlay_secret_allowlist, refuse_frontend_npmrc, refuse_npmrc_tree,
+        sweep_stale_hosted_secret_files, write_hosted_secret_file,
+    };
+    use crate::supervisor::{
+        SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DB_POSTGRES, SupervisorContract,
+        supervisor_control_env,
     };
     use repobox_core::paths::RepoboxPaths;
     use repobox_core::stack_errors::StackErrorCode;
     use std::collections::BTreeMap;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     #[cfg(unix)]
@@ -316,53 +445,50 @@ mod tests {
         command
     }
 
-    fn quoted_python_set_names(source: &str) -> Vec<String> {
-        let mut names = source
-            .lines()
-            .filter_map(|line| {
-                let line = line.trim().trim_end_matches(',');
-                let name = line.strip_prefix('"')?.strip_suffix('"')?;
-                name.chars()
-                    .all(|character| {
-                        character == '_'
-                            || character.is_ascii_uppercase()
-                            || character.is_ascii_digit()
-                    })
-                    .then(|| name.to_owned())
-            })
-            .collect::<Vec<_>>();
+    /// Import a python module by path and dump the named sets as sorted JSON.
+    fn python_name_sets(script: &Path, sets: &[&str]) -> serde_json::Value {
+        let program = format!(
+            "import importlib.util, json, sys; \
+spec = importlib.util.spec_from_file_location('dumped', sys.argv[1]); \
+module = importlib.util.module_from_spec(spec); \
+sys.path.insert(0, str(__import__('pathlib').Path(sys.argv[1]).resolve().parent)); \
+spec.loader.exec_module(module); \
+print(json.dumps({{name: sorted(getattr(module, name)) for name in {sets:?}}}, \
+separators=(',', ':'), sort_keys=True), end='')"
+        );
+        let output = python3()
+            .args(["-c", &program, script.to_str().expect("utf-8 script path")])
+            .output()
+            .expect("python3 can dump the requested name sets");
+        assert!(
+            output.status.success(),
+            "python name-set dump failed for {}: {}",
+            script.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("python name-set json")
+    }
+
+    fn sorted_json(names: &[&str]) -> serde_json::Value {
+        let mut names = names.to_vec();
         names.sort_unstable();
-        names
+        serde_json::to_value(names).expect("serialize rust names")
     }
 
     #[test]
     fn rust_and_python_secret_allowlists_match() {
-        let mut names = SECRET_ALLOWLIST.to_vec();
-        names.sort_unstable();
-        let rust = serde_json::to_string(&names).expect("serialize rust allowlist");
-        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/allowlist.py");
-        let python_source = fs::read_to_string(&script).expect("read python/allowlist.py");
-        let python = serde_json::to_string(&quoted_python_set_names(&python_source))
-            .expect("serialize python allowlist");
-        assert_eq!(python, rust);
-
-        let sidecar = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/modal_sidecar.py");
-        let sidecar_output = python3()
-            .args([
-                "-c",
-                "import importlib.util, json, sys; spec = importlib.util.spec_from_file_location('modal_sidecar', sys.argv[1]); module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module); print(json.dumps(sorted(module.SECRET_ALLOWLIST), separators=(',', ':')), end='')",
-                sidecar.to_str().expect("utf-8 sidecar path"),
-            ])
-            .output()
-            .expect("python3 can dump sidecar SECRET_ALLOWLIST");
-        assert!(
-            sidecar_output.status.success(),
-            "sidecar allowlist dump failed: {}",
-            String::from_utf8_lossy(&sidecar_output.stderr)
-        );
-        let sidecar_json =
-            String::from_utf8(sidecar_output.stdout).expect("utf-8 sidecar allowlist json");
-        assert_eq!(sidecar_json, rust);
+        let expected = serde_json::json!({
+            "SECRET_ALLOWLIST": sorted_json(&SECRET_ALLOWLIST),
+            "SUPERVISOR_CONTROL": sorted_json(&SUPERVISOR_CONTROL_NAMES),
+        });
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for script in ["python/allowlist.py", "python/modal_sidecar.py"] {
+            let dumped = python_name_sets(
+                &manifest.join(script),
+                &["SECRET_ALLOWLIST", "SUPERVISOR_CONTROL"],
+            );
+            assert_eq!(dumped, expected, "{script} drifted from the Rust constants");
+        }
     }
 
     #[test]
@@ -371,7 +497,7 @@ mod tests {
         let output = python3()
             .args([
                 "-c",
-                "import importlib.util, json, sys; spec = importlib.util.spec_from_file_location('modal_sidecar', sys.argv[1]); module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module); names = ['NPM_TOKEN', 'DATABASE_URL', 'MODAL_TOKEN_SECRET', 'RAILWAY_TOKEN', 'UNRELATED']; print(json.dumps({name: module.accepted_from_dict(name) for name in names}, separators=(',', ':'), sort_keys=True), end='')",
+                "import importlib.util, json, sys; spec = importlib.util.spec_from_file_location('modal_sidecar', sys.argv[1]); module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module); names = ['NPM_TOKEN', 'DATABASE_URL', 'MODAL_TOKEN_SECRET', 'RAILWAY_TOKEN', 'UNRELATED', 'NEURA_MODAL_DB', 'MINIO_ROOT_PASSWORD', 'NEURA_SANDBOX_ERROR_DEMO']; print(json.dumps({name: module.accepted_from_dict(name) for name in names}, separators=(',', ':'), sort_keys=True), end='')",
                 sidecar.to_str().expect("utf-8 sidecar path"),
             ])
             .output()
@@ -387,9 +513,12 @@ mod tests {
             accepted,
             serde_json::json!({
                 "DATABASE_URL": true,
+                "MINIO_ROOT_PASSWORD": true,
                 "MODAL_TOKEN_SECRET": false,
                 "NPM_TOKEN": true,
                 "RAILWAY_TOKEN": false,
+                "NEURA_MODAL_DB": true,
+                "NEURA_SANDBOX_ERROR_DEMO": false,
                 "UNRELATED": false
             })
         );
@@ -629,6 +758,133 @@ mod tests {
                 Some(PathBuf::from("../ignored").as_path())
             ),
             PathBuf::from("/explicit/frontend")
+        );
+    }
+
+    fn test_paths(directory: &std::path::Path) -> RepoboxPaths {
+        RepoboxPaths {
+            config_dir: directory.join("config"),
+            state_dir: directory.join("state"),
+            cache_dir: directory.join("cache"),
+        }
+    }
+
+    #[test]
+    fn compose_puts_the_supervisor_contract_beside_the_allowlisted_overlay() {
+        let bundle = BTreeMap::from([
+            ("WORKOS_API_KEY".to_owned(), "allowlisted-workos".to_owned()),
+            (
+                "SESSION_COOKIE_PASSWORD".to_owned(),
+                "allowlisted-session".to_owned(),
+            ),
+            ("MODAL_TOKEN_ID".to_owned(), "denied-modal-id".to_owned()),
+            ("UNRELATED".to_owned(), "dropped-fixture".to_owned()),
+        ]);
+        let control =
+            supervisor_control_env(&SupervisorContract::from_db_mode(SUPERVISOR_DB_POSTGRES));
+        let environment = compose_sandbox_env(&bundle, &control).expect("compose sandbox env");
+        assert_eq!(
+            names_only(&environment),
+            [
+                "DEV_LOGIN_ENABLED",
+                "DEV_LOGIN_SECRET",
+                "MINIO_ROOT_PASSWORD",
+                "MINIO_ROOT_USER",
+                "NEURA_MODAL_DB",
+                "NEURA_SANDBOX_DATA_MODE",
+                "NEURA_SANDBOX_STACK",
+                "SESSION_COOKIE_PASSWORD",
+                "WORKOS_API_KEY",
+            ]
+        );
+        assert_eq!(environment["NEURA_MODAL_DB"], "postgres");
+        assert!(!environment.keys().any(|name| is_denied_secret(name)));
+    }
+
+    #[test]
+    fn infisical_can_never_supply_a_supervisor_control_name() {
+        let mut bundle = BTreeMap::from([("NPM_TOKEN".to_owned(), "allowlisted-npm".to_owned())]);
+        for name in SUPERVISOR_CONTROL_NAMES {
+            bundle.insert(name.to_owned(), format!("vault-supplied-{name}"));
+        }
+        let control =
+            supervisor_control_env(&SupervisorContract::from_db_mode(SUPERVISOR_DB_POSTGRES));
+        let environment = compose_sandbox_env(&bundle, &control).expect("compose sandbox env");
+        for name in SUPERVISOR_CONTROL_NAMES {
+            assert_eq!(
+                environment.get(name),
+                control.get(name),
+                "{name} must come from the launcher, not the secret store"
+            );
+        }
+    }
+
+    #[test]
+    fn compose_refuses_a_control_map_carrying_an_unowned_name() {
+        let control = BTreeMap::from([("WORKOS_API_KEY".to_owned(), "smuggled".to_owned())]);
+        let error = compose_sandbox_env(&BTreeMap::new(), &control).unwrap_err();
+        assert_eq!(
+            error.code,
+            StackErrorCode::HostedSecretNotAllowlisted.code()
+        );
+        assert!(error.message.contains("WORKOS_API_KEY"));
+        assert!(!error.message.contains("smuggled"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_guard_removes_the_bundle_on_drop_and_tightens_the_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = test_paths(directory.path());
+        let secrets = BTreeMap::from([("NPM_TOKEN".to_owned(), "allowlisted-npm".to_owned())]);
+        let path = {
+            let guard = HostedSecretFile::write(&paths, &secrets).expect("write guarded bundle");
+            let path = guard.path().to_path_buf();
+            assert!(path.is_file());
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(hosted_secret_directory(&paths))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            path
+        };
+        assert!(!path.exists(), "the guard must unlink the bundle on drop");
+    }
+
+    #[test]
+    fn stale_bundles_are_swept_and_fresh_ones_are_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = test_paths(directory.path());
+        let secrets = BTreeMap::from([("NPM_TOKEN".to_owned(), "allowlisted-npm".to_owned())]);
+        let fresh = write_hosted_secret_file(&paths, &secrets).expect("fresh bundle");
+        let stale = write_hosted_secret_file(&paths, &secrets).expect("stale bundle");
+        let unrelated = hosted_secret_directory(&paths).join("keep-me.json");
+        fs::write(&unrelated, "{}").unwrap();
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_hours(2);
+        for path in [&stale, &unrelated] {
+            let handle = fs::File::options().write(true).open(path).unwrap();
+            handle.set_modified(two_hours_ago).unwrap();
+        }
+        assert_eq!(sweep_stale_hosted_secret_files(&paths), 1);
+        assert!(fresh.is_file(), "an in-flight bundle must survive");
+        assert!(!stale.exists(), "an orphaned bundle must be swept");
+        assert!(unrelated.is_file(), "only secrets-*.json is swept");
+        let _ = fs::remove_file(&fresh);
+    }
+
+    #[test]
+    fn sweeping_a_missing_directory_is_not_an_error() {
+        let directory = tempfile::tempdir().unwrap();
+        assert_eq!(
+            sweep_stale_hosted_secret_files(&test_paths(directory.path())),
+            0
         );
     }
 
