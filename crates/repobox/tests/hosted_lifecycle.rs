@@ -304,6 +304,21 @@ fn a_hosted_launch_whose_gateway_never_answers_fails_closed_and_keeps_the_record
         .unwrap();
     assert!(list.status.success());
     assert_eq!(json_data(&list)["running"], true);
+
+    // The error's own suggestion promises `stack down` works from here.
+    let sidecar = fixture.sidecar(DEAD_GATEWAY, DEAD_MINIO);
+    let down = fixture
+        .command()
+        .env("REPOBOX_MODAL_SIDECAR", sidecar)
+        .args(["stack", "down", "--yes", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(
+        down.status.success(),
+        "down must clean up after a failed readiness gate: {}",
+        String::from_utf8_lossy(&down.stderr)
+    );
+    assert_eq!(fixture.hosted_record_count(), 0);
 }
 
 #[test]
@@ -440,6 +455,54 @@ fn status_reports_the_hosted_sandbox_with_a_probe_derived_health_state() {
     assert_eq!(api["url"], "https://127.0.0.1:9/api-backend/");
     assert_eq!(data["instances"][0]["driver"], "modal");
     assert_eq!(data["instances"][0]["services"][0]["state"], "not_ready");
+}
+
+#[test]
+fn status_names_the_database_the_launch_baked_not_the_manifest_default() {
+    let fixture = Fixture::new();
+    // A manifest whose postgres defaults to shared preprod, which
+    // `--hosted modal` refuses outright — so status must never report it.
+    fs::write(
+        fixture.path().join("repobox.workspace.yml"),
+        MANIFEST.replace(
+            "  postgres:\n    default_mode: local",
+            "  postgres:\n    default_mode: shared\n    shared: { provider: xata, database: platform, branch: preprod, role: readonly }",
+        ),
+    )
+    .unwrap();
+    let up = fixture.launch(
+        "https://gateway.example.modal.host",
+        "https://minio.example.modal.host",
+        true,
+    );
+    assert!(
+        up.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+
+    let output = fixture
+        .command()
+        .args(["stack", "status", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let data = json_data(&output);
+    let postgres = data["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "postgres")
+        .expect("postgres row");
+    assert_eq!(
+        postgres["mode"], "local",
+        "the sandbox baked its own Postgres; reporting `shared` would name preprod"
+    );
+    assert_eq!(postgres["mode_source"], "guard");
 }
 
 #[test]
