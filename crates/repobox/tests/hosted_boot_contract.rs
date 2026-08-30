@@ -99,25 +99,36 @@ esac
     }
 
     /// A sidecar that records the injected NAME list and the bundle's mode.
+    ///
+    /// `dev_login_digest` is a truncated SHA-256 of the injected
+    /// `DEV_LOGIN_SECRET`, never the value: it is only ever compared against
+    /// another launch's digest, which is how a derived (stable) secret is told
+    /// apart from a per-launch random one without a value leaving the sandbox.
     fn write_sidecar(&self, name: &str, create_body: &str) -> PathBuf {
         let path = self.bin().join(name);
         let script = format!(
             r#"#!/usr/bin/env python3
-import json, os, sys
+import hashlib, json, os, sys
 from pathlib import Path
 verb = sys.argv[1]
 request = json.load(sys.stdin)
 secret_file = os.environ.get("REPOBOX_MODAL_SECRET_FILE")
 secret_names = []
 secret_mode = None
+dev_login_digest = None
 if secret_file:
     secret_mode = os.stat(secret_file).st_mode & 0o777
     with open(secret_file, encoding="utf-8") as handle:
         payload = json.load(handle)
     secret_names = sorted(payload)
+    if "DEV_LOGIN_SECRET" in payload:
+        dev_login_digest = hashlib.sha256(
+            payload["DEV_LOGIN_SECRET"].encode("utf-8")
+        ).hexdigest()[:16]
     os.unlink(secret_file)
 entry = {{"verb": verb, "db_mode": request.get("db_mode"), "stack": request.get("stack"),
           "secret_names": secret_names, "secret_mode": secret_mode,
+          "dev_login_digest": dev_login_digest,
           "secret_file_present": secret_file is not None}}
 log = Path(__file__).with_suffix(".log")
 log.write_text((log.read_text() if log.exists() else "") + json.dumps(entry) + "\n")
@@ -186,7 +197,7 @@ else:
             .collect()
     }
 
-    fn up(&self, sidecar: &Path, extra: &[&str]) -> std::process::Output {
+    fn repobox(&self, sidecar: &Path) -> Command {
         let mut command = Command::new(assert_cmd::cargo::cargo_bin!("repobox"));
         command
             .current_dir(self.path())
@@ -209,6 +220,15 @@ else:
             .env_remove("REPOBOX_ENV")
             .env_remove("REPOBOX_LOCAL")
             .env_remove("REPOBOX_BRANCH")
+            // Determinism: whether `DEV_LOGIN_SECRET` is derived or random is
+            // an assertion below, never an accident of the developer's shell.
+            .env_remove("REPOBOX_WORKSPACE_MASTER_KEY");
+        command
+    }
+
+    fn up(&self, sidecar: &Path, extra: &[&str]) -> std::process::Output {
+        let mut command = self.repobox(sidecar);
+        command
             .args([
                 "stack",
                 "up",
@@ -225,6 +245,46 @@ else:
             ])
             .args(extra);
         command.output().expect("run stack up")
+    }
+
+    /// `stack up` with a workspace master key the credential store can reach,
+    /// which is what lets `DEV_LOGIN_SECRET` be derived instead of randomized.
+    fn up_with_master_key(&self, sidecar: &Path) -> std::process::Output {
+        let mut command = self.repobox(sidecar);
+        command
+            .env(
+                "REPOBOX_WORKSPACE_MASTER_KEY",
+                "master-key-fixture-not-a-credential-32b",
+            )
+            .args([
+                "stack",
+                "up",
+                "--hosted",
+                "modal",
+                "--local",
+                "postgres",
+                "--environment",
+                ENVIRONMENT,
+                "--detach",
+                "--yes",
+                "--json",
+                "--no-input",
+            ]);
+        command.output().expect("run stack up")
+    }
+
+    fn down(&self, sidecar: &Path) -> std::process::Output {
+        let mut command = self.repobox(sidecar);
+        command.args([
+            "stack",
+            "down",
+            "--environment",
+            ENVIRONMENT,
+            "--yes",
+            "--json",
+            "--no-input",
+        ]);
+        command.output().expect("run stack down")
     }
 }
 
@@ -259,6 +319,15 @@ fn ordered_secrets_block() -> &'static str {
   generated_stable: []
   overrides: {}
 "
+}
+
+/// The platform manifest's real declaration: `DEV_LOGIN_SECRET` is a stable
+/// generated secret, so the hosted launch derives it instead of randomizing.
+fn stable_dev_login_secrets_block() -> String {
+    ordered_secrets_block().replace(
+        "  generated_stable: []\n",
+        "  generated_stable:\n    - DEV_LOGIN_SECRET\n",
+    )
 }
 
 fn divergent_secrets_block() -> String {
@@ -359,6 +428,17 @@ fn manifest_declared_paths_reach_the_sandbox_with_the_supervisor_contract() {
     assert_eq!(contract["data"]["db_mode"], "postgres");
     assert_eq!(contract["data"]["data_mode"], "seed");
     assert_eq!(contract["data"]["stack"], "full");
+    // A launch always says where `DEV_LOGIN_SECRET` came from, never what it
+    // is. (Which of the two sources applies is pinned in the tests below; the
+    // credential store is process-global, so it is not asserted here.)
+    assert!(
+        ["workspace_master_key", "per_launch_random"].contains(
+            &contract["data"]["dev_login_secret_source"]
+                .as_str()
+                .unwrap()
+        ),
+        "the contract event must report a known dev-login secret source"
+    );
 
     // The audit's exact regression: a `/shared` required key reaching the box.
     let create = Fixture::sidecar_log(&sidecar)
@@ -481,10 +561,168 @@ fn a_refused_npmrc_never_writes_a_plaintext_bundle() {
     let error: Value =
         serde_json::from_str(String::from_utf8_lossy(&output.stderr).trim()).expect("error json");
     assert_eq!(error["error"]["code"], "hosted_npmrc_literal_credential");
+    // A refusal this cheap must come *before* the secret store is touched: a
+    // launch that cannot proceed has no business pulling three declared paths
+    // out of the vault first.
+    assert!(
+        fixture.infisical_calls().is_empty(),
+        "a refused launch must not read a single declared secret path"
+    );
     // The scan runs before the lock and long before any bundle is written.
     assert!(Fixture::sidecar_log(&sidecar).is_empty());
     assert!(fixture.orphaned_secret_files().is_empty());
     assert_no_secret_values(&output, &sidecar);
+}
+
+#[test]
+fn a_missing_start_script_refuses_before_the_secret_store_is_touched() {
+    let fixture = Fixture::new(ordered_secrets_block());
+    fixture.scenario("success");
+    fs::remove_file(fixture.path().join("scripts/modal_neura_start.sh")).unwrap();
+    let sidecar = fixture.write_sidecar("sidecar-ok", create_ok());
+    let output = fixture.up(&sidecar, &[]);
+    assert_eq!(output.status.code(), Some(2), "{}", rendered(&output));
+    let error: Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stderr).trim()).expect("error json");
+    assert_eq!(error["error"]["code"], "hosted_start_script_missing");
+    assert!(
+        fixture.infisical_calls().is_empty(),
+        "a refused launch must not read a single declared secret path"
+    );
+    assert!(Fixture::sidecar_log(&sidecar).is_empty());
+}
+
+#[test]
+fn the_dry_run_preview_carries_the_boot_warnings_before_a_sandbox_is_billed() {
+    let fixture = Fixture::new(ordered_secrets_block());
+    fixture.scenario("success");
+    let sidecar = fixture.write_sidecar("sidecar-ok", create_ok());
+    let output = fixture.up(&sidecar, &["--dry-run"]);
+    assert_eq!(output.status.code(), Some(0), "{}", rendered(&output));
+
+    let events = events(&output.stdout);
+    let warnings = event(&events, "plan")["data"]["warnings"]
+        .as_array()
+        .expect("plan warnings")
+        .iter()
+        .filter_map(|warning| warning["code"].as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        warnings.contains(&"hosted_seed_mode_superuser_role"),
+        "the preview must name the boot-fatal seed-mode role, not only the launch: {warnings:?}"
+    );
+    // The same axes the launch would inject, previewed without spending.
+    let contract = event(&events, "hosted_supervisor_contract");
+    assert_eq!(contract["data"]["db_mode"], "postgres");
+    assert_eq!(contract["data"]["data_mode"], "seed");
+    assert_eq!(contract["data"]["stack"], "full");
+    assert!(
+        contract["data"].get("dev_login_secret_source").is_none(),
+        "no credential is derived at preview time, so no source is claimed"
+    );
+    // A preview reads nothing and creates nothing.
+    assert!(fixture.infisical_calls().is_empty());
+    assert!(Fixture::sidecar_log(&sidecar).is_empty());
+    assert!(fixture.orphaned_secret_files().is_empty());
+}
+
+#[test]
+fn a_declared_divergence_warns_that_one_sandbox_cannot_split_it() {
+    let fixture = Fixture::new(&divergent_secrets_block());
+    fixture.scenario("divergent");
+    let sidecar = fixture.write_sidecar("sidecar-ok", create_ok());
+    let output = fixture.up(&sidecar, &[]);
+    assert_eq!(output.status.code(), Some(0), "{}", rendered(&output));
+    let events = events(&output.stdout);
+    let warning = event(&events, "plan")["data"]["warnings"]
+        .as_array()
+        .expect("plan warnings")
+        .iter()
+        .find(|warning| warning["code"] == "hosted_bundle_divergence_collapsed")
+        .cloned()
+        .expect("a collapsed divergence must be reported");
+    let message = warning["message"].as_str().expect("warning message");
+    assert!(message.contains("WORKOS_API_KEY"), "{message}");
+    assert!(message.contains("frontend"), "{message}");
+    assert_no_secret_values(&output, &sidecar);
+}
+
+#[test]
+fn a_derived_dev_login_secret_is_stable_across_launches() {
+    let fixture = Fixture::new(&stable_dev_login_secrets_block());
+    fixture.scenario("success");
+    let sidecar = fixture.write_sidecar("sidecar-ok", create_ok());
+
+    let first = fixture.up_with_master_key(&sidecar);
+    assert_eq!(first.status.code(), Some(0), "{}", rendered(&first));
+    let source = event(&events(&first.stdout), "hosted_supervisor_contract")["data"]
+        ["dev_login_secret_source"]
+        .as_str()
+        .expect("dev login secret source")
+        .to_owned();
+    assert_eq!(source, "workspace_master_key");
+    // The plan says `generated_stable`, the word the local stack uses for the
+    // same derivation — not `generated`, which would imply it dies with the
+    // sandbox. Still `secret: true`, still no value.
+    let row = event(&events(&first.stdout), "plan")["data"]["environment_variables"]
+        .as_array()
+        .expect("environment_variables")
+        .iter()
+        .find(|row| row["name"] == "DEV_LOGIN_SECRET")
+        .cloned()
+        .expect("DEV_LOGIN_SECRET is planned");
+    assert_eq!(row["source"], "generated_stable");
+    assert_eq!(row["secret"], Value::Bool(true));
+    assert!(row.get("value").is_none());
+
+    let teardown = fixture.down(&sidecar);
+    assert_eq!(teardown.status.code(), Some(0), "{}", rendered(&teardown));
+    let second = fixture.up_with_master_key(&sidecar);
+    assert_eq!(second.status.code(), Some(0), "{}", rendered(&second));
+
+    // Digests, never values: a per-launch random secret would differ here, and
+    // a later `stack url` could never rebuild a dev-login URL from it.
+    let digests = Fixture::sidecar_log(&sidecar)
+        .into_iter()
+        .filter(|entry| entry["verb"] == "create")
+        .map(|entry| entry["dev_login_digest"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(digests.len(), 2, "two launches must both inject the secret");
+    assert!(!digests[0].is_null());
+    assert_eq!(
+        digests[0], digests[1],
+        "a derived dev-login secret must be recomputable, not per launch"
+    );
+    assert_no_secret_values(&second, &sidecar);
+}
+
+#[test]
+fn stack_down_sweeps_a_bundle_stranded_by_a_killed_launch() {
+    let fixture = Fixture::new(ordered_secrets_block());
+    fixture.scenario("success");
+    let sidecar = fixture.write_sidecar("sidecar-ok", create_ok());
+    let up = fixture.up(&sidecar, &[]);
+    assert_eq!(up.status.code(), Some(0), "{}", rendered(&up));
+
+    // What a `SIGKILL` between the write and the sidecar's unlink leaves.
+    let orphan = fixture
+        .cache_dir()
+        .join("hosted/modal/secrets-00000000-0000-4000-8000-000000000000.json");
+    fs::write(&orphan, r#"{"NPM_TOKEN":"orphaned-fixture"}"#).unwrap();
+    let stale = std::time::SystemTime::now() - std::time::Duration::from_mins(30);
+    fs::File::options()
+        .write(true)
+        .open(&orphan)
+        .unwrap()
+        .set_modified(stale)
+        .unwrap();
+
+    let down = fixture.down(&sidecar);
+    assert_eq!(down.status.code(), Some(0), "{}", rendered(&down));
+    assert!(
+        !orphan.exists(),
+        "tearing the stack down must leave no plaintext bundle behind"
+    );
 }
 
 #[test]
