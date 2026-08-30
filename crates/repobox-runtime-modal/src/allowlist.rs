@@ -69,6 +69,16 @@ pub fn overlay_secret_allowlist(bundle: &BTreeMap<String, String>) -> BTreeMap<S
 }
 
 /// `DATABASE_URL` may enter after overlay; denied and other names may not.
+///
+/// WIRING GAP: this has no production call site. It is the injection half of
+/// ADR 0001 §4's `--branch postgres` (host Xata) path, whose other half — the
+/// host-side Xata fork, `NEURA_MODAL_DB=xata` injection, and ADR §9
+/// owned/cleanup semantics — was never written. Until that lands,
+/// `--hosted modal --branch postgres` fails closed with
+/// `hosted_branch_unsupported` at plan time, so nothing can reach this
+/// function. Kept (rather than deleted) because it is the tested contract the
+/// Xata increment must call: `DATABASE_URL` is the one name allowed past the
+/// allowlist, and only after the overlay.
 pub fn insert_database_url(
     overlay: &mut BTreeMap<String, String>,
     database_url: Option<String>,

@@ -25,6 +25,7 @@ pub use allowlist::{
 };
 pub use lock::CheckoutLock as HostedCheckoutLock;
 pub use record::{HostedRecord, record_path, write_hosted_record};
+pub use sidecar::TTL_SECONDS as HOSTED_TTL_SECONDS;
 
 /// Exact `--hosted` token reserved as a whole-stack runtime selector.
 pub const HOSTED_RUNTIME_TOKEN_MODAL: &str = "modal";
@@ -74,6 +75,21 @@ pub struct HostedLaunch {
     pub stack: String,
 }
 
+/// A hosted record cleared by `stack down --force` without proof the sandbox died.
+pub struct UnreapedSandbox {
+    pub launch_id: String,
+    pub sandbox_id: Option<String>,
+    pub sandbox_name: String,
+    pub reason: String,
+}
+
+/// Outcome of a hosted teardown: what was proven gone, and what was only forgotten.
+pub struct HostedTermination {
+    pub deleted: Vec<String>,
+    pub unreaped: Vec<UnreapedSandbox>,
+    pub lock_released: bool,
+}
+
 impl ModalRuntime {
     pub fn for_workspace(
         checkout: PathBuf,
@@ -110,6 +126,18 @@ impl ModalRuntime {
         Ok(!list_hosted_records(&self.paths, self.workspace_id, &self.environment)?.is_empty())
     }
 
+    /// Whether this checkout still holds a hosted launch lock, record or not.
+    ///
+    /// A lock without a record is exactly the stranded state ADR 0001 §8's
+    /// "release the checkout lock on down" clause exists to clear.
+    pub fn checkout_lock_held(&self) -> bool {
+        CheckoutLock::is_held(&self.paths, &self.checkout)
+    }
+
+    pub fn checkout_lock_path(&self) -> PathBuf {
+        CheckoutLock::path_for(&self.paths, &self.checkout)
+    }
+
     pub async fn launch_stub(&self) -> Result<HostedLaunch> {
         self.launch_stub_with_secrets(None).await
     }
@@ -124,37 +152,82 @@ impl ModalRuntime {
             refuse_npmrc_tree(&self.frontend_root)?;
         }
         let lock = CheckoutLock::acquire(&self.paths, &self.checkout)?;
-        match self.create_reserved_sandbox(secret_file).await {
-            Ok(launch) => Ok(launch),
-            Err(error) => {
-                if self.has_records().ok() == Some(false) {
-                    let _ = lock.release();
-                }
-                Err(error)
-            }
-        }
+        // RAII: every `?` and every early return below releases the checkout
+        // lock, which is ADR 0001 §8's "release the checkout lock on ... failed
+        // create". Only a launch that produced a sandbox retains it.
+        let launch = self.create_reserved_sandbox(secret_file).await?;
+        lock.retain();
+        Ok(launch)
     }
 
     pub async fn terminate_stub(&self) -> Result<Vec<String>> {
+        Ok(self.terminate_records(false).await?.deleted)
+    }
+
+    /// Tear down every hosted record for this workspace + environment.
+    ///
+    /// Terminate-by-recorded-id is attempted first for each record. Without
+    /// `force`, a record whose sandbox death cannot be proven is kept together
+    /// with the checkout lock and reported as `hosted_terminate_unproven`. With
+    /// `force`, the local record and the lock are cleared anyway and the
+    /// still-unproven sandbox is reported to the caller so the operator learns
+    /// it may keep billing until its TTL.
+    pub async fn terminate_records(&self, force: bool) -> Result<HostedTermination> {
         let mut deleted = Vec::new();
+        let mut unreaped = Vec::new();
         for (launch_id, path, record) in
             list_hosted_records(&self.paths, self.workspace_id, &self.environment)?
         {
-            let response = invoke(
-                "terminate",
-                &sidecar_request(self, &launch_id, &record, record.sandbox_id.clone()),
-            )
-            .await?;
-            if !terminate_response_proves_identity(&response) {
-                return Err(StackErrorCode::HostedSdkUnavailable.error(
-                    "hosted Modal terminate did not prove a sandbox_id; the record was kept",
-                ));
+            match self.terminate_recorded_sandbox(&launch_id, &record).await {
+                Ok(()) => {
+                    delete_hosted_record(&path)?;
+                    deleted.push(launch_id);
+                }
+                Err(reason) if force => {
+                    delete_hosted_record(&path)?;
+                    unreaped.push(UnreapedSandbox {
+                        launch_id,
+                        sandbox_id: record.sandbox_id.clone(),
+                        sandbox_name: record.sandbox_name.clone(),
+                        reason,
+                    });
+                }
+                Err(reason) => {
+                    return Err(StackErrorCode::HostedTerminateUnproven.error(format!(
+                        "hosted Modal terminate could not prove sandbox `{}` is gone ({reason}); the record `{}` and the checkout lock `{}` were kept. Re-run `repobox stack down --environment {} --force` to clear them.",
+                        record.sandbox_name,
+                        path.display(),
+                        self.checkout_lock_path().display(),
+                        self.environment
+                    )));
+                }
             }
-            delete_hosted_record(&path)?;
-            deleted.push(launch_id);
         }
         CheckoutLock::release_checkout(&self.paths, &self.checkout)?;
-        Ok(deleted)
+        Ok(HostedTermination {
+            deleted,
+            unreaped,
+            lock_released: true,
+        })
+    }
+
+    /// Best-effort terminate by the recorded sandbox id. `Err` carries a bounded,
+    /// already-redacted reason suitable for an error message.
+    async fn terminate_recorded_sandbox(
+        &self,
+        launch_id: &str,
+        record: &HostedRecord,
+    ) -> std::result::Result<(), String> {
+        match invoke(
+            "terminate",
+            &sidecar_request(self, launch_id, record, record.sandbox_id.clone()),
+        )
+        .await
+        {
+            Ok(response) if terminate_response_proves_identity(&response) => Ok(()),
+            Ok(_) => Err("the sidecar returned no sandbox_id".to_owned()),
+            Err(error) => Err(bounded_reason(&error.message)),
+        }
     }
 
     async fn create_reserved_sandbox(&self, secret_file: Option<&Path>) -> Result<HostedLaunch> {
@@ -282,10 +355,22 @@ async fn terminate_and_delete_if_proven(
     )
     .await?;
     if !terminate_response_proves_identity(&response) {
-        return Err(StackErrorCode::HostedSdkUnavailable
+        return Err(StackErrorCode::HostedTerminateUnproven
             .error("hosted Modal terminate did not prove a sandbox_id; the record was kept"));
     }
     delete_hosted_record(path)
+}
+
+/// Keep a nested failure reason short enough to stay readable inside an error
+/// envelope. The input is already secret-redacted by the sidecar layer.
+fn bounded_reason(reason: &str) -> String {
+    const LIMIT: usize = 240;
+    let collapsed = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= LIMIT {
+        return collapsed;
+    }
+    let kept = collapsed.chars().take(LIMIT).collect::<String>();
+    format!("{kept}…")
 }
 
 fn terminate_response_proves_identity(response: &serde_json::Value) -> bool {
@@ -381,7 +466,7 @@ impl RuntimeDriver for ModalRuntime {
     }
 
     async fn restart(&self, _service: Option<&str>) -> Result<()> {
-        Err(StackErrorCode::ProviderOperationUnsupported
+        Err(StackErrorCode::HostedRestartUnsupported
             .error("hosted Modal restart is not implemented in this increment"))
     }
 }
