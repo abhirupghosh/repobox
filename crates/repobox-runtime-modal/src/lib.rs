@@ -2,6 +2,7 @@
 
 mod allowlist;
 mod lock;
+mod ready;
 mod record;
 mod sidecar;
 
@@ -24,7 +25,12 @@ pub use allowlist::{
     overlay_secret_allowlist, refuse_frontend_npmrc, refuse_npmrc_tree, write_hosted_secret_file,
 };
 pub use lock::CheckoutLock as HostedCheckoutLock;
-pub use record::{HostedRecord, record_path, write_hosted_record};
+pub use ready::{
+    DEFAULT_READY_BUDGET_SECONDS, GATEWAY_HEALTH_PATH, MINIO_HEALTH_PATH, ReadinessProbe,
+    ReadyBudget, ReadyLeg, binding_health, class_is_ready, health_url, observe_readiness,
+    readiness_from_class, wait_until_ready,
+};
+pub use record::{HostedRecord, mark_hosted_record_ready, record_path, write_hosted_record};
 
 /// Exact `--hosted` token reserved as a whole-stack runtime selector.
 pub const HOSTED_RUNTIME_TOKEN_MODAL: &str = "modal";
@@ -108,6 +114,24 @@ impl ModalRuntime {
 
     pub fn has_records(&self) -> Result<bool> {
         Ok(!list_hosted_records(&self.paths, self.workspace_id, &self.environment)?.is_empty())
+    }
+
+    /// Every hosted launch record for this workspace and environment, newest
+    /// launch first. This is the durable fact the read surfaces answer from:
+    /// the hosted path never writes `stack/state.json`, so `status`, `url`,
+    /// and `list` would otherwise deny a live sandbox exists.
+    pub fn records(&self) -> Result<Vec<HostedRecord>> {
+        let mut records = list_hosted_records(&self.paths, self.workspace_id, &self.environment)?
+            .into_iter()
+            .map(|(_, _, record)| record)
+            .collect::<Vec<_>>();
+        records.sort_by_key(|record| std::cmp::Reverse(record.launched_at));
+        Ok(records)
+    }
+
+    /// The newest hosted launch record, if this checkout has one.
+    pub fn latest_record(&self) -> Result<Option<HostedRecord>> {
+        Ok(self.records()?.into_iter().next())
     }
 
     pub async fn launch_stub(&self) -> Result<HostedLaunch> {
