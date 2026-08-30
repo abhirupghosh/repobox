@@ -81,8 +81,33 @@
       ],
       "type": "string"
     },
+    "HostedReadiness": {
+      "description": "What a host-side readiness probe proved about a hosted runtime.\n\n`not_checked` is the honest answer whenever no probe ran — a `--dry-run`\nplan, or a `--detach` launch that deliberately skipped the gate. It never\nmeans \"ready\". `ready` is only ever set by an observed HTTP `200` from the\nhost; `000` and `502` are `not_ready`, and `unknown` covers \"no gateway URL\nexists yet\" or \"the probe itself could not run\".",
+      "oneOf": [
+        {
+          "const": "not_checked",
+          "description": "No readiness probe was performed. Never implies the stack is up.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A host-side probe ran but could not classify the gateway.",
+          "type": "string"
+        },
+        {
+          "const": "not_ready",
+          "description": "A host-side probe ran and the gateway is not serving yet.",
+          "type": "string"
+        },
+        {
+          "const": "ready",
+          "description": "A host-side probe observed HTTP 200 on the gateway health path.",
+          "type": "string"
+        }
+      ]
+    },
     "HostedRuntimeInfo": {
-      "description": "Whole-stack hosted runtime selected for a plan or status snapshot.\n\nIds and URLs are always present and JSON `null` until a launch record and\ntunnels exist. Location is `sandbox` for Modal; it is not a `BindingMode`.",
+      "description": "Whole-stack hosted runtime selected for a plan or status snapshot.\n\nIds and URLs are always present and JSON `null` until a launch record and\ntunnels exist. Location is `sandbox` for Modal; it is not a `BindingMode`.\n`readiness` is the host-side probe verdict and defaults to `not_checked`.",
       "properties": {
         "driver": {
           "type": "string"
@@ -101,6 +126,9 @@
             "string",
             "null"
           ]
+        },
+        "readiness": {
+          "$ref": "#/$defs/HostedReadiness"
         },
         "sandbox_id": {
           "type": [
@@ -121,7 +149,8 @@
         "sandbox_id",
         "sandbox_name",
         "gateway_url",
-        "minio_url"
+        "minio_url",
+        "readiness"
       ],
       "type": "object"
     },
