@@ -42,8 +42,8 @@ fn checkout_lock_fails_when_held() {
     let checkout: PathBuf = directory.path().join("checkout");
     fs::create_dir_all(&checkout).unwrap();
     let paths = paths(directory.path());
-    let held = HostedCheckoutLock::acquire(&paths, &checkout).expect("first lock");
-    let error = HostedCheckoutLock::acquire(&paths, &checkout).unwrap_err();
+    let held = HostedCheckoutLock::acquire(&paths, &checkout, "feature/modal").expect("first lock");
+    let error = HostedCheckoutLock::acquire(&paths, &checkout, "feature/modal").unwrap_err();
     assert_eq!(error.code, StackErrorCode::HostedCheckoutLockHeld.code());
     assert!(
         error.message.contains(
@@ -53,9 +53,17 @@ fn checkout_lock_fails_when_held() {
         ),
         "the refusal must name the lock path so a human has a manual escape"
     );
+    assert!(
+        error.message.contains("environment `feature/modal`")
+            && error
+                .message
+                .contains("repobox stack down --environment feature/modal --force"),
+        "the refusal must name the owning environment and its exact recovery: {}",
+        error.message
+    );
     held.release().expect("release");
     assert!(!HostedCheckoutLock::is_held(&paths, &checkout));
-    HostedCheckoutLock::acquire(&paths, &checkout).expect("lock after release");
+    HostedCheckoutLock::acquire(&paths, &checkout, "feature/modal").expect("lock after release");
 }
 
 /// The RAII half of ADR 0001 §8: an unhandled early return releases the lock.
@@ -66,14 +74,14 @@ fn checkout_lock_releases_on_drop() {
     fs::create_dir_all(&checkout).unwrap();
     let paths = paths(directory.path());
     {
-        let _guard = HostedCheckoutLock::acquire(&paths, &checkout).expect("lock");
+        let _guard = HostedCheckoutLock::acquire(&paths, &checkout, "feature/modal").expect("lock");
         assert!(HostedCheckoutLock::is_held(&paths, &checkout));
     }
     assert!(
         !HostedCheckoutLock::is_held(&paths, &checkout),
         "dropping the guard must release the checkout lock"
     );
-    HostedCheckoutLock::acquire(&paths, &checkout).expect("lock after drop");
+    HostedCheckoutLock::acquire(&paths, &checkout, "feature/modal").expect("lock after drop");
 }
 
 /// A launched sandbox keeps its lock past the guard's scope; `down` clears it.
@@ -83,7 +91,7 @@ fn retained_checkout_lock_outlives_the_guard() {
     let checkout: PathBuf = directory.path().join("checkout");
     fs::create_dir_all(&checkout).unwrap();
     let paths = paths(directory.path());
-    HostedCheckoutLock::acquire(&paths, &checkout)
+    HostedCheckoutLock::acquire(&paths, &checkout, "feature/modal")
         .expect("lock")
         .retain();
     assert!(HostedCheckoutLock::is_held(&paths, &checkout));
@@ -98,14 +106,74 @@ fn released_guard_does_not_clobber_a_later_lock() {
     let checkout: PathBuf = directory.path().join("checkout");
     fs::create_dir_all(&checkout).unwrap();
     let paths = paths(directory.path());
-    HostedCheckoutLock::acquire(&paths, &checkout)
+    HostedCheckoutLock::acquire(&paths, &checkout, "feature/modal")
         .expect("first lock")
         .release()
         .expect("release");
-    let second = HostedCheckoutLock::acquire(&paths, &checkout).expect("second lock");
+    let second =
+        HostedCheckoutLock::acquire(&paths, &checkout, "feature/modal").expect("second lock");
     assert!(HostedCheckoutLock::is_held(&paths, &checkout));
     second.retain();
     assert!(HostedCheckoutLock::is_held(&paths, &checkout));
+}
+
+/// The lock is checkout-scoped, records are environment-scoped: a teardown of a
+/// different environment must not release a live launch's checkout, or a second
+/// `stack up` from the same checkout starts a second billed sandbox
+/// (ADR 0001:413 "Two launches from one checkout remain forbidden").
+#[test]
+fn another_environment_cannot_release_this_environments_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let checkout: PathBuf = directory.path().join("checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    let paths = paths(directory.path());
+    HostedCheckoutLock::acquire(&paths, &checkout, "feature/modal")
+        .expect("lock")
+        .retain();
+
+    assert!(!HostedCheckoutLock::is_held_by(&paths, &checkout, "main"));
+    assert!(
+        !HostedCheckoutLock::release_checkout_owned_by(&paths, &checkout, "main")
+            .expect("foreign release"),
+        "a foreign environment must not remove the lock"
+    );
+    assert!(HostedCheckoutLock::is_held(&paths, &checkout));
+    assert_eq!(
+        HostedCheckoutLock::owner(&paths, &checkout).map(|owner| owner.environment),
+        Some("feature/modal".to_owned())
+    );
+
+    assert!(HostedCheckoutLock::is_held_by(
+        &paths,
+        &checkout,
+        "feature/modal"
+    ));
+    assert!(
+        HostedCheckoutLock::release_checkout_owned_by(&paths, &checkout, "feature/modal")
+            .expect("owner release")
+    );
+    assert!(!HostedCheckoutLock::is_held(&paths, &checkout));
+}
+
+/// A lock written before ownership was recorded has no owner; the stranded-lock
+/// recovery of ADR 0001 §8 must still clear it after an upgrade.
+#[test]
+fn an_ownerless_lock_stays_clearable_by_any_environment() {
+    let directory = tempfile::tempdir().unwrap();
+    let checkout: PathBuf = directory.path().join("checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    let paths = paths(directory.path());
+    let path = HostedCheckoutLock::path_for(&paths, &checkout);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"").unwrap();
+
+    assert!(HostedCheckoutLock::owner(&paths, &checkout).is_none());
+    assert!(HostedCheckoutLock::is_held_by(&paths, &checkout, "main"));
+    assert!(
+        HostedCheckoutLock::release_checkout_owned_by(&paths, &checkout, "main")
+            .expect("legacy release")
+    );
+    assert!(!HostedCheckoutLock::is_held(&paths, &checkout));
 }
 
 /// `expires_at` and `ttl_seconds` describe one TTL, not two hand-kept copies.

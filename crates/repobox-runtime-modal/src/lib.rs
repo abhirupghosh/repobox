@@ -23,7 +23,7 @@ pub use allowlist::{
     SECRET_ALLOWLIST, SECRET_FILE_ENV, hosted_frontend_root, insert_database_url,
     overlay_secret_allowlist, refuse_frontend_npmrc, refuse_npmrc_tree, write_hosted_secret_file,
 };
-pub use lock::CheckoutLock as HostedCheckoutLock;
+pub use lock::{CheckoutLock as HostedCheckoutLock, CheckoutLockOwner as HostedCheckoutLockOwner};
 pub use record::{HostedRecord, record_path, write_hosted_record};
 pub use sidecar::TTL_SECONDS as HOSTED_TTL_SECONDS;
 
@@ -128,10 +128,22 @@ impl ModalRuntime {
 
     /// Whether this checkout still holds a hosted launch lock, record or not.
     ///
-    /// A lock without a record is exactly the stranded state ADR 0001 §8's
-    /// "release the checkout lock on down" clause exists to clear.
+    /// Checkout-scoped: true for a lock taken out by *any* environment. Use
+    /// [`Self::checkout_lock_owned_here`] before acting on it.
     pub fn checkout_lock_held(&self) -> bool {
         CheckoutLock::is_held(&self.paths, &self.checkout)
+    }
+
+    /// Whether this checkout holds a hosted launch lock that *this*
+    /// environment's teardown may clear.
+    ///
+    /// A lock without a record is exactly the stranded state ADR 0001 §8's
+    /// "release the checkout lock on down" clause exists to clear — but only for
+    /// the environment that took it out. `stack down --environment other` must
+    /// not release a live launch's lock, or a second `stack up` from the same
+    /// checkout would start a second billed sandbox (ADR 0001:413).
+    pub fn checkout_lock_owned_here(&self) -> bool {
+        CheckoutLock::is_held_by(&self.paths, &self.checkout, &self.environment)
     }
 
     pub fn checkout_lock_path(&self) -> PathBuf {
@@ -151,7 +163,7 @@ impl ModalRuntime {
         if self.frontend_root != self.checkout {
             refuse_npmrc_tree(&self.frontend_root)?;
         }
-        let lock = CheckoutLock::acquire(&self.paths, &self.checkout)?;
+        let lock = CheckoutLock::acquire(&self.paths, &self.checkout, &self.environment)?;
         // RAII: every `?` and every early return below releases the checkout
         // lock, which is ADR 0001 §8's "release the checkout lock on ... failed
         // create". Only a launch that produced a sandbox retains it.
@@ -203,11 +215,19 @@ impl ModalRuntime {
                 }
             }
         }
-        CheckoutLock::release_checkout(&self.paths, &self.checkout)?;
+        // Checkout-scoped lock, environment-scoped records: only the
+        // environment that took the lock out may release it, or a teardown of
+        // an unrelated environment would free a live launch's checkout and let
+        // a second `stack up` bill a second sandbox (ADR 0001:413).
+        let lock_released = CheckoutLock::release_checkout_owned_by(
+            &self.paths,
+            &self.checkout,
+            &self.environment,
+        )?;
         Ok(HostedTermination {
             deleted,
             unreaped,
-            lock_released: true,
+            lock_released,
         })
     }
 

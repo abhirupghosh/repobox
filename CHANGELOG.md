@@ -67,13 +67,39 @@ All notable changes to Repobox will be documented here.
   It was accepted and produced a sandbox with no database at all: `db_mode=xata`
   makes the bake skip PostgreSQL, nothing provisions a Xata branch, and nothing
   injects `DATABASE_URL`. `hosted_shared_postgres_refused` no longer suggests
-  `--branch postgres` as the alternative.
+  `--branch postgres` as the alternative. ADR 0001 records this as amendment A4
+  and marks its four "`--branch postgres` means host Xata" statements superseded
+  until §9 Xata provisioning lands.
 - Modal sidecar failures are diagnosable. A bounded, secret-redacted tail of the
   sidecar's stderr is attached to the error message (lines naming an allowlisted
   secret, `DATABASE_URL`, a database/Xata URL, or URL userinfo are dropped
   whole), and the sidecar now reports every in-script failure as structured JSON
   so a real Modal failure raises `hosted_sidecar_failed` (exit 1) rather than
-  collapsing into `hosted_sdk_unavailable`'s "install uv" remedy.
+  collapsing into `hosted_sdk_unavailable`'s "install uv" remedy. The tail keeps
+  the *newest* lines: the character budget is spent from the end backwards, so a
+  Python traceback's exception type and message survive.
+- The hosted Modal checkout lock records the environment that took it out, and
+  `stack down` releases it only for that environment. The lock is per-checkout
+  while hosted records are per-environment, so `stack down` on any other
+  environment used to enter the hosted branch on the strength of the lock alone,
+  release it, and report `stopped: true` for a teardown it never performed —
+  after which a second `stack up` from the same checkout started a second billed
+  sandbox. ADR 0001:413 ("Two launches from one checkout remain forbidden") now
+  holds again. `hosted_checkout_lock_held` names the owning environment and the
+  exact `stack down --environment <env> --force` that clears it, and
+  `hosted_checkout_lock` `{held}` is read back from disk instead of asserted.
+- The Modal sidecar's structured `error` string is redacted on the same terms as
+  its stderr. It carries `str(exc)` for any uncaught exception and reaches both
+  the error envelope and the `hosted_sandbox_unreaped` JSONL event, where the
+  stderr line filter never ran. Values are now masked by shape as well as by
+  name — credential-bearing URLs, database URLs, `NAME=value` for secret-shaped
+  names, and provider token prefixes — because a name list cannot see
+  `AuthError: token ak-…`.
+- A timed-out Modal sidecar is killed as a process group. Production runs
+  `uv run --with modal --python 3.12 <script>`, so the Modal client is a
+  grandchild that `kill_on_drop` never reached: it could keep baking and finish
+  `Sandbox.create`, billing a sandbox whose id repobox never learned and
+  `stack down --force` could only forget.
 - The hosted record's `expires_at` derives from the same `TTL_SECONDS` constant
   passed to `Sandbox.create` instead of a separately hard-coded 6 hours.
 

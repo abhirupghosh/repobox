@@ -864,7 +864,12 @@ async fn launch_hosted_modal_stub(
             "count": allowlisted_names.len(),
         }),
     )?;
-    output.stream("hosted_checkout_lock", &serde_json::json!({ "held": true }))?;
+    output.stream(
+        "hosted_checkout_lock",
+        &serde_json::json!({
+            "held": hosted_modal_runtime(context, &table.environment).checkout_lock_held(),
+        }),
+    )?;
     output.stream(
         "hosted_record_written",
         &serde_json::json!({
@@ -1014,14 +1019,11 @@ async fn terminate_hosted_modal_stub(
     environment: &str,
     force: bool,
 ) -> Result<()> {
+    let runtime = hosted_modal_runtime(context, environment);
     let termination = if cli.dry_run {
         None
     } else {
-        Some(
-            hosted_modal_runtime(context, environment)
-                .terminate_records(force)
-                .await?,
-        )
+        Some(runtime.terminate_records(force).await?)
     };
     for launch_id in termination.iter().flat_map(|it| &it.deleted) {
         output.stream(
@@ -1032,6 +1034,12 @@ async fn terminate_hosted_modal_stub(
     let unreaped = termination
         .as_ref()
         .map_or(0, |termination| termination.unreaped.len());
+    let terminated = termination
+        .as_ref()
+        .map_or(0, |termination| termination.deleted.len() + unreaped);
+    let lock_released = termination
+        .as_ref()
+        .is_some_and(|termination| termination.lock_released);
     for sandbox in termination.iter().flat_map(|it| &it.unreaped) {
         output.stream(
             "hosted_sandbox_unreaped",
@@ -1044,10 +1052,12 @@ async fn terminate_hosted_modal_stub(
             }),
         )?;
     }
-    if let Some(termination) = &termination {
+    if termination.is_some() {
+        // Read the filesystem back rather than trusting the teardown's own
+        // report: `held` is the state an agent will act on next.
         output.stream(
             "hosted_checkout_lock",
-            &serde_json::json!({ "held": !termination.lock_released }),
+            &serde_json::json!({ "held": runtime.checkout_lock_held() }),
         )?;
     }
     output.mutation(
@@ -1061,6 +1071,10 @@ async fn terminate_hosted_modal_stub(
             "hosted stack shutdown validated; no sandbox was terminated"
         } else if unreaped > 0 {
             "hosted Modal record and checkout lock cleared by --force; the sandbox was not proven terminated and may run until its TTL"
+        } else if terminated == 0 && lock_released {
+            // No record existed: say so rather than claim a termination that
+            // never happened.
+            "hosted Modal checkout lock released; no launch record remained to terminate"
         } else {
             "hosted Modal sandbox terminated"
         },
@@ -8818,9 +8832,12 @@ pub(crate) async fn dispatch_with_workspace_branch(
                     .await?;
             // A checkout lock with no record is the stranded state a failed
             // create used to leave behind; `down` must be able to clear it even
-            // though `has_records()` is false (ADR 0001 §8).
+            // though `has_records()` is false (ADR 0001 §8). The lock is
+            // checkout-scoped while records are environment-scoped, so only a
+            // lock this environment owns counts: a `down` on some other
+            // environment must not free a live launch's checkout (ADR 0001:413).
             let hosted = hosted_modal_runtime(&context, &environment);
-            let hosted_present = hosted.has_records()? || hosted.checkout_lock_held();
+            let hosted_present = hosted.has_records()? || hosted.checkout_lock_owned_here();
             if hosted_present {
                 terminate_hosted_modal_stub(cli, output, &context, &environment, args.force)
                     .await?;

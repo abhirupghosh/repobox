@@ -546,7 +546,7 @@ if verb == "create":
     print("Traceback (most recent call last):", file=sys.stderr)
     print("modal.exception.RemoteError: image build failed at layer 7", file=sys.stderr)
     print("  secrets={{'GITHUB_TOKEN': 'ghp-supersecret-canary'}}", file=sys.stderr)
-    print(json.dumps({{"ok": False, "error": "create failed: modal.exception.RemoteError: image build failed at layer 7"}}))
+    print(json.dumps({{"ok": False, "error": "create failed: modal.exception.RemoteError: image build failed at layer 7; token as-createcanaryvalue rejected; db postgresql://u:p4sscanary@x/y"}}))
     sys.exit(1)
 print(json.dumps({{"ok": True, "verb": verb, "sandbox_id": request.get("sandbox_id"), "sandbox_name": request.get("sandbox_name")}}))
 "#
@@ -573,6 +573,65 @@ else:
 "#
         )
         .replace("import json, os, sys", "import json, os, sys, time"),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// A sidecar that hangs *and* leaves a grandchild running, the production shape
+/// (`uv run … python …` puts the Modal client one level below the direct child).
+fn fake_modal_sidecar_hangs_with_a_grandchild(repository: &Path, pidfile: &Path) -> PathBuf {
+    let bin = repository.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let path = bin.join("modal-sidecar-grandchild");
+    let pidfile = pidfile.display();
+    fs::write(
+        &path,
+        format!(
+            r#"{FAKE_SIDECAR_PRELUDE}
+if verb == "reserve":
+    print(json.dumps({{"ok": True, "verb": "reserve", "launch_id": request.get("launch_id"), "sandbox_name": request.get("sandbox_name")}}))
+else:
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    Path("{pidfile}").write_text(str(child.pid))
+    time.sleep(600)
+"#
+        )
+        .replace("import json, os, sys", "import json, os, subprocess, sys, time"),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// `kill -0`: portable liveness check without adding a dependency to the tests.
+fn process_is_alive(pid: &str) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", pid])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// A sidecar whose terminate failure quotes a token, an env pair, and a
+/// database URL in its **structured** `error` field — the path that reaches the
+/// `hosted_sandbox_unreaped` event, where stderr filtering never runs.
+fn fake_modal_sidecar_terminate_fails_with_secrets(repository: &Path) -> PathBuf {
+    let bin = repository.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let path = bin.join("modal-sidecar-terminate-leaks");
+    fs::write(
+        &path,
+        format!(
+            r#"{FAKE_SIDECAR_PRELUDE}
+if verb == "terminate":
+    print(json.dumps({{"ok": False, "error": "terminate failed: AuthError: token as-terminatecanary rejected; MODAL_TOKEN_SECRET=as-envpaircanary invalid; db postgresql://u:p4sscanary@x/y"}}))
+    sys.exit(1)
+print(json.dumps({{"ok": True, "verb": verb, "sandbox_id": "sb-stub", "sandbox_name": request.get("sandbox_name"), "cache_hit": False, "db_mode": request.get("db_mode") or "postgres", "stack": request.get("stack") or "full", "tunnels": {{"8080": "https://gateway.example.modal.host", "9000": "https://minio.example.modal.host"}}}}))
+"#
+        ),
     )
     .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -952,6 +1011,50 @@ fn live_hosted_modal_create_deadline_kills_a_hung_sidecar() {
     );
 }
 
+/// Killing only the direct child leaves the Modal client running as a
+/// grandchild: it can still finish `Sandbox.create` and bill a sandbox whose id
+/// repobox never learned, so `down --force` could only forget it. The timeout
+/// must reap the sidecar's whole process group.
+#[test]
+fn live_hosted_modal_deadline_reaps_the_sidecars_grandchild() {
+    let directory = hosted_workspace();
+    let pidfile = directory.path().join("grandchild.pid");
+    let sidecar = fake_modal_sidecar_hangs_with_a_grandchild(directory.path(), &pidfile);
+    let output = isolated_hosted_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .env("REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS", "2")
+        .args(hosted_modal_up_args())
+        .output()
+        .unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_stack_error(
+        output.status.code().expect("process exited normally"),
+        &envelope,
+        1,
+        repobox_core::stack_errors::StackErrorCode::HostedSidecarTimeout,
+    );
+
+    let pid = fs::read_to_string(&pidfile).expect("the sidecar must have spawned a grandchild");
+    let pid = pid.trim();
+    let mut alive = true;
+    for _ in 0..50 {
+        if !process_is_alive(pid) {
+            alive = false;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if alive {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", pid])
+            .status();
+    }
+    assert!(
+        !alive,
+        "the timed-out sidecar leaked grandchild pid {pid}: a bake can keep running and bill a sandbox repobox cannot name"
+    );
+}
+
 /// A real Modal failure must not be reported as "install uv", and its stderr
 /// tail must reach the operator without carrying a secret value.
 #[test]
@@ -983,7 +1086,26 @@ fn live_hosted_modal_create_failure_surfaces_redacted_stderr() {
         message.contains("[redacted: line named a secret]"),
         "a stderr line naming a secret must be dropped whole: {message}"
     );
-    assert_no_secret_fixtures(&output, &["ghp-supersecret-canary", "GITHUB_TOKEN"]);
+    // The sidecar's structured `error` field is a second, independent path into
+    // the envelope: it carries `str(exc)` for any uncaught exception, so it must
+    // be masked on the same terms as stderr.
+    assert!(
+        message.contains("[redacted: token]"),
+        "a token-shaped value in the structured error must be masked: {message}"
+    );
+    assert!(
+        message.contains("[redacted: database url]"),
+        "a database URL in the structured error must be masked: {message}"
+    );
+    assert_no_secret_fixtures(
+        &output,
+        &[
+            "ghp-supersecret-canary",
+            "GITHUB_TOKEN",
+            "as-createcanaryvalue",
+            "p4sscanary",
+        ],
+    );
 }
 
 #[test]
@@ -1151,6 +1273,156 @@ fn live_hosted_modal_down_force_clears_a_stale_record_and_lock() {
     assert!(hosted_lock_files(directory.path()).is_empty());
 }
 
+/// The checkout lock is per-worktree; hosted records are per-environment. A
+/// `stack down` for a *different* environment must therefore not release it:
+/// releasing it would let a second `stack up` from the same checkout take out a
+/// second billed sandbox, which ADR 0001:413 forbids ("Two launches from one
+/// checkout remain forbidden").
+#[test]
+fn live_hosted_modal_down_in_another_environment_keeps_the_live_lock() {
+    let directory = hosted_workspace();
+    let sidecar = fake_modal_sidecar(directory.path());
+    isolated_hosted_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args(hosted_modal_up_args())
+        .assert()
+        .success();
+    assert_eq!(hosted_record_files(directory.path()).len(), 1);
+    assert_eq!(hosted_lock_files(directory.path()).len(), 1);
+
+    for force in [false, true] {
+        let mut args = vec![
+            "stack",
+            "down",
+            "--environment",
+            "feature/other",
+            "--json",
+            "--no-input",
+        ];
+        if force {
+            args.push("--force");
+        }
+        let foreign = isolated_hosted_command(directory.path())
+            .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+            .args(&args)
+            .output()
+            .unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(&foreign.stderr).unwrap();
+        assert_stack_error(
+            foreign.status.code().expect("process exited normally"),
+            &envelope,
+            3,
+            repobox_core::stack_errors::StackErrorCode::StackNotRunning,
+        );
+        assert!(
+            !String::from_utf8_lossy(&foreign.stdout).contains("hosted_checkout_lock"),
+            "a foreign-environment down must not report a hosted teardown it did not perform"
+        );
+        assert_eq!(
+            hosted_record_files(directory.path()).len(),
+            1,
+            "force={force}: the launched environment's record must survive"
+        );
+        assert_eq!(
+            hosted_lock_files(directory.path()).len(),
+            1,
+            "force={force}: the launched environment's checkout lock must survive"
+        );
+    }
+
+    // The lock still guards the checkout, so a second launch is still refused —
+    // and the refusal names the owning environment and its exact recovery.
+    let relaunch = isolated_hosted_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args(hosted_modal_up_args())
+        .output()
+        .unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&relaunch.stderr).unwrap();
+    assert_stack_error(
+        relaunch.status.code().expect("process exited normally"),
+        &envelope,
+        2,
+        repobox_core::stack_errors::StackErrorCode::HostedCheckoutLockHeld,
+    );
+    let message = envelope["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("environment `feature/modal`")
+            && message.contains("repobox stack down --environment feature/modal --force"),
+        "the refusal must name the owning environment and its recovery: {message}"
+    );
+    assert_eq!(hosted_record_files(directory.path()).len(), 1);
+
+    // The owning environment can still tear its own launch down.
+    isolated_hosted_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args(hosted_down_args(false))
+        .assert()
+        .success();
+    assert!(hosted_record_files(directory.path()).is_empty());
+    assert!(hosted_lock_files(directory.path()).is_empty());
+}
+
+/// The sidecar's structured `error` string is provider-controlled text that
+/// bypasses the stderr filter entirely: it reaches the refusal envelope and the
+/// `hosted_sandbox_unreaped` JSONL event, which `docs/agent-contract.md`
+/// promises is secret-redacted.
+#[test]
+fn live_hosted_modal_unreaped_reason_masks_secret_shaped_values() {
+    let directory = hosted_workspace();
+    let good = fake_modal_sidecar(directory.path());
+    isolated_hosted_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &good)
+        .args(hosted_modal_up_args())
+        .assert()
+        .success();
+
+    let leaky = fake_modal_sidecar_terminate_fails_with_secrets(directory.path());
+    let canaries = ["as-terminatecanary", "as-envpaircanary", "p4sscanary"];
+
+    let refused = isolated_hosted_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &leaky)
+        .args(hosted_down_args(false))
+        .output()
+        .unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert_stack_error(
+        refused.status.code().expect("process exited normally"),
+        &envelope,
+        2,
+        repobox_core::stack_errors::StackErrorCode::HostedTerminateUnproven,
+    );
+    assert_no_secret_fixtures(&refused, &canaries);
+
+    let forced = isolated_hosted_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &leaky)
+        .args(hosted_down_args(true))
+        .output()
+        .unwrap();
+    assert_eq!(
+        forced.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    let events = jsonl_events(&forced.stdout);
+    let unreaped = events
+        .iter()
+        .find(|event| event["event"] == "hosted_sandbox_unreaped")
+        .expect("hosted_sandbox_unreaped");
+    let reason = unreaped["data"]["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("terminate failed: AuthError:"),
+        "the diagnostic must survive masking: {reason}"
+    );
+    assert!(
+        reason.contains("[redacted: token]")
+            && reason.contains("MODAL_TOKEN_SECRET=[redacted]")
+            && reason.contains("[redacted: database url]"),
+        "every secret-shaped value must be masked: {reason}"
+    );
+    assert_no_secret_fixtures(&forced, &canaries);
+}
+
 /// A lock with no record — the crash-between-acquire-and-write case the audit
 /// reproduced — must be clearable by `stack down` without `--force`.
 #[test]
@@ -1166,9 +1438,17 @@ fn live_hosted_modal_down_clears_a_stale_lock_without_a_record() {
         fs::remove_file(record).unwrap();
     }
     assert_eq!(hosted_lock_files(directory.path()).len(), 1);
+    // Human mode: the summary line is where an operator reads what happened, and
+    // it must not claim a termination that never took place.
     let output = isolated_hosted_command(directory.path())
         .env("REPOBOX_MODAL_SIDECAR", &sidecar)
-        .args(hosted_down_args(false))
+        .args([
+            "stack",
+            "down",
+            "--environment",
+            "feature/modal",
+            "--no-input",
+        ])
         .output()
         .unwrap();
     assert_eq!(
@@ -1180,6 +1460,11 @@ fn live_hosted_modal_down_clears_a_stale_lock_without_a_record() {
     assert!(
         hosted_lock_files(directory.path()).is_empty(),
         "stack down must release a lock whose record is gone"
+    );
+    let summary = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        summary.contains("no launch record remained to terminate"),
+        "a stranded-lock teardown must not claim it terminated a sandbox: {summary}"
     );
     isolated_hosted_command(directory.path())
         .env("REPOBOX_MODAL_SIDECAR", &sidecar)

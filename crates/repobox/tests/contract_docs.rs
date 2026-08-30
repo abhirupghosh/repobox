@@ -407,6 +407,46 @@ fn hosted_image_and_tunnel_events_are_documented_secret_free() {
     );
 }
 
+/// `hosted_sandbox_unreaped` is the one hosted event whose payload carries text
+/// the sidecar produced — `reason` is built from a provider error string. Pin
+/// both the shape and the redaction claim so neither can drift silently.
+#[test]
+fn hosted_sandbox_unreaped_event_is_documented_and_claims_redaction() {
+    let contract = agent_contract();
+    assert!(
+        contract.contains("`hosted_sandbox_unreaped`"),
+        "agent contract must name the hosted_sandbox_unreaped event"
+    );
+    assert!(
+        contract.contains("{launch_id, sandbox_id, sandbox_name, reason, forced}"),
+        "hosted_sandbox_unreaped data must be documented field by field"
+    );
+    assert!(
+        contract.contains("passed through the same redactor as the sidecar's stderr"),
+        "the reason field's redaction guarantee must be stated"
+    );
+    assert!(
+        contract.contains("provider token prefixes"),
+        "the redactor's value-shaped masking must be documented, not just name filtering"
+    );
+}
+
+/// The checkout lock is per-worktree while records are per-environment; the
+/// contract must say a foreign-environment `down` cannot release it, because
+/// that is what stops one checkout billing two concurrent sandboxes.
+#[test]
+fn checkout_lock_environment_scoping_is_documented() {
+    let contract = agent_contract();
+    assert!(
+        contract.contains("records its owning environment"),
+        "the contract must state that the checkout lock records its owner"
+    );
+    assert!(
+        contract.contains("never releases it"),
+        "the contract must state that a foreign-environment down does not release the lock"
+    );
+}
+
 #[test]
 fn stack_error_table_rejects_wrong_exit_code() {
     let contract = replace_table_cell(&agent_contract(), "workspace_manifest_not_found", 2, " 2 ");
