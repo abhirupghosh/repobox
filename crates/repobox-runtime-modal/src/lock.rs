@@ -108,10 +108,6 @@ impl CheckoutLock {
         self.armed = false;
     }
 
-    pub fn release_checkout(paths: &RepoboxPaths, checkout: &Path) -> Result<()> {
-        remove_lock_file(&lock_path(paths, checkout))
-    }
-
     /// Release the checkout lock only when this environment owns it.
     ///
     /// Returns whether a lock file was removed. A teardown scoped to another
