@@ -983,7 +983,12 @@ async fn gate_hosted_readiness(
     if let Some(minio) = launch.record.minio_url().map(str::to_owned) {
         legs.push((ReadyLeg::Minio, minio));
     }
+    // One budget covers the whole gate: two legs must not be able to spend two
+    // full cold-boot budgets back to back.
+    let started = std::time::Instant::now();
     for (leg, origin) in legs {
+        let mut budget = budget;
+        budget.budget = budget.budget.saturating_sub(started.elapsed());
         let attempts = wait_until_ready(&probe, leg, &origin, budget, |attempt, class| {
             cancellation.check()?;
             output.stream(
