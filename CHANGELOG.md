@@ -34,8 +34,48 @@ All notable changes to Repobox will be documented here.
   running inventory (`workspace`, `environment`, `running`) as a one-shot
   SuccessEnvelope. A cold workspace succeeds with `running: false`.
   `stack list --remote` is unchanged.
+- `repobox stack down --force` clears a hosted Modal launch record and its
+  checkout lock even when terminate cannot prove the sandbox died. Without
+  `--force` that case now fails `hosted_terminate_unproven` (exit 2) with the
+  record path, the lock path, and the exact `--force` invocation in the
+  message. Every forced deletion emits JSONL `hosted_sandbox_unreaped`
+  `{launch_id, sandbox_id, sandbox_name, reason, forced}`; the named sandbox
+  may keep running until its TTL.
+- `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS` overrides the Modal sidecar deadline
+  (default 2700s for `create`, 300s for `reserve`/`terminate`). Exceeding it
+  kills the sidecar and fails `hosted_sidecar_timeout` (exit 1) instead of
+  blocking `stack up` forever.
 
 ### Fixed
+
+- A failed hosted Modal create no longer strands the checkout lock. The lock is
+  an RAII guard released on every failure path, satisfying ADR 0001 §8
+  ("Release the checkout lock on down or failed create"); only a launch that
+  produced a sandbox retains it. `stack down` now also clears a checkout lock
+  that has no launch record, which is the state a crash between lock acquire
+  and record write used to leave permanently unrecoverable.
+- `repobox stack exec` and `repobox stack restart` fail closed with
+  `hosted_exec_unsupported` / `hosted_restart_unsupported` (exit 2) while a
+  hosted Modal record exists for the workspace and environment. They previously
+  fell through to the host and ran against the workspace's own shared bindings
+  with the full preprod secret bundle — a different universe from the sandbox
+  the caller addressed. `exec --dry-run` refuses too, because the plan it
+  printed described that same wrong universe. In-sandbox exec/restart ship with
+  ADR 0001 PR7.
+- `repobox stack up --hosted modal` refuses Postgres in `branch` mode at plan
+  time with `hosted_branch_unsupported` (exit 2), with and without `--dry-run`.
+  It was accepted and produced a sandbox with no database at all: `db_mode=xata`
+  makes the bake skip PostgreSQL, nothing provisions a Xata branch, and nothing
+  injects `DATABASE_URL`. `hosted_shared_postgres_refused` no longer suggests
+  `--branch postgres` as the alternative.
+- Modal sidecar failures are diagnosable. A bounded, secret-redacted tail of the
+  sidecar's stderr is attached to the error message (lines naming an allowlisted
+  secret, `DATABASE_URL`, a database/Xata URL, or URL userinfo are dropped
+  whole), and the sidecar now reports every in-script failure as structured JSON
+  so a real Modal failure raises `hosted_sidecar_failed` (exit 1) rather than
+  collapsing into `hosted_sdk_unavailable`'s "install uv" remedy.
+- The hosted record's `expires_at` derives from the same `TTL_SECONDS` constant
+  passed to `Sandbox.create` instead of a separately hard-coded 6 hours.
 
 - `off.tier_override.storage` rewrites `infrastructure.storage.tier` (the key
   the Neura app reads) instead of a root-level `storage.tier` the config
