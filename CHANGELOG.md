@@ -26,59 +26,81 @@ All notable changes to Repobox will be documented here.
   layer contents; `hosted_tunnel` reports https URLs without query strings.
   Missing `scripts/modal_neura_start.sh` fails `hosted_start_script_missing`.
   Sandbox size matches the certified harness (`cpu=4`, `memory=8192`).
-- `--hosted modal` injects allowlisted Infisical `/api` and `/frontend` names
-  into the stub sandbox through a mode-0600 `REPOBOX_MODAL_SECRET_FILE`. Literal
-  frontend `.npmrc` `_authToken`/`_auth`/`_password` values are refused.
-  JSONL `hosted_secret_plan` lists allowlisted names and a count, never values.
+- `--hosted modal` injects the **workspace manifest's declared** secret paths
+  into the sandbox through a mode-0600 `REPOBOX_MODAL_SECRET_FILE`:
+  `secrets.paths.backend` descriptors in declaration order with their
+  `required_keys` enforced fail-closed and `allow_overrides` honoured, then
+  `secrets.paths.frontend`, all at `data.base_environment`. Neura's declared
+  `/shared` path — and therefore `SESSION_COOKIE_PASSWORD`, which the certified
+  `start.sh` dereferences — is included. A name declared in
+  `secrets.bundle_divergence` resolves to the frontend copy for the whole
+  sandbox (one environment cannot split it) and is reported as the
+  `hosted_bundle_divergence_collapsed` plan warning; an *undeclared*
+  disagreement fails closed. The 23-name injection allowlist is a safety
+  intersection on top, so control-plane credentials
+  (`MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET`, Infisical universal auth, `RAILWAY_*`,
+  `XATA_ORG_API_KEY`) are never injected. A non-Infisical `secrets.source`
+  fails closed with `hosted_secret_source_unsupported`. Literal frontend
+  `.npmrc` `_authToken`/`_auth`/`_password` values are refused — before any
+  secret path is read. JSONL `hosted_secret_plan` lists names and counts,
+  never values.
 - Bare `repobox stack list` reports this workspace and environment's local
   running inventory (`workspace`, `environment`, `running`) as a one-shot
   SuccessEnvelope. A cold workspace succeeds with `running: false`.
   `stack list --remote` is unchanged.
 
-- `--hosted modal` now injects the certified supervisor's non-Infisical boot
+- `--hosted modal` injects the certified supervisor's non-Infisical boot
   contract: `NEURA_MODAL_DB`, `NEURA_SANDBOX_DATA_MODE` and
-  `NEURA_SANDBOX_STACK` derived from the resolved binding modes, plus
-  `DEV_LOGIN_ENABLED` and per-launch `DEV_LOGIN_SECRET`, `MINIO_ROOT_USER`,
-  `MINIO_ROOT_PASSWORD` generated from the OS CSPRNG. Those seven names are
+  `NEURA_SANDBOX_STACK` pinned from the resolved binding modes, plus
+  `DEV_LOGIN_ENABLED`, `DEV_LOGIN_SECRET`, and per-launch `MINIO_ROOT_USER` /
+  `MINIO_ROOT_PASSWORD` from the OS CSPRNG. Those seven names are
   launcher-owned: a copy arriving from Infisical is discarded before they are
   applied, so the vault cannot steer the sandbox's composition or hand it a
-  MinIO root password. Generating the MinIO credentials also replaces the
+  MinIO root password. Two honest notes on what this buys. For `--local
+  postgres` the three axes equal the supervisor's own defaults today — pinning
+  them means the sandbox follows the plan, not a default that can move.
+  Generating the MinIO credentials is the material change: it replaces the
   supervisor's `minioadmin`/`minioadmin` fallback on a publicly tunnelled port.
-  New JSONL `hosted_supervisor_contract` reports `{db_mode, data_mode, stack,
-  control_names}`; generated values are never emitted.
+  `DEV_LOGIN_SECRET` is derived with HKDF over the workspace master key when
+  the manifest declares it under `secrets.generated_stable` (the same
+  derivation the local stack uses), so it never touches a record or an event
+  and a later command can still recompute it; without a reachable master key
+  it falls back to a per-launch random value. New JSONL
+  `hosted_supervisor_contract` reports `{db_mode, data_mode, stack,
+  control_names, dev_login_secret_source}`; no generated value is emitted.
 - `hosted_secret_plan` now also reports `injected_names`, `injected_count`,
   `control_names`, `sources`, and `bundle_divergence_frontend_names` — the
   complete environment NAME list the sandbox receives, still names only.
-- Two hosted plan warnings name boot compositions the launcher cannot repair:
+- Hosted plan warnings name boot compositions the launcher cannot repair:
   `hosted_seed_mode_superuser_role` (in-sandbox Postgres under the certified
   supervisor's `seed` data mode leaves the app on the `postgres` superuser, and
-  the API refuses to start under a role that can bypass RLS) and
+  the API refuses to start under a role that can bypass RLS),
   `hosted_xata_database_url_missing` (`--branch postgres` selects
-  `NEURA_MODAL_DB=xata` while host-side Xata provisioning is unwired).
+  `NEURA_MODAL_DB=xata` while host-side Xata provisioning is unwired), and
+  `hosted_bundle_divergence_collapsed`. They ride the `--dry-run` preview plan
+  as well as the launch plan, so an agent that previews first reads them before
+  a sandbox is billed.
+- **Hosted Modal is control-plane-only in this release.** `--hosted modal`
+  creates, images, tunnels, records and tears down a sandbox and injects the
+  full environment above, but the sandbox's API does not reach a ready state:
+  the certified supervisor's `seed` data mode leaves it on the in-sandbox
+  `postgres` superuser, which the app refuses. Fixing that is a supervisor-side
+  change (mint a `NOBYPASSRLS` app role for `seed`, or run the app at a local
+  database tier); repobox has no lever and says so on every plan.
 
 ### Fixed
 
-- `--hosted modal` composes the sandbox bundle from the **workspace manifest's
-  declared secret paths** instead of a hardcoded `preprod:[/api, /frontend]`:
-  `secrets.paths.backend` descriptors in declaration order with their
-  `required_keys` enforced fail-closed and `allow_overrides` honoured, then
-  `secrets.paths.frontend`, all at `data.base_environment`. Neura's declared
-  `/shared` path — and therefore `SESSION_COOKIE_PASSWORD`, which the certified
-  `start.sh` dereferences — now reaches the sandbox; before, it could not. A
-  name declared in `secrets.bundle_divergence` resolves to the frontend bundle's
-  copy, because one sandbox environment cannot carry both; an *undeclared*
-  disagreement still fails closed. The 23-name injection allowlist remains a
-  safety intersection on top, and control-plane credentials
-  (`MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET`, Infisical universal auth, `RAILWAY_*`,
-  `XATA_ORG_API_KEY`) remain excluded. A non-Infisical `secrets.source` under
-  `--hosted modal` fails closed with `hosted_secret_source_unsupported`.
-- The 0600 plaintext secret bundle is written as late as possible and removed on
-  every exit. The `.npmrc` tree scan and the checkout lock now run before the
-  write (and the caller-side duplicate scan is gone), an RAII guard unlinks the
-  file on every failure path, and it is removed as soon as the sidecar
-  invocation returns. Each `stack up` also sweeps `secrets-*.json` older than an
-  hour from the hosted cache directory, so a bundle stranded by a `SIGKILL` is
-  reaped; the directory is now created 0700.
+- The 0600 plaintext hosted secret bundle is written as late as possible and
+  removed on every exit. The `.npmrc` tree scan and the checkout lock run
+  before the write (the scan is walked exactly once, and a preflight token the
+  launch consumes keeps it ahead of every secret-store read), an RAII guard
+  unlinks the file on every failure path, and it is removed as soon as the
+  sidecar invocation returns. `stack up` **and** `stack down` sweep
+  `secrets-*.json` older than five minutes from the hosted cache directory, so
+  a bundle stranded by a `SIGKILL` is reaped rather than left for an hour; five
+  minutes is two orders of magnitude past the sidecar's read-and-unlink window
+  and still leaves a concurrent launch's live bundle alone. The directory is
+  now created 0700.
 - `off.tier_override.storage` rewrites `infrastructure.storage.tier` (the key
   the Neura app reads) instead of a root-level `storage.tier` the config
   loader discards. Sibling keys under `infrastructure` stay intact.

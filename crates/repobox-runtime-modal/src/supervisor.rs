@@ -12,10 +12,22 @@
 //!    Infisical under one of these names is discarded before the control map
 //!    is applied, so the secret store can never steer `NEURA_MODAL_DB` or
 //!    hand the sandbox a `MinIO` root password of its choosing.
-//! 2. The credentials are generated **per launch** from the OS CSPRNG.  The
-//!    certified `start.sh` otherwise falls back to `minioadmin`/`minioadmin`
-//!    on a port that is published through a public Modal tunnel, and to a
-//!    fresh `openssl rand` dev-login secret that the host then cannot know.
+//! 2. The `MinIO` credentials are generated **per launch** from the OS CSPRNG.
+//!    The certified `start.sh` otherwise falls back to `minioadmin`/`minioadmin`
+//!    on a port that is published through a public Modal tunnel.
+//!
+//! The composition axes deliberately pin values that `start.sh` also defaults
+//! to.  Pinning is the point: the sandbox's shape then follows the modes
+//! repobox resolved and reported on the plan, and cannot drift when the
+//! supervisor changes a default.
+//!
+//! `DEV_LOGIN_SECRET` is the one credential the caller supplies.  A per-launch
+//! random value would be write-only — `start.sh` already mints its own
+//! `openssl rand` fallback, and neither the host nor a later `stack url` could
+//! reconstruct a dev-login URL from it.  The caller therefore passes the
+//! workspace's stable derivation when the manifest declares one, and `None`
+//! only when it cannot be derived, in which case this module falls back to a
+//! per-launch random value that is exactly as unusable as the supervisor's own.
 
 use std::collections::BTreeMap;
 
@@ -84,12 +96,38 @@ impl SupervisorContract {
     }
 }
 
+/// How `DEV_LOGIN_SECRET` was obtained, for the plan and the contract event.
+///
+/// Reported so a later command knows whether the value can be recomputed; the
+/// value itself is never emitted under either source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DevLoginSecretSource {
+    /// HKDF over the workspace master key — a later command can recompute it.
+    WorkspaceMasterKey,
+    /// No master key was available; the value dies with this process.
+    PerLaunchRandom,
+}
+
+impl DevLoginSecretSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkspaceMasterKey => "workspace_master_key",
+            Self::PerLaunchRandom => "per_launch_random",
+        }
+    }
+}
+
 /// Build the launcher-owned environment for one launch.
 ///
-/// Called once per `stack up`; the credentials it returns exist only for the
-/// lifetime of that sandbox and are never written to a record, an event, or a
-/// log line.
-pub fn supervisor_control_env(contract: &SupervisorContract) -> BTreeMap<String, String> {
+/// Called once per `stack up`.  `dev_login_secret` is the workspace's stable
+/// derivation when the manifest declares `DEV_LOGIN_SECRET` as a generated
+/// stable secret and the master key is reachable; otherwise a per-launch
+/// random value stands in.  Nothing returned here is ever written to a record,
+/// an event, or a log line.
+pub fn supervisor_control_env(
+    contract: &SupervisorContract,
+    dev_login_secret: Option<&str>,
+) -> BTreeMap<String, String> {
     BTreeMap::from([
         ("NEURA_MODAL_DB".to_owned(), contract.db_mode.clone()),
         (
@@ -98,7 +136,10 @@ pub fn supervisor_control_env(contract: &SupervisorContract) -> BTreeMap<String,
         ),
         ("NEURA_SANDBOX_STACK".to_owned(), contract.stack.clone()),
         ("DEV_LOGIN_ENABLED".to_owned(), "true".to_owned()),
-        ("DEV_LOGIN_SECRET".to_owned(), random_token(24)),
+        (
+            "DEV_LOGIN_SECRET".to_owned(),
+            dev_login_secret.map_or_else(|| random_token(24), str::to_owned),
+        ),
         // `MinIO` refuses access keys shorter than three characters; the prefix
         // also makes a sandbox credential recognizable in a `MinIO` audit log.
         (
@@ -127,7 +168,7 @@ fn random_token(byte_length: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DB_POSTGRES, SUPERVISOR_DB_XATA,
+        DevLoginSecretSource, SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DB_POSTGRES, SUPERVISOR_DB_XATA,
         SUPERVISOR_GENERATED_NAMES, SupervisorContract, is_supervisor_control,
         is_supervisor_generated, random_token, supervisor_control_env,
     };
@@ -155,7 +196,7 @@ mod tests {
     fn control_env_covers_every_control_name_for_in_sandbox_postgres() {
         let contract = SupervisorContract::from_db_mode(SUPERVISOR_DB_POSTGRES);
         assert!(contract.uses_in_sandbox_postgres());
-        let env = supervisor_control_env(&contract);
+        let env = supervisor_control_env(&contract, None);
         let names = env.keys().map(String::as_str).collect::<Vec<_>>();
         assert_eq!(names, SUPERVISOR_CONTROL_NAMES.to_vec());
         assert_eq!(env["NEURA_MODAL_DB"], "postgres");
@@ -170,16 +211,38 @@ mod tests {
         let contract = SupervisorContract::from_db_mode(SUPERVISOR_DB_XATA);
         assert!(!contract.uses_in_sandbox_postgres());
         assert_eq!(
-            supervisor_control_env(&contract)["NEURA_MODAL_DB"],
+            supervisor_control_env(&contract, None)["NEURA_MODAL_DB"],
             "xata"
+        );
+    }
+
+    #[test]
+    fn a_derived_dev_login_secret_is_used_verbatim_and_stays_stable() {
+        let contract = SupervisorContract::from_db_mode(SUPERVISOR_DB_POSTGRES);
+        let derived = "cGVwcGVyLWRlcml2ZWQtZml4dHVyZS12YWx1ZS1ub3QtYS1zZWNyZXQ=";
+        let first = supervisor_control_env(&contract, Some(derived));
+        let second = supervisor_control_env(&contract, Some(derived));
+        assert_eq!(first["DEV_LOGIN_SECRET"], derived);
+        // Stable across launches: a later command can recompute it, which a
+        // per-launch random value would make impossible.
+        assert_eq!(first["DEV_LOGIN_SECRET"], second["DEV_LOGIN_SECRET"]);
+        // The MinIO credentials stay per launch either way.
+        assert_ne!(first["MINIO_ROOT_PASSWORD"], second["MINIO_ROOT_PASSWORD"]);
+        assert_eq!(
+            DevLoginSecretSource::WorkspaceMasterKey.as_str(),
+            "workspace_master_key"
+        );
+        assert_eq!(
+            DevLoginSecretSource::PerLaunchRandom.as_str(),
+            "per_launch_random"
         );
     }
 
     #[test]
     fn generated_credentials_are_fresh_per_launch_and_long_enough() {
         let contract = SupervisorContract::from_db_mode(SUPERVISOR_DB_POSTGRES);
-        let first = supervisor_control_env(&contract);
-        let second = supervisor_control_env(&contract);
+        let first = supervisor_control_env(&contract, None);
+        let second = supervisor_control_env(&contract, None);
         for name in SUPERVISOR_GENERATED_NAMES {
             assert_ne!(
                 first[name], second[name],

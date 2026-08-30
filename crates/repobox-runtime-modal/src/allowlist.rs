@@ -285,10 +285,17 @@ pub fn hosted_secret_directory(paths: &RepoboxPaths) -> PathBuf {
 
 /// Age past which a `secrets-*.json` cannot belong to a live launch.
 ///
-/// The sidecar reads and unlinks the file in the first seconds of `create`
-/// (`python/modal_sidecar.py` `load_secret_dict`), long before the image bake
-/// finishes, so anything an hour old was orphaned by a killed process.
-const STALE_SECRET_FILE_AGE: Duration = Duration::from_hours(1);
+/// The sidecar reads and unlinks the file at the top of `create`
+/// (`python/modal_sidecar.py` `load_secret_dict`), before `Sandbox.create` is
+/// entered and long before the image bake finishes, so the honest window
+/// between the write and the unlink is the sidecar's spawn time — seconds,
+/// or tens of seconds when `uv` has to resolve its environment first.
+///
+/// Five minutes keeps two orders of magnitude of headroom over that window
+/// (the sweep must never delete a *concurrent* launch's live bundle: the
+/// checkout lock is per checkout, and two checkouts share this directory)
+/// while bounding how long a `SIGKILL`ed launch's plaintext can survive.
+const STALE_SECRET_FILE_AGE: Duration = Duration::from_mins(5);
 
 /// Remove orphaned plaintext bundles left behind by a killed launch.
 ///
@@ -416,9 +423,9 @@ fn secret_file_io(error: std::io::Error) -> RepoboxError {
 #[cfg(test)]
 mod tests {
     use super::{
-        HostedSecretFile, SECRET_ALLOWLIST, compose_sandbox_env, env_ref_name,
-        hosted_frontend_root, hosted_secret_directory, insert_database_url, is_denied_secret,
-        overlay_secret_allowlist, refuse_frontend_npmrc, refuse_npmrc_tree,
+        HostedSecretFile, SECRET_ALLOWLIST, STALE_SECRET_FILE_AGE, compose_sandbox_env,
+        env_ref_name, hosted_frontend_root, hosted_secret_directory, insert_database_url,
+        is_denied_secret, overlay_secret_allowlist, refuse_frontend_npmrc, refuse_npmrc_tree,
         sweep_stale_hosted_secret_files, write_hosted_secret_file,
     };
     use crate::supervisor::{
@@ -780,8 +787,10 @@ separators=(',', ':'), sort_keys=True), end='')"
             ("MODAL_TOKEN_ID".to_owned(), "denied-modal-id".to_owned()),
             ("UNRELATED".to_owned(), "dropped-fixture".to_owned()),
         ]);
-        let control =
-            supervisor_control_env(&SupervisorContract::from_db_mode(SUPERVISOR_DB_POSTGRES));
+        let control = supervisor_control_env(
+            &SupervisorContract::from_db_mode(SUPERVISOR_DB_POSTGRES),
+            None,
+        );
         let environment = compose_sandbox_env(&bundle, &control).expect("compose sandbox env");
         assert_eq!(
             names_only(&environment),
@@ -807,8 +816,10 @@ separators=(',', ':'), sort_keys=True), end='')"
         for name in SUPERVISOR_CONTROL_NAMES {
             bundle.insert(name.to_owned(), format!("vault-supplied-{name}"));
         }
-        let control =
-            supervisor_control_env(&SupervisorContract::from_db_mode(SUPERVISOR_DB_POSTGRES));
+        let control = supervisor_control_env(
+            &SupervisorContract::from_db_mode(SUPERVISOR_DB_POSTGRES),
+            None,
+        );
         let environment = compose_sandbox_env(&bundle, &control).expect("compose sandbox env");
         for name in SUPERVISOR_CONTROL_NAMES {
             assert_eq!(
@@ -864,19 +875,34 @@ separators=(',', ':'), sort_keys=True), end='')"
         let paths = test_paths(directory.path());
         let secrets = BTreeMap::from([("NPM_TOKEN".to_owned(), "allowlisted-npm".to_owned())]);
         let fresh = write_hosted_secret_file(&paths, &secrets).expect("fresh bundle");
+        // A launch whose sidecar is still starting up: inside the window, kept.
+        let starting = write_hosted_secret_file(&paths, &secrets).expect("in-flight bundle");
         let stale = write_hosted_secret_file(&paths, &secrets).expect("stale bundle");
         let unrelated = hosted_secret_directory(&paths).join("keep-me.json");
         fs::write(&unrelated, "{}").unwrap();
-        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_hours(2);
+        let now = std::time::SystemTime::now();
+        fs::File::options()
+            .write(true)
+            .open(&starting)
+            .unwrap()
+            .set_modified(now - (STALE_SECRET_FILE_AGE / 2))
+            .unwrap();
+        // Ten minutes: past the tightened bound, nowhere near the old hour.
+        let ten_minutes_ago = now - std::time::Duration::from_mins(10);
         for path in [&stale, &unrelated] {
             let handle = fs::File::options().write(true).open(path).unwrap();
-            handle.set_modified(two_hours_ago).unwrap();
+            handle.set_modified(ten_minutes_ago).unwrap();
         }
         assert_eq!(sweep_stale_hosted_secret_files(&paths), 1);
         assert!(fresh.is_file(), "an in-flight bundle must survive");
+        assert!(
+            starting.is_file(),
+            "a bundle inside the spawn window must survive"
+        );
         assert!(!stale.exists(), "an orphaned bundle must be swept");
         assert!(unrelated.is_file(), "only secrets-*.json is swept");
         let _ = fs::remove_file(&fresh);
+        let _ = fs::remove_file(&starting);
     }
 
     #[test]
