@@ -30,10 +30,10 @@ use repobox_runtime_compose::{
     ImageBindingService, generate_project,
 };
 use repobox_runtime_modal::{
-    HostedRuntimeSelector, ModalRuntime, SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES,
-    SUPERVISOR_DB_XATA, SupervisorContract, compose_sandbox_env, ensure_hosted_start_script,
-    extract_hosted_runtime, hosted_frontend_root, is_supervisor_control, is_supervisor_generated,
-    supervisor_control_env,
+    DevLoginSecretSource, HostedRuntimeSelector, ModalRuntime, SUPERVISOR_CONTROL_NAMES,
+    SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES, SUPERVISOR_DB_XATA, SupervisorContract,
+    compose_sandbox_env, extract_hosted_runtime, hosted_frontend_root, is_supervisor_control,
+    is_supervisor_generated, supervisor_control_env, sweep_stale_hosted_secret_files,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -830,18 +830,20 @@ async fn launch_hosted_modal_stub(
     table: &BindingTable,
     cancellation: &OperationCancellation,
 ) -> Result<()> {
-    // Cheap, named refusal before anything reaches the secret store. The
-    // `.npmrc` walks live one layer down, inside `launch_stub_with_secrets`,
-    // where they run before the checkout lock and before any plaintext bundle
-    // is written.
-    ensure_hosted_start_script(&context.workspace_root)?;
     let contract = hosted_supervisor_contract(table);
+    let runtime = hosted_modal_runtime(context, &table.environment)
+        .with_bake(resolve_hosted_frontend_root(context), &contract.db_mode);
+    // Every cheap, named refusal — the certified entrypoint and the `.npmrc`
+    // walks over both trees — runs before a single declared path is read out
+    // of the secret store. The returned token is what the launch consumes, so
+    // this ordering cannot drift back.
+    let preflight = runtime.preflight()?;
     let bundle = hosted_secret_bundle(context, cancellation).await?;
-    let control = supervisor_control_env(&contract);
+    let (dev_login_secret, dev_login_source) = hosted_dev_login_secret(context, table)?;
+    let control = supervisor_control_env(&contract, dev_login_secret.as_deref());
     let sandbox_env = compose_sandbox_env(&bundle.variables, &control)?;
-    let launch = hosted_modal_runtime(context, &table.environment)
-        .with_bake(resolve_hosted_frontend_root(context), &contract.db_mode)
-        .launch_stub_with_secrets(Some(&sandbox_env))
+    let launch = runtime
+        .launch_stub_with_secrets(preflight, Some(&sandbox_env))
         .await?;
     let injected_names = sandbox_env.keys().cloned().collect::<Vec<_>>();
     let control_names = control.keys().cloned().collect::<Vec<_>>();
@@ -854,10 +856,14 @@ async fn launch_hosted_modal_stub(
         context,
         table,
         "up",
-        hosted_secret_assignments(&injected_names, &bundle.provenance),
+        hosted_secret_assignments(&injected_names, &bundle.provenance, dev_login_source),
         None,
     );
     plan.warnings.extend(hosted_supervisor_warnings(&contract));
+    plan.warnings.extend(hosted_divergence_warning(
+        &bundle.divergence_routed_names,
+        &context.config.secrets.bundle_divergence,
+    ));
     output.stream("plan", &plan)?;
     output.stream(
         "hosted_secret_plan",
@@ -873,12 +879,7 @@ async fn launch_hosted_modal_stub(
     )?;
     output.stream(
         "hosted_supervisor_contract",
-        &serde_json::json!({
-            "db_mode": contract.db_mode,
-            "data_mode": contract.data_mode,
-            "stack": contract.stack,
-            "control_names": control_names,
-        }),
+        &hosted_supervisor_contract_event(&contract, &control_names, Some(dev_login_source)),
     )?;
     output.stream("hosted_checkout_lock", &serde_json::json!({ "held": true }))?;
     output.stream(
@@ -1011,6 +1012,116 @@ fn hosted_supervisor_contract(table: &BindingTable) -> SupervisorContract {
     SupervisorContract::from_db_mode(hosted_db_mode(table))
 }
 
+/// The secret-free `hosted_supervisor_contract` payload.
+///
+/// Shared by the dry-run preview and the launch so an agent reads the same
+/// axes before and after spending. `dev_login_secret_source` is absent on the
+/// preview, where no credential has been derived yet; it never carries a value.
+fn hosted_supervisor_contract_event(
+    contract: &SupervisorContract,
+    control_names: &[String],
+    dev_login_source: Option<DevLoginSecretSource>,
+) -> serde_json::Value {
+    let mut data = serde_json::json!({
+        "db_mode": contract.db_mode,
+        "data_mode": contract.data_mode,
+        "stack": contract.stack,
+        "control_names": control_names,
+    });
+    if let Some(source) = dev_login_source
+        && let Some(object) = data.as_object_mut()
+    {
+        object.insert(
+            "dev_login_secret_source".to_owned(),
+            serde_json::Value::String(source.as_str().to_owned()),
+        );
+    }
+    data
+}
+
+/// `DEV_LOGIN_SECRET` for the sandbox, and where it came from.
+///
+/// The platform manifest declares `DEV_LOGIN_SECRET` under
+/// `secrets.generated_stable`, and the local stack derives it with HKDF over
+/// the workspace master key. The hosted sandbox uses the same derivation, so
+/// the value stays out of every record and event and is still recomputable by
+/// a later command that needs to build a dev-login URL. When the manifest does
+/// not declare it, or no master key is reachable without a vault round-trip,
+/// the supervisor module falls back to a per-launch random value — exactly as
+/// unusable as the `openssl rand` fallback inside `start.sh`, and no worse.
+fn hosted_dev_login_secret(
+    context: &WorkspaceContext,
+    table: &BindingTable,
+) -> Result<(Option<String>, DevLoginSecretSource)> {
+    const DEV_LOGIN_SECRET: &str = "DEV_LOGIN_SECRET";
+    if !context
+        .config
+        .secrets
+        .generated_stable
+        .iter()
+        .any(|name| name == DEV_LOGIN_SECRET)
+    {
+        return Ok((None, DevLoginSecretSource::PerLaunchRandom));
+    }
+    let store = CredentialStore::new(context.paths.credentials_file());
+    // `no_input`: a hosted launch must never block on a prompt for this.
+    let master = match store.workspace_master_key(context.config.workspace.id, true) {
+        Ok(master) => master,
+        Err(error) if error.code == "workspace_master_key_missing" => {
+            return Ok((None, DevLoginSecretSource::PerLaunchRandom));
+        }
+        Err(error) => return Err(error),
+    };
+    Ok((
+        Some(derive_stable_secret(
+            master.as_bytes(),
+            context.config.workspace.id,
+            &table.environment,
+            DEV_LOGIN_SECRET,
+        )),
+        DevLoginSecretSource::WorkspaceMasterKey,
+    ))
+}
+
+/// Say out loud that a declared divergence collapses inside one sandbox.
+///
+/// Locally a `secrets.bundle_divergence` entry keeps the backend copy for
+/// every member and hands the frontend copy to the declared member alone. A
+/// Modal sandbox runs all of them in one environment, so the frontend copy
+/// wins for everybody — including the members the manifest did *not* name.
+/// That is the behaviour the certified launcher already has, but it is a
+/// difference from the local stack and nothing else reports it.
+fn hosted_divergence_warning(
+    routed_names: &[String],
+    divergence: &BTreeMap<String, String>,
+) -> Option<StackWarning> {
+    if routed_names.is_empty() {
+        return None;
+    }
+    let mut members = routed_names
+        .iter()
+        .filter_map(|name| divergence.get(name).cloned())
+        .collect::<Vec<_>>();
+    members.sort_unstable();
+    members.dedup();
+    let declared_for = if members.is_empty() {
+        "one member".to_owned()
+    } else {
+        format!("member `{}`", members.join("`, `"))
+    };
+    Some(StackWarning {
+        code: "hosted_bundle_divergence_collapsed".to_owned(),
+        message: format!(
+            "one sandbox environment cannot split `{names}`: the frontend copy declared for {declared_for} is what every member in the sandbox receives",
+            names = routed_names.join(", "),
+        ),
+        suggestion: Some(
+            "Confirm the frontend copy is safe for every member in one process space, or drop the secrets.bundle_divergence entry and align the two Infisical paths."
+                .to_owned(),
+        ),
+    })
+}
+
 /// Say out loud what the supervisor will do with the contract it was handed.
 ///
 /// Both cases below are boot-fatal inside the sandbox and neither is something
@@ -1048,17 +1159,25 @@ fn hosted_supervisor_warnings(contract: &SupervisorContract) -> Vec<StackWarning
 /// Plan rows for the sandbox environment: names, layer, provenance, secrecy.
 ///
 /// Values never appear. Launcher-generated credentials are `secret: true`;
-/// the composition axes are not secrets and are reported as `derived`.
+/// the composition axes are not secrets and are reported as `derived`. A
+/// `DEV_LOGIN_SECRET` that came from the workspace master key is reported as
+/// `generated_stable` — the same word the local stack's plan uses for it —
+/// rather than `generated`, which would imply it dies with the sandbox.
 fn hosted_secret_assignments(
     names: &[String],
     provenance: &BTreeMap<String, String>,
+    dev_login_source: DevLoginSecretSource,
 ) -> Vec<EnvAssignment> {
     names
         .iter()
         .map(|name| EnvAssignment {
             name: name.clone(),
             layer: EnvLayer::Base,
-            source: if is_supervisor_generated(name) {
+            source: if name == "DEV_LOGIN_SECRET"
+                && dev_login_source == DevLoginSecretSource::WorkspaceMasterKey
+            {
+                "generated_stable".to_owned()
+            } else if is_supervisor_generated(name) {
                 "generated".to_owned()
             } else if is_supervisor_control(name) {
                 "derived".to_owned()
@@ -8164,14 +8283,34 @@ pub(crate) async fn dispatch_with_workspace_branch(
             enforce_pinned_image_build_args(&context.config, &table, None, None)?;
 
             if cli.dry_run {
-                let plan = stack_plan(
+                let mut plan = stack_plan(
                     &context,
                     &table,
                     "up",
                     planned_stack_environment(&context.config, &table, &attachments, args.write)?,
                     generated_config.as_ref(),
                 );
+                // The preview is the only place a caller can read the hosted
+                // supervisor's boot-fatal compositions *before* a billed
+                // sandbox exists — and `repobox stack up --hosted modal
+                // --dry-run --json` is the documented way to look. Carrying
+                // the same warnings the launch carries is the whole point.
+                let hosted_contract = (hosted_runtime == Some(HostedRuntimeSelector::Modal))
+                    .then(|| hosted_supervisor_contract(&table));
+                if let Some(contract) = &hosted_contract {
+                    plan.warnings.extend(hosted_supervisor_warnings(contract));
+                }
                 output.stream("plan", &plan)?;
+                if let Some(contract) = &hosted_contract {
+                    let control_names = SUPERVISOR_CONTROL_NAMES
+                        .iter()
+                        .map(|name| (*name).to_owned())
+                        .collect::<Vec<_>>();
+                    output.stream(
+                        "hosted_supervisor_contract",
+                        &hosted_supervisor_contract_event(contract, &control_names, None),
+                    )?;
+                }
                 output.stream(
                     "runtime_groups",
                     &serde_json::json!({
@@ -8853,6 +8992,11 @@ pub(crate) async fn dispatch_with_workspace_branch(
         StackCommand::Down(args) => {
             let environment =
                 selected_environment(repository, args.environment.as_deref(), false).await?;
+            // `stack down` is the other half of the orphan sweep: a launch
+            // killed by a `SIGKILL` leaves its plaintext bundle behind, and
+            // tearing the stack down is exactly when an operator expects the
+            // machine to be left clean. Best effort, and never fatal.
+            sweep_stale_hosted_secret_files(&context.paths);
             let hosted_records = hosted_modal_runtime(&context, &environment).has_records()?;
             if hosted_records {
                 terminate_hosted_modal_stub(cli, output, &context, &environment).await?;
