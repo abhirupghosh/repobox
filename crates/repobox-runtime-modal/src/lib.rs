@@ -4,6 +4,7 @@ mod allowlist;
 mod lock;
 mod record;
 mod sidecar;
+mod supervisor;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,23 +16,32 @@ use repobox_core::runtime::{RuntimeDetection, RuntimeDriver, RuntimeStatus};
 use repobox_core::stack_errors::StackErrorCode;
 use uuid::Uuid;
 
+use allowlist::{HostedSecretFile, sweep_stale_hosted_secret_files};
 use lock::CheckoutLock;
 use record::{delete_hosted_record, list_hosted_records};
 use sidecar::{IDLE_TIMEOUT_SECONDS, TTL_SECONDS, invoke, invoke_with_secret_file};
 
 pub use allowlist::{
-    SECRET_ALLOWLIST, SECRET_FILE_ENV, hosted_frontend_root, insert_database_url,
-    overlay_secret_allowlist, refuse_frontend_npmrc, refuse_npmrc_tree, write_hosted_secret_file,
+    SECRET_ALLOWLIST, SECRET_FILE_ENV, compose_sandbox_env, hosted_frontend_root,
+    hosted_secret_directory, insert_database_url, overlay_secret_allowlist, refuse_frontend_npmrc,
+    refuse_npmrc_tree, write_hosted_secret_file,
 };
 pub use lock::CheckoutLock as HostedCheckoutLock;
 pub use record::{HostedRecord, record_path, write_hosted_record};
+pub use supervisor::{
+    SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES,
+    SUPERVISOR_DB_XATA, SUPERVISOR_GENERATED_NAMES, SUPERVISOR_STACK_FULL, SupervisorContract,
+    is_supervisor_control, is_supervisor_generated, supervisor_control_env,
+};
 
 /// Exact `--hosted` token reserved as a whole-stack runtime selector.
 pub const HOSTED_RUNTIME_TOKEN_MODAL: &str = "modal";
 /// Certified supervisor entrypoint, mapped to `/workspace/start.sh` in the image.
 pub const HOSTED_START_SCRIPT: &str = "scripts/modal_neura_start.sh";
 const HOSTED_FRONTEND_ROOT_ENV: &str = "NEURA_MODAL_FRONTEND_ROOT";
-const HOSTED_STACK: &str = "full";
+/// The bake's stack shape. Same constant the injected `NEURA_SANDBOX_STACK`
+/// carries, so the image and the supervisor can never disagree about it.
+const HOSTED_STACK: &str = SUPERVISOR_STACK_FULL;
 
 /// Reserved runtime selector intercepted after clap parse.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,17 +124,27 @@ impl ModalRuntime {
         self.launch_stub_with_secrets(None).await
     }
 
+    /// Launch, taking the composed sandbox environment **by value**.
+    ///
+    /// The bundle is handed over in memory and only reaches disk inside
+    /// `create_reserved_sandbox`, immediately before the sidecar that consumes
+    /// it is spawned.  Everything that can refuse a launch — the start-script
+    /// check, the `.npmrc` walks, the checkout lock, the reservation record —
+    /// runs first, so none of those failure paths can orphan a plaintext file.
     pub async fn launch_stub_with_secrets(
         &self,
-        secret_file: Option<&Path>,
+        secrets: Option<&BTreeMap<String, String>>,
     ) -> Result<HostedLaunch> {
         ensure_hosted_start_script(&self.checkout)?;
         refuse_npmrc_tree(&self.checkout)?;
         if self.frontend_root != self.checkout {
             refuse_npmrc_tree(&self.frontend_root)?;
         }
+        // A killed launch cannot unlink its own bundle; sweep before taking
+        // the lock so every `stack up` reaps whatever the last one stranded.
+        sweep_stale_hosted_secret_files(&self.paths);
         let lock = CheckoutLock::acquire(&self.paths, &self.checkout)?;
-        match self.create_reserved_sandbox(secret_file).await {
+        match self.create_reserved_sandbox(secrets).await {
             Ok(launch) => Ok(launch),
             Err(error) => {
                 if self.has_records().ok() == Some(false) {
@@ -157,7 +177,10 @@ impl ModalRuntime {
         Ok(deleted)
     }
 
-    async fn create_reserved_sandbox(&self, secret_file: Option<&Path>) -> Result<HostedLaunch> {
+    async fn create_reserved_sandbox(
+        &self,
+        secrets: Option<&BTreeMap<String, String>>,
+    ) -> Result<HostedLaunch> {
         let launch_id = Uuid::new_v4().to_string();
         let sandbox_name = format!("rbx-{launch_id}");
         let mut record =
@@ -175,13 +198,28 @@ impl ModalRuntime {
             let _ = delete_hosted_record(&path);
             return Err(error);
         }
-        match invoke_with_secret_file(
+        // Last possible moment: the bundle exists on disk only across the
+        // sidecar invocation below, and the guard unlinks it on every exit.
+        let secret_file = match secrets {
+            Some(secrets) => match HostedSecretFile::write(&self.paths, secrets) {
+                Ok(file) => Some(file),
+                Err(error) => {
+                    let _ = delete_hosted_record(&path);
+                    return Err(error);
+                }
+            },
+            None => None,
+        };
+        let created = invoke_with_secret_file(
             "create",
             &sidecar_request(self, &launch_id, &record, None),
-            secret_file,
+            secret_file.as_ref().map(HostedSecretFile::path),
         )
-        .await
-        {
+        .await;
+        if let Some(file) = secret_file {
+            file.remove();
+        }
+        match created {
             Ok(created) => {
                 let sandbox_id = created
                     .get("sandbox_id")
@@ -369,11 +407,13 @@ impl RuntimeDriver for ModalRuntime {
     }
 
     async fn start(&self, environment: &BTreeMap<String, String>, _detach: bool) -> Result<()> {
-        let overlay = overlay_secret_allowlist(environment);
-        let secret_file = write_hosted_secret_file(&self.paths, &overlay)?;
-        let result = self.launch_stub_with_secrets(Some(&secret_file)).await;
-        let _ = std::fs::remove_file(&secret_file);
-        result.map(|_| ())
+        let sandbox_env = compose_sandbox_env(
+            environment,
+            &supervisor_control_env(&SupervisorContract::from_db_mode(&self.db_mode)),
+        )?;
+        self.launch_stub_with_secrets(Some(&sandbox_env))
+            .await
+            .map(|_| ())
     }
 
     async fn stop(&self) -> Result<()> {

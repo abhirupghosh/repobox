@@ -30,8 +30,10 @@ use repobox_runtime_compose::{
     ImageBindingService, generate_project,
 };
 use repobox_runtime_modal::{
-    HostedRuntimeSelector, ModalRuntime, ensure_hosted_start_script, extract_hosted_runtime,
-    hosted_frontend_root, overlay_secret_allowlist, refuse_npmrc_tree, write_hosted_secret_file,
+    HostedRuntimeSelector, ModalRuntime, SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES,
+    SUPERVISOR_DB_XATA, SupervisorContract, compose_sandbox_env, ensure_hosted_start_script,
+    extract_hosted_runtime, hosted_frontend_root, is_supervisor_control, is_supervisor_generated,
+    supervisor_control_env,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -42,9 +44,9 @@ use crate::credentials::{CredentialStore, derive_stable_secret};
 use crate::environment::OperationCancellation;
 use crate::output::Output;
 use crate::secrets::{
-    INFISICAL_WRAPPER_PASSPHRASE, InfisicalSource, RailwaySource, SharedAppRoleInfisicalSource,
-    materialize_bundle_cancellable, materialize_hosted_infisical_bundles,
-    materialize_ordered_infisical,
+    HostedSecretBundle, INFISICAL_WRAPPER_PASSPHRASE, InfisicalSource, RailwaySource,
+    SharedAppRoleInfisicalSource, materialize_bundle_cancellable,
+    materialize_hosted_infisical_bundles, materialize_ordered_infisical,
 };
 use crate::stamp::{StampIdentity, StampRunner};
 use crate::supervisor::{
@@ -828,40 +830,54 @@ async fn launch_hosted_modal_stub(
     table: &BindingTable,
     cancellation: &OperationCancellation,
 ) -> Result<()> {
+    // Cheap, named refusal before anything reaches the secret store. The
+    // `.npmrc` walks live one layer down, inside `launch_stub_with_secrets`,
+    // where they run before the checkout lock and before any plaintext bundle
+    // is written.
     ensure_hosted_start_script(&context.workspace_root)?;
-    let frontend_root = resolve_hosted_frontend_root(context);
-    refuse_npmrc_tree(&context.workspace_root)?;
-    if frontend_root != context.workspace_root {
-        refuse_npmrc_tree(&frontend_root)?;
-    }
-    let overlay = overlay_secret_allowlist(&hosted_secret_bundle(cancellation).await?);
-    let secret_file = write_hosted_secret_file(&context.paths, &overlay)?;
-    let launch = match hosted_modal_runtime(context, &table.environment)
-        .with_bake(resolve_hosted_frontend_root(context), hosted_db_mode(table))
-        .launch_stub_with_secrets(Some(&secret_file))
-        .await
-    {
-        Ok(launch) => launch,
-        Err(error) => {
-            let _ = fs::remove_file(&secret_file);
-            return Err(error);
-        }
-    };
-    let _ = fs::remove_file(&secret_file);
-    let allowlisted_names = overlay.keys().cloned().collect::<Vec<_>>();
-    let plan = stack_plan(
+    let contract = hosted_supervisor_contract(table);
+    let bundle = hosted_secret_bundle(context, cancellation).await?;
+    let control = supervisor_control_env(&contract);
+    let sandbox_env = compose_sandbox_env(&bundle.variables, &control)?;
+    let launch = hosted_modal_runtime(context, &table.environment)
+        .with_bake(resolve_hosted_frontend_root(context), &contract.db_mode)
+        .launch_stub_with_secrets(Some(&sandbox_env))
+        .await?;
+    let injected_names = sandbox_env.keys().cloned().collect::<Vec<_>>();
+    let control_names = control.keys().cloned().collect::<Vec<_>>();
+    let allowlisted_names = injected_names
+        .iter()
+        .filter(|name| !is_supervisor_control(name))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut plan = stack_plan(
         context,
         table,
         "up",
-        hosted_secret_assignments(&allowlisted_names),
+        hosted_secret_assignments(&injected_names, &bundle.provenance),
         None,
     );
+    plan.warnings.extend(hosted_supervisor_warnings(&contract));
     output.stream("plan", &plan)?;
     output.stream(
         "hosted_secret_plan",
         &serde_json::json!({
             "allowlisted_names": allowlisted_names,
             "count": allowlisted_names.len(),
+            "injected_names": injected_names,
+            "injected_count": injected_names.len(),
+            "control_names": control_names,
+            "sources": bundle.sources,
+            "bundle_divergence_frontend_names": bundle.divergence_routed_names,
+        }),
+    )?;
+    output.stream(
+        "hosted_supervisor_contract",
+        &serde_json::json!({
+            "db_mode": contract.db_mode,
+            "data_mode": contract.data_mode,
+            "stack": contract.stack,
+            "control_names": control_names,
         }),
     )?;
     output.stream("hosted_checkout_lock", &serde_json::json!({ "held": true }))?;
@@ -925,24 +941,56 @@ fn resolve_hosted_frontend_root(context: &WorkspaceContext) -> PathBuf {
     )
 }
 
+/// Read the manifest's declared secret paths for the hosted sandbox.
+///
+/// The environment comes from `data.base_environment`, not a constant, and the
+/// descriptors come from `secrets.paths.backend` in declaration order — so a
+/// path the manifest declares (notably `/shared`, which holds the
+/// `SESSION_COOKIE_PASSWORD` the certified supervisor dereferences) reaches
+/// the sandbox, and a `required_keys` entry it declares is enforced.
 async fn hosted_secret_bundle(
+    context: &WorkspaceContext,
     cancellation: &OperationCancellation,
-) -> Result<BTreeMap<String, String>> {
+) -> Result<HostedSecretBundle> {
     if let Some(path) = env::var_os(HOSTED_SECRET_BUNDLE_FILE_ENV) {
         return read_injected_secret_bundle(&PathBuf::from(path));
     }
-    materialize_hosted_infisical_bundles(&InfisicalSource, cancellation).await
+    let secrets = &context.config.secrets;
+    if secrets.source != SecretSource::Infisical {
+        return Err(StackErrorCode::HostedSecretSourceUnsupported.error(
+            "`--hosted modal` can only compose an Infisical secret bundle for the sandbox",
+        ));
+    }
+    materialize_hosted_infisical_bundles(
+        &InfisicalSource,
+        &context.config.data.base_environment,
+        secrets.paths.backend.descriptors(),
+        &secrets.paths.frontend,
+        &secrets.bundle_divergence,
+        cancellation,
+    )
+    .await
 }
 
-fn read_injected_secret_bundle(path: &Path) -> Result<BTreeMap<String, String>> {
+fn read_injected_secret_bundle(path: &Path) -> Result<HostedSecretBundle> {
     let bytes = fs::read(path).map_err(|error| {
         StackErrorCode::SecretBundleFailed.error(format!(
             "could not read the hosted secret bundle file: {error}"
         ))
     })?;
-    serde_json::from_slice(&bytes).map_err(|_| {
+    let variables: BTreeMap<String, String> = serde_json::from_slice(&bytes).map_err(|_| {
         StackErrorCode::SecretBundleFailed
             .error("hosted secret bundle file was not a JSON object of string names and values")
+    })?;
+    let provenance = variables
+        .keys()
+        .map(|name| (name.clone(), "injected_bundle_file".to_owned()))
+        .collect();
+    Ok(HostedSecretBundle {
+        variables,
+        provenance,
+        sources: vec!["injected_bundle_file".to_owned()],
+        divergence_routed_names: Vec::new(),
     })
 }
 
@@ -952,21 +1000,76 @@ fn hosted_db_mode(table: &BindingTable) -> &'static str {
         .iter()
         .any(|binding| binding.wire.name == "postgres" && binding.wire.mode == BindingMode::Branch)
     {
-        "xata"
+        SUPERVISOR_DB_XATA
     } else {
-        "postgres"
+        SUPERVISOR_DB_POSTGRES
     }
 }
 
-fn hosted_secret_assignments(names: &[String]) -> Vec<EnvAssignment> {
+/// Map the resolved binding modes onto the certified supervisor's three axes.
+fn hosted_supervisor_contract(table: &BindingTable) -> SupervisorContract {
+    SupervisorContract::from_db_mode(hosted_db_mode(table))
+}
+
+/// Say out loud what the supervisor will do with the contract it was handed.
+///
+/// Both cases below are boot-fatal inside the sandbox and neither is something
+/// the launcher can repair from here, so they are reported on the plan rather
+/// than silently launched into.
+fn hosted_supervisor_warnings(contract: &SupervisorContract) -> Vec<StackWarning> {
+    let mut warnings = Vec::new();
+    if contract.uses_in_sandbox_postgres() && contract.data_mode == SUPERVISOR_DATA_MODE_SEED {
+        warnings.push(StackWarning {
+            code: "hosted_seed_mode_superuser_role".to_owned(),
+            message:
+                "the certified supervisor's `seed` data mode leaves the app on the in-sandbox `postgres` superuser, and the API refuses to start under a role that can bypass RLS"
+                    .to_owned(),
+            suggestion: Some(
+                "Use a checkout whose scripts/modal_neura_start.sh mints a NOBYPASSRLS app role for seed data, or expect the sandbox entrypoint to exit before the gateway answers."
+                    .to_owned(),
+            ),
+        });
+    }
+    if !contract.uses_in_sandbox_postgres() {
+        warnings.push(StackWarning {
+            code: "hosted_xata_database_url_missing".to_owned(),
+            message:
+                "`--branch postgres` selects NEURA_MODAL_DB=xata, and the supervisor refuses to boot without a DATABASE_URL that host-side Xata provisioning does not yet supply"
+                    .to_owned(),
+            suggestion: Some(
+                "Re-run with `--local postgres` for in-sandbox Postgres until host Xata provisioning ships."
+                    .to_owned(),
+            ),
+        });
+    }
+    warnings
+}
+
+/// Plan rows for the sandbox environment: names, layer, provenance, secrecy.
+///
+/// Values never appear. Launcher-generated credentials are `secret: true`;
+/// the composition axes are not secrets and are reported as `derived`.
+fn hosted_secret_assignments(
+    names: &[String],
+    provenance: &BTreeMap<String, String>,
+) -> Vec<EnvAssignment> {
     names
         .iter()
         .map(|name| EnvAssignment {
             name: name.clone(),
             layer: EnvLayer::Base,
-            source: "infisical:preprod".to_owned(),
+            source: if is_supervisor_generated(name) {
+                "generated".to_owned()
+            } else if is_supervisor_control(name) {
+                "derived".to_owned()
+            } else {
+                provenance
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| "infisical".to_owned())
+            },
             build_arg: false,
-            secret: true,
+            secret: !is_supervisor_control(name) || is_supervisor_generated(name),
         })
         .collect()
 }

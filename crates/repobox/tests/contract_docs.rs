@@ -369,13 +369,52 @@ fn hosted_secret_plan_event_is_documented_names_only() {
         "agent contract must name the hosted_secret_plan event"
     );
     assert!(
-        contract.contains("{allowlisted_names, count}"),
-        "hosted_secret_plan data must be documented as allowlisted_names and count"
+        contract.contains(
+            "{allowlisted_names, count, injected_names, injected_count, control_names, sources, bundle_divergence_frontend_names}"
+        ),
+        "hosted_secret_plan data must document the full injected-name payload"
     );
     assert!(
         contract.contains("names only, never values"),
         "hosted_secret_plan must be documented as names only"
     );
+}
+
+#[test]
+fn hosted_supervisor_contract_event_is_documented_names_only() {
+    let contract = agent_contract();
+    assert!(
+        contract.contains("`hosted_supervisor_contract`"),
+        "agent contract must name the hosted_supervisor_contract event"
+    );
+    assert!(
+        contract.contains("{db_mode, data_mode, stack, control_names}"),
+        "hosted_supervisor_contract data must be documented as its four keys"
+    );
+    for name in ["DEV_LOGIN_SECRET", "MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD"] {
+        assert!(
+            contract.contains(name),
+            "the generated credential {name} must be documented as never emitted"
+        );
+    }
+    assert!(
+        contract.contains("are never emitted"),
+        "hosted_supervisor_contract must document that generated values stay out of the stream"
+    );
+}
+
+#[test]
+fn hosted_supervisor_plan_warnings_are_documented() {
+    let contract = agent_contract();
+    for code in [
+        "hosted_seed_mode_superuser_role",
+        "hosted_xata_database_url_missing",
+    ] {
+        assert!(
+            contract.contains(code),
+            "agent contract must document the {code} plan warning"
+        );
+    }
 }
 
 #[test]
