@@ -946,6 +946,26 @@ fn read_injected_secret_bundle(path: &Path) -> Result<BTreeMap<String, String>> 
     })
 }
 
+/// Refuse a host-side verb while a hosted Modal sandbox is recorded.
+///
+/// Without this the verb resolves the *workspace's* bindings — shared preprod —
+/// and executes against them with the full preprod secret bundle, which is a
+/// different universe from the sandbox the agent believes it is addressing. In-
+/// sandbox exec/restart ship with ADR 0001 PR7; until then these fail closed.
+fn refuse_hosted_host_verb(
+    context: &WorkspaceContext,
+    environment: &str,
+    code: StackErrorCode,
+    verb: &str,
+) -> Result<()> {
+    if hosted_modal_runtime(context, environment).has_records()? {
+        return Err(code.error(format!(
+            "a hosted Modal sandbox is recorded for `{environment}`, so `repobox stack {verb}` would act on this host against the workspace's own bindings, not on the sandbox"
+        )));
+    }
+    Ok(())
+}
+
 fn hosted_db_mode(table: &BindingTable) -> &'static str {
     if table
         .bindings
@@ -956,6 +976,22 @@ fn hosted_db_mode(table: &BindingTable) -> &'static str {
     } else {
         "postgres"
     }
+}
+
+/// Refuse `--hosted modal` with Postgres in Branch mode, at plan time.
+///
+/// `hosted_db_mode` maps Branch to `db_mode=xata`, and the image bake then skips
+/// the entire `PostgreSQL` install for that mode. Nothing provisions a Xata branch
+/// and nothing injects `DATABASE_URL` (see `insert_database_url`'s wiring-gap
+/// note), so the sandbox would boot with no database at all. Refusing before the
+/// dry-run branch keeps `--dry-run` from advertising a plan that cannot work.
+fn refuse_hosted_branch_postgres(table: &BindingTable) -> Result<()> {
+    if hosted_db_mode(table) == "xata" {
+        return Err(StackErrorCode::HostedBranchUnsupported.error(
+            "`--hosted modal` with Postgres in `branch` mode would bake a sandbox with no database: the image skips PostgreSQL for host Xata, and host Xata provisioning is not wired into the hosted launch",
+        ));
+    }
+    Ok(())
 }
 
 fn hosted_secret_assignments(names: &[String]) -> Vec<EnvAssignment> {
@@ -976,24 +1012,42 @@ async fn terminate_hosted_modal_stub(
     output: &Output,
     context: &WorkspaceContext,
     environment: &str,
+    force: bool,
 ) -> Result<()> {
-    let deleted = if cli.dry_run {
-        Vec::new()
+    let termination = if cli.dry_run {
+        None
     } else {
-        hosted_modal_runtime(context, environment)
-            .terminate_stub()
-            .await?
+        Some(
+            hosted_modal_runtime(context, environment)
+                .terminate_records(force)
+                .await?,
+        )
     };
-    for launch_id in &deleted {
+    for launch_id in termination.iter().flat_map(|it| &it.deleted) {
         output.stream(
             "hosted_record_deleted",
             &serde_json::json!({ "launch_id": launch_id }),
         )?;
     }
-    if !cli.dry_run {
+    let unreaped = termination
+        .as_ref()
+        .map_or(0, |termination| termination.unreaped.len());
+    for sandbox in termination.iter().flat_map(|it| &it.unreaped) {
+        output.stream(
+            "hosted_sandbox_unreaped",
+            &serde_json::json!({
+                "launch_id": sandbox.launch_id,
+                "sandbox_id": sandbox.sandbox_id,
+                "sandbox_name": sandbox.sandbox_name,
+                "reason": sandbox.reason,
+                "forced": true,
+            }),
+        )?;
+    }
+    if let Some(termination) = &termination {
         output.stream(
             "hosted_checkout_lock",
-            &serde_json::json!({ "held": false }),
+            &serde_json::json!({ "held": !termination.lock_released }),
         )?;
     }
     output.mutation(
@@ -1005,6 +1059,8 @@ async fn terminate_hosted_modal_stub(
         }),
         if cli.dry_run {
             "hosted stack shutdown validated; no sandbox was terminated"
+        } else if unreaped > 0 {
+            "hosted Modal record and checkout lock cleared by --force; the sandbox was not proven terminated and may run until its TTL"
         } else {
             "hosted Modal sandbox terminated"
         },
@@ -8053,6 +8109,9 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 cli.yes,
                 hosted_runtime,
             )?;
+            if hosted_runtime == Some(HostedRuntimeSelector::Modal) {
+                refuse_hosted_branch_postgres(&table)?;
+            }
             validate_write_escalation_mode(&table, args.write)?;
             require_write_escalation_approval(cli, args.write)?;
             let (attachments, generated_config) =
@@ -8591,6 +8650,12 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 cli.dry_run,
             )
             .await?;
+            refuse_hosted_host_verb(
+                &context,
+                &environment,
+                StackErrorCode::HostedExecUnsupported,
+                "exec",
+            )?;
             let table = resolve_modes(
                 &context.config,
                 &environment,
@@ -8749,16 +8814,22 @@ pub(crate) async fn dispatch_with_workspace_branch(
         }
         StackCommand::Down(args) => {
             let environment =
-                selected_environment(repository, args.environment.as_deref(), false).await?;
-            let hosted_records = hosted_modal_runtime(&context, &environment).has_records()?;
-            if hosted_records {
-                terminate_hosted_modal_stub(cli, output, &context, &environment).await?;
+                selected_environment(repository, args.environment.environment.as_deref(), false)
+                    .await?;
+            // A checkout lock with no record is the stranded state a failed
+            // create used to leave behind; `down` must be able to clear it even
+            // though `has_records()` is false (ADR 0001 §8).
+            let hosted = hosted_modal_runtime(&context, &environment);
+            let hosted_present = hosted.has_records()? || hosted.checkout_lock_held();
+            if hosted_present {
+                terminate_hosted_modal_stub(cli, output, &context, &environment, args.force)
+                    .await?;
             }
             let state_path = stack_state_path(&context, &environment);
             let state = match with_stack_lock(&state_path, || read_stack_state(&state_path)) {
                 Ok(state) => state,
                 Err(error)
-                    if hosted_records && error.code == StackErrorCode::StackNotRunning.code() =>
+                    if hosted_present && error.code == StackErrorCode::StackNotRunning.code() =>
                 {
                     return Ok(());
                 }
@@ -9044,6 +9115,12 @@ pub(crate) async fn dispatch_with_workspace_branch(
             let environment =
                 selected_environment(repository, args.environment.environment.as_deref(), false)
                     .await?;
+            refuse_hosted_host_verb(
+                &context,
+                &environment,
+                StackErrorCode::HostedRestartUnsupported,
+                "restart",
+            )?;
             let state_path = stack_state_path(&context, &environment);
             let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
             if state
