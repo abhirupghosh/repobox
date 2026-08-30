@@ -354,7 +354,10 @@ pub struct StackUpArgs {
     #[arg(long)]
     pub write: bool,
 
-    /// Leave sandbox services running after the command exits.
+    /// Leave sandbox services running after the command exits. Under
+    /// `--hosted modal` the sandbox is already detached, so this instead skips
+    /// the host-side readiness gate and reports `runtime.readiness:
+    /// "not_checked"` — never `ready`.
     #[arg(long)]
     pub detach: bool,
 
