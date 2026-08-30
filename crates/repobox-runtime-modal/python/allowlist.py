@@ -1,4 +1,18 @@
-"""Canonical hosted Modal SECRET_ALLOWLIST. Keep equal to the Rust constant."""
+"""Canonical hosted Modal name sets. Keep equal to the Rust constants."""
+
+# Names the launcher owns: composition axes the certified
+# `scripts/modal_neura_start.sh` branches on, plus the credentials it would
+# otherwise default (`minioadmin`) or generate where the host cannot see them.
+# Never sourced from Infisical — the host writes every one of these.
+SUPERVISOR_CONTROL = {
+    "DEV_LOGIN_ENABLED",
+    "DEV_LOGIN_SECRET",
+    "MINIO_ROOT_PASSWORD",
+    "MINIO_ROOT_USER",
+    "NEURA_MODAL_DB",
+    "NEURA_SANDBOX_DATA_MODE",
+    "NEURA_SANDBOX_STACK",
+}
 
 SECRET_ALLOWLIST = {
     "WORKOS_API_KEY",

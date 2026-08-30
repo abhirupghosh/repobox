@@ -461,6 +461,32 @@ fn assert_stack_error(
     assert_eq!(envelope["error"]["suggestion"], code.suggestion());
 }
 
+/// The names the certified `scripts/modal_neura_start.sh` needs that no
+/// secret store owns; the launcher generates or derives every one of them.
+const SUPERVISOR_CONTROL_NAMES: [&str; 7] = [
+    "DEV_LOGIN_ENABLED",
+    "DEV_LOGIN_SECRET",
+    "MINIO_ROOT_PASSWORD",
+    "MINIO_ROOT_USER",
+    "NEURA_MODAL_DB",
+    "NEURA_SANDBOX_DATA_MODE",
+    "NEURA_SANDBOX_STACK",
+];
+
+/// The exact environment a `--local postgres` hosted launch must inject when
+/// the Infisical bundle carries `NPM_TOKEN` and `WORKOS_API_KEY`.
+const EXPECTED_SANDBOX_ENV_NAMES: [&str; 9] = [
+    "DEV_LOGIN_ENABLED",
+    "DEV_LOGIN_SECRET",
+    "MINIO_ROOT_PASSWORD",
+    "MINIO_ROOT_USER",
+    "NPM_TOKEN",
+    "NEURA_MODAL_DB",
+    "NEURA_SANDBOX_DATA_MODE",
+    "NEURA_SANDBOX_STACK",
+    "WORKOS_API_KEY",
+];
+
 const FAKE_SIDECAR_PRELUDE: &str = r#"#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -1128,6 +1154,25 @@ fn live_hosted_modal_secret_plan_filters_deny_list_and_unlinks_file() {
         serde_json::json!(["NPM_TOKEN", "WORKOS_API_KEY"])
     );
     assert_eq!(secret_plan["data"]["count"], 2);
+    assert_eq!(
+        secret_plan["data"]["injected_names"],
+        serde_json::json!(EXPECTED_SANDBOX_ENV_NAMES)
+    );
+    assert_eq!(
+        secret_plan["data"]["injected_count"],
+        EXPECTED_SANDBOX_ENV_NAMES.len()
+    );
+    assert_eq!(
+        secret_plan["data"]["control_names"],
+        serde_json::json!(SUPERVISOR_CONTROL_NAMES)
+    );
+    let supervisor = events
+        .iter()
+        .find(|event| event["event"] == "hosted_supervisor_contract")
+        .expect("hosted_supervisor_contract");
+    assert_eq!(supervisor["data"]["db_mode"], "postgres");
+    assert_eq!(supervisor["data"]["data_mode"], "seed");
+    assert_eq!(supervisor["data"]["stack"], "full");
     let plan = events
         .iter()
         .find(|event| event["event"] == "plan")
@@ -1139,21 +1184,42 @@ fn live_hosted_modal_secret_plan_filters_deny_list_and_unlinks_file() {
         .iter()
         .filter_map(|row| row["name"].as_str())
         .collect();
-    assert_eq!(assignment_names, ["NPM_TOKEN", "WORKOS_API_KEY"]);
-    assert!(
-        assignments
-            .iter()
-            .all(|row| row["secret"].as_bool() == Some(true))
-    );
+    assert_eq!(assignment_names, EXPECTED_SANDBOX_ENV_NAMES);
+    for row in assignments {
+        let name = row["name"].as_str().expect("assignment name");
+        let expected_secret = !matches!(
+            name,
+            "DEV_LOGIN_ENABLED"
+                | "NEURA_MODAL_DB"
+                | "NEURA_SANDBOX_DATA_MODE"
+                | "NEURA_SANDBOX_STACK"
+        );
+        assert_eq!(
+            row["secret"].as_bool(),
+            Some(expected_secret),
+            "{name} secrecy"
+        );
+    }
     assert!(assignments.iter().all(|row| row.get("value").is_none()));
+    assert!(
+        plan["data"]["warnings"]
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .any(|warning| warning["code"] == "hosted_seed_mode_superuser_role"),
+        "an in-sandbox-postgres launch must warn about the seed-mode superuser role"
+    );
     let create = fake_sidecar_log(&sidecar)
         .into_iter()
         .find(|entry| entry["verb"] == "create")
         .expect("create invoked");
     assert_eq!(
         create["secret_names"],
-        serde_json::json!(["NPM_TOKEN", "WORKOS_API_KEY"])
+        serde_json::json!(EXPECTED_SANDBOX_ENV_NAMES),
+        "the sandbox receives exactly the composed boot contract"
     );
+    assert_eq!(create["db_mode"], "postgres");
+    assert_eq!(create["stack"], "full");
     assert_eq!(create["secret_mode"].as_u64(), Some(0o600));
     let serialized = serde_json::to_string(&create).unwrap();
     for fixture in fixtures {
