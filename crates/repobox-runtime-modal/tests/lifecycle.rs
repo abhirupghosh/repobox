@@ -95,7 +95,10 @@ fn retained_checkout_lock_outlives_the_guard() {
         .expect("lock")
         .retain();
     assert!(HostedCheckoutLock::is_held(&paths, &checkout));
-    HostedCheckoutLock::release_checkout(&paths, &checkout).expect("release checkout");
+    assert!(
+        HostedCheckoutLock::release_checkout_owned_by(&paths, &checkout, "feature/modal")
+            .expect("release checkout")
+    );
     assert!(!HostedCheckoutLock::is_held(&paths, &checkout));
 }
 
