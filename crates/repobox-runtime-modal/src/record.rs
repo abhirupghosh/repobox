@@ -34,6 +34,15 @@ pub struct HostedRecord {
     /// non-200 is `unhealthy` rather than `starting` (ADR 0001 §5).
     #[serde(default)]
     pub ready_at: Option<DateTime<Utc>>,
+    /// The data plane this launch actually baked: `postgres` for an in-sandbox
+    /// server, `xata` for a host-provisioned branch.
+    ///
+    /// Read surfaces need it because the manifest default (often `shared`)
+    /// describes preprod, which `--hosted modal` refuses — reporting the
+    /// manifest default for a hosted stack would name the wrong database.
+    /// `None` on records written before this field shipped.
+    #[serde(default)]
+    pub db_mode: Option<String>,
 }
 
 impl HostedRecord {
@@ -53,6 +62,7 @@ impl HostedRecord {
             provider: "modal".to_owned(),
             tunnels: BTreeMap::new(),
             ready_at: None,
+            db_mode: None,
         }
     }
 

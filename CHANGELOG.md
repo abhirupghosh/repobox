@@ -75,6 +75,11 @@ All notable changes to Repobox will be documented here.
 - `stack logs` and `stack restart` answer the new `hosted_operation_unsupported`
   (exit 2) while a hosted record exists, naming Wave 2, instead of claiming the
   stack is not running.
+- Hosted `stack status` names the database the launch actually baked. The
+  launch record now carries `db_mode`, so a workspace whose manifest defaults
+  Postgres to shared preprod (which `--hosted modal` refuses outright) is
+  reported as in-sandbox `local` (or `branch` for a host Xata fork) rather than
+  pointing an agent at preprod.
 - `off.tier_override.storage` rewrites `infrastructure.storage.tier` (the key
   the Neura app reads) instead of a root-level `storage.tier` the config
   loader discards. Sibling keys under `infrastructure` stay intact.

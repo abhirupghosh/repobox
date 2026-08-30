@@ -224,6 +224,13 @@ impl ModalRuntime {
                 {
                     record.sandbox_name = name.to_owned();
                 }
+                record.db_mode = Some(
+                    created
+                        .get("db_mode")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(&self.db_mode)
+                        .to_owned(),
+                );
                 if let Err(error) = persist_create_tunnels(&mut record, &created) {
                     let _ = terminate_and_delete_if_proven(
                         self,

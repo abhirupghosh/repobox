@@ -1054,6 +1054,29 @@ fn hosted_operation_unsupported(verb: &str) -> RepoboxError {
     ))
 }
 
+/// Report the database this hosted launch really baked, not the manifest default.
+///
+/// `--hosted modal` refuses shared Postgres, so a status rebuilt from manifest
+/// defaults would name preprod for a stack whose database is either in the
+/// sandbox (`postgres`) or a host Xata branch (`xata`).
+fn apply_hosted_postgres_mode(table: &mut BindingTable, db_mode: Option<&str>) {
+    let Some(mode) = db_mode.map(|mode| {
+        if mode == "xata" {
+            BindingMode::Branch
+        } else {
+            BindingMode::Local
+        }
+    }) else {
+        return;
+    };
+    for binding in &mut table.bindings {
+        if binding.wire.name == "postgres" && binding.wire.mode != BindingMode::Off {
+            binding.wire.mode = mode;
+            binding.wire.mode_source = ModeSource::Guard;
+        }
+    }
+}
+
 /// `stack status` for a workspace whose stack lives in a Modal sandbox.
 ///
 /// One host-side probe of `{gateway}/api-health` decides `health_state`:
@@ -1078,6 +1101,7 @@ async fn hosted_stack_status(
         Some(HostedRuntimeSelector::Modal),
     )?;
     table.hosted_runtime_observed = Some(hosted_runtime_info_from_record(record, readiness));
+    apply_hosted_postgres_mode(&mut table, record.db_mode.as_deref());
     apply_hosted_gateway_urls(&mut table, record.gateway_url(), record.minio_url());
     let observations = table
         .bindings
