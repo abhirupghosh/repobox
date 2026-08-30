@@ -56,6 +56,7 @@ pub enum StackErrorCode {
     HostedSecretNotAllowlisted,
     HostedNpmrcLiteralCredential,
     HostedStartScriptMissing,
+    HostedSecretSourceUnsupported,
 }
 
 impl StackErrorCode {
@@ -112,6 +113,7 @@ impl StackErrorCode {
         Self::HostedSecretNotAllowlisted,
         Self::HostedNpmrcLiteralCredential,
         Self::HostedStartScriptMissing,
+        Self::HostedSecretSourceUnsupported,
     ];
 
     /// The stable `snake_case` value carried in a JSON error envelope.
@@ -170,6 +172,7 @@ impl StackErrorCode {
             Self::HostedSecretNotAllowlisted => "hosted_secret_not_allowlisted",
             Self::HostedNpmrcLiteralCredential => "hosted_npmrc_literal_credential",
             Self::HostedStartScriptMissing => "hosted_start_script_missing",
+            Self::HostedSecretSourceUnsupported => "hosted_secret_source_unsupported",
         }
     }
 
@@ -206,7 +209,8 @@ impl StackErrorCode {
             | Self::HostedRecordPermission
             | Self::HostedSecretNotAllowlisted
             | Self::HostedNpmrcLiteralCredential
-            | Self::HostedStartScriptMissing => ErrorKind::Usage,
+            | Self::HostedStartScriptMissing
+            | Self::HostedSecretSourceUnsupported => ErrorKind::Usage,
             Self::SharedTemporalRefused
             | Self::MigrationAgainstSharedDataRefused
             | Self::RedisNeverShared
@@ -384,6 +388,9 @@ impl StackErrorCode {
             }
             Self::HostedStartScriptMissing => {
                 "Add `scripts/modal_neura_start.sh` to the checkout (platform artifact), then retry `repobox stack up --hosted modal`."
+            }
+            Self::HostedSecretSourceUnsupported => {
+                "Set `secrets.source: infisical` in the workspace manifest, or drop `--hosted modal` until the Modal runtime can compose your secret source."
             }
         }
     }

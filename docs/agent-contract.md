@@ -533,6 +533,7 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 | `hosted_secret_not_allowlisted` | 2 | A secret name is not on the hosted Modal allowlist (or a frontend `.npmrc` env-ref names one that cannot be injected). | Remove the non-allowlisted secret or restore an env-ref whose name is in the hosted SECRET_ALLOWLIST, then retry `repobox stack up --hosted modal`. |
 | `hosted_npmrc_literal_credential` | 2 | The discoverable frontend `.npmrc` has a literal `_authToken`, `_auth`, or `_password` value. | Replace literal `_authToken`/`_auth`/`_password` values in the frontend `.npmrc` with `${NPM_TOKEN}`, then retry `repobox stack up --hosted modal`. |
 | `hosted_start_script_missing` | 2 | The checkout has no `scripts/modal_neura_start.sh`, so the certified hosted image cannot boot. | Add `scripts/modal_neura_start.sh` to the checkout (platform artifact), then retry `repobox stack up --hosted modal`. |
+| `hosted_secret_source_unsupported` | 2 | `--hosted modal` was selected for a workspace whose `secrets.source` the Modal runtime cannot compose. | Set `secrets.source: infisical` in the workspace manifest, or drop `--hosted modal` until the Modal runtime can compose your secret source. |
 
 ## Compatibility
 
