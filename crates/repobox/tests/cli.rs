@@ -1307,7 +1307,8 @@ fn stack_list_reports_a_cold_workspace_as_not_running() {
         serde_json::json!({
             "workspace": "platform",
             "environment": "sandbox-demo",
-            "running": false
+            "running": false,
+            "runtime": null
         })
     );
     assert!(value.get("event").is_none());

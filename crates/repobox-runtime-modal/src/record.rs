@@ -27,6 +27,13 @@ pub struct HostedRecord {
     pub idle_timeout_seconds: u64,
     pub provider: String,
     pub tunnels: BTreeMap<String, String>,
+    /// When a host-side probe first observed HTTP 200 on `{gateway}/api-health`.
+    ///
+    /// `None` on records written before the readiness gate shipped, and on a
+    /// `--detach` launch that deliberately skipped the gate. Once set, a later
+    /// non-200 is `unhealthy` rather than `starting` (ADR 0001 §5).
+    #[serde(default)]
+    pub ready_at: Option<DateTime<Utc>>,
 }
 
 impl HostedRecord {
@@ -45,7 +52,18 @@ impl HostedRecord {
             idle_timeout_seconds: IDLE_TIMEOUT_SECONDS,
             provider: "modal".to_owned(),
             tunnels: BTreeMap::new(),
+            ready_at: None,
         }
+    }
+
+    /// The `:8080` nginx gateway tunnel, https and query-free, once created.
+    pub fn gateway_url(&self) -> Option<&str> {
+        self.tunnels.get("8080").map(String::as_str)
+    }
+
+    /// The `:9000` `MinIO` presign tunnel, https and query-free, once created.
+    pub fn minio_url(&self) -> Option<&str> {
+        self.tunnels.get("9000").map(String::as_str)
     }
 }
 
@@ -93,6 +111,12 @@ pub fn write_hosted_record(path: &Path, record: &HostedRecord) -> Result<()> {
         let _ = fs::remove_file(&temporary);
     }
     written.map_err(record_io)
+}
+
+/// Stamp the moment this launch first served HTTP 200 from the host.
+pub fn mark_hosted_record_ready(path: &Path, record: &mut HostedRecord) -> Result<()> {
+    record.ready_at = Some(Utc::now());
+    write_hosted_record(path, record)
 }
 
 pub fn delete_hosted_record(path: &Path) -> Result<()> {

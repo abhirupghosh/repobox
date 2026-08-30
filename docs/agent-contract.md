@@ -172,6 +172,19 @@ Streams write one JSON object per line. `sequence` increases within the command 
 
 `--hosted modal` mutation streams also emit secret-free hosted events. `hosted_secret_plan` data is `{allowlisted_names, count}` — names only, never values. `hosted_image` data is `{cache_hit, db_mode, stack}` — no layer contents. `hosted_tunnel` data is `{port, role, url}` with https URLs and no query strings. Companion events already on this path: `hosted_runtime` `{provider, sandbox_id, sandbox_name, workspace_id, host_id}`, `hosted_record_written` `{path_basename, launch_id, mode}`, `hosted_record_deleted` `{launch_id}`, and `hosted_checkout_lock` `{held}`.
 
+After the tunnels exist, `stack up --hosted modal` runs a **host-side** readiness
+gate before it may report success: tunnel-up is not service-up, and a sandbox
+cannot reliably probe its own public tunnel. `hosted_not_ready` data is
+`{path, http_class, attempt}` and `hosted_ready` data is
+`{path, http_class, attempt}`; `path` is `/api-health` for the gateway and
+`/minio/health/ready` for the browser MinIO leg. `http_class` is `000` for a
+transport failure or timeout and otherwise the observed status code — **`000`
+and `502` are not ready, only `200` is ready**. When the budget expires the
+command fails with `hosted_not_ready_timeout` and leaves the sandbox and its
+record in place so `repobox stack down` can still clean up; it never exits 0 for
+a stack that never served. `stack up --hosted modal --detach` skips the gate,
+and then reports `runtime.readiness: "not_checked"` — never `ready`.
+
 Diagnostics, progress, warnings, update notices, and errors use stderr. JSON errors have this minimum shape:
 
 ```json
@@ -185,7 +198,7 @@ No ANSI reaches a non-TTY stream. JSON mode never emits ANSI.
 `stack up --dry-run --json` emits a `stack_plan` and exits without mutating
 providers or local state. `stack status --json` emits a `stack_status`.
 `stack list --json` (without `--remote`) emits a one-shot SuccessEnvelope whose
-data is `{workspace, environment, running}` — a cold workspace is success with
+data is `{workspace, environment, running, runtime}` — a cold workspace is success with
 `running: false`, not `stack_not_running`. `running` is `LiveExact` native
 supervisors or workloads, or live Compose/image inspect (`docker compose ps`), not leftover
 cleanup journals or recorded image digests. Their committed schemas are
@@ -195,6 +208,35 @@ cleanup journals or recorded image digests. Their committed schemas are
 Xata branch listing and is not this payload. Every resolved binding
 carries `mode` and `mode_source` (`flag`, `env`, `guard`, or `manifest`), and
 may carry a `guard` object whose `code` is one of the stable stack error codes.
+
+### Hosted stacks on the read surfaces
+
+A `--hosted modal` launch records its sandbox outside the durable local stack
+state, so `stack status`, `stack url`, and bare `stack list` answer from that
+record instead of denying the sandbox exists:
+
+- `runtime` on `stack_plan`, `stack_status`, and `stack list` is
+  `{driver, location, sandbox_id, sandbox_name, gateway_url, minio_url, readiness}`.
+  Ids and URLs stay JSON `null` until a launch record and tunnels exist; https
+  tunnel URLs never carry a query string.
+  `readiness` is one of `not_checked`, `unknown`, `not_ready`, or `ready`, and
+  only an observed HTTP 200 is `ready`.
+- `stack status --json` runs one host-side probe of `{gateway}/api-health` and
+  reports its class as `health_state`: `200` is `healthy`, `000`/`502` are
+  `starting` (or `unhealthy` once this launch has already served a 200), and an
+  unprobeable gateway is `unknown`. In-sandbox rows report `pid: null` and
+  `detail: in-sandbox process` — there is no host child.
+- `stack url --json` adds `gateway` (the `:8080` tunnel), `tunnels`
+  (`8080`/`9000`), and `runtime` to the existing `{environment, urls}` envelope,
+  with `urls.web` = `{gateway}/`, `urls.api` = `{gateway}/api-backend/`,
+  `urls.health` = `{gateway}/api-health`, and `urls.minio` = the `:9000` tunnel.
+  `dev_login_url` is never emitted.
+- bare `stack list --json` reports `running: true` and the hosted `runtime`
+  while a launch record exists. It never probes the network, so its
+  `runtime.readiness` is always `not_checked`.
+- `stack logs` and `stack restart` fail with `hosted_operation_unsupported`
+  (exit 2) rather than `stack_not_running`; hosted streaming, exec, and restart
+  land in Wave 2.
 
 ## Database connection profile
 
@@ -533,6 +575,8 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 | `hosted_secret_not_allowlisted` | 2 | A secret name is not on the hosted Modal allowlist (or a frontend `.npmrc` env-ref names one that cannot be injected). | Remove the non-allowlisted secret or restore an env-ref whose name is in the hosted SECRET_ALLOWLIST, then retry `repobox stack up --hosted modal`. |
 | `hosted_npmrc_literal_credential` | 2 | The discoverable frontend `.npmrc` has a literal `_authToken`, `_auth`, or `_password` value. | Replace literal `_authToken`/`_auth`/`_password` values in the frontend `.npmrc` with `${NPM_TOKEN}`, then retry `repobox stack up --hosted modal`. |
 | `hosted_start_script_missing` | 2 | The checkout has no `scripts/modal_neura_start.sh`, so the certified hosted image cannot boot. | Add `scripts/modal_neura_start.sh` to the checkout (platform artifact), then retry `repobox stack up --hosted modal`. |
+| `hosted_not_ready_timeout` | 1 | The host-side readiness gate never observed HTTP 200 on the hosted gateway (or the MinIO browser leg) before the budget expired. The sandbox is still running and still recorded. | Re-probe with `repobox stack status --json`; the sandbox is still recorded, so run `repobox stack down` to terminate it. Hosted `repobox stack logs` streaming lands in Wave 2. |
+| `hosted_operation_unsupported` | 2 | A hosted Modal sandbox is recorded for this workspace and environment, and the requested stack verb has no hosted implementation in this release. | Use `repobox stack status --json` or `repobox stack url --json` to observe the hosted sandbox, and `repobox stack down` to terminate it; hosted logs, exec, and restart land in Wave 2. |
 
 ## Compatibility
 
