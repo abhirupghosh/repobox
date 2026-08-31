@@ -600,6 +600,22 @@ resolving `--with modal`, hold a read surface for five minutes.
 and a poll that expires is `Liveness::Unknown`, which is already the correct
 non-verdict.
 
+**The gate's own polls are bounded by the budget too.** The first cut of this
+fixed the read surface and left the launch path awaiting a poll under the bare
+300s control deadline, so a poll begun near the readiness deadline could hold
+`stack up` for up to five minutes past the budget it had promised — measured at
+1/100 scale, a 300ms leg overshot by 2763ms and a 1200ms leg by 1841ms. Every
+in-loop poll now runs under `min(60s ceiling, remaining budget)`. The bound is
+enforced twice: the probe is handed the deadline so the real one can kill its
+sidecar and stream its own `hosted_liveness`, and the gate wraps the call anyway,
+because `LivenessProbe` is a public trait and a budget promise cannot rest on an
+implementation honouring what it was told. The cost is one exception to "the
+first not-ready attempt always polls" — a leg left with less than the 250ms
+grace the probe needs to answer for itself reports `not_checked`, which is what
+happened. The floor is deliberately that small rather than a round second: CI
+sets `REPOBOX_HOSTED_READY_TIMEOUT_SECONDS=1`, and a floor above it would have
+switched the corpse fail-fast off exactly where it is tested.
+
 **PR size.** This lane is ~1000 non-test source lines, over §15's ≤600 per-PR
 cap. It carries PR5, the liveness fix the audit's live P0 requires, and the
 streaming transport both depend on; splitting them would have shipped a log

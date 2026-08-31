@@ -296,12 +296,21 @@ impl ModalRuntime {
     /// `sandbox_id` describes a reservation rather than a sandbox and is
     /// [`Liveness::NotChecked`] — there is nothing to poll.
     ///
-    /// This is the **launch-path** poll and runs under the ordinary
-    /// control-plane deadline: `stack up` is already waiting on a readiness
-    /// budget measured in minutes. A read surface must use
-    /// [`Self::observe_sandbox_liveness_for_status`] instead.
-    pub async fn observe_sandbox_liveness(&self, record: &HostedRecord) -> Liveness {
-        self.poll_liveness(record, sidecar_deadline("poll")).await
+    /// This is the **launch-path** poll and it runs under the bound its caller
+    /// hands it — for the readiness gate, the smaller of the gate's liveness
+    /// ceiling and the readiness budget still left. Never the bare
+    /// control-plane deadline: `stack up` is waiting on a budget measured in
+    /// minutes, and a poll begun near the end of it under a 300s deadline is
+    /// how that budget gets overshot. `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS`
+    /// can still lower it further, as it can for
+    /// [`Self::observe_sandbox_liveness_for_status`]; nothing can raise it.
+    pub async fn observe_sandbox_liveness_within(
+        &self,
+        record: &HostedRecord,
+        deadline: Duration,
+    ) -> Liveness {
+        self.poll_liveness(record, deadline.min(sidecar_deadline("poll")))
+            .await
     }
 
     /// The same poll under a read surface's short ceiling.
@@ -592,7 +601,10 @@ fn bounded_reason(reason: &str) -> String {
 /// owns "what a poll means" also owns how a gate consumes it; the CLI supplies
 /// only `on_observe`, which is where the `hosted_liveness` event is written.
 /// The callback runs on every observation, including `Unknown`, so a stream
-/// reader can tell a failed check apart from one that never happened.
+/// reader can tell a failed check apart from one that never happened. That is
+/// also why the poll honours the deadline the gate hands it: an observation the
+/// gate had to drop at its own backstop is a future that no longer exists, and
+/// a dropped future cannot emit its event.
 pub struct RecordedSandboxLiveness<'a> {
     runtime: &'a ModalRuntime,
     record: &'a HostedRecord,
@@ -615,8 +627,11 @@ impl<'a> RecordedSandboxLiveness<'a> {
 
 #[async_trait]
 impl LivenessProbe for RecordedSandboxLiveness<'_> {
-    async fn observe(&self) -> Liveness {
-        let liveness = self.runtime.observe_sandbox_liveness(self.record).await;
+    async fn observe(&self, deadline: Duration) -> Liveness {
+        let liveness = self
+            .runtime
+            .observe_sandbox_liveness_within(self.record, deadline)
+            .await;
         (self.on_observe)(&liveness);
         liveness
     }
