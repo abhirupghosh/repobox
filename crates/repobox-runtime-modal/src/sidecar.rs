@@ -1945,27 +1945,33 @@ mod tests {
     /// stderr tail was written for. `WORKOS_API_KEY` is the first entry of the
     /// hosted allowlist, so `printenv WORKOS_API_KEY` prints an `sk_` value
     /// into the transcript; `NPM_TOKEN` prints an `npm_` one.
+    /// Each shape is **assembled** from its provider prefix and a body that says
+    /// out loud it is not a key, rather than written as one literal.
+    ///
+    /// A literal in the shape of a live provider key is the exact thing this
+    /// repository's own `gitleaks` gate is built to find, and it scans history,
+    /// so a fixture written the obvious way fails the gate on every commit
+    /// forever after. The fix is not to allowlist the file — an allowlisted path
+    /// is where a real leak hides later — but to stop putting a key-shaped
+    /// literal in the tree at all. Nothing about the rule under test moves:
+    /// [`redact_secret_token`] sees the assembled string, which is the same
+    /// bytes a sandbox would have printed.
     #[test]
     fn provider_token_shapes_cover_the_keys_this_sandbox_actually_holds() {
-        for (line, canary) in [
-            (
-                "printenv says sk_test_canary_workos_value_12345 ok",
-                "canary_workos_value",
-            ),
-            (
-                "registry auth npm_canaryregistrytoken0123",
-                "canaryregistry",
-            ),
-            ("aws id AKIAIOSFODNN7CANARY used", "IOSFODNN7CANARY"),
-            ("sts id ASIAIOSFODNN7CANARY used", "IOSFODNN7CANARY"),
-            (
-                "stripe rk_EXAMPLErestrictedkeynotreal used",
-                "canaryrestricted",
-            ),
-            ("gitlab glpat-canarygitlabtoken01 used", "canarygitlabtoken"),
+        for (context, prefix, body) in [
+            // `WORKOS_API_KEY` is the first entry of the hosted allowlist, so
+            // `printenv WORKOS_API_KEY` prints this shape into a transcript.
+            ("printenv says", "sk_", "test_EXAMPLE_workos_value_12345"),
+            ("registry auth", "npm_", "EXAMPLEregistrytokennotreal0123"),
+            ("aws id", "AKIA", "EXAMPLE7NOTAREALKEYID"),
+            ("sts id", "ASIA", "EXAMPLE7NOTAREALKEYID"),
+            ("stripe", "rk_", "live_EXAMPLErestrictedkeynotreal"),
+            ("gitlab", "glpat-", "EXAMPLEgitlabtokennotreal01"),
         ] {
-            let redacted = redact_streamed_log_line(line);
-            assert!(!redacted.contains(canary), "{canary} survived: {redacted}");
+            let value = format!("{prefix}{body}");
+            let line = format!("{context} {value} rejected");
+            let redacted = redact_streamed_log_line(&line);
+            assert!(!redacted.contains(body), "{body} survived: {redacted}");
             assert!(
                 redacted.contains("[redacted: token]"),
                 "{line} was not masked: {redacted}"

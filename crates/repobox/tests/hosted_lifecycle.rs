@@ -2215,6 +2215,25 @@ fn hosted_exec_answers_an_interrupt_instead_of_waiting_out_the_command() {
     );
     let error: Value = serde_json::from_slice(&output.stderr).expect("an error envelope");
     assert_eq!(error["error"]["code"], "operation_interrupted");
+    // The *message* has to be honest too, not just the suggestion. The shared
+    // `operation_interrupted` text ends "cleanup completed", which on this path
+    // asserts something nobody checked: the command is still running inside a
+    // sandbox this process stopped waiting on. A reader who trusts the message
+    // and a reader who trusts the suggestion must not come away with two
+    // different accounts of the same interrupt.
+    let message = error["error"]["message"].as_str().expect("a message");
+    assert!(
+        !message.contains("cleanup completed"),
+        "the interrupt claims a cleanup that never happened: {message}"
+    );
+    assert!(
+        message.contains("exit status is unknown"),
+        "the interrupt must say the command's outcome is unknown: {message}"
+    );
+    assert!(
+        message.contains("keeps running"),
+        "the message must say the remote command survives the interrupt: {message}"
+    );
     let suggestion = error["error"]["suggestion"].as_str().expect("a suggestion");
     assert!(
         suggestion.contains("still running and still recorded"),
