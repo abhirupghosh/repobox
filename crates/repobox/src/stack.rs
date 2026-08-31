@@ -24,9 +24,7 @@ use repobox_core::workspace::{
     TierOverride, WorkspaceConfig, is_container_runtime_control_name, valid_environment_name,
 };
 use repobox_core::{ErrorKind, RepoboxError, Result};
-use repobox_process::{
-    RuntimeCleanupIdentity, RuntimeCleanupReport, RuntimeLogOptions, operation_interrupted,
-};
+use repobox_process::{RuntimeCleanupIdentity, RuntimeCleanupReport, RuntimeLogOptions};
 use repobox_runtime_compose::{
     ComposeRuntime, GeneratedComposeSpec, GeneratedHealthcheck, GeneratedService,
     ImageBindingService, generate_project,
@@ -1541,13 +1539,27 @@ async fn hosted_stack_exec(
     // interrupt was swallowed and the caller waited out the full command —
     // measured at 59s of a 60s command, then exit 0. Dropping the future
     // signals the sidecar's process group (`SidecarProcessGroup::drop`); the
-    // *remote* command keeps running until its own deadline, which is why the
-    // suggestion below says so rather than claiming a cancellation.
+    // *remote* command keeps running until its own deadline.
+    //
+    // The message is built here rather than taken from
+    // `repobox_process::operation_interrupted`, whose text ends "cleanup
+    // completed". On this path nothing was cleaned up remotely and nothing
+    // could be: the command is still running inside a sandbox this process no
+    // longer waits on. Overriding only the suggestion would leave the message
+    // asserting a completion nobody checked, and the two halves of one envelope
+    // would tell a reader — or a `--json` consumer — different stories. The
+    // code stays `operation_interrupted`: it is a stable code the contract pins,
+    // and what happened *is* an interrupt.
     let completed = tokio::select! {
         biased;
         completed = running => completed?,
         () = cancellation.cancelled() => {
-            return Err(operation_interrupted().with_suggestion(
+            return Err(RepoboxError::new(
+                ErrorKind::Runtime,
+                "operation_interrupted",
+                "`repobox stack exec` was interrupted while its command was still running in the hosted Modal sandbox; the command's exit status is unknown, and it keeps running there until it finishes or its own deadline expires",
+            )
+            .with_suggestion(
                 "The sandbox is still running and still recorded, so do not run `repobox stack down`: the remote command keeps running until its own deadline (`REPOBOX_MODAL_EXEC_TIMEOUT_SECONDS`), and re-running `repobox stack exec` starts a new one.",
             ));
         }

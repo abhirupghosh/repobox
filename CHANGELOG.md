@@ -235,12 +235,25 @@ All notable changes to Repobox will be documented here.
   recognizable shape survives it, so do not `exec` a command whose job is to
   print a secret value.
 
-  Output is bounded at both ends. The host caps the bytes it buffers for one
-  line, so `stack exec -- cat dist/bundle.js` on a minified artifact costs the
-  cap rather than the line, and a line past the cap is reported as dropped
-  instead of being silently discarded or mistaken for the sidecar's structured
-  response. The sidecar caps the characters it emits, so the sandbox does not
-  materialize it either.
+  Output is bounded at both ends, and in the middle. The host caps the bytes it
+  buffers for one line, so `stack exec -- cat dist/bundle.js` on a minified
+  artifact costs the cap rather than the line, and a line past the cap is
+  reported as dropped instead of being silently discarded or mistaken for the
+  sidecar's structured response. The sidecar caps the characters it emits, so
+  the sandbox does not materialize it either. Between the sidecar's two reader
+  threads and its emitter sits a **bounded, blocking** queue: a command that
+  prints faster than the host reads is slowed rather than truncated, because
+  `output_truncated` exists so a caller never reads a clean exit over output
+  that went missing, and a drop policy would have had to either raise that flag
+  on every chatty command or quietly stop meaning it.
+
+  An interrupted `exec` says what is actually known. The shared
+  `operation_interrupted` message ends "cleanup completed"; on this path nothing
+  was cleaned up and nothing could be, because the command is still running
+  inside a sandbox this process stopped waiting on. The envelope now reports the
+  exit status as unknown and says the remote command keeps running until it
+  finishes or its own deadline expires, so its message and its suggestion give
+  one account rather than two.
 
   The sidecar no longer guesses: an unreadable remote wait status omits
   `returncode` (which is what makes the launcher's fail-closed guard reachable)
