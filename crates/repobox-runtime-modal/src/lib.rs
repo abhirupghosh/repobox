@@ -356,7 +356,7 @@ impl ModalRuntime {
             record.sandbox_id.clone(),
         ))
         .await
-        .map(|_already_gone| ())
+        .map(|_proof| ())
     }
 
     async fn create_reserved_sandbox(
@@ -522,14 +522,22 @@ async fn terminate_and_delete_if_proven(
     delete_hosted_record(path)
 }
 
+/// What a proven terminate established.
+pub(crate) struct TerminateProof {
+    /// The id the sidecar proved. For an unproven reservation this is the id
+    /// its recorded *name* resolved to, which is the only moment that id is
+    /// ever observed — the record never held one.
+    pub sandbox_id: String,
+    /// The id was proven and there was nothing behind it to terminate.
+    pub already_gone: bool,
+}
+
 /// Terminate one recorded sandbox through the sidecar, best effort.
 ///
 /// The single place any path asks Modal to kill a recorded launch, so teardown,
 /// a failed create's rollback, and the machine-wide TTL reap can never disagree
-/// about what counts as proof. `Ok(already_gone)` means the sidecar returned a
-/// sandbox id — the only proof this product accepts — and the flag says whether
-/// that id was already dead when the call landed, so a reap can report a kill
-/// it did not have to make. `Err` carries a bounded, already-redacted reason.
+/// about what counts as proof: a returned sandbox id, and nothing weaker.
+/// `Err` carries a bounded, already-redacted reason.
 ///
 /// A request whose `sandbox_id` is null is the unproven-reservation case: the
 /// sidecar's `recover_sandbox_id` ladder (`Sandbox.list()` by name, then
@@ -537,13 +545,20 @@ async fn terminate_and_delete_if_proven(
 /// `Err` is what "the ladder found nothing" looks like here.
 pub(crate) async fn terminate_recorded(
     request: &serde_json::Value,
-) -> std::result::Result<bool, String> {
+) -> std::result::Result<TerminateProof, String> {
     match invoke("terminate", request).await {
-        Ok(response) if terminate_response_proves_identity(&response) => Ok(response
-            .get("already_gone")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)),
-        Ok(_) => Err("the sidecar returned no sandbox_id".to_owned()),
+        Ok(response) => {
+            let Some(sandbox_id) = proven_sandbox_id(&response) else {
+                return Err("the sidecar returned no sandbox_id".to_owned());
+            };
+            Ok(TerminateProof {
+                sandbox_id,
+                already_gone: response
+                    .get("already_gone")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+            })
+        }
         Err(error) => Err(bounded_reason(&error.message)),
     }
 }
@@ -561,10 +576,16 @@ pub(crate) fn bounded_reason(reason: &str) -> String {
 }
 
 fn terminate_response_proves_identity(response: &serde_json::Value) -> bool {
+    proven_sandbox_id(response).is_some()
+}
+
+/// The non-empty sandbox id a terminate response proves, if it proves one.
+fn proven_sandbox_id(response: &serde_json::Value) -> Option<String> {
     response
         .get("sandbox_id")
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|id| !id.is_empty())
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
 }
 
 fn sidecar_request(

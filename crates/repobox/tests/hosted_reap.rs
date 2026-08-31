@@ -117,6 +117,11 @@ impl Fixture {
             "already-gone" => {
                 r#"printf '{"ok":true,"verb":"terminate","sandbox_id":"sb-proven","already_gone":true}\n'"#
             }
+            // The recovery ladder resolving a *recorded name* into an id the
+            // record never held: the only moment that id is ever observed.
+            "recovered" => {
+                r#"printf '{"ok":true,"verb":"terminate","sandbox_id":"sb-recovered-by-name","already_gone":false}\n'"#
+            }
             // What `recover_sandbox_id` does when the ladder finds nothing, and
             // what a terminate against an unreachable control plane looks like.
             "refused" => {
@@ -572,4 +577,31 @@ fn documented_fields(event: &str) -> Vec<String> {
         .split(',')
         .map(|field| field.trim().to_owned())
         .collect()
+}
+
+/// An unproven reservation whose name the recovery ladder *does* resolve must
+/// report the id the ladder found. The record never held one, so this is the
+/// only place that id is ever observable — reporting the record's `null`
+/// instead would lose the single piece of evidence the sandbox existed.
+#[test]
+fn a_recovered_reservation_reports_the_id_its_name_resolved_to() {
+    let fixture = Fixture::new();
+    let record = fixture.seed("stranded", -Duration::hours(1), None);
+
+    let output = fixture.prune("recovered", &["--yes"]);
+    assert!(output.status.success());
+    let stream = stream(&output);
+
+    assert!(
+        events(&stream, "hosted_reap_planned")[0]["sandbox_id"].is_null(),
+        "the record itself never held an id"
+    );
+    let reaped = events(&stream, "hosted_reaped");
+    assert_eq!(
+        reaped[0]["sandbox_id"], "sb-recovered-by-name",
+        "the reap must report the id the sidecar proved, not the record's null"
+    );
+    assert_eq!(reaped[0]["record_deleted"], true);
+    assert!(reaped[0]["unproven"].is_null());
+    assert!(!record.exists());
 }
