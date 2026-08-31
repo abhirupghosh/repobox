@@ -239,7 +239,9 @@ esac
 
     /// A record that never became a sandbox: `create` failed after the
     /// reservation was written, so `sandbox_id` is null and no tunnel exists.
-    /// Nothing reaps these yet, so one can sit in XDG state indefinitely.
+    /// `stack prune` reaps one of these once it is past its own TTL
+    /// (`crates/repobox/tests/hosted_reap.rs`); until then it sits in XDG
+    /// state, which is what the read surfaces below have to stay honest about.
     fn seed_reservation_record(&self) {
         let workspace_id = Uuid::parse_str(WORKSPACE_ID).unwrap();
         let record = HostedRecord::reservation("rbx-never-created", workspace_id, ENVIRONMENT);
