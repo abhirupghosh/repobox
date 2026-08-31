@@ -68,6 +68,55 @@ All notable changes to Repobox will be documented here.
 - `REPOBOX_HOSTED_STATUS_PROBE=0` skips hosted `stack status`'s single
   host-side probe (a blocking call that costs one 10s request timeout against
   an unreachable gateway) and reports `readiness: not_checked`.
+- `repobox stack logs` reads a hosted Modal sandbox's log surface (ADR 0001
+  PR5), replacing the `hosted_operation_unsupported` refusal. A new sidecar
+  `logs` verb runs `tail` on `/tmp/neura-logs/<source>.log` inside the
+  sandbox — the certified supervisor's own `LOG_DIR` — rather than reading the
+  entrypoint stdout, which is only the supervisor's stream, has no bounded tail
+  and no exit code. The optional argument names a source (`supervisor` by
+  default, plus every other file the certified `start.sh` writes under
+  `LOG_DIR`: `api`, `frontend`, `frontend-build`, `nginx`, `nginx-access`,
+  `minio`, `postgres`, `temporal`, `temporal-worker`, `alembic`, `seed`, and
+  the one-shot database diagnostics `branch-baseline`, `pg-restore`,
+  `rls-gate-post`, `tenant-probe-baseline`, `tenant-probe-post`), and
+  manifest binding names map onto it (`web` -> `frontend`, `blob` -> `minio`,
+  `worker` -> `temporal-worker`, `workflows` -> `temporal`, `gateway` ->
+  `nginx`). Anything else fails `hosted_log_source_unknown` (exit 2) with the
+  full list. **Every line goes through the same two-layer redactor as the
+  sidecar's stderr tail** — whole-line drop for a line that assigns a
+  credential-bearing name a value, mentions a denied name, or carries a
+  database/credential URL, and shape masking on every surviving line for
+  provider token prefixes, JWTs, `NAME=value`, presigned-URL signatures,
+  the value after a credential header, and bare 32+ character alphanumeric
+  values (the shape of every credential the launcher generates). It is a
+  *shape* redactor, not a literal-value one, and the agent contract states
+  that limit next to the guarantee. Lines are capped at 4096 characters and
+  their whitespace is preserved. JSONL: `hosted_log_source`
+  `{binding, source, path, tail, follow, sandbox_id}` once, `hosted_log`
+  `{binding, source, stream, line}` per line, and `hosted_log_eof`
+  `{binding, source, lines, stream_errors, exit_code, reason}` to close.
+  `exit_code` is the
+  in-sandbox reader's and stays `null` when none was observed; a non-zero one
+  fails `hosted_log_unavailable` (exit 1) instead of returning an empty
+  success. `--follow` has no call deadline and ends on an interrupt, which
+  closes the sidecar's stdin and cancels the **remote** read rather than
+  killing the sidecar's process group (ADR 0001 §11); it exits 0 with
+  `reason: interrupted`.
+- The hosted readiness gate now checks **liveness** as well as readiness. A new
+  sidecar `poll` verb (`Sandbox.poll()`) is interleaved into the gate's poll
+  loop: the first not-ready attempt always polls and later attempts poll no
+  more often than `REPOBOX_HOSTED_LIVENESS_INTERVAL_MILLIS` (default 30000).
+  A sandbox the control plane reports as finished ends the gate immediately
+  with `hosted_sandbox_exited` (exit 1) naming its exit code, instead of
+  probing a dead gateway for the rest of the 45-minute budget. Every poll emits
+  JSONL `hosted_liveness` `{sandbox_id, state, exit_code}`, where `state` is
+  `running`, `exited`, `unknown` (the poll itself failed — never read as a
+  verdict either way), or `not_checked`. Hosted `stack status --json` carries
+  the same object as an additive `liveness` key, polled only when its HTTP
+  probe did not prove the gateway is serving, and reports
+  `health_state: unhealthy` for an exited sandbox rather than `starting`. The
+  status poll runs under a 15s ceiling of its own rather than the 300s
+  control-plane deadline, so a hosted `stack status` stays a bounded read.
 - `stack status`, `stack url`, and bare `stack list` are hosted-record-aware.
   `status` reports the sandbox with a `health_state` derived from one live
   host-side probe, `pid: null`, and `detail: in-sandbox process`; `url` adds
@@ -158,6 +207,15 @@ All notable changes to Repobox will be documented here.
   answers `200` within the budget now fails with `hosted_not_ready_timeout`
   (exit 1) and deliberately leaves the sandbox and its 0600 record in place so
   `repobox stack down` can still terminate it.
+- The readiness gate no longer waits on a sandbox that has already died, and
+  its timeout no longer claims otherwise. The gate that replaced the exit-0 bug
+  still probed the audit's dead sandbox's gateway for four minutes and then
+  failed with a message ending "the sandbox is still running and still
+  recorded" — an assertion nothing had checked, and one the live run disproved:
+  the entrypoint had exited 80 seconds in. The gate now interleaves control-
+  plane liveness polls and fails fast with `hosted_sandbox_exited`, and
+  `hosted_not_ready_timeout` reports the liveness it actually observed,
+  including "the sandbox's liveness was not checked".
 - `HostedRuntimeInfo` is populated from the launch record instead of four
   hard-coded `null`s, so plan, status, list, and result envelopes carry the
   real `sandbox_id`, `sandbox_name`, and https `gateway_url`/`minio_url`.
@@ -169,11 +227,17 @@ All notable changes to Repobox will be documented here.
   hosted sandbox exists. They previously read only the durable local stack
   state, which a hosted launch never writes, and answered `stack_not_running`
   with a suggestion that led straight back into `hosted_checkout_lock_held`.
-- `stack logs`, `stack restart`, and `stack exec` answer the new
-  `hosted_operation_unsupported` (exit 2) while a hosted sandbox is recorded,
-  naming Wave 2, instead of claiming the stack is not running. `stack exec`
-  previously ran the command on the *host*, against the workspace's shared
-  preprod environment, while the stack the agent meant lived in the sandbox.
+- `stack restart` and `stack exec` answer `hosted_restart_unsupported` /
+  `hosted_exec_unsupported` (exit 2) while a hosted sandbox is recorded,
+  instead of claiming the stack is not running. `stack exec` previously ran the
+  command on the *host*, against the workspace's shared preprod environment,
+  while the stack the agent meant lived in the sandbox. `stack logs` briefly
+  answered `hosted_operation_unsupported` here too; it is now implemented.
+- An interrupted hosted `stack logs --follow` exits instead of hanging until
+  `SIGKILL`. `stack logs` is not on `main.rs`'s graceful-interruption list, and
+  something in the process already catches `SIGINT`, so nothing turned a
+  Ctrl-C into an exit; the follow now listens for the interrupt itself and
+  ends by closing the sidecar's stdin.
 - Hosted `stack status` names the database the launch actually baked. The
   launch record now carries `db_mode`, so a workspace whose manifest defaults
   Postgres to shared preprod (which `--hosted modal` refuses outright) is

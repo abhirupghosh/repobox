@@ -4,12 +4,20 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
+_EMIT_LOCK = threading.Lock()
+
 
 def emit(payload: dict) -> None:
-    print(json.dumps(payload, separators=(",", ":")), flush=True)
+    # `logs` pumps stdout and stderr from two threads, so serialize the writes:
+    # a half-written JSONL line is a parse failure the launcher reads as a
+    # missing toolchain.
+    line = json.dumps(payload, separators=(",", ":"))
+    with _EMIT_LOCK:
+        print(line, flush=True)
 
 
 def fail(message: str, kind: str = "sidecar_failed") -> None:
@@ -143,6 +151,125 @@ def wait_and_write_public_urls(sandbox) -> tuple[str, str]:
     return gateway, minio
 
 
+# The certified supervisor's log surface: `modal_neura_start.sh` sets
+# `LOG_DIR=/tmp/neura-logs` and every long-running child redirects into it
+# (the supervisor itself through `tee -a supervisor.log`). Keep equal to the
+# Rust `HOSTED_LOG_SOURCES` table; drift fails a parity test.
+LOG_DIR = "/tmp/neura-logs"
+
+LOG_SOURCES = {
+    "alembic": "alembic.log",
+    "api": "api.log",
+    "branch-baseline": "branch-baseline.log",
+    "frontend": "frontend.log",
+    "frontend-build": "frontend-build.log",
+    "minio": "minio.log",
+    "nginx": "nginx.log",
+    "nginx-access": "nginx-access.log",
+    "pg-restore": "pg-restore.log",
+    "postgres": "postgres.log",
+    "rls-gate-post": "rls-gate-post.log",
+    "seed": "seed.log",
+    "supervisor": "supervisor.log",
+    "temporal": "temporal.log",
+    "temporal-worker": "temporal-worker.log",
+    "tenant-probe-baseline": "tenant-probe-baseline.log",
+    "tenant-probe-post": "tenant-probe-post.log",
+}
+
+# A remote `tail -n N` must not be able to hand the launcher an unbounded first
+# burst; `--follow` is bounded by the host closing stdin.
+MAX_TAIL_LINES = 10_000
+
+
+def pump(handle, stream: str) -> None:
+    """Copy one remote stream to JSONL. Redaction is the launcher's job."""
+    if handle is None:
+        return
+    try:
+        for chunk in handle:
+            emit({
+                "ok": True,
+                "verb": "logs",
+                "event": "line",
+                "stream": stream,
+                "line": chunk.rstrip("\r\n"),
+            })
+    except Exception as exc:  # noqa: BLE001 - a broken remote stream is EOF, not a crash
+        emit({
+            "ok": True,
+            "verb": "logs",
+            "event": "stream_error",
+            "stream": stream,
+            "line": f"[{stream} stream ended: {type(exc).__name__}]",
+        })
+
+
+def cancel_on_stdin_close(proc) -> None:
+    """Cancel the *remote* exec when the host closes stdin.
+
+    ADR 0001 §11 rejects killing this sidecar's process group as a follow
+    cancel: it would not stop `sandbox.exec` and could signal a recycled pid.
+    The host keeps stdin open for the life of a follow and closes it to cancel,
+    which this watcher turns into `proc.terminate()` on the remote `tail` —
+    never on the sandbox.
+    """
+
+    def watch() -> None:
+        try:
+            sys.stdin.read()
+        except Exception:  # noqa: BLE001 - any read failure means "cancel"
+            pass
+        try:
+            proc.terminate()
+        except Exception:  # noqa: BLE001 - already finished is success
+            pass
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
+def run_logs(modal, request: dict) -> None:
+    source = request.get("source")
+    if source not in LOG_SOURCES:
+        fail(f"unknown hosted log source: {source!r}")
+    sandbox_id = request.get("sandbox_id")
+    if not isinstance(sandbox_id, str) or not sandbox_id:
+        fail("logs requires sandbox_id")
+    try:
+        tail = int(request.get("tail") or 0)
+    except (TypeError, ValueError):
+        fail("logs tail must be an integer")
+    tail = max(0, min(tail, MAX_TAIL_LINES))
+    follow = bool(request.get("follow"))
+    argv = ["tail", "-n", str(tail)]
+    if follow:
+        # `-F` (not `-f`) so a log the supervisor has not created yet is picked
+        # up when it appears, instead of failing the whole follow.
+        argv.append("-F")
+    argv.append(f"{LOG_DIR}/{LOG_SOURCES[source]}")
+    try:
+        proc = modal.Sandbox.from_id(sandbox_id).exec(*argv)
+    except Exception as exc:  # noqa: BLE001 - report, never guess
+        fail(f"logs exec failed: {exc}")
+    if follow:
+        cancel_on_stdin_close(proc)
+    errors = threading.Thread(target=pump, args=(proc.stderr, "stderr"), daemon=True)
+    errors.start()
+    pump(proc.stdout, "stdout")
+    errors.join(timeout=10)
+    try:
+        returncode = proc.wait()
+    except Exception as exc:  # noqa: BLE001 - an unreadable exit is not a zero
+        fail(f"logs wait failed: {exc}")
+    emit({
+        "ok": True,
+        "verb": "logs",
+        "event": "eof",
+        "source": source,
+        "returncode": None if returncode is None else int(returncode),
+    })
+
+
 def recover_sandbox_id(request: dict) -> str:
     import modal
 
@@ -167,14 +294,26 @@ def recover_sandbox_id(request: dict) -> str:
     fail(f"could not recover sandbox_id for `{name}`: {detail}")
 
 
+def read_request(verb: str) -> dict:
+    """One JSON request from stdin.
+
+    Every verb but `logs` reads to EOF, which is the shape the launcher has
+    always written. `logs` reads exactly one line and leaves the pipe open,
+    because for a follow the rest of stdin is the cancel channel.
+    """
+    raw = sys.stdin.readline() if verb == "logs" else sys.stdin.read()
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        fail(f"invalid sidecar request: {exc}")
+    return {}
+
+
 def main() -> None:
     if len(sys.argv) < 2:
         fail("sidecar verb required")
     verb = sys.argv[1]
-    try:
-        request = json.load(sys.stdin)
-    except json.JSONDecodeError as exc:
-        fail(f"invalid sidecar request: {exc}")
+    request = read_request(verb)
     if verb == "reserve":
         emit({"ok": True, "verb": "reserve", "launch_id": request.get("launch_id"), "sandbox_name": request.get("sandbox_name")})
         return
@@ -212,6 +351,29 @@ def main() -> None:
             "stack": stack,
             "tunnels": {"8080": gateway, "9000": minio},
         })
+        return
+    if verb == "poll":
+        # Liveness, not readiness. `Sandbox.poll()` returns None while the task
+        # is running and the entrypoint's exit code once it has finished. The
+        # audit's P0 sandbox died 80s in and the host kept probing its gateway
+        # for four more minutes because nothing ever asked this question.
+        sandbox_id = request.get("sandbox_id")
+        if not isinstance(sandbox_id, str) or not sandbox_id:
+            fail("poll requires sandbox_id")
+        try:
+            returncode = modal.Sandbox.from_id(sandbox_id).poll()
+        except Exception as exc:  # noqa: BLE001 - an unreadable poll is not a death
+            fail(f"poll failed: {exc}")
+        emit({
+            "ok": True,
+            "verb": "poll",
+            "sandbox_id": sandbox_id,
+            "running": returncode is None,
+            "returncode": None if returncode is None else int(returncode),
+        })
+        return
+    if verb == "logs":
+        run_logs(modal, request)
         return
     if verb == "terminate":
         sandbox_id = request.get("sandbox_id")
