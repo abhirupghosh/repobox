@@ -1026,6 +1026,12 @@ async fn run_sidecar(
     if response.get("kind").and_then(serde_json::Value::as_str) == Some("sdk_unavailable") {
         return Err(StackErrorCode::HostedSdkUnavailable.error(with_stderr_tail(detail, &stderr)));
     }
+    // "The control plane answered, and there is no such sandbox" is a different
+    // fact from "the control plane could not be asked", and the TTL reap
+    // deletes a record on the first and keeps it on the second.
+    if response.get("kind").and_then(serde_json::Value::as_str) == Some("sandbox_absent") {
+        return Err(StackErrorCode::HostedSandboxAbsent.error(with_stderr_tail(detail, &stderr)));
+    }
     Err(StackErrorCode::HostedSidecarFailed.error(with_stderr_tail(
         format!("the Modal sidecar failed `{verb}`: {detail}"),
         &stderr,
@@ -1318,6 +1324,9 @@ fn sidecar_failure(verb: &str, failure: &serde_json::Value, stderr: &str) -> Rep
             .and_then(serde_json::Value::as_str)
             .unwrap_or("the Modal sidecar reported a failure without a message"),
     );
+    if failure.get("kind").and_then(serde_json::Value::as_str) == Some("sandbox_absent") {
+        return StackErrorCode::HostedSandboxAbsent.error(with_stderr_tail(detail, stderr));
+    }
     if failure.get("kind").and_then(serde_json::Value::as_str) == Some("sdk_unavailable") {
         return StackErrorCode::HostedSdkUnavailable.error(with_stderr_tail(detail, stderr));
     }
@@ -1901,6 +1910,9 @@ class Sandbox:
     @staticmethod
     def from_name(app, name):
         resolved = os.environ.get("STUB_FROM_NAME", "")
+        if resolved == "!raise-auth":
+            # An error that is not absence: the question could not be asked.
+            raise RuntimeError("AuthError: token expired")
         if not resolved:
             raise RuntimeError("sandbox not found")
         return _Sandbox(resolved, name)
@@ -1955,19 +1967,45 @@ class Sandbox:
             assert_eq!(response, expected, "{label}");
         }
 
-        // The two failures the reap must be able to tell apart from a missing
-        // toolchain: the script ran, Modal answered, and the answer was `no`.
-        for (label, request, environment, needle) in [
+        // The failure `kind` is what the TTL reap classifies on, and getting it
+        // wrong in either direction is a real defect: reading an unreadable
+        // inventory as `sandbox_absent` deletes the only handle to a sandbox
+        // that may still be billing, while reading a genuine absence as
+        // `sidecar_failed` wedges a checkout lock forever. So each shape pins
+        // its kind, not just its message.
+        for (label, request, environment, kind, needle) in [
             (
                 "a terminate Modal refused",
                 r#"{"sandbox_id":"sb-3"}"#,
                 vec![("STUB_TERMINATE_RAISES", "AuthError: expired")],
+                "sidecar_failed",
                 "terminate failed",
             ),
             (
-                "a ladder that found nothing",
+                // Both rungs ran: the listing was readable and did not hold the
+                // name, and `from_name` agreed it is not there.
+                "a ladder that proved the name absent",
                 r#"{"sandbox_name":"rbx-z"}"#,
                 vec![],
+                "sandbox_absent",
+                "in neither this account's sandbox list nor its name index",
+            ),
+            (
+                // The inventory could not be read at all, so nothing about the
+                // sandbox was observed.
+                "a ladder whose listing was unreadable",
+                r#"{"sandbox_name":"rbx-z"}"#,
+                vec![("STUB_LIST", "!raise")],
+                "sidecar_failed",
+                "could not recover sandbox_id",
+            ),
+            (
+                // The listing was readable, but the second rung errored for a
+                // reason that is not absence.
+                "a ladder whose name lookup errored",
+                r#"{"sandbox_name":"rbx-z"}"#,
+                vec![("STUB_FROM_NAME", "!raise-auth")],
+                "sidecar_failed",
                 "could not recover sandbox_id",
             ),
         ] {
@@ -1980,8 +2018,8 @@ class Sandbox:
             let response = run_python_terminate(command, request);
             assert_eq!(response["ok"], serde_json::Value::Bool(false), "{label}");
             assert_eq!(
-                response["kind"], "sidecar_failed",
-                "a Modal-side answer must not read as a missing toolchain: {label}"
+                response["kind"], kind,
+                "the reap classifies on this kind: {label}"
             );
             let message = response["error"].as_str().unwrap_or_default();
             assert!(message.contains(needle), "{label}: {message}");

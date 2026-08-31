@@ -150,8 +150,19 @@ impl Fixture {
             }
             // What `recover_sandbox_id` does when the ladder finds nothing, and
             // what a terminate against an unreachable control plane looks like.
+            // The control plane answered and the name is nowhere: the ladder ran
+            // against a readable inventory. This is the one failure that is
+            // evidence of *absence* rather than evidence of nothing.
+            "absent" => {
+                r#"printf '{"ok":false,"error":"sandbox `rbx-stranded` is in neither this account'"'"'s sandbox list nor its name index","kind":"sandbox_absent"}\n'; exit 1"#
+            }
+            // The lookup itself failed. Says nothing about whether the sandbox
+            // is there.
             "refused" => {
-                r#"printf '{"ok":false,"error":"terminate failed: NotFoundError","kind":"sidecar_failed"}\n'; exit 1"#
+                r#"printf '{"ok":false,"error":"could not recover sandbox_id for `rbx-stranded`: list: ConnectionError","kind":"sidecar_failed"}\n'; exit 1"#
+            }
+            "sdk_missing" => {
+                r#"printf '{"ok":false,"error":"the Modal SDK could not be imported","kind":"sdk_unavailable"}\n'; exit 1"#
             }
             // Proves the streaming order from inside the loop: every terminate
             // after the first asserts that the previous record's `hosted_reaped`
@@ -390,18 +401,18 @@ fn a_record_inside_its_own_ttl_survives_the_most_aggressive_floor() {
 
 /// The failed-create case ADR 0001 §8 leaves behind: a reservation that never
 /// got a sandbox id. Past its own TTL the recovery ladder is all there is, and
-/// when the ladder finds nothing the record is still cleared — otherwise the
-/// checkout it locked stays wedged forever — and what could not be proven is
-/// reported rather than dressed up as a kill.
+/// when the ladder runs against a readable inventory and finds nothing, the
+/// record is cleared — otherwise the checkout it locked stays wedged forever —
+/// and what could not be proven is reported rather than dressed up as a kill.
 #[test]
-fn an_expired_unproven_reservation_is_reaped_and_reported_unproven() {
+fn a_reservation_the_ladder_proves_absent_is_reaped_and_reported_unproven() {
     let fixture = Fixture::new();
     let record = fixture.seed("stranded", -Duration::hours(1), None);
     let checkout = fixture.path().join("worktree");
     let reference = fixture.lock(&checkout);
     Fixture::attach_lock(&record, &reference);
 
-    let output = fixture.prune("refused", &["--yes"]);
+    let output = fixture.prune("absent", &["--yes"]);
     assert!(output.status.success());
     let stream = stream(&output);
 
@@ -424,20 +435,93 @@ fn an_expired_unproven_reservation_is_reaped_and_reported_unproven() {
         "an expired reservation must not wedge its checkout"
     );
     assert!(!HostedCheckoutLock::is_held(&fixture.paths(), &checkout));
-    let notes = receipt(&stream)["hosted"]["notes"]
-        .as_array()
-        .expect("notes")
-        .clone();
-    assert!(
-        notes.iter().any(|note| note
-            .as_str()
-            .is_some_and(|note| note.contains("was not proven terminated"))),
-        "the receipt must say the sandbox may still be billing: {notes:?}"
-    );
 }
 
-/// A proven record whose terminate was refused keeps both halves. ADR 0001 §9:
-/// do not mark a record down without an SDK terminate when `from_id` still
+/// The inversion this reap must never perform: **failing to determine** a
+/// sandbox's fate is not evidence that it is gone.
+///
+/// A reservation names only a sandbox name, so the recovery ladder is the only
+/// way to learn anything about it. When that ladder *errors* — an unreadable
+/// listing, a lookup that threw, a terminate that threw, a sidecar that died on
+/// a missing toolchain — the record is the only remaining handle on a sandbox
+/// that may still be running and billing. Deleting it there would make the
+/// backstop against orphans into a source of them, on evidence never gathered.
+///
+/// Every failure shape is asserted, because they arrive as different codes and
+/// only one of them (`sandbox_absent`) may ever delete.
+#[test]
+fn a_reservation_whose_fate_is_undetermined_keeps_its_record_and_lock() {
+    for mode in ["refused", "sdk_missing"] {
+        let fixture = Fixture::new();
+        let record = fixture.seed("stranded", -Duration::hours(1), None);
+        let checkout = fixture.path().join("worktree");
+        let reference = fixture.lock(&checkout);
+        Fixture::attach_lock(&record, &reference);
+
+        let output = fixture.prune(mode, &["--yes"]);
+        assert!(output.status.success(), "{mode}: prune reports, never dies");
+        let stream = stream(&output);
+
+        let reaped = events(&stream, "hosted_reaped");
+        assert_eq!(reaped.len(), 1, "{mode}");
+        assert_eq!(
+            reaped[0]["record_deleted"], false,
+            "{mode}: an undetermined fate must not delete the only handle to a \
+             sandbox that may still be billing"
+        );
+        assert_eq!(
+            reaped[0]["lock_release"], "not_attempted",
+            "{mode}: a kept record must keep its lock, or a second launch takes \
+             the checkout while the first is still recorded as holding it"
+        );
+        let unproven = reaped[0]["unproven"]
+            .as_str()
+            .expect("the failure is reported per record");
+        assert!(!unproven.is_empty(), "{mode}");
+
+        assert!(record.exists(), "{mode}: the record survives for the retry");
+        assert!(
+            HostedCheckoutLock::is_held(&fixture.paths(), &checkout),
+            "{mode}: the lock survives with its record"
+        );
+    }
+}
+
+/// Keeping the record is only honest if the next pass actually retries it. An
+/// expired record does not stop being expired, so once the condition clears —
+/// the network returns, `uv` is installed, the control plane answers — the very
+/// next prune reaps it with no operator intervention.
+#[test]
+fn a_kept_record_is_reaped_by_the_next_pass_once_the_condition_clears() {
+    let fixture = Fixture::new();
+    let record = fixture.seed("stranded", -Duration::hours(1), None);
+    let checkout = fixture.path().join("worktree");
+    let reference = fixture.lock(&checkout);
+    Fixture::attach_lock(&record, &reference);
+
+    // Pass one: the lookup errors, so nothing is concluded and nothing deleted.
+    let first = fixture.prune("refused", &["--yes"]);
+    assert!(first.status.success());
+    let first_stream = stream(&first);
+    assert_eq!(
+        events(&first_stream, "hosted_reaped")[0]["record_deleted"],
+        false
+    );
+    assert!(record.exists());
+
+    // Pass two: the control plane answers, and the same record is reaped.
+    let second = fixture.prune("absent", &["--yes"]);
+    assert!(second.status.success());
+    let second_stream = stream(&second);
+    let reaped = events(&second_stream, "hosted_reaped");
+    assert_eq!(reaped.len(), 1, "the kept record is retried, not skipped");
+    assert_eq!(reaped[0]["record_deleted"], true);
+    assert_eq!(reaped[0]["lock_release"], "released");
+
+    assert!(!record.exists(), "the retry clears the record");
+    assert!(!HostedCheckoutLock::is_held(&fixture.paths(), &checkout));
+}
+
 /// exists — the id is the handle the next prune needs.
 #[test]
 fn a_refused_terminate_leaves_a_proven_record_and_its_lock_alone() {

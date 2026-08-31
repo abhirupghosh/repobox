@@ -20,6 +20,19 @@ def emit(payload: dict) -> None:
         print(line, flush=True)
 
 
+# What an SDK error looks like when it means "there is no such sandbox" rather
+# than "the question could not be asked". One definition, because the terminate
+# verb and the recovery ladder must never disagree about what counts as absence:
+# one of them concluding "gone" where the other concludes "unknown" is how a
+# live sandbox loses the record that is its only handle.
+ABSENT_MARKERS = ("not found", "notexist", "no such")
+
+
+def looks_absent(exc: Exception) -> bool:
+    message = str(exc).lower()
+    return any(marker in message for marker in ABSENT_MARKERS)
+
+
 def fail(message: str, kind: str = "sidecar_failed") -> None:
     # `kind` is the launcher's discriminator between "the toolchain is missing"
     # and "the SDK ran and the operation failed". Absence of any JSON line at
@@ -443,19 +456,38 @@ def recover_sandbox_id(request: dict) -> str:
     if not isinstance(name, str) or not name:
         fail("terminate requires sandbox_id or sandbox_name")
     errors: list[str] = []
+    # Two different failures wear the same face here, and the launcher deletes a
+    # record on one and keeps it on the other: "the inventory was readable and
+    # this name is not in it" is evidence of absence, while "the inventory could
+    # not be read" is evidence of nothing at all. An unreadable listing reported
+    # as absence would delete the only handle to a sandbox that may still be
+    # running and billing — the orphan this reap exists to prevent, created by
+    # the reap itself.
+    listing_readable = False
     try:
         for sandbox in modal.Sandbox.list():
             object_id = getattr(sandbox, "object_id", None)
             if object_id and getattr(sandbox, "name", None) == name:
                 return object_id
+        listing_readable = True
     except Exception as exc:
         errors.append(f"list: {exc}")
     try:
         object_id = modal.Sandbox.from_name("repobox-hosted", name).object_id
         if object_id:
             return object_id
+        # Resolved the name to no id: there is nothing to terminate.
+        absent_by_name = True
     except Exception as exc:
         errors.append(f"from_name: {exc}")
+        absent_by_name = looks_absent(exc)
+    if listing_readable and absent_by_name:
+        # Both rungs ran and agreed the name is gone. This is the only shape
+        # that lets the launcher clear the record.
+        fail(
+            f"sandbox `{name}` is in neither this account's sandbox list nor its name index",
+            kind="sandbox_absent",
+        )
     detail = "; ".join(errors) if errors else f"sandbox `{name}` was not found"
     fail(f"could not recover sandbox_id for `{name}`: {detail}")
 
@@ -590,8 +622,7 @@ def main() -> None:
         try:
             modal.Sandbox.from_id(sandbox_id).terminate()
         except Exception as exc:  # noqa: BLE001 - already-gone is success only with a proven id
-            message = str(exc).lower()
-            if "not found" not in message and "notexist" not in message:
+            if not looks_absent(exc):
                 fail(f"terminate failed: {exc}")
             # The id was proven and the sandbox is not there: nothing was
             # terminated by this call. The TTL reap reports that distinction

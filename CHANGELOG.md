@@ -277,9 +277,17 @@ All notable changes to Repobox will be documented here.
   record's own TTL and nothing more". `hosted_reaped` is streamed as each record
   finishes and before the next is touched, and the loop honours cancellation
   between records, so an interrupted prune still names every sandbox it
-  terminated. A terminate that never reached Modal — missing `uv` or sidecar,
-  `hosted_sdk_unavailable`, `hosted_sidecar_timeout` — keeps its record and its
-  checkout lock: no recovery ladder ran, so nothing was observed.
+  terminated. A record is cleared only on evidence of *absence*: for a proven
+  id, a terminate the sidecar confirmed; for a name-only reservation, a recovery
+  ladder that ran against a readable inventory and found the name in neither
+  `Sandbox.list()` nor the name index (new code `hosted_sandbox_absent`).
+  **Every other failure keeps the record and its lock** — an unreadable listing,
+  a lookup or terminate that errored, `hosted_sdk_unavailable`,
+  `hosted_sidecar_timeout`, a missing or unrunnable sidecar. None of them
+  observed absence; they failed to look, and treating "could not determine" as
+  "not there" would delete the only handle to a sandbox that may still be
+  running and billing — the orphan this reap is the backstop against. The
+  failure is reported per record, and the next pass retries it.
   `--dry-run` lists and writes nothing. New JSONL events
   `hosted_reap_planned` `{sandbox_id, reason, owned_xata, launch_id,
   sandbox_name, environment, expires_at, proven}` and `hosted_reaped`

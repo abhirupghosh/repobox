@@ -415,6 +415,20 @@ Union this machine's hosted records with existing Xata `select_prune_candidates`
   a billing backstop cannot lose — and each terminate can sit on the sidecar's 300s control deadline,
   so `Ctrl-C` has to be able to land between records. A pass that stops early reports how many selected
   records it never examined.
+- **A failure to determine is not an absence.** Review found the reap's own inversion: an expired reservation
+  names only a sandbox name, so the sidecar's ladder is the only source of truth about it, and a *lookup*
+  failure arrived under the same `hosted_sidecar_failed` code as "the ladder ran and found nothing". The
+  record was therefore deleted on both — destroying the only handle to a sandbox that may still be running
+  and billing, which is the orphan class this reap exists to back-stop, produced by the reap. The sidecar now
+  distinguishes the two: a ladder that ran against a **readable** inventory and found the name in neither
+  `Sandbox.list()` nor the name index fails as `sandbox_absent` (new catalog code `hosted_sandbox_absent`),
+  and every other shape keeps its code. Only proven absence deletes; everything else keeps the record and its
+  lock, reports the code and reason per record, and is retried by the next pass. This is the same rule the
+  Wave-1 orphaned-bundle sweep encodes — a directory it cannot enumerate is *nothing to reap*, never *nothing
+  there* — and stating it once in `TerminateFailure::proves_absence` let the older
+  `proves_nothing_about_modal` classifier go: a local toolchain failure cannot prove absence either, so it
+  was a special case of the general rule rather than a rule of its own.
+
 - **Increment size overruns §15's ≤600.** The reap landed at 509 non-comment, non-test code lines and
   then took an adversarial review whose findings — gating the divert on the refusal's meaning, running
   the backstop before a credential refusal, streaming per record, keeping records a broken toolchain
