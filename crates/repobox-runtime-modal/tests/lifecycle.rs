@@ -6,7 +6,9 @@ use std::path::PathBuf;
 
 use repobox_core::paths::RepoboxPaths;
 use repobox_core::stack_errors::StackErrorCode;
-use repobox_runtime_modal::{HostedCheckoutLock, HostedRecord, record_path, write_hosted_record};
+use repobox_runtime_modal::{
+    HostedCheckoutLock, HostedCheckoutLockState, HostedRecord, record_path, write_hosted_record,
+};
 use uuid::Uuid;
 
 fn paths(root: &std::path::Path) -> RepoboxPaths {
@@ -96,7 +98,7 @@ fn retained_checkout_lock_outlives_the_guard() {
         .retain();
     assert!(HostedCheckoutLock::is_held(&paths, &checkout));
     assert!(
-        HostedCheckoutLock::release_checkout_owned_by(&paths, &checkout, "feature/modal")
+        HostedCheckoutLock::release_checkout_owned_by(&paths, &checkout, "feature/modal", false)
             .expect("release checkout")
     );
     assert!(!HostedCheckoutLock::is_held(&paths, &checkout));
@@ -136,7 +138,7 @@ fn another_environment_cannot_release_this_environments_lock() {
 
     assert!(!HostedCheckoutLock::is_held_by(&paths, &checkout, "main"));
     assert!(
-        !HostedCheckoutLock::release_checkout_owned_by(&paths, &checkout, "main")
+        !HostedCheckoutLock::release_checkout_owned_by(&paths, &checkout, "main", false)
             .expect("foreign release"),
         "a foreign environment must not remove the lock"
     );
@@ -152,16 +154,170 @@ fn another_environment_cannot_release_this_environments_lock() {
         "feature/modal"
     ));
     assert!(
-        HostedCheckoutLock::release_checkout_owned_by(&paths, &checkout, "feature/modal")
+        HostedCheckoutLock::release_checkout_owned_by(&paths, &checkout, "feature/modal", false)
             .expect("owner release")
     );
     assert!(!HostedCheckoutLock::is_held(&paths, &checkout));
 }
 
-/// A lock written before ownership was recorded has no owner; the stranded-lock
-/// recovery of ADR 0001 §8 must still clear it after an upgrade.
+/// A lock whose body cannot be read is **held by someone unknown**, not
+/// ownerless. Reading it as ownerless is the TOCTOU half of the race: a
+/// concurrent `stack down` for a foreign environment that caught the lock
+/// mid-publication used to delete it, leaving the launch that owned it
+/// unprotected and letting the next `stack up` bill a second sandbox.
+///
+/// Every shape an interrupted or corrupt publication can leave behind is
+/// covered: empty (the old create-then-write window), partial JSON, valid JSON
+/// of the wrong shape, and valid JSON with an empty environment.
 #[test]
-fn an_ownerless_lock_stays_clearable_by_any_environment() {
+fn an_unreadable_lock_is_held_by_unknown_and_only_force_clears_it() {
+    for body in [
+        b"".as_slice(),
+        br#"{"environment":"feature/mo"#.as_slice(),
+        br#"{"unrelated":true}"#.as_slice(),
+        br#"{"environment":"","acquired_at":""}"#.as_slice(),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let checkout: PathBuf = directory.path().join("checkout");
+        fs::create_dir_all(&checkout).unwrap();
+        let paths = paths(directory.path());
+        let path = HostedCheckoutLock::path_for(&paths, &checkout);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, body).unwrap();
+
+        assert!(HostedCheckoutLock::owner(&paths, &checkout).is_none());
+        assert!(HostedCheckoutLock::owner_unknown(&paths, &checkout));
+        assert_eq!(
+            HostedCheckoutLock::state(&paths, &checkout),
+            HostedCheckoutLockState::HeldByUnknown
+        );
+        // No environment owns it, so no environment-scoped teardown clears it.
+        for environment in ["main", "feature/modal", ""] {
+            assert!(
+                !HostedCheckoutLock::is_held_by(&paths, &checkout, environment),
+                "{body:?} must not read as owned by `{environment}`"
+            );
+            assert!(
+                !HostedCheckoutLock::release_checkout_owned_by(
+                    &paths,
+                    &checkout,
+                    environment,
+                    false
+                )
+                .expect("unforced release"),
+                "{body:?} must survive an unforced `down --environment {environment}`"
+            );
+            assert!(HostedCheckoutLock::is_held(&paths, &checkout));
+        }
+        // `--force` is the one escape, so the state stays recoverable.
+        assert!(
+            HostedCheckoutLock::release_checkout_owned_by(&paths, &checkout, "main", true)
+                .expect("forced release")
+        );
+        assert!(!HostedCheckoutLock::is_held(&paths, &checkout));
+    }
+}
+
+/// The other half: the lock must never *be* in that unreadable state as a
+/// result of a normal acquire. Publication is staged and linked into place, so
+/// the first observable content at the lock path is already a complete owner
+/// record — there is no window for the reader above to catch.
+#[test]
+fn acquire_publishes_the_owner_atomically_with_the_lock_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let checkout: PathBuf = directory.path().join("checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    let paths = paths(directory.path());
+    let path = HostedCheckoutLock::path_for(&paths, &checkout);
+
+    // A watcher polling as tightly as it can never observes the path existing
+    // without a parseable owner. With create-then-write this loop catches the
+    // zero-length window; with staged publication there is nothing to catch.
+    let watcher = {
+        let path = path.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut sightings = 0_u32;
+            let mut ownerless = 0_u32;
+            while std::time::Instant::now() < deadline {
+                if let Ok(body) = fs::read(&path) {
+                    sightings += 1;
+                    if serde_json::from_slice::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .get("environment")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .is_none_or(|environment| environment.is_empty())
+                    {
+                        ownerless += 1;
+                    }
+                    if sightings > 200 {
+                        break;
+                    }
+                }
+            }
+            (sightings, ownerless)
+        })
+    };
+    // Give the watcher a moment to start polling an absent path first.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let guard = HostedCheckoutLock::acquire(&paths, &checkout, "feature/modal").expect("lock");
+    guard.retain();
+    let (sightings, ownerless) = watcher.join().expect("watcher");
+
+    assert!(sightings > 0, "the watcher never observed the lock file");
+    assert_eq!(
+        ownerless, 0,
+        "the lock path was observable without its owner {ownerless} times"
+    );
+    assert_eq!(
+        HostedCheckoutLock::owner(&paths, &checkout).map(|owner| owner.environment),
+        Some("feature/modal".to_owned())
+    );
+    // Staging files are private to the acquire that wrote them.
+    let leftovers = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .filter_map(std::result::Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".staging-"))
+        .count();
+    assert_eq!(leftovers, 0, "acquire left a staging file behind");
+}
+
+/// Exclusivity survives the staged publication: `link` fails `EEXIST` where the
+/// old `create_new` did, so a second acquire is still refused. A `rename`-based
+/// publication would have silently replaced the first lock.
+#[test]
+fn staged_publication_still_refuses_a_second_acquire() {
+    let directory = tempfile::tempdir().unwrap();
+    let checkout: PathBuf = directory.path().join("checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    let paths = paths(directory.path());
+    HostedCheckoutLock::acquire(&paths, &checkout, "feature/modal")
+        .expect("first lock")
+        .retain();
+
+    let error = HostedCheckoutLock::acquire(&paths, &checkout, "other/env")
+        .expect_err("a second acquire must be refused");
+    assert_eq!(error.code, "hosted_checkout_lock_held");
+    assert!(
+        error.message.contains("feature/modal"),
+        "the refusal must name the holder: {}",
+        error.message
+    );
+    assert_eq!(
+        HostedCheckoutLock::owner(&paths, &checkout).map(|owner| owner.environment),
+        Some("feature/modal".to_owned()),
+        "the second acquire must not have replaced the first lock's owner"
+    );
+}
+
+/// An unknown-owner lock still names `--force` in the refusal, so the one
+/// recovery that works is discoverable from the error alone.
+#[test]
+fn an_unknown_owner_lock_directs_recovery_to_force() {
     let directory = tempfile::tempdir().unwrap();
     let checkout: PathBuf = directory.path().join("checkout");
     fs::create_dir_all(&checkout).unwrap();
@@ -170,13 +326,18 @@ fn an_ownerless_lock_stays_clearable_by_any_environment() {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, b"").unwrap();
 
-    assert!(HostedCheckoutLock::owner(&paths, &checkout).is_none());
-    assert!(HostedCheckoutLock::is_held_by(&paths, &checkout, "main"));
+    let error = HostedCheckoutLock::acquire(&paths, &checkout, "feature/modal").expect_err("held");
+    assert_eq!(error.code, "hosted_checkout_lock_held");
     assert!(
-        HostedCheckoutLock::release_checkout_owned_by(&paths, &checkout, "main")
-            .expect("legacy release")
+        error.message.contains("could not be read"),
+        "the refusal must say the owner is unknown: {}",
+        error.message
     );
-    assert!(!HostedCheckoutLock::is_held(&paths, &checkout));
+    assert!(
+        error.message.contains("repobox stack down --force"),
+        "the refusal must name the only recovery: {}",
+        error.message
+    );
 }
 
 /// `expires_at` and `ttl_seconds` describe one TTL, not two hand-kept copies.
