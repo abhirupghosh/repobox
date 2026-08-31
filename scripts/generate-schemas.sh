@@ -2,7 +2,11 @@
 set -euo pipefail
 
 repository_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-binary=${1:-"$repository_root/target/debug/repobox"}
+# Honour CARGO_TARGET_DIR: with a redirected target directory the `cargo build`
+# below writes there while this path stays empty, so the script would exit 127
+# on a missing binary — a gate that looks like it ran and proved nothing.
+target_dir=${CARGO_TARGET_DIR:-"$repository_root/target"}
+binary=${1:-"$target_dir/debug/repobox"}
 
 if [[ ! -x "$binary" ]]; then
   cargo build --manifest-path "$repository_root/Cargo.toml" --package repobox
