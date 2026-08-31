@@ -4,6 +4,8 @@ All notable changes to Repobox will be documented here.
 
 ## Unreleased
 
+## [0.3.0] - 2026-08-31
+
 ### Added
 
 - Optional `stamp_runner: { member, package }` on `repobox.workspace.yml`.

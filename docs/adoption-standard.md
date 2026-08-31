@@ -239,7 +239,7 @@ section, not a style note, because it is the part that survives contact with a h
 
 | Rationalization | Why it's wrong | What to do instead |
 |---|---|---|
-| "`repobox` is on my PATH, so I have `stack`." | A stale 0.1.0 on PATH predates `stack` and answers `unrecognized subcommand 'stack'`. Current binaries report `0.2.0 (<git sha>)`; if `--version` does not match `.repobox-pin`, it is the wrong binary. | Install or build the pinned ref; invoke that path. |
+| "`repobox` is on my PATH, so I have `stack`." | A stale 0.1.0 on PATH predates `stack` and answers `unrecognized subcommand 'stack'`. Current binaries report `0.3.0 (<git sha>)`; if `--version` does not match `.repobox-pin`, it is the wrong binary. | Install or build the pinned ref; invoke that path. |
 | "It exited 0, so the stack is up." | A bare `stack up` on an all-shared manifest resolves, prints a plan, starts nothing, exits 0. | Confirm with `stack status --json`; `stack_not_running` means nothing runs. |
 | "I'll skip `--dry-run`, it's just a read." | `--branch` creates a real provider branch and credential handoff. | Dry-run first; read `provider_calls` before adding `--yes`. |
 | "No issue link handy; I'll just describe it." | An unlinked limitation cannot be closed and reappears as a promise. | Link the issue, or write `no issue — do not promise this`. |
