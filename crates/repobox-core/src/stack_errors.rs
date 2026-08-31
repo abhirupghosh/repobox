@@ -59,6 +59,14 @@ pub enum StackErrorCode {
     HostedNotReadyTimeout,
     HostedOperationUnsupported,
     HostedSecretSourceUnsupported,
+    HostedSidecarFailed,
+    HostedSidecarTimeout,
+    HostedTerminateUnproven,
+    HostedExecUnsupported,
+    HostedRestartUnsupported,
+    HostedBranchUnsupported,
+    HostedStackActive,
+    LocalStackActive,
 }
 
 impl StackErrorCode {
@@ -118,6 +126,14 @@ impl StackErrorCode {
         Self::HostedNotReadyTimeout,
         Self::HostedOperationUnsupported,
         Self::HostedSecretSourceUnsupported,
+        Self::HostedSidecarFailed,
+        Self::HostedSidecarTimeout,
+        Self::HostedTerminateUnproven,
+        Self::HostedExecUnsupported,
+        Self::HostedRestartUnsupported,
+        Self::HostedBranchUnsupported,
+        Self::HostedStackActive,
+        Self::LocalStackActive,
     ];
 
     /// The stable `snake_case` value carried in a JSON error envelope.
@@ -179,6 +195,14 @@ impl StackErrorCode {
             Self::HostedNotReadyTimeout => "hosted_not_ready_timeout",
             Self::HostedOperationUnsupported => "hosted_operation_unsupported",
             Self::HostedSecretSourceUnsupported => "hosted_secret_source_unsupported",
+            Self::HostedSidecarFailed => "hosted_sidecar_failed",
+            Self::HostedSidecarTimeout => "hosted_sidecar_timeout",
+            Self::HostedTerminateUnproven => "hosted_terminate_unproven",
+            Self::HostedExecUnsupported => "hosted_exec_unsupported",
+            Self::HostedRestartUnsupported => "hosted_restart_unsupported",
+            Self::HostedBranchUnsupported => "hosted_branch_unsupported",
+            Self::HostedStackActive => "hosted_stack_active",
+            Self::LocalStackActive => "local_stack_active",
         }
     }
 
@@ -216,6 +240,12 @@ impl StackErrorCode {
             | Self::HostedSecretNotAllowlisted
             | Self::HostedNpmrcLiteralCredential
             | Self::HostedStartScriptMissing
+            | Self::HostedTerminateUnproven
+            | Self::HostedExecUnsupported
+            | Self::HostedRestartUnsupported
+            | Self::HostedBranchUnsupported
+            | Self::HostedStackActive
+            | Self::LocalStackActive
             | Self::HostedOperationUnsupported
             | Self::HostedSecretSourceUnsupported => ErrorKind::Usage,
             Self::SharedTemporalRefused
@@ -235,6 +265,8 @@ impl StackErrorCode {
             | Self::SecretBundleFailed
             | Self::RuntimeSupervisorCleanupIncomplete
             | Self::RuntimeSupervisorStopFailed
+            | Self::HostedSidecarFailed
+            | Self::HostedSidecarTimeout
             | Self::HostedNotReadyTimeout
             | Self::LocalStateNotReady => ErrorKind::Runtime,
             Self::SecretSourceUnauthorized | Self::ImageRegistryUnauthenticated => {
@@ -377,7 +409,7 @@ impl StackErrorCode {
                 "Drop `--share`; Modal already publishes encrypted tunnels."
             }
             Self::HostedSharedPostgresRefused => {
-                "Re-run with `--branch postgres` for host Xata, or `--local postgres` for in-sandbox Postgres; shared preprod Postgres is refused under `--hosted modal`."
+                "Re-run with `--local postgres` for in-sandbox Postgres; shared preprod Postgres is refused under `--hosted modal`, and host Xata (`--branch postgres`) is not wired yet."
             }
             Self::HostedSdkUnavailable => {
                 "Install uv with Python 3.12 so `uv run --with modal --python 3.12` can start the Modal sidecar, then retry `repobox stack up --hosted modal`."
@@ -397,11 +429,35 @@ impl StackErrorCode {
             Self::HostedStartScriptMissing => {
                 "Add `scripts/modal_neura_start.sh` to the checkout (platform artifact), then retry `repobox stack up --hosted modal`."
             }
+            Self::HostedSidecarFailed => {
+                "Read the redacted sidecar stderr in the message, fix the reported Modal failure, then retry `repobox stack up --hosted modal`; run `repobox stack down --force` first if a hosted record was left behind."
+            }
+            Self::HostedSidecarTimeout => {
+                "Retry `repobox stack up --hosted modal`, or raise `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS` when a cold image bake legitimately needs longer; run `repobox stack down --force` to clear the record the timed-out launch left behind."
+            }
+            Self::HostedTerminateUnproven => {
+                "Re-run `repobox stack down --force` to delete the hosted record named in this message and release the checkout lock; the Modal sandbox may still be running until its TTL, so terminate it in the Modal dashboard too."
+            }
+            Self::HostedExecUnsupported => {
+                "Run `repobox stack down` to release the hosted Modal sandbox before using `repobox stack exec` on this host, adding `--force` if the teardown cannot prove the sandbox is gone; in-sandbox exec ships with ADR 0001 PR7."
+            }
+            Self::HostedRestartUnsupported => {
+                "Run `repobox stack down` (add `--force` if the teardown cannot prove the sandbox is gone) and then `repobox stack up --hosted modal` to replace the sandbox; in-sandbox restart ships with ADR 0001 PR7."
+            }
+            Self::HostedBranchUnsupported => {
+                "Re-run with `--local postgres` for in-sandbox Postgres; `--branch postgres` under `--hosted modal` needs host Xata provisioning that is not wired yet."
+            }
+            Self::HostedStackActive => {
+                "Run `repobox stack down` to terminate the hosted Modal sandbox recorded for this environment before starting a local stack for it, adding `--force` if the teardown cannot prove the sandbox is gone."
+            }
+            Self::LocalStackActive => {
+                "Run `repobox stack down` to stop the local stack for this environment before launching a hosted Modal sandbox for it."
+            }
             Self::HostedNotReadyTimeout => {
                 "Re-probe with `repobox stack status --json`; the sandbox is still recorded, so run `repobox stack down` to terminate it. Hosted `repobox stack logs` streaming lands in Wave 2."
             }
             Self::HostedOperationUnsupported => {
-                "Use `repobox stack status --json` or `repobox stack url --json` to observe the hosted sandbox, and `repobox stack down` to terminate it; hosted logs, exec, and restart land in Wave 2."
+                "Use `repobox stack status --json` or `repobox stack url --json` to observe the hosted sandbox, and `repobox stack down` to terminate it; hosted log streaming lands in Wave 2 (ADR 0001 PR5)."
             }
             Self::HostedSecretSourceUnsupported => {
                 "Set `secrets.source: infisical` in the workspace manifest, or drop `--hosted modal` until the Modal runtime can compose your secret source."

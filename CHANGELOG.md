@@ -112,8 +112,31 @@ All notable changes to Repobox will be documented here.
   `postgres` superuser, which the app refuses. Fixing that is a supervisor-side
   change (mint a `NOBYPASSRLS` app role for `seed`, or run the app at a local
   database tier); repobox has no lever and says so on every plan.
+- `repobox stack down --force` clears a hosted Modal launch record and its
+  checkout lock even when terminate cannot prove the sandbox died. Without
+  `--force` that case now fails `hosted_terminate_unproven` (exit 2) with the
+  record path, the lock path, and the exact `--force` invocation in the
+  message. Every forced deletion emits JSONL `hosted_sandbox_unreaped`
+  `{launch_id, sandbox_id, sandbox_name, reason, forced}`; the named sandbox
+  may keep running until its TTL.
+- `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS` overrides the Modal sidecar deadline
+  (default 2700s for `create`, 300s for `reserve`/`terminate`). Exceeding it
+  kills the sidecar and fails `hosted_sidecar_timeout` (exit 1) instead of
+  blocking `stack up` forever.
+- A hosted sandbox and a local stack are mutually exclusive for one workspace
+  and environment, enforced when either is created. A local `stack up` over a
+  recorded sandbox fails `hosted_stack_active` (exit 2); `stack up --hosted
+  modal` over a live local stack fails `local_stack_active` (exit 2). Both name
+  the `stack down` that clears the other side. Neither fires on `--dry-run`,
+  which creates nothing, and a reservation stranded by a failed `create` does
+  not block a local launch — it proves no sandbox, the same test the read
+  surfaces use. A state that predates the rule can still hold both, so hosted
+  `stack status --json` gained an additive `conflict`
+  `{code, surfaces, message, suggestion}` that names the local stack instead of
+  silently reporting only the sandbox.
 
 ### Fixed
+
 
 - The 0600 plaintext hosted secret bundle is written as late as possible and
   removed on every exit. The `.npmrc` tree scan and the checkout lock run
@@ -170,6 +193,83 @@ All notable changes to Repobox will be documented here.
 - A hosted launch stamps `ready_at` as soon as the gateway leg serves `200`,
   not only after both legs pass, so a stack whose MinIO leg then times out is
   later reported as `unhealthy` rather than still `starting`.
+
+- A failed hosted Modal create no longer strands the checkout lock. The lock is
+  an RAII guard released on every failure path, satisfying ADR 0001 §8
+  ("Release the checkout lock on down or failed create"); only a launch that
+  produced a sandbox retains it. `stack down` now also clears a checkout lock
+  that has no launch record, which is the state a crash between lock acquire
+  and record write used to leave permanently unrecoverable.
+- `repobox stack exec` and `repobox stack restart` fail closed with
+  `hosted_exec_unsupported` / `hosted_restart_unsupported` (exit 2) while a
+  hosted Modal record exists for the workspace and environment. They previously
+  fell through to the host and ran against the workspace's own shared bindings
+  with the full preprod secret bundle — a different universe from the sandbox
+  the caller addressed. `exec --dry-run` refuses too, because the plan it
+  printed described that same wrong universe. In-sandbox exec/restart ship with
+  ADR 0001 PR7.
+- `repobox stack up --hosted modal` refuses Postgres in `branch` mode at plan
+  time with `hosted_branch_unsupported` (exit 2), with and without `--dry-run`.
+  It was accepted and produced a sandbox with no database at all: `db_mode=xata`
+  makes the bake skip PostgreSQL, nothing provisions a Xata branch, and nothing
+  injects `DATABASE_URL`. `hosted_shared_postgres_refused` no longer suggests
+  `--branch postgres` as the alternative. ADR 0001 records this as amendment A4
+  and marks its four "`--branch postgres` means host Xata" statements superseded
+  until §9 Xata provisioning lands. This replaces the `hosted_xata_database_url_missing`
+  plan *warning*, which let an agent launch and pay for a provably
+  database-less sandbox; that warning is removed rather than left unreachable,
+  and returns together with the refusal's removal when §9 lands.
+- `repobox stack logs` keeps the generic `hosted_operation_unsupported`, whose
+  suggestion no longer claims to cover `exec` and `restart` — those now carry
+  `hosted_exec_unsupported` / `hosted_restart_unsupported`, whose suggestions
+  name the concrete recovery. Hosted log streaming is the one of the three
+  still waiting on ADR 0001 PR5.
+- Modal sidecar failures are diagnosable. A bounded, secret-redacted tail of the
+  sidecar's stderr is attached to the error message (lines naming an allowlisted
+  secret, `DATABASE_URL`, a database/Xata URL, or URL userinfo are dropped
+  whole), and the sidecar now reports every in-script failure as structured JSON
+  so a real Modal failure raises `hosted_sidecar_failed` (exit 1) rather than
+  collapsing into `hosted_sdk_unavailable`'s "install uv" remedy. The tail keeps
+  the *newest* lines: the character budget is spent from the end backwards, so a
+  Python traceback's exception type and message survive.
+- The hosted Modal checkout lock is published atomically and removed by
+  identity, closing a family of races that all ended in two concurrent billed
+  sandboxes. The owner JSON is staged and linked into place, so the lock path is
+  never observable without an owner (a body-less lock used to read as
+  *ownerless*, and therefore clearable by any environment). A lock whose body
+  cannot be read is now `held-by-unknown`, cleared only by
+  `stack down --force`. Removal happens inside an advisory guard on a
+  never-unlinked `<lock>.guard` sibling and unlinks only a lock still carrying
+  the remover's per-acquire nonce, so a teardown or an RAII drop that stalled
+  while a newer launch re-acquired the checkout leaves the replacement alone —
+  ownership alone could not tell the two apart when both name the same
+  environment. `hosted_checkout_lock` gained `release`
+  (`released` / `absent` / `foreign_owner` / `owner_unknown` / `superseded`) so
+  a teardown that was superseded says so instead of reporting a termination.
+- The hosted Modal checkout lock records the environment that took it out, and
+  `stack down` releases it only for that environment. The lock is per-checkout
+  while hosted records are per-environment, so `stack down` on any other
+  environment used to enter the hosted branch on the strength of the lock alone,
+  release it, and report `stopped: true` for a teardown it never performed —
+  after which a second `stack up` from the same checkout started a second billed
+  sandbox. ADR 0001:413 ("Two launches from one checkout remain forbidden") now
+  holds again. `hosted_checkout_lock_held` names the owning environment and the
+  exact `stack down --environment <env> --force` that clears it, and
+  `hosted_checkout_lock` `{held}` is read back from disk instead of asserted.
+- The Modal sidecar's structured `error` string is redacted on the same terms as
+  its stderr. It carries `str(exc)` for any uncaught exception and reaches both
+  the error envelope and the `hosted_sandbox_unreaped` JSONL event, where the
+  stderr line filter never ran. Values are now masked by shape as well as by
+  name — credential-bearing URLs, database URLs, `NAME=value` for secret-shaped
+  names, and provider token prefixes — because a name list cannot see
+  `AuthError: token ak-…`.
+- A timed-out Modal sidecar is killed as a process group. Production runs
+  `uv run --with modal --python 3.12 <script>`, so the Modal client is a
+  grandchild that `kill_on_drop` never reached: it could keep baking and finish
+  `Sandbox.create`, billing a sandbox whose id repobox never learned and
+  `stack down --force` could only forget.
+- The hosted record's `expires_at` derives from the same `TTL_SECONDS` constant
+  passed to `Sandbox.create` instead of a separately hard-coded 6 hours.
 - `off.tier_override.storage` rewrites `infrastructure.storage.tier` (the key
   the Neura app reads) instead of a root-level `storage.tier` the config
   loader discards. Sibling keys under `infrastructure` stay intact.

@@ -827,12 +827,24 @@ fn logs_restart_and_exec_refuse_honestly_instead_of_denying_the_sandbox_exists()
     let fixture = Fixture::new();
     fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
 
-    for argv in [
-        vec!["stack", "logs", "--json", "--no-input"],
-        vec!["stack", "restart", "api", "--json", "--no-input"],
+    // `exec` and `restart` carry their own codes so their suggestions can name
+    // a concrete recovery; `logs` keeps the generic one until ADR 0001 PR5
+    // implements hosted log streaming.
+    for (argv, code) in [
+        (
+            vec!["stack", "logs", "--json", "--no-input"],
+            "hosted_operation_unsupported",
+        ),
+        (
+            vec!["stack", "restart", "api", "--json", "--no-input"],
+            "hosted_restart_unsupported",
+        ),
         // `exec` matters most: without the guard it runs the command on the
         // host against this workspace's shared preprod environment.
-        vec!["stack", "exec", "--json", "--no-input", "--", "true"],
+        (
+            vec!["stack", "exec", "--json", "--no-input", "--", "true"],
+            "hosted_exec_unsupported",
+        ),
     ] {
         let output = fixture.command().args(&argv).output().unwrap();
         assert_eq!(
@@ -842,14 +854,24 @@ fn logs_restart_and_exec_refuse_honestly_instead_of_denying_the_sandbox_exists()
         );
         let error = error_envelope(&output);
         assert_eq!(
-            error["error"]["code"], "hosted_operation_unsupported",
+            error["error"]["code"], code,
             "{argv:?} must not answer stack_not_running while a hosted record exists"
         );
+        // The original hazard was a suggestion that sent the agent straight
+        // back to `stack up`, which answers `hosted_checkout_lock_held` while
+        // the sandbox is recorded. Naming the teardown first is what makes the
+        // advice terminate, so that — not the absence of `stack up` — is the
+        // invariant: `restart` legitimately says "down, then up".
         let suggestion = error["error"]["suggestion"].as_str().unwrap();
         assert!(
-            !suggestion.contains("repobox stack up"),
-            "{argv:?} suggestion loops into hosted_checkout_lock_held: {suggestion}"
+            suggestion.contains("repobox stack down"),
+            "{argv:?} suggestion must name the teardown that clears the sandbox: {suggestion}"
         );
-        assert!(suggestion.contains("Wave 2"), "{argv:?}: {suggestion}");
+        if let Some(up) = suggestion.find("repobox stack up") {
+            assert!(
+                suggestion.find("repobox stack down").unwrap() < up,
+                "{argv:?} suggestion sends the agent to `stack up` before the teardown: {suggestion}"
+            );
+        }
     }
 }

@@ -1,20 +1,48 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::{ErrorKind, RepoboxError, Result};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-use crate::allowlist::SECRET_FILE_ENV;
+use crate::allowlist::{SECRET_ALLOWLIST, SECRET_FILE_ENV};
 
 const SIDECAR_PATH_ENV: &str = "REPOBOX_MODAL_SIDECAR";
 const EMBEDDED_SIDECAR: &str = include_str!("../python/modal_sidecar.py");
 const EMBEDDED_IMAGE: &str = include_str!("../python/image.py");
 pub const TTL_SECONDS: u64 = 21_600;
 pub const IDLE_TIMEOUT_SECONDS: u64 = 7_200;
+
+/// Operator override for the sidecar deadline, in whole seconds. A non-numeric
+/// or zero value falls back to the per-verb default rather than disabling it.
+const SIDECAR_TIMEOUT_ENV: &str = "REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS";
+/// ADR 0001 §5 budgets 45 minutes for a cold image bake plus tunnel allocation.
+const CREATE_TIMEOUT_SECONDS: u64 = 2_700;
+/// `reserve` and `terminate` are control-plane calls; they never bake an image.
+const CONTROL_TIMEOUT_SECONDS: u64 = 300;
+/// Bounds on the sidecar stderr tail surfaced in an error envelope.
+const STDERR_TAIL_LINES: usize = 12;
+const STDERR_TAIL_LINE_CHARS: usize = 200;
+const STDERR_TAIL_CHARS: usize = 1_200;
+/// Provider token prefixes that identify a credential by shape, not by name.
+/// Modal (`ak-`/`as-`), GitHub, OpenAI-style, Slack, `DigitalOcean`.
+const TOKEN_PREFIXES: [&str; 11] = [
+    "ak-",
+    "as-",
+    "ghp_",
+    "ghp-",
+    "gho_",
+    "ghs_",
+    "github_pat_",
+    "sk-",
+    "xoxb-",
+    "xoxp-",
+    "dop_v1_",
+];
 
 pub async fn invoke(verb: &str, request: &serde_json::Value) -> Result<serde_json::Value> {
     invoke_with_secret_file(verb, request, None).await
@@ -48,11 +76,273 @@ pub async fn invoke_with_secret_file(
     result
 }
 
+/// How long the sidecar may run before the child is killed and the call fails.
+fn sidecar_deadline(verb: &str) -> Duration {
+    let default = if verb == "create" {
+        CREATE_TIMEOUT_SECONDS
+    } else {
+        CONTROL_TIMEOUT_SECONDS
+    };
+    let seconds = std::env::var(SIDECAR_TIMEOUT_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(default);
+    Duration::from_secs(seconds)
+}
+
+/// A bounded, secret-redacted tail of the sidecar's stderr.
+///
+/// Two layers. Name-list filtering drops whole lines that name an allowlisted
+/// secret, the secret-file env var, `DATABASE_URL`, or that carry a
+/// database/Xata URL or userinfo-bearing URL. Every surviving line then goes
+/// through [`redact_secret_values`], which masks credential-shaped *values* a
+/// name list cannot see (`AuthError: token ak-…` names nothing). A traceback
+/// line that merely says `modal.exception.NotFoundError` survives intact.
+///
+/// The tail is the *newest* lines: the exception type and message are the last
+/// thing a Python traceback prints, so the character budget is spent from the
+/// end backwards and older lines are dropped when it runs out.
+pub(crate) fn redact_sidecar_stderr(raw: &str) -> String {
+    const SEPARATOR: &str = " | ";
+    let mut kept: Vec<String> = Vec::new();
+    let mut budget = STDERR_TAIL_CHARS;
+    for line in raw.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let line = if line_names_a_secret(trimmed) {
+            "[redacted: line named a secret]".to_owned()
+        } else {
+            redact_secret_values(&truncate_chars(trimmed, STDERR_TAIL_LINE_CHARS))
+        };
+        let separator = if kept.is_empty() { 0 } else { SEPARATOR.len() };
+        let cost = line.chars().count() + separator;
+        if cost > budget {
+            // The newest line alone can exceed the budget; keep a prefix of it
+            // rather than returning nothing at all.
+            if kept.is_empty() {
+                kept.push(truncate_chars(&line, budget));
+            }
+            break;
+        }
+        budget -= cost;
+        kept.push(line);
+        if kept.len() >= STDERR_TAIL_LINES {
+            break;
+        }
+    }
+    kept.reverse();
+    kept.join(SEPARATOR)
+}
+
+/// Mask credential-shaped values inside a single diagnostic string.
+///
+/// Used where dropping the whole string is not an option — the sidecar's own
+/// structured `error` field is the only description of the failure, and it
+/// reaches an error envelope and the `hosted_sandbox_unreaped` JSONL event. It
+/// masks what a name list misses: URLs carrying credentials, database URLs,
+/// `NAME=value` for secret-ish names, and provider token prefixes.
+pub(crate) fn redact_secret_values(text: &str) -> String {
+    text.split_whitespace()
+        .map(redact_secret_token)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn redact_secret_token(token: &str) -> String {
+    let bare = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | ';' | '`'));
+    if bare.is_empty() {
+        return token.to_owned();
+    }
+    if ["postgres://", "postgresql://", "mysql://", "xata.sh"]
+        .iter()
+        .any(|marker| bare.contains(marker))
+    {
+        return "[redacted: database url]".to_owned();
+    }
+    if userinfo_url(bare) {
+        return "[redacted: url with credentials]".to_owned();
+    }
+    if let Some((name, value)) = split_assignment(bare)
+        && !value.is_empty()
+        && name_is_secret_ish(name)
+    {
+        return format!("{name}=[redacted]");
+    }
+    if TOKEN_PREFIXES
+        .iter()
+        .any(|prefix| bare.len() > prefix.len() + 4 && bare.starts_with(prefix))
+    {
+        return "[redacted: token]".to_owned();
+    }
+    token.to_owned()
+}
+
+/// `NAME=value` and `NAME:value`, the two shapes an echoed env pair takes.
+fn split_assignment(token: &str) -> Option<(&str, &str)> {
+    token
+        .split_once('=')
+        .or_else(|| token.split_once(':'))
+        .filter(|(name, _)| !name.is_empty())
+}
+
+fn name_is_secret_ish(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    SECRET_ALLOWLIST
+        .iter()
+        .any(|allowed| upper.contains(allowed))
+        || upper.contains(SECRET_FILE_ENV)
+        || ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "APIKEY", "API_KEY"]
+            .iter()
+            .any(|marker| upper.contains(marker))
+        || upper.ends_with("_KEY")
+        || upper.contains("DATABASE_URL")
+        || upper.contains("INFISICAL_")
+        || upper.contains("XATA_")
+        || upper.contains("RAILWAY_")
+        || upper.contains("DEV_LOGIN")
+}
+
+fn line_names_a_secret(line: &str) -> bool {
+    if SECRET_ALLOWLIST.iter().any(|name| line.contains(name)) {
+        return true;
+    }
+    if line.contains("DATABASE_URL")
+        || line.contains(SECRET_FILE_ENV)
+        || line.contains("MODAL_TOKEN")
+        || line.contains("INFISICAL_")
+        || line.contains("XATA_")
+        || line.contains("RAILWAY_")
+        || line.contains("dev_login")
+    {
+        return true;
+    }
+    ["postgres://", "postgresql://", "mysql://", "xata.sh"]
+        .iter()
+        .any(|marker| line.contains(marker))
+        || userinfo_url(line)
+}
+
+/// `scheme://user:password@host` — credentials embedded in a URL.
+fn userinfo_url(line: &str) -> bool {
+    line.split("://").skip(1).any(|rest| {
+        rest.split(['/', ' ', '"', '\''])
+            .next()
+            .is_some_and(|authority| authority.contains('@'))
+    })
+}
+
+fn truncate_chars(value: &str, limit: usize) -> String {
+    if value.chars().count() <= limit {
+        return value.to_owned();
+    }
+    let kept = value.chars().take(limit).collect::<String>();
+    format!("{kept}…")
+}
+
+fn with_stderr_tail(detail: String, stderr: &str) -> String {
+    let tail = redact_sidecar_stderr(stderr);
+    if tail.is_empty() {
+        detail
+    } else {
+        format!("{detail}; sidecar stderr (redacted): {tail}")
+    }
+}
+
+/// SIGKILL the sidecar's whole process group on drop.
+///
+/// The production sidecar is `uv run --with modal --python 3.12 <script>`: the
+/// Modal client runs in a *grandchild*, so killing the direct child leaves the
+/// bake running unattended and can leave a billed sandbox whose id repobox never
+/// learned. `repobox-process` solves the same problem for isolated native
+/// children with `process_group(0)` at spawn plus `killpg` at teardown; this is
+/// the same primitive scoped to one sidecar call.
+#[cfg(unix)]
+struct SidecarProcessGroup {
+    leader: Option<nix::unistd::Pid>,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl SidecarProcessGroup {
+    fn new(pid: Option<u32>) -> Self {
+        Self {
+            leader: pid
+                .and_then(|id| i32::try_from(id).ok())
+                .map(nix::unistd::Pid::from_raw),
+            armed: true,
+        }
+    }
+
+    fn kill(&self) {
+        let Some(leader) = self.leader.filter(|_| self.armed) else {
+            return;
+        };
+        // `getpgid(pid) == pid` proves the child is still its own group leader,
+        // so a recycled pid cannot make this signal someone else's group.
+        if nix::unistd::getpgid(Some(leader)).ok() != Some(leader) {
+            return;
+        }
+        let _ = nix::sys::signal::killpg(leader, nix::sys::signal::Signal::SIGKILL);
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SidecarProcessGroup {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// `Child::wait_with_output` by reference.
+///
+/// The owned version consumes the child, which would leave the timeout path
+/// with nothing to signal; keeping the child borrowed lets the caller kill its
+/// process group before anything reaps the leader.
+async fn wait_with_piped_output(
+    child: &mut tokio::process::Child,
+) -> std::io::Result<std::process::Output> {
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let read_stdout = async {
+        if let Some(pipe) = stdout_pipe.as_mut() {
+            pipe.read_to_end(&mut stdout).await?;
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    let read_stderr = async {
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            pipe.read_to_end(&mut stderr).await?;
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    let (status, out, err) = tokio::join!(child.wait(), read_stdout, read_stderr);
+    out?;
+    err?;
+    Ok(std::process::Output {
+        status: status?,
+        stdout,
+        stderr,
+    })
+}
+
 async fn run_sidecar(
     verb: &str,
     mut command: Command,
     payload: &[u8],
 ) -> Result<serde_json::Value> {
+    #[cfg(unix)]
+    command.process_group(0);
+    // Dropping the timed-out future must not leave a bake running unattended.
+    command.kill_on_drop(true);
     let mut child = command.spawn().map_err(|error| {
         StackErrorCode::HostedSdkUnavailable.error(
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -62,32 +352,74 @@ async fn run_sidecar(
             },
         )
     })?;
+    // Declared after `child` so it drops *before* it: the group is signalled
+    // while the leader is still unreaped, including when this whole future is
+    // dropped by an interrupt.
+    #[cfg(unix)]
+    let mut group = SidecarProcessGroup::new(child.id());
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(payload).await?;
         stdin.shutdown().await?;
     }
-    let output = child.wait_with_output().await?;
+    let deadline = sidecar_deadline(verb);
+    let Ok(waited) = tokio::time::timeout(deadline, wait_with_piped_output(&mut child)).await
+    else {
+        // The child is still ours here — `wait_with_output` was avoided so the
+        // timeout path can signal the group before anything reaps it.
+        #[cfg(unix)]
+        {
+            group.kill();
+            group.disarm();
+        }
+        let _ = child.kill().await;
+        return Err(StackErrorCode::HostedSidecarTimeout.error(format!(
+            "the Modal sidecar did not finish `{verb}` within {}s and its process group was killed; set `{SIDECAR_TIMEOUT_ENV}` to allow longer",
+            deadline.as_secs()
+        )));
+    };
+    let output = waited?;
+    // The sidecar exited on its own; nothing is left to signal.
+    #[cfg(unix)]
+    group.disarm();
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     let line = stdout
         .lines()
         .rev()
         .find(|line| !line.trim().is_empty())
         .unwrap_or("");
-    if let Ok(response) = serde_json::from_str::<serde_json::Value>(line)
+    let parsed = serde_json::from_str::<serde_json::Value>(line).ok();
+    if let Some(response) = &parsed
         && response.get("ok") == Some(&serde_json::Value::Bool(true))
     {
-        return Ok(response);
+        return Ok(response.clone());
     }
-    let detail = serde_json::from_str::<serde_json::Value>(line)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("error")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| format!("uv, Python 3.12, or the Modal SDK could not run `{verb}`"));
-    Err(StackErrorCode::HostedSdkUnavailable.error(detail))
+    // The sidecar wraps its whole body, so a structured failure line proves the
+    // script ran: only a missing toolchain leaves stdout without one.
+    let Some(response) = parsed else {
+        return Err(StackErrorCode::HostedSdkUnavailable.error(with_stderr_tail(
+            format!("uv, Python 3.12, or the Modal SDK could not run `{verb}`"),
+            &stderr,
+        )));
+    };
+    // The sidecar's own `error` string is attacker- and provider-controlled: it
+    // carries `str(exc)` for any uncaught exception, which is how a Modal
+    // AuthError quoting a token would reach an error envelope and the
+    // `hosted_sandbox_unreaped` JSONL event. Mask it on the same terms as
+    // stderr before it goes anywhere.
+    let detail = redact_secret_values(
+        response
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("the Modal sidecar reported a failure without a message"),
+    );
+    if response.get("kind").and_then(serde_json::Value::as_str) == Some("sdk_unavailable") {
+        return Err(StackErrorCode::HostedSdkUnavailable.error(with_stderr_tail(detail, &stderr)));
+    }
+    Err(StackErrorCode::HostedSidecarFailed.error(with_stderr_tail(
+        format!("the Modal sidecar failed `{verb}`: {detail}"),
+        &stderr,
+    )))
 }
 
 fn sidecar_command(verb: &str) -> Result<Command> {
@@ -220,8 +552,10 @@ fn sidecar_cache_error(error: std::io::Error) -> repobox_core::RepoboxError {
 #[cfg(all(test, unix))]
 mod tests {
     use super::{
-        EMBEDDED_IMAGE, EMBEDDED_SIDECAR, materialize_embedded_sidecar, resolve_sidecar_script,
-        resolve_sidecar_script_from,
+        CONTROL_TIMEOUT_SECONDS, CREATE_TIMEOUT_SECONDS, EMBEDDED_IMAGE, EMBEDDED_SIDECAR,
+        STDERR_TAIL_CHARS, STDERR_TAIL_LINE_CHARS, STDERR_TAIL_LINES, materialize_embedded_sidecar,
+        redact_secret_values, redact_sidecar_stderr, resolve_sidecar_script,
+        resolve_sidecar_script_from, sidecar_deadline,
     };
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -260,6 +594,144 @@ mod tests {
         );
         let again = materialize_embedded_sidecar(&cache).expect("reuse materialized sidecar");
         assert_eq!(again, path);
+    }
+
+    #[test]
+    fn stderr_tail_drops_lines_that_name_a_secret() {
+        let tail = redact_sidecar_stderr(
+            "Traceback (most recent call last):\n\
+             modal.exception.RemoteError: image build failed at layer 7\n\
+             secrets={'GITHUB_TOKEN': 'ghp-canary'}\n\
+             DATABASE_URL=postgres://u:p@db.example/app\n\
+             connecting to postgresql://user:secret@host:5432/db\n\
+             https://admin:hunter2@gateway.example\n",
+        );
+        assert!(tail.contains("image build failed at layer 7"));
+        assert!(!tail.contains("ghp-canary"));
+        assert!(!tail.contains("GITHUB_TOKEN"));
+        assert!(!tail.contains("hunter2"));
+        assert!(!tail.contains("postgres://"));
+        assert!(!tail.contains("postgresql://"));
+        assert_eq!(tail.matches("[redacted: line named a secret]").count(), 4);
+    }
+
+    #[test]
+    fn stderr_tail_is_bounded_and_keeps_the_last_lines() {
+        let raw = (0..200)
+            .map(|index| format!("line-{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tail = redact_sidecar_stderr(&raw);
+        assert!(tail.contains("line-199"));
+        assert!(!tail.contains("line-100"));
+        assert_eq!(tail.split(" | ").count(), STDERR_TAIL_LINES);
+        assert_eq!(redact_sidecar_stderr("   \n\n"), "");
+    }
+
+    /// Realistic traceback lines are long enough that the character budget, not
+    /// the line count, binds. The budget must be spent from the newest line
+    /// backwards: a Python traceback puts the exception type and message last,
+    /// which is the whole reason this tail exists.
+    #[test]
+    fn stderr_tail_spends_its_char_budget_on_the_newest_lines() {
+        let raw = (0..STDERR_TAIL_LINES)
+            .map(|index| format!("L{index:02} {}", "x".repeat(190)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tail = redact_sidecar_stderr(&raw);
+        assert!(tail.chars().count() <= STDERR_TAIL_CHARS);
+        let newest = format!("L{:02}", STDERR_TAIL_LINES - 1);
+        assert!(
+            tail.contains(&newest),
+            "the newest line must survive: {tail}"
+        );
+        assert!(
+            !tail.contains("L00"),
+            "the oldest line must be the one dropped: {tail}"
+        );
+        assert!(
+            !tail.ends_with('…'),
+            "the newest line must not be the truncated one: {tail}"
+        );
+    }
+
+    /// One enormous newest line is capped per-line and still surfaced; the
+    /// older line rides along because the per-line cap keeps it in budget.
+    #[test]
+    fn stderr_tail_caps_a_single_enormous_line_without_losing_it() {
+        let raw = format!("older context line\n{}", "y".repeat(STDERR_TAIL_CHARS * 2));
+        let tail = redact_sidecar_stderr(&raw);
+        assert!(tail.chars().count() <= STDERR_TAIL_CHARS);
+        assert!(tail.contains("older context line"));
+        assert!(tail.ends_with('…'), "the capped line is the newest one");
+        assert_eq!(
+            tail.split(" | ").last().unwrap().chars().count(),
+            STDERR_TAIL_LINE_CHARS + 1
+        );
+    }
+
+    /// The sidecar's structured `error` field carries `str(exc)` for any
+    /// uncaught exception and reaches an error envelope *and* the
+    /// `hosted_sandbox_unreaped` JSONL event. A name list cannot see
+    /// `AuthError: token ak-…`, so values are masked by shape too.
+    #[test]
+    fn secret_values_are_masked_where_a_line_cannot_be_dropped() {
+        let masked = redact_secret_values(
+            "terminate failed: AuthError: token as-supersecret-canary rejected; \
+             MODAL_TOKEN_SECRET=as-another-canary invalid; \
+             db postgresql://u:p4ssw0rd-canary@x/y; \
+             fetch https://admin:hunter2@gateway.example/z failed; \
+             ghp_averyrealgithubtokenvalue rejected",
+        );
+        for canary in [
+            "supersecret-canary",
+            "another-canary",
+            "p4ssw0rd-canary",
+            "hunter2",
+            "averyrealgithubtokenvalue",
+        ] {
+            assert!(!masked.contains(canary), "{canary} survived: {masked}");
+        }
+        assert!(masked.contains("terminate failed: AuthError:"));
+        assert!(masked.contains("[redacted: token]"));
+        assert!(masked.contains("MODAL_TOKEN_SECRET=[redacted]"));
+        assert!(masked.contains("[redacted: database url]"));
+        assert!(masked.contains("[redacted: url with credentials]"));
+    }
+
+    /// Masking must not eat the diagnostic: ordinary Modal error text survives.
+    #[test]
+    fn value_masking_leaves_ordinary_diagnostics_intact() {
+        let text = "modal.exception.RemoteError: image build failed at layer 7 for sandbox \
+                    rbx-6f1c0a3e-2b7d-4f0a-9c11-2f9a7d4e5b60 at https://modal.com/logs/ap-123";
+        assert_eq!(redact_secret_values(text), text);
+    }
+
+    /// Value masking also applies to stderr lines the name list lets through.
+    #[test]
+    fn stderr_tail_masks_token_shaped_values_on_surviving_lines() {
+        let tail = redact_sidecar_stderr("AuthError: Token ak-liveliveliveliveliv is invalid\n");
+        assert!(!tail.contains("ak-liveliveliveliveliv"), "{tail}");
+        assert!(tail.contains("AuthError: Token [redacted: token] is invalid"));
+    }
+
+    /// The env-var override is covered end-to-end by the CLI hung-sidecar test;
+    /// mutating the process environment from a unit test is not thread-safe.
+    #[test]
+    fn create_gets_the_cold_bake_budget_and_control_verbs_do_not() {
+        assert_eq!(
+            sidecar_deadline("create").as_secs(),
+            CREATE_TIMEOUT_SECONDS,
+            "a cold image bake needs the ADR's generous budget"
+        );
+        assert_eq!(
+            sidecar_deadline("terminate").as_secs(),
+            CONTROL_TIMEOUT_SECONDS
+        );
+        assert_eq!(
+            sidecar_deadline("reserve").as_secs(),
+            CONTROL_TIMEOUT_SECONDS
+        );
     }
 
     #[test]
