@@ -29,7 +29,7 @@ use sidecar::{IDLE_TIMEOUT_SECONDS, TTL_SECONDS, invoke, invoke_with_secret_file
 pub use allowlist::{
     SECRET_ALLOWLIST, SECRET_FILE_ENV, compose_sandbox_env, hosted_frontend_root,
     hosted_secret_directory, insert_database_url, overlay_secret_allowlist, refuse_frontend_npmrc,
-    refuse_npmrc_tree, sweep_stale_hosted_secret_files,
+    refuse_npmrc_tree, sweep_orphaned_hosted_secret_files,
 };
 pub use lock::CheckoutLock as HostedCheckoutLock;
 pub use record::{HostedRecord, record_path, write_hosted_record};
@@ -173,8 +173,10 @@ impl ModalRuntime {
         secrets: Option<&BTreeMap<String, String>>,
     ) -> Result<HostedLaunch> {
         // A killed launch cannot unlink its own bundle; sweep before taking
-        // the lock so every `stack up` reaps whatever the last one stranded.
-        sweep_stale_hosted_secret_files(&self.paths);
+        // the lock so every `stack up` reaps whatever a dead one stranded.
+        // Safe to run while other checkouts are launching: the sweep reaps by
+        // launch-id ownership, and this launch's own record does not exist yet.
+        sweep_orphaned_hosted_secret_files(&self.paths);
         let lock = CheckoutLock::acquire(&self.paths, &self.checkout)?;
         match self.create_reserved_sandbox(secrets).await {
             Ok(launch) => Ok(launch),
@@ -233,7 +235,7 @@ impl ModalRuntime {
         // Last possible moment: the bundle exists on disk only across the
         // sidecar invocation below, and the guard unlinks it on every exit.
         let secret_file = match secrets {
-            Some(secrets) => match HostedSecretFile::write(&self.paths, secrets) {
+            Some(secrets) => match HostedSecretFile::write(&self.paths, &launch_id, secrets) {
                 Ok(file) => Some(file),
                 Err(error) => {
                     let _ = delete_hosted_record(&path);

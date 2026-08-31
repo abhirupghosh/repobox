@@ -33,7 +33,7 @@ use repobox_runtime_modal::{
     DevLoginSecretSource, HostedRuntimeSelector, ModalRuntime, SUPERVISOR_CONTROL_NAMES,
     SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES, SUPERVISOR_DB_XATA, SupervisorContract,
     compose_sandbox_env, extract_hosted_runtime, hosted_frontend_root, is_supervisor_control,
-    is_supervisor_generated, supervisor_control_env, sweep_stale_hosted_secret_files,
+    is_supervisor_generated, supervisor_control_env, sweep_orphaned_hosted_secret_files,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -8995,8 +8995,10 @@ pub(crate) async fn dispatch_with_workspace_branch(
             // `stack down` is the other half of the orphan sweep: a launch
             // killed by a `SIGKILL` leaves its plaintext bundle behind, and
             // tearing the stack down is exactly when an operator expects the
-            // machine to be left clean. Best effort, and never fatal.
-            sweep_stale_hosted_secret_files(&context.paths);
+            // machine to be left clean. It reaps by launch-id ownership, so
+            // tearing one checkout down cannot strand another checkout's
+            // in-flight launch. Best effort, and never fatal.
+            sweep_orphaned_hosted_secret_files(&context.paths);
             let hosted_records = hosted_modal_runtime(&context, &environment).has_records()?;
             if hosted_records {
                 terminate_hosted_modal_stub(cli, output, &context, &environment).await?;

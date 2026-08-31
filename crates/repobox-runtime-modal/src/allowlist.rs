@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime};
 use repobox_core::paths::RepoboxPaths;
 use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::{ErrorKind, RepoboxError, Result};
-use uuid::Uuid;
 
+use crate::record::recorded_launch_ids;
 use crate::supervisor::is_supervisor_control;
 
 /// Env var carrying the path of the post-allowlist secret tempfile. Never argv.
@@ -283,55 +283,83 @@ pub fn hosted_secret_directory(paths: &RepoboxPaths) -> PathBuf {
     paths.cache_dir.join("hosted/modal")
 }
 
-/// Age past which a `secrets-*.json` cannot belong to a live launch.
-///
-/// The sidecar reads and unlinks the file at the top of `create`
-/// (`python/modal_sidecar.py` `load_secret_dict`), before `Sandbox.create` is
-/// entered and long before the image bake finishes, so the honest window
-/// between the write and the unlink is the sidecar's spawn time — seconds,
-/// or tens of seconds when `uv` has to resolve its environment first.
-///
-/// Five minutes keeps two orders of magnitude of headroom over that window
-/// (the sweep must never delete a *concurrent* launch's live bundle: the
-/// checkout lock is per checkout, and two checkouts share this directory)
-/// while bounding how long a `SIGKILL`ed launch's plaintext can survive.
-const STALE_SECRET_FILE_AGE: Duration = Duration::from_mins(5);
+const SECRET_FILE_PREFIX: &str = "secrets-";
+const SECRET_FILE_SUFFIX: &str = ".json";
 
-/// Remove orphaned plaintext bundles left behind by a killed launch.
+/// Age past which a bundle *whose launch left no record* is debris.
+///
+/// Age alone is not an ownership signal. The sidecar reads and unlinks the
+/// file at the top of `create` (`python/modal_sidecar.py` `load_secret_dict`),
+/// but the window before that is the sidecar's spawn time, and a slow `uv`
+/// resolve or a cold bake can genuinely reach minutes — so any wall-clock
+/// bound that reaps a live bundle is only a question of how loaded the machine
+/// is. The hosted cache directory is shared by every workspace and every
+/// checkout while the checkout lock is per checkout, so the bundle a bound
+/// like that deletes belongs to *another* launch, which then fails in
+/// `load_secret_dict` on a path that no longer exists.
+///
+/// Ownership is what decides, and the launch's hosted record carries it. This
+/// threshold is the secondary guard, and it covers the two cases no record
+/// can: a bundle written by a repobox old enough to have named it randomly,
+/// and the moment on the failure path after `delete_hosted_record` and before
+/// the guard's `unlink`.
+const ORPHAN_SECRET_FILE_AGE: Duration = Duration::from_mins(5);
+
+/// Remove plaintext bundles whose owning launch is provably gone.
 ///
 /// Every in-process deletion path needs the repobox process to survive; a
-/// `SIGKILL` between the write and the sidecar's unlink defeats all of them.
-/// Best effort by construction: a sweep failure must never fail a launch.
-pub fn sweep_stale_hosted_secret_files(paths: &RepoboxPaths) -> usize {
+/// `SIGKILL` between the write and the sidecar's unlink defeats all of them,
+/// and this pass is the backstop for exactly that. It is not the primary
+/// cleanup — the success path and the RAII guard are — so it errs toward
+/// keeping a file: a bundle is deleted only when its launch id has no hosted
+/// record anywhere on the machine **and** it is older than
+/// `ORPHAN_SECRET_FILE_AGE`. Best effort by construction: a sweep failure must
+/// never fail a launch.
+pub fn sweep_orphaned_hosted_secret_files(paths: &RepoboxPaths) -> usize {
     let directory = hosted_secret_directory(paths);
     let Ok(entries) = fs::read_dir(&directory) else {
         return 0;
     };
+    // The candidate list is taken before the records are read, and that order
+    // is load-bearing. A launch writes its record before its bundle, so a
+    // bundle already listed here had its record written earlier still, and the
+    // read below is guaranteed to see it. Reading records first would leave
+    // room for a launch to slip its whole record-then-bundle sequence into the
+    // gap and be reaped as an orphan.
+    let candidates: Vec<(PathBuf, String)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let launch_id = bundle_launch_id(entry.file_name().to_str()?)?.to_owned();
+            Some((entry.path(), launch_id))
+        })
+        .collect();
+    let Some(recorded) = recorded_launch_ids(paths) else {
+        return 0;
+    };
     let mut swept = 0;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if !name.starts_with("secrets-")
-            || Path::new(name)
-                .extension()
-                .and_then(|extension| extension.to_str())
-                != Some("json")
-        {
+    for (path, launch_id) in candidates {
+        if recorded.contains(&launch_id) {
             continue;
         }
-        let stale = entry
-            .metadata()
+        let orphaned = fs::metadata(&path)
             .and_then(|metadata| metadata.modified())
             .is_ok_and(|modified| {
                 SystemTime::now()
                     .duration_since(modified)
-                    .is_ok_and(|age| age >= STALE_SECRET_FILE_AGE)
+                    .is_ok_and(|age| age >= ORPHAN_SECRET_FILE_AGE)
             });
-        if stale && fs::remove_file(entry.path()).is_ok() {
+        if orphaned && fs::remove_file(&path).is_ok() {
             swept += 1;
         }
     }
     swept
+}
+
+/// The launch id a bundle filename carries, or `None` if it is not a bundle.
+fn bundle_launch_id(name: &str) -> Option<&str> {
+    name.strip_prefix(SECRET_FILE_PREFIX)?
+        .strip_suffix(SECRET_FILE_SUFFIX)
+        .filter(|launch_id| !launch_id.is_empty())
 }
 
 /// A `0600` plaintext bundle that is removed when this value is dropped.
@@ -346,9 +374,17 @@ pub struct HostedSecretFile {
 impl HostedSecretFile {
     /// Write the bundle as late as possible — immediately before the sidecar
     /// that consumes it is spawned.
-    pub fn write(paths: &RepoboxPaths, secrets: &BTreeMap<String, String>) -> Result<Self> {
+    ///
+    /// `launch_id` must be the id of the launch whose hosted record is already
+    /// on disk: it names the file, and it is the only thing that lets a
+    /// concurrent checkout's sweep tell this live bundle from debris.
+    pub fn write(
+        paths: &RepoboxPaths,
+        launch_id: &str,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<Self> {
         Ok(Self {
-            path: write_hosted_secret_file(paths, secrets)?,
+            path: write_hosted_secret_file(paths, launch_id, secrets)?,
         })
     }
 
@@ -370,9 +406,11 @@ impl Drop for HostedSecretFile {
 
 pub fn write_hosted_secret_file(
     paths: &RepoboxPaths,
+    launch_id: &str,
     secrets: &BTreeMap<String, String>,
 ) -> Result<PathBuf> {
     ensure_from_dict_keys(secrets)?;
+    let file_name = secret_file_name(launch_id)?;
     let directory = hosted_secret_directory(paths);
     fs::create_dir_all(&directory).map_err(secret_file_io)?;
     // The bundle is plaintext; the directory listing should not be world
@@ -383,7 +421,7 @@ pub fn write_hosted_secret_file(
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&directory, fs::Permissions::from_mode(0o700));
     }
-    let path = directory.join(format!("secrets-{}.json", Uuid::new_v4()));
+    let path = directory.join(file_name);
     let bytes = serde_json::to_vec(secrets).map_err(|error| {
         RepoboxError::new(
             ErrorKind::Runtime,
@@ -410,6 +448,29 @@ pub fn write_hosted_secret_file(
     Ok(path)
 }
 
+/// `secrets-<launch id>.json`, refusing a launch id that is not one component.
+///
+/// The id is a UUID everywhere in this crate. Refusing anything outside
+/// `[A-Za-z0-9-]` keeps the bundle inside the hosted directory whatever a
+/// future caller passes, and keeps the name round-trippable back to the record
+/// the sweep reads ownership from.
+fn secret_file_name(launch_id: &str) -> Result<String> {
+    if launch_id.is_empty()
+        || !launch_id
+            .chars()
+            .all(|character| character == '-' || character.is_ascii_alphanumeric())
+    {
+        return Err(RepoboxError::new(
+            ErrorKind::Runtime,
+            "hosted_secret_launch_id_invalid",
+            "the hosted secret bundle needs a launch id of ASCII letters, digits, and dashes",
+        ));
+    }
+    Ok(format!(
+        "{SECRET_FILE_PREFIX}{launch_id}{SECRET_FILE_SUFFIX}"
+    ))
+}
+
 fn secret_file_io(error: std::io::Error) -> RepoboxError {
     if error.kind() == std::io::ErrorKind::PermissionDenied {
         StackErrorCode::HostedRecordPermission.error(format!(
@@ -423,11 +484,12 @@ fn secret_file_io(error: std::io::Error) -> RepoboxError {
 #[cfg(test)]
 mod tests {
     use super::{
-        HostedSecretFile, SECRET_ALLOWLIST, STALE_SECRET_FILE_AGE, compose_sandbox_env,
+        HostedSecretFile, ORPHAN_SECRET_FILE_AGE, SECRET_ALLOWLIST, compose_sandbox_env,
         env_ref_name, hosted_frontend_root, hosted_secret_directory, insert_database_url,
         is_denied_secret, overlay_secret_allowlist, refuse_frontend_npmrc, refuse_npmrc_tree,
-        sweep_stale_hosted_secret_files, write_hosted_secret_file,
+        sweep_orphaned_hosted_secret_files, write_hosted_secret_file,
     };
+    use crate::record::{HostedRecord, record_path, write_hosted_record};
     use crate::supervisor::{
         SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DB_POSTGRES, SupervisorContract,
         supervisor_control_env,
@@ -438,6 +500,8 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::time::{Duration, SystemTime};
+    use uuid::Uuid;
 
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -849,9 +913,15 @@ separators=(',', ':'), sort_keys=True), end='')"
         let paths = test_paths(directory.path());
         let secrets = BTreeMap::from([("NPM_TOKEN".to_owned(), "allowlisted-npm".to_owned())]);
         let path = {
-            let guard = HostedSecretFile::write(&paths, &secrets).expect("write guarded bundle");
+            let guard = HostedSecretFile::write(&paths, "launch-a", &secrets)
+                .expect("write guarded bundle");
             let path = guard.path().to_path_buf();
             assert!(path.is_file());
+            assert_eq!(
+                path.file_name().unwrap(),
+                "secrets-launch-a.json",
+                "the bundle name must carry the launch id the sweep reads ownership from"
+            );
             assert_eq!(
                 fs::metadata(&path).unwrap().permissions().mode() & 0o777,
                 0o600
@@ -869,49 +939,137 @@ separators=(',', ':'), sort_keys=True), end='')"
         assert!(!path.exists(), "the guard must unlink the bundle on drop");
     }
 
-    #[test]
-    fn stale_bundles_are_swept_and_fresh_ones_are_kept() {
-        let directory = tempfile::tempdir().unwrap();
-        let paths = test_paths(directory.path());
-        let secrets = BTreeMap::from([("NPM_TOKEN".to_owned(), "allowlisted-npm".to_owned())]);
-        let fresh = write_hosted_secret_file(&paths, &secrets).expect("fresh bundle");
-        // A launch whose sidecar is still starting up: inside the window, kept.
-        let starting = write_hosted_secret_file(&paths, &secrets).expect("in-flight bundle");
-        let stale = write_hosted_secret_file(&paths, &secrets).expect("stale bundle");
-        let unrelated = hosted_secret_directory(&paths).join("keep-me.json");
-        fs::write(&unrelated, "{}").unwrap();
-        let now = std::time::SystemTime::now();
+    fn test_secrets() -> BTreeMap<String, String> {
+        BTreeMap::from([("NPM_TOKEN".to_owned(), "allowlisted-npm".to_owned())])
+    }
+
+    /// Give `launch_id` the hosted record a live launch writes before its
+    /// bundle, in `workspace`'s own state directory.
+    fn record_launch(paths: &RepoboxPaths, workspace: Uuid, environment: &str, launch_id: &str) {
+        let record = HostedRecord::reservation(format!("rbx-{launch_id}"), workspace, environment);
+        write_hosted_record(
+            &record_path(paths, workspace, environment, launch_id),
+            &record,
+        )
+        .expect("write hosted record");
+    }
+
+    fn backdate(path: &Path, age: Duration) {
         fs::File::options()
             .write(true)
-            .open(&starting)
+            .open(path)
             .unwrap()
-            .set_modified(now - (STALE_SECRET_FILE_AGE / 2))
+            .set_modified(SystemTime::now() - age)
             .unwrap();
-        // Ten minutes: past the tightened bound, nowhere near the old hour.
-        let ten_minutes_ago = now - std::time::Duration::from_mins(10);
-        for path in [&stale, &unrelated] {
-            let handle = fs::File::options().write(true).open(path).unwrap();
-            handle.set_modified(ten_minutes_ago).unwrap();
-        }
-        assert_eq!(sweep_stale_hosted_secret_files(&paths), 1);
-        assert!(fresh.is_file(), "an in-flight bundle must survive");
+    }
+
+    /// The regression: a second checkout's `stack up` must not reap a live
+    /// launch's plaintext just because that launch has been slow.
+    ///
+    /// Two checkouts share one hosted cache directory but hold different
+    /// checkout locks, so the sweeping process has no lock-based way to see the
+    /// other launch. Its record is the signal, and it holds however long the
+    /// bake or the `uv` resolve takes.
+    #[test]
+    fn a_recorded_launchs_bundle_survives_a_sweep_from_another_checkout() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = test_paths(directory.path());
+        let secrets = test_secrets();
+        let neighbour = Uuid::new_v4();
+
+        // A concurrent launch whose sidecar is still spawning.
+        let starting = write_hosted_secret_file(&paths, "launch-starting", &secrets).unwrap();
+        record_launch(&paths, neighbour, "wt-7", "launch-starting");
+        // A concurrent launch far past the age threshold and still alive.
+        let baking = write_hosted_secret_file(&paths, "launch-baking", &secrets).unwrap();
+        record_launch(&paths, neighbour, "wt-7", "launch-baking");
+        backdate(&baking, ORPHAN_SECRET_FILE_AGE * 6);
+        // Record already deleted on a failure path, guard about to unlink: the
+        // age threshold is what keeps this one out of the sweep's hands.
+        let unwinding = write_hosted_secret_file(&paths, "launch-unwinding", &secrets).unwrap();
+        // A `SIGKILL`ed launch: no record, well past the threshold.
+        let orphan = write_hosted_secret_file(&paths, "launch-orphan", &secrets).unwrap();
+        backdate(&orphan, ORPHAN_SECRET_FILE_AGE * 6);
+        // Not a bundle at all.
+        let unrelated = hosted_secret_directory(&paths).join("keep-me.json");
+        fs::write(&unrelated, "{}").unwrap();
+        backdate(&unrelated, ORPHAN_SECRET_FILE_AGE * 6);
+
+        assert_eq!(sweep_orphaned_hosted_secret_files(&paths), 1);
         assert!(
             starting.is_file(),
-            "a bundle inside the spawn window must survive"
+            "a recorded launch inside the window must survive"
         );
-        assert!(!stale.exists(), "an orphaned bundle must be swept");
+        assert!(
+            baking.is_file(),
+            "a recorded launch must survive at any age; ownership outranks the clock"
+        );
+        assert!(
+            unwinding.is_file(),
+            "a record-less bundle inside the window must survive"
+        );
+        assert!(!orphan.exists(), "a record-less orphan must be swept");
         assert!(unrelated.is_file(), "only secrets-*.json is swept");
-        let _ = fs::remove_file(&fresh);
-        let _ = fs::remove_file(&starting);
+    }
+
+    /// The record lives under the *launching* workspace, which is not the
+    /// sweeping process's own; a per-environment listing would miss it.
+    #[test]
+    fn ownership_is_read_across_every_workspace_and_environment() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = test_paths(directory.path());
+        let secrets = test_secrets();
+        let mine = write_hosted_secret_file(&paths, "launch-mine", &secrets).unwrap();
+        let theirs = write_hosted_secret_file(&paths, "launch-theirs", &secrets).unwrap();
+        for path in [&mine, &theirs] {
+            backdate(path, ORPHAN_SECRET_FILE_AGE * 2);
+        }
+        record_launch(&paths, Uuid::new_v4(), "feature/wt-8", "launch-theirs");
+
+        assert_eq!(sweep_orphaned_hosted_secret_files(&paths), 1);
+        assert!(!mine.exists());
+        assert!(
+            theirs.is_file(),
+            "a record in another workspace environment still proves ownership"
+        );
+    }
+
+    /// An unreadable record tree is not an empty one. If ownership cannot be
+    /// established, nothing is deleted.
+    #[test]
+    fn an_unreadable_record_tree_sweeps_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = test_paths(directory.path());
+        let orphan =
+            write_hosted_secret_file(&paths, "launch-orphan", &test_secrets()).expect("bundle");
+        backdate(&orphan, ORPHAN_SECRET_FILE_AGE * 6);
+        // A plain file where the workspace tree belongs: reading it fails with
+        // something other than "absent", which must poison the whole pass.
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        fs::write(paths.state_dir.join("workspaces"), "not a directory").unwrap();
+
+        assert_eq!(sweep_orphaned_hosted_secret_files(&paths), 0);
+        assert!(orphan.is_file(), "ownership unknown means keep the bundle");
     }
 
     #[test]
     fn sweeping_a_missing_directory_is_not_an_error() {
         let directory = tempfile::tempdir().unwrap();
         assert_eq!(
-            sweep_stale_hosted_secret_files(&test_paths(directory.path())),
+            sweep_orphaned_hosted_secret_files(&test_paths(directory.path())),
             0
         );
+    }
+
+    #[test]
+    fn a_launch_id_that_is_not_one_path_component_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = test_paths(directory.path());
+        for launch_id in ["", "../escape", "with/slash", "with space"] {
+            let error = write_hosted_secret_file(&paths, launch_id, &test_secrets())
+                .expect_err("the launch id must name exactly one file in the hosted directory");
+            assert_eq!(error.code, "hosted_secret_launch_id_invalid");
+        }
     }
 
     #[cfg(unix)]
@@ -927,7 +1085,8 @@ separators=(',', ':'), sort_keys=True), end='')"
             ("GITHUB_TOKEN".to_owned(), "allowlisted-github".to_owned()),
             ("MODAL_TOKEN_ID".to_owned(), "denied-modal-id".to_owned()),
         ]));
-        let path = write_hosted_secret_file(&paths, &overlay).expect("write secret file");
+        let path =
+            write_hosted_secret_file(&paths, "launch-a", &overlay).expect("write secret file");
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
