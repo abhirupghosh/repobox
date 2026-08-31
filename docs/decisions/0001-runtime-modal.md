@@ -105,6 +105,40 @@ the same terms rather than printing a preview of a plan the product will not exe
 while a hosted record exists (§5's "`--hosted modal --dry-run` is Supported" is narrowed to plans that can actually run). The
 refusal is reversible: `insert_database_url` and its tests are retained for the increment that wires host Xata forking.
 
+**A5 — PR7 as built: hosted exec ships, hosted restart is refused permanently (amended 2026-08-31).**
+PR7's `stack exec` landed as specified — sidecar verb `exec`, `sandbox.exec(*argv)` then `proc.wait()`, argv passed as a vector,
+the remote returncode carried on `hosted_exec` `{argv_head, returncode}` and on the `result` event's `exit_code`, and used as the
+process exit. Five deviations from the written increment, all forced by what Modal and the audit actually provide:
+
+1. **Restart is a refusal, not a deferral.** `modal.Sandbox` exposes create, exec, terminate, and wait — there is no in-place
+   restart primitive, and the entrypoint *is* the sandbox, so any "restart" is terminate+create of a **different** sandbox with a
+   new id and new tunnels. §13 already rejected that shape. `hosted_restart_unsupported` therefore stays, and its message and
+   suggestion were re-scoped from "in-sandbox restart ships with ADR 0001 PR7" to the reason plus the replacement (`stack down` +
+   `stack up --hosted modal`, or `stack exec` for the case an agent usually means). Per-service restart *inside* the sandbox
+   (`supervisorctl`-style) is not attempted: repobox does not own `scripts/modal_neura_start.sh` and cannot certify its
+   process-management contract from here. That remains open for a supervisor-side increment.
+2. **`hosted_exec_unsupported` is removed from the catalog**, not repurposed. The code can no longer be emitted by any path, and a
+   catalog row nothing can raise is the dead-surface class this fix train exists to remove. Its agent-contract row and its
+   `contract_docs` pin are removed with it; the pin that guarded it (a bare `` `stack exec` `` substring) was replaced with pins on
+   live behaviour, because a substring pin satisfiable by prose announcing a removal proves nothing.
+3. **No host secret bundle is composed for hosted exec**, so remote output is redacted **by shape** rather than against live
+   values: the two-layer classifier already shipped for sidecar stderr (drop a line that *names* an allowlisted secret,
+   `DATABASE_URL`, a database/Xata URL, or URL userinfo; mask credential-shaped values on the rest), with whitespace preserved
+   because command output is not a one-line diagnostic. §11 says logs go through `SecretRedactor`; on the exec path the host holds
+   no values to build one from, and materializing them would re-create the very defect the audit found.
+4. **Exec carries its own deadline.** Neither the 300s control budget nor the 45-minute cold-bake budget describes a caller's test
+   suite. The remote process gets `Sandbox.exec(timeout=…)` (default 3600s, `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS`) so a sidecar
+   this host kills cannot leave the command billing, and the host deadline is that budget plus a grace window never larger than the
+   budget itself.
+5. **`stack exec --dry-run` previews instead of refusing.** A4 refused it while hosted exec did not exist. It now emits a receipt
+   whose resource is `{command, environment, runtime, argv_head, workdir, executed: false}` and contacts nothing — no sidecar, no
+   Modal, no secret store. It does **not** emit the local path's `plan` / `secret_sources` pair, because the hosted path composes
+   neither.
+
+PR7's status half was already delivered by the Wave-1 readiness work (`health_state` from the host HTTP class with post-200 502 as
+`unhealthy`, `pid: null` and `detail: in-sandbox process` on in-sandbox rows). Hosted exec deliberately does **not** poll liveness of
+its own; any richer `health_state` integration belongs to the readiness/liveness lane.
+
 `--hosted modal` short-circuits native/compose supervisors. No host-local child is spawned for code bindings.
 
 **BindingMode vs compute location.** BindingMode values in the plan remain `local`/`branch`/`shared`/`off`/`image`. They describe *workspace binding mode* (source and data plane), not *where the process runs*. Do **not** report in-sandbox code as `BindingMode::Hosted` (collides with illegal-for-state at `workspace.rs` ~777, `stack.rs` ~2136 / ~2704, and with P4 railway meaning).
@@ -325,14 +359,14 @@ New `StackErrorCode` rows (exit 2 unless noted), each with an agent-contract tab
 - `hosted_npmrc_literal_credential` (PR3)
 - `hosted_start_script_missing` (PR4)
 - `hosted_not_ready_timeout` (PR4)
-- `hosted_restart_unsupported` (PR7)
+- `hosted_restart_unsupported` (PR7; **permanent**, see A5 — not a placeholder)
 - `xata_cleanup_failed` (must not hide a live Modal id) (PR6 / Xata teardown)
 
 ## 11. Trait extensions (RuntimeDriver / RuntimeLogDriver / exec)
 
 **Decision: keep Modal logs and exec out of `RuntimeLogDriver` / `RuntimeLogStream` in v1.**
 
-- `ModalRuntime` implements core `RuntimeDriver` only: `name() = "modal"`, `instance() = sandbox_name`. `detect`/`status`/`start`/`stop` as below. `restart()` returns `hosted_restart_unsupported` (exit 2) — v1 is **not** terminate+create of the same identity.
+- `ModalRuntime` implements core `RuntimeDriver` only: `name() = "modal"`, `instance() = sandbox_name`. `detect`/`status`/`start`/`stop` as below. `restart()` returns `hosted_restart_unsupported` (exit 2) — v1 is **not** terminate+create of the same identity. **A5 makes this permanent rather than deferred:** Modal exposes no in-place restart to implement.
 - `status()` is host-side record ⋈ last HTTP class, never a self-tunnel probe. `RuntimeServiceStatus.instance` may carry `sandbox_name` (already additive).
 - `start()` always results in a detached Modal sandbox. The CLI may wait for `hosted_ready` then return **from PR4 onward**; `--detach` does not change the sandbox (it is already detached). PR2 `start()` returns after create+record.
 - `stop()` sidecar terminate + delete-on-down + owned Xata.
@@ -459,7 +493,7 @@ Must not in PR2: `add_local_dir`, `IGNORE_PATTERNS`, `start.sh`, `encrypted_port
 
 **PR6 (≤600, TTL/reap).** Machine index; prune union with `select_prune_candidates`; `hosted_reap_planned` / `hosted_reaped`; `--dry-run` never terminates; `--yes` SDK terminate then delete record + owned Xata; `Sandbox.list()` recovery sweep filtered by `purpose=repobox-hosted` AND `host_id=this` AND a local reservation row — never terminate on tag match alone; unreachable backends `null`+note; `xata_cleanup_failed` without hiding a live Modal id. Delete-on-down complete.
 
-**PR7 (≤600, status/exec).** `stack status` `health_state` `starting|healthy|unhealthy` from host HTTP class (post-200 502 is unhealthy); status `pid=null` and `detail=in-sandbox process` for in-sandbox code rows; `stack exec` via `sandbox.exec`+`wait` with process exit=returncode from day one of this PR (not `run_stack_process`); `hosted_exec`; `hosted_restart_unsupported`. Final dogfood: wt-7 then parallel wt-7+wt-8, two consecutive clean teardowns, zero Modal/Xata orphans on this host.
+**PR7 (≤600, status/exec).** `stack status` `health_state` `starting|healthy|unhealthy` from host HTTP class (post-200 502 is unhealthy); status `pid=null` and `detail=in-sandbox process` for in-sandbox code rows; `stack exec` via `sandbox.exec`+`wait` with process exit=returncode from day one of this PR (not `run_stack_process`); `hosted_exec`; `hosted_restart_unsupported` (**permanent per A5**). Final dogfood: wt-7 then parallel wt-7+wt-8, two consecutive clean teardowns, zero Modal/Xata orphans on this host.
 
 **Docs-only closer (not product code, not a 600-line PR):** how `neura-admin sandbox` / modal-sandbox skill would wrap `repobox stack up --hosted modal`. Do not modify the platform harness or agent-skills.
 

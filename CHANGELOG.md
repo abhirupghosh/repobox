@@ -134,6 +134,28 @@ All notable changes to Repobox will be documented here.
   `stack status --json` gained an additive `conflict`
   `{code, surfaces, message, suggestion}` that names the local stack instead of
   silently reporting only the sandbox.
+- `repobox stack exec` runs **in the hosted Modal sandbox** (ADR 0001 PR7).
+  A new sidecar `exec` verb calls `Sandbox.exec(*argv)` and `proc.wait()`; the
+  argv is passed as a vector and never joined into a shell string. Remote stdout
+  and stderr stream as `log` events `{service: "sandbox", stream, line}` while
+  the command runs, each line redacted first by the same two-layer redactor the
+  sidecar's stderr tail uses — a line naming an allowlisted secret,
+  `DATABASE_URL`, a database/Xata URL, or URL userinfo is dropped whole, and
+  credential-shaped values are masked on the rest, with the line's own
+  whitespace preserved. Completion emits `hosted_exec` `{argv_head, returncode}`
+  (`argv[0]` only, no environment) and the remote exit status becomes this
+  process's exit status, matching the local `stack exec` contract; a signal
+  death arrives as `128+signal`, and a response without a usable `returncode`
+  fails `hosted_sidecar_failed` rather than reporting success. The remote
+  command carries its own deadline (1 hour default,
+  `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS`) so a killed sidecar cannot leave it
+  billing. `exec --dry-run` now previews — `{command, environment, runtime,
+  argv_head, workdir, executed: false}` — instead of refusing, and contacts no
+  sidecar, no Modal, and no secret store. The host composes **no** secret bundle
+  for this path: the sandbox already holds the environment its launch injected.
+  This replaces the Wave-1 refusal, which fixed the audit's finding — `exec`
+  silently running on the host against shared preprod with the full preprod
+  bundle — by failing closed.
 
 ### Fixed
 
@@ -200,14 +222,12 @@ All notable changes to Repobox will be documented here.
   produced a sandbox retains it. `stack down` now also clears a checkout lock
   that has no launch record, which is the state a crash between lock acquire
   and record write used to leave permanently unrecoverable.
-- `repobox stack exec` and `repobox stack restart` fail closed with
-  `hosted_exec_unsupported` / `hosted_restart_unsupported` (exit 2) while a
-  hosted Modal record exists for the workspace and environment. They previously
-  fell through to the host and ran against the workspace's own shared bindings
-  with the full preprod secret bundle — a different universe from the sandbox
-  the caller addressed. `exec --dry-run` refuses too, because the plan it
-  printed described that same wrong universe. In-sandbox exec/restart ship with
-  ADR 0001 PR7.
+- `repobox stack restart` fails closed with `hosted_restart_unsupported`
+  (exit 2) while a hosted Modal record exists for the workspace and
+  environment. It previously fell through to the host and acted on the
+  workspace's own processes — a different universe from the sandbox the caller
+  addressed. `repobox stack exec` was refused on the same terms in Wave 1 and
+  is now implemented against the sandbox instead (see **Added**).
 - `repobox stack up --hosted modal` refuses Postgres in `branch` mode at plan
   time with `hosted_branch_unsupported` (exit 2), with and without `--dry-run`.
   It was accepted and produced a sandbox with no database at all: `db_mode=xata`
@@ -220,10 +240,10 @@ All notable changes to Repobox will be documented here.
   database-less sandbox; that warning is removed rather than left unreachable,
   and returns together with the refusal's removal when §9 lands.
 - `repobox stack logs` keeps the generic `hosted_operation_unsupported`, whose
-  suggestion no longer claims to cover `exec` and `restart` — those now carry
-  `hosted_exec_unsupported` / `hosted_restart_unsupported`, whose suggestions
-  name the concrete recovery. Hosted log streaming is the one of the three
-  still waiting on ADR 0001 PR5.
+  suggestion no longer claims to cover `exec` and `restart` — `restart` carries
+  `hosted_restart_unsupported`, whose suggestion names the concrete recovery,
+  and `exec` runs in the sandbox (see **Added**). Hosted log streaming is the
+  one of the three still waiting on ADR 0001 PR5.
 - Modal sidecar failures are diagnosable. A bounded, secret-redacted tail of the
   sidecar's stderr is attached to the error message (lines naming an allowlisted
   secret, `DATABASE_URL`, a database/Xata URL, or URL userinfo are dropped
@@ -287,6 +307,25 @@ All notable changes to Repobox will be documented here.
   `dependency-audit` job so `rustsec/audit-check` can post its check run
   (matching CI). A missing check-run permission skipped GitHub Release
   publication after the four binaries had already built.
+
+### Removed
+
+- `hosted_exec_unsupported`. Hosted `stack exec` is implemented, so no path can
+  raise the code any more; it is deleted from the catalog, the agent-contract
+  error table, and its `contract_docs` pin rather than left as a row nothing can
+  emit.
+
+### Changed
+
+- `hosted_restart_unsupported` is re-scoped from "in-sandbox restart ships with
+  ADR 0001 PR7" to a permanent refusal that says **why**: Modal exposes create,
+  exec, terminate, and wait but no in-place restart, so a sandbox's entrypoint
+  *is* the sandbox and "restart" could only mean terminating this one and
+  creating a different one with a new id and new tunnels — the shape ADR 0001
+  §13 already rejected. The message and suggestion now name the replacement
+  (`stack down` then `stack up --hosted modal`) and point at `repobox stack
+  exec` for running something inside the sandbox you already have. Recorded as
+  ADR 0001 amendment A5.
 
 ## [0.2.0] - 2026-08-28
 
