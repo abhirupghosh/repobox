@@ -202,7 +202,7 @@ async fn a_dead_gateway_reports_000_and_never_ready() {
 async fn a_second_leg_reports_the_whole_gate_budget_not_its_remainder() {
     let minio = Gateway::script(vec![Answer::Status(502)]).await;
     let budget = ReadyBudget {
-        total: Duration::from_secs(2_700),
+        total: Duration::from_mins(45),
         ..fast_budget(120)
     };
     let error = wait_until_ready(&probe(), ReadyLeg::Minio, &minio.origin, budget, |_, _| {

@@ -69,7 +69,7 @@ pub struct ReadyBudget {
     /// How long *this leg* may wait. One gate can have two legs, so this is
     /// the whole budget for the first leg and the remainder for the second.
     pub budget: Duration,
-    /// The whole gate's budget, kept for honest reporting: a MinIO leg that
+    /// The whole gate's budget, kept for honest reporting: a `MinIO` leg that
     /// inherits four seconds of a 2700s gate must not claim the gate was 4s.
     pub total: Duration,
     pub interval: Duration,
@@ -379,7 +379,7 @@ mod tests {
 
     #[test]
     fn a_second_leg_inherits_the_remainder_but_keeps_the_total() {
-        let budget = ReadyBudget::default().remaining_after(Duration::from_secs(600));
+        let budget = ReadyBudget::default().remaining_after(Duration::from_mins(10));
         assert_eq!(budget.budget.as_secs(), 2_100, "the leg gets what is left");
         assert_eq!(
             budget.total.as_secs(),
