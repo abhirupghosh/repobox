@@ -297,23 +297,35 @@ async fn reap_one(paths: &RepoboxPaths, plan: &HostedReapPlan) -> HostedReapOutc
     // terminate when `from_id` still exists. The record and its lock stay.
     //
     // An *unproven reservation* names only a sandbox name, and deleting it is
-    // only defensible when the sidecar's recovery ladder — `Sandbox.list()`
-    // then `Sandbox.from_name` — actually ran against it and found nothing.
-    // Past its own TTL, which is the timeout `Sandbox.create` was given, Modal
-    // has already expired whatever that name referred to, and keeping the
-    // record would wedge the checkout lock it holds forever: the deadlock the
-    // 2026-08-30 audit reproduced. So it is deleted, and what could not be
-    // proven is reported.
+    // defensible on exactly one piece of evidence: the sidecar's recovery
+    // ladder ran, `Sandbox.list()` returned a readable inventory that did not
+    // contain the name, and `Sandbox.from_name` agreed. Past its own TTL — the
+    // timeout `Sandbox.create` was given — Modal has already expired whatever
+    // that name referred to, and keeping the record would wedge the checkout
+    // lock it holds forever: the deadlock the 2026-08-30 audit reproduced. So a
+    // *proven-absent* reservation is deleted, and what could not be proven is
+    // reported.
     //
-    // But a failure that never reached Modal — no `uv`, a missing sidecar
-    // script, an SDK that would not import, a child killed at its deadline —
-    // ran no ladder and observed nothing. Clearing every expired reservation on
-    // the machine off the back of a broken local toolchain would be a mass
-    // deletion justified by evidence that was never gathered, so those keep
-    // their record and their lock too. The condition is local and fixable, and
-    // the note says which sandboxes are still waiting on it.
-    let keep_record =
-        termination.unproven.is_some() && (plan.proven || termination.proves_nothing_about_modal);
+    // Every other failure keeps the record, and the distinction is the whole
+    // point. A lookup that errored, an unreadable listing, a terminate that
+    // errored, a sidecar that died on a missing `uv` — none of them observed
+    // absence, they failed to look. Treating "could not determine" as "not
+    // there" would delete the only handle to a sandbox that may still be
+    // running and billing, which is the exact orphan this reap is the backstop
+    // against, produced by the backstop itself. That is the same principle the
+    // Wave-1 orphaned-bundle sweep encodes: a directory it cannot enumerate is
+    // *nothing to reap*, never *nothing there*. The record and its lock stay,
+    // the per-record report names the code and reason, and the next prune pass
+    // retries — an expired record does not stop being expired.
+    let keep_record = match &termination.unproven {
+        // Terminated, or proved already gone: nothing left to hold on to.
+        None => false,
+        // A proven record names a sandbox id, and that id stays a usable handle
+        // for the next prune. ADR 0001 §9: do not mark a record down without an
+        // SDK terminate when `from_id` still exists.
+        Some(_) if plan.proven => true,
+        Some(_) => !termination.proves_absence,
+    };
     let mut outcome = HostedReapOutcome {
         launch_id: plan.launch_id.clone(),
         sandbox_id: termination.sandbox_id,
@@ -364,9 +376,11 @@ struct Termination {
     sandbox_id: Option<String>,
     already_gone: bool,
     unproven: Option<String>,
-    /// Whether the failure behind `unproven` happened entirely on this host, so
-    /// it is evidence about the toolchain and none at all about the sandbox.
-    proves_nothing_about_modal: bool,
+    /// Whether the failure behind `unproven` is positive evidence that the
+    /// sandbox is *gone*, rather than evidence that its fate is unknown. Only a
+    /// recovery ladder that ran to completion against a readable inventory
+    /// earns this; see [`crate::TerminateFailure::proves_absence`].
+    proves_absence: bool,
 }
 
 async fn terminate_selected(plan: &HostedReapPlan) -> Termination {
@@ -377,8 +391,10 @@ async fn terminate_selected(plan: &HostedReapPlan) -> Termination {
             unproven: Some("the record named neither a sandbox id nor a sandbox name".to_owned()),
             // Nothing on Modal's side is ever going to change this answer: the
             // record names nothing to look up, so keeping it would wedge its
-            // checkout on a lookup that can never be run.
-            proves_nothing_about_modal: false,
+            // checkout on a lookup that can never be run. That makes it the one
+            // record deletable without a control-plane answer, because no
+            // control-plane question exists to ask.
+            proves_absence: true,
         };
     }
     match terminate_recorded(&terminate_request(plan)).await {
@@ -389,12 +405,12 @@ async fn terminate_selected(plan: &HostedReapPlan) -> Termination {
             sandbox_id: Some(proof.sandbox_id),
             already_gone: proof.already_gone,
             unproven: None,
-            proves_nothing_about_modal: false,
+            proves_absence: false,
         },
         Err(failure) => Termination {
             sandbox_id: plan.sandbox_id.clone(),
             already_gone: false,
-            proves_nothing_about_modal: failure.proves_nothing_about_modal(),
+            proves_absence: failure.proves_absence(),
             unproven: Some(failure.reason),
         },
     }

@@ -626,15 +626,21 @@ pub(crate) struct TerminateFailure {
 }
 
 impl TerminateFailure {
-    /// Whether this failure happened entirely on this host, so it proves
-    /// nothing about the sandbox: a missing `uv`, a missing or unrunnable
-    /// sidecar script, an SDK that would not import, a request that would not
-    /// encode, or a child killed at its deadline.
-    pub fn proves_nothing_about_modal(&self) -> bool {
-        matches!(
-            self.code.as_str(),
-            "hosted_sdk_unavailable" | "hosted_sidecar_timeout" | "hosted_sidecar_encode_failed"
-        )
+    /// Whether this failure is positive evidence that the sandbox is **gone**,
+    /// as opposed to evidence that its fate could not be determined.
+    ///
+    /// Only one shape earns it: the sidecar's recovery ladder ran, `Sandbox.list()`
+    /// returned a readable inventory that did not contain the recorded name, and
+    /// `Sandbox.from_name` agreed. Every other failure — an unreadable listing, a
+    /// lookup that errored, a terminate that errored, a sidecar that died — leaves
+    /// the question open, and an open question is not an answer of "absent".
+    ///
+    /// This is the same principle the Wave-1 orphaned-bundle sweep encodes: a
+    /// directory it cannot enumerate is classified as *nothing to reap*, never as
+    /// *nothing there*. Reading an unreadable inventory as absence is how a
+    /// backstop against orphans becomes a source of them.
+    pub fn proves_absence(&self) -> bool {
+        self.code == "hosted_sandbox_absent"
     }
 }
 
