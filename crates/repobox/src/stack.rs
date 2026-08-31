@@ -1163,23 +1163,13 @@ fn hosted_url_map(record: &HostedRecord) -> BTreeMap<String, String> {
     urls
 }
 
-/// Refuse a hosted lifecycle verb that this release has not shipped.
-///
-/// The honest answer is "not implemented for hosted stacks yet", not
-/// `stack_not_running` — which both denies a billed sandbox exists and sends
-/// the agent back to `repobox stack up`, straight into the checkout lock.
-///
-/// No stack verb reaches this today: `logs` is implemented (ADR 0001 PR5) and
-/// `exec` / `restart` carry their own `hosted_exec_unsupported` /
-/// `hosted_restart_unsupported`, whose suggestions name a concrete recovery.
-/// The code stays in the catalog as the shape a future hosted verb refuses in,
-/// and because removing a stable error code is a contract break.
-#[allow(dead_code)]
-fn hosted_operation_unsupported(verb: &str) -> RepoboxError {
-    StackErrorCode::HostedOperationUnsupported.error(format!(
-        "`repobox stack {verb}` has no hosted Modal implementation yet; a hosted sandbox is recorded for this workspace and environment, so falling back to the host would target a different stack"
-    ))
-}
+// `StackErrorCode::HostedOperationUnsupported` has no constructor here any
+// more: `logs` was its last caller and ADR 0001 PR5 implemented it, while
+// `exec` and `restart` carry their own codes so their suggestions can name a
+// concrete recovery. The catalog entry stays — removing a stable error code is
+// a contract break, and it remains the shape a future unshipped hosted verb
+// refuses in — but keeping a dead constructor for it would be the "dead code
+// standing in for a surface" the audit called out.
 
 /// Resolves when the operator asks a hosted follow to stop.
 ///
