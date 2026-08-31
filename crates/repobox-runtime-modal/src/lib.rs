@@ -27,8 +27,8 @@ pub use allowlist::{
 pub use lock::CheckoutLock as HostedCheckoutLock;
 pub use ready::{
     DEFAULT_READY_BUDGET_SECONDS, GATEWAY_HEALTH_PATH, MINIO_HEALTH_PATH, ReadinessProbe,
-    ReadyBudget, ReadyLeg, binding_health, class_is_ready, health_url, observe_readiness,
-    readiness_from_class, wait_until_ready,
+    ReadyBudget, ReadyLeg, binding_health, class_is_ready, gate_skipped_by_environment, health_url,
+    observe_readiness, readiness_from_class, status_probe_enabled, wait_until_ready,
 };
 pub use record::{HostedRecord, mark_hosted_record_ready, record_path, write_hosted_record};
 
