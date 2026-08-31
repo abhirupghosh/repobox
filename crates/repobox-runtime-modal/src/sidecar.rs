@@ -21,10 +21,29 @@ pub const IDLE_TIMEOUT_SECONDS: u64 = 7_200;
 /// Operator override for the sidecar deadline, in whole seconds. A non-numeric
 /// or zero value falls back to the per-verb default rather than disabling it.
 const SIDECAR_TIMEOUT_ENV: &str = "REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS";
+/// Operator override for the *remote* command's budget, in whole seconds.
+/// Falls back to [`SIDECAR_TIMEOUT_ENV`] so an existing setting keeps working.
+const EXEC_TIMEOUT_ENV: &str = "REPOBOX_MODAL_EXEC_TIMEOUT_SECONDS";
 /// ADR 0001 §5 budgets 45 minutes for a cold image bake plus tunnel allocation.
 const CREATE_TIMEOUT_SECONDS: u64 = 2_700;
 /// `reserve` and `terminate` are control-plane calls; they never bake an image.
 const CONTROL_TIMEOUT_SECONDS: u64 = 300;
+/// A hosted `stack exec` runs a caller-supplied command — a test suite, a
+/// migration — so neither the control-plane budget nor the cold-bake budget
+/// describes it, and it gets its own [`EXEC_TIMEOUT_ENV`] override.
+const EXEC_TIMEOUT_SECONDS: u64 = 3_600;
+/// The *remote* process carries the exec budget itself
+/// (`Sandbox.exec(timeout=…)`), which bounds how long a command can keep
+/// running in a billed sandbox after this host kills the sidecar — killing the
+/// sidecar does not itself cancel `sandbox.exec`. The host's own deadline is that budget
+/// plus a grace window, so the remote side times out first and the sidecar
+/// still reports a structured failure instead of dying to a `SIGKILL` that
+/// says nothing. The grace never exceeds the budget, so a deliberately tiny
+/// budget stays tiny.
+const EXEC_DEADLINE_GRACE_SECONDS: u64 = 30;
+/// A caller's own command is not a control-plane call: if these ever converge,
+/// a hosted `stack exec` starts being killed on the control budget.
+const _: () = assert!(EXEC_TIMEOUT_SECONDS > CONTROL_TIMEOUT_SECONDS);
 /// Ceiling on the liveness poll a **read** surface makes.
 ///
 /// `stack status` is a bounded read: before liveness it cost one HTTP probe
@@ -38,8 +57,8 @@ const STATUS_LIVENESS_TIMEOUT_SECONDS: u64 = 15;
 const STDERR_TAIL_LINES: usize = 12;
 const STDERR_TAIL_LINE_CHARS: usize = 200;
 const STDERR_TAIL_CHARS: usize = 1_200;
-/// What a whole line becomes when it names a secret. One constant so the tail
-/// and the log stream cannot disagree about it.
+/// What a whole line becomes when it names a secret. One constant so the tail,
+/// the log stream, and a command's own output cannot disagree about it.
 const REDACTED_LINE: &str = "[redacted: line named a secret]";
 /// What a value introduced by a credential *header* becomes. Distinct from
 /// `[redacted: token]` so a reader can tell "this was masked because of the
@@ -49,18 +68,51 @@ const REDACTED_CREDENTIAL: &str = "[redacted: credential]";
 /// only mask that fires on entropy alone, and a reader deserves to know that a
 /// checksum-shaped token may have been caught by it.
 const REDACTED_ENTROPY: &str = "[redacted: high-entropy value]";
-/// Cap on one streamed sandbox log line. Long enough for a real traceback
-/// frame or a JSON access-log record, short enough that a runaway line cannot
-/// blow up an agent's stream buffer.
-const LOG_LINE_MAX_CHARS: usize = 4_096;
+/// Bound on one line leaving a sandbox, whether it came from `stack logs` or
+/// from a command's own output under `stack exec`.
+///
+/// One number for both, because both go through one redactor: a log line and a
+/// `pytest` line are the same kind of thing to everything downstream, and two
+/// caps would be two contract sentences that can drift apart. Wide enough for a
+/// real traceback frame or a JSON access-log record, narrow enough that a
+/// runaway line cannot blow up an agent's stream buffer.
+const STREAM_LINE_MAX_CHARS: usize = 8_000;
 /// How much of a streaming verb's stderr is retained for an error envelope.
 /// The tail is bounded again by [`redact_sidecar_stderr`]; this only stops an
 /// unbounded read.
 const STREAMED_STDERR_CAPTURE_BYTES: u64 = 64 * 1024;
+/// Bound on one raw stdout line read from the sidecar, in bytes.
+///
+/// The sidecar bounds each line it emits to `SIDECAR_STREAM_LINE_CHARS`
+/// characters; this is that line's JSON encoding with room for every character
+/// to have escaped, so the sandbox's own bound binds first and this one only
+/// catches a sidecar that ignored it. Both exist: a bound only on what is
+/// *emitted* leaves the host buffering whatever arrives, which is why this one
+/// guards every streaming verb rather than only the one whose sidecar caps.
+const SIDECAR_LINE_BYTES: usize = 256 * 1024;
+/// The sidecar's per-line character bound (`modal_sidecar.py`
+/// `STREAM_LINE_CHARS`). Wider than [`STREAM_LINE_MAX_CHARS`] on purpose: the
+/// host classifies a whole line for secrets before truncating it for display,
+/// so the window the classifier sees has to be wider than the display bound.
+const SIDECAR_STREAM_LINE_CHARS: usize = 20_000;
+/// The classifier's window must be wider than the display bound, or
+/// [`redact_streamed_log_line`] never sees a secret name the display bound cut
+/// off.
+const _: () = assert!(SIDECAR_STREAM_LINE_CHARS > STREAM_LINE_MAX_CHARS);
+/// A conforming sidecar's longest line must fit inside the raw byte cap even
+/// when every one of its characters escapes to `\uXXXX`, or a legitimate line
+/// gets cut and stops parsing as JSON.
+const _: () = assert!(SIDECAR_LINE_BYTES > SIDECAR_STREAM_LINE_CHARS * 6 + 1_024);
 /// Provider token prefixes that identify a credential by shape, not by name.
-/// Modal (`ak-`/`as-`), GitHub, OpenAI-style, Slack, `DigitalOcean`, and `eyJ`
-/// — the base64url of `{"`, which is how every JWT header starts.
-const TOKEN_PREFIXES: [&str; 12] = [
+/// Modal (`ak-`/`as-`), GitHub, OpenAI-style (`sk-`), Stripe/WorkOS-style
+/// (`sk_`/`rk_`), npm, AWS access-key ids, `GitLab`, Slack, `DigitalOcean`, and
+/// `eyJ` — the base64url of `{"`, which is how every JWT header starts.
+///
+/// `sk_` earns its place separately from `sk-`: `WORKOS_API_KEY` is the first
+/// entry of [`SECRET_ALLOWLIST`], so its live value is injected into every
+/// hosted sandbox, and `stack exec -- printenv WORKOS_API_KEY` prints exactly
+/// that shape. So does `NPM_TOKEN` (`npm_`).
+const TOKEN_PREFIXES: &[&str] = &[
     "ak-",
     "as-",
     "ghp_",
@@ -69,11 +121,23 @@ const TOKEN_PREFIXES: [&str; 12] = [
     "ghs_",
     "github_pat_",
     "sk-",
+    "sk_",
+    "rk_",
+    "npm_",
+    "glpat-",
+    "AKIA",
+    "ASIA",
     "xoxb-",
     "xoxp-",
     "dop_v1_",
     "eyJ",
 ];
+/// Receives one already-redacted line of remote output as it arrives.
+///
+/// Deliberately infallible: a caller whose own write fails records that itself
+/// and keeps draining, because abandoning the pipe mid-verb would leave the
+/// sidecar — and the remote command behind it — running unattended.
+pub type StreamSink<'a> = &'a mut (dyn FnMut(&str, &str) + Send);
 
 /// Minimum length of a bare alphanumeric run treated as a credential by
 /// entropy alone. The launcher's own generated values are the floor this has to
@@ -84,31 +148,44 @@ const HIGH_ENTROPY_MIN_CHARS: usize = 32;
 /// Punctuation stripped from both ends of a token before it is classified, and
 /// put back afterwards: `(PEPPER_API_URL=…)` must not lose its parenthesis just
 /// because the value inside it was masked.
-const TOKEN_TRIM: [char; 7] = ['"', '\'', '(', ')', ',', ';', '`'];
+///
+/// JSON and array delimiters are in the set because a command's own output is
+/// as likely to be a config dump or an API response as an env pair, and
+/// `{"password":` has to reach the classifier as the same shape `password=`
+/// does.
+const TOKEN_TRIM: [char; 11] = ['"', '\'', '(', ')', ',', ';', '`', '{', '}', '[', ']'];
 
 /// Header and banner names whose credential is the **next** whitespace-separated
 /// token rather than part of the same one.
 ///
 /// A closed list rather than [`name_is_secret_ish`]: this rule masks a token
 /// purely because of the word before it, so a loose match here would eat the
-/// word after every ordinary `[supervisor] session: starting` diagnostic. These
+/// word after every ordinary `[supervisor] session: starting` diagnostic — and,
+/// on a command's own output, the `PASSED` after `test_authorization:`. These
 /// are the shapes that actually appear in the surfaces repobox streams — HTTP
-/// request/response headers in `nginx-access.log` and `nginx.log`, and the
-/// `MinIO` startup banner in `minio.log`.
+/// request/response headers in `nginx-access.log` and `nginx.log`, the `MinIO`
+/// startup banner in `minio.log`, and the JSON an exec'd command prints.
+///
+/// Stored with `-` and `_` already removed, and matched against a name
+/// normalized the same way: `X-Api-Key:` on the wire, `api_key` in a JSON dump
+/// and `apikey` in a banner are one name, and listing all three spellings of
+/// each is how one of them gets forgotten. Normalizing does not loosen the
+/// match — it is still equality, so `test_authorization` (`testauthorization`)
+/// still does not introduce anything.
 const CREDENTIAL_INTRODUCERS: [&str; 13] = [
     "accesskey",
     "apikey",
-    "api-key",
     "authorization",
     "cookie",
     "passwd",
     "password",
-    "proxy-authorization",
+    "proxyauthorization",
     "rootpass",
     "rootuser",
     "secretkey",
-    "set-cookie",
-    "x-api-key",
+    "setcookie",
+    "xapikey",
+    "xauthtoken",
 ];
 
 /// Allowlisted names that carry no credential material at all: two service
@@ -172,6 +249,17 @@ async fn invoke_with_secret_file_within(
     secret_file: Option<&Path>,
     deadline: Duration,
 ) -> Result<serde_json::Value> {
+    invoke_uncorrected(verb, request, secret_file, deadline)
+        .await
+        .map_err(|error| retarget_suggestion(error, verb))
+}
+
+async fn invoke_uncorrected(
+    verb: &str,
+    request: &serde_json::Value,
+    secret_file: Option<&Path>,
+    deadline: Duration,
+) -> Result<serde_json::Value> {
     let payload = serde_json::to_vec(request).map_err(|error| {
         RepoboxError::new(
             ErrorKind::Runtime,
@@ -195,19 +283,82 @@ async fn invoke_with_secret_file_within(
     result
 }
 
-/// How long the sidecar may run before the child is killed and the call fails.
-pub(crate) fn sidecar_deadline(verb: &str) -> Duration {
-    let default = if verb == "create" {
-        CREATE_TIMEOUT_SECONDS
-    } else {
-        CONTROL_TIMEOUT_SECONDS
-    };
-    let seconds = std::env::var(SIDECAR_TIMEOUT_ENV)
+/// Re-aim a sidecar failure's recovery guidance at the verb that raised it.
+///
+/// `exec` shares `hosted_sidecar_timeout`, `hosted_sidecar_failed`, and
+/// `hosted_sdk_unavailable` with `create`, whose catalog suggestions tell an
+/// agent to clear the record a failed launch left behind and retry the launch.
+/// A failed `exec` leaves nothing behind — the sandbox it ran in is live and
+/// still recorded — so that advice destroys a working stack and then loops into
+/// `hosted_stack_active`. One choke point, so no error site can forget.
+fn retarget_suggestion(error: RepoboxError, verb: &str) -> RepoboxError {
+    if verb != "exec" {
+        return error;
+    }
+    match StackErrorCode::from_code(&error.code).and_then(StackErrorCode::exec_suggestion) {
+        Some(suggestion) => error.with_suggestion(suggestion),
+        None => error,
+    }
+}
+
+/// A positive whole-second override read from `name`, if there is one.
+fn configured_seconds(name: &str) -> Option<u64> {
+    std::env::var(name)
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .filter(|seconds| *seconds > 0)
-        .unwrap_or(default);
+}
+
+/// The operator override, or `default` when it is absent, non-numeric, or zero.
+fn configured_deadline_seconds(default: u64) -> u64 {
+    configured_seconds(SIDECAR_TIMEOUT_ENV).unwrap_or(default)
+}
+
+/// The budget handed to the *remote* process for `exec`.
+///
+/// A caller's own command has nothing to do with a cold image bake, so it gets
+/// its own override. On the shared variable alone, an operator who lowered it
+/// to fail a hung launch fast silently capped every hosted test suite, and one
+/// who raised it for a bake raised every caller's command with it. The shared
+/// variable stays the fallback so an existing setting keeps working.
+pub(crate) fn exec_remote_timeout_seconds() -> u64 {
+    configured_seconds(EXEC_TIMEOUT_ENV)
+        .or_else(|| configured_seconds(SIDECAR_TIMEOUT_ENV))
+        .unwrap_or(EXEC_TIMEOUT_SECONDS)
+}
+
+/// How long the sidecar may run before the child is killed and the call fails.
+///
+/// Two overrides, two concerns, and they compose rather than compete: the
+/// shared `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS` bounds how long *this host*
+/// waits on a sidecar process, while `exec` derives its host deadline from the
+/// budget the **remote** command carries ([`exec_remote_timeout_seconds`]) so
+/// the remote side always times out first. [`status_liveness_deadline`] is the
+/// third case: a read surface takes the *minimum* of the control deadline and
+/// its own ceiling, so an operator can tighten it but never unbound it.
+pub(crate) fn sidecar_deadline(verb: &str) -> Duration {
+    let seconds = match verb {
+        "create" => configured_deadline_seconds(CREATE_TIMEOUT_SECONDS),
+        "exec" => {
+            let budget = exec_remote_timeout_seconds();
+            budget.saturating_add(budget.min(EXEC_DEADLINE_GRACE_SECONDS))
+        }
+        _ => configured_deadline_seconds(CONTROL_TIMEOUT_SECONDS),
+    };
     Duration::from_secs(seconds)
+}
+
+/// The environment variable that actually governs `verb`'s deadline.
+///
+/// Named in the timeout message rather than assuming the shared one: `exec` has
+/// its own budget, and pointing a caller at `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS`
+/// would have them raise the *launch* budget to make a test suite fit.
+fn timeout_override_env(verb: &str) -> &'static str {
+    if verb == "exec" {
+        EXEC_TIMEOUT_ENV
+    } else {
+        SIDECAR_TIMEOUT_ENV
+    }
 }
 
 /// The bound a read surface's liveness poll runs under.
@@ -278,16 +429,27 @@ pub(crate) fn redact_sidecar_stderr(raw: &str) -> String {
 /// whole; every surviving line is masked by *shape*, which is what catches the
 /// values a name list cannot see (`AuthError: token ak-…` names nothing).
 ///
-/// Hosted `stack logs` sends every streamed line through this rather than
-/// growing a second redactor: the sandbox's `supervisor.log` is the certified
-/// entrypoint's own stdout, which prints environment composition, `psql`
-/// invocations and `MinIO` startup banners, so it is exactly the surface a
-/// second, weaker implementation would leak from.
+/// Hosted `stack logs` and hosted `stack exec` both send every streamed line
+/// through this rather than growing a second redactor. The sandbox's
+/// `supervisor.log` is the certified entrypoint's own stdout, which prints
+/// environment composition, `psql` invocations and `MinIO` startup banners; a
+/// command's own output is a config dump, an API response, or a failing
+/// assertion diff. Both are exactly the surface a second, weaker implementation
+/// would leak from, and the two lanes that built them each found shapes the
+/// other had not — so there is one implementation carrying both sets.
 ///
 /// What this is **not**: a literal-value redactor. It never sees the launch's
 /// resolved bundle, so it recognizes credentials by name-adjacency and by
-/// shape, not by comparing against the values that were injected. ADR 0001 §17
-/// A5 records that deviation and what it costs.
+/// shape, not by comparing against the values that were injected. That is not
+/// an oversight on the exec path either: materializing the host's bundle to
+/// build a value-based redactor would re-create the exact defect the hosted
+/// audit found, a `stack exec` carrying the full preprod bundle.
+///
+/// So it is **best-effort by shape**, with one stated cost: a bare value that
+/// no rule recognizes — an AWS *secret* access key, a `SESSION_COOKIE_PASSWORD`
+/// whose name is not next to it, a PEM body — survives. ADR 0001 §17 records
+/// the deviation, and the agent contract tells agents the consequence: do not
+/// `exec` a command whose job is to print a secret value.
 pub(crate) fn redact_log_line(line: &str) -> String {
     if line_names_a_secret(line) {
         return REDACTED_LINE.to_owned();
@@ -295,12 +457,16 @@ pub(crate) fn redact_log_line(line: &str) -> String {
     redact_secret_values(line)
 }
 
-/// One sandbox log line, capped and redacted, ready to put on the wire.
+/// One line leaving a sandbox, redacted and then capped, ready for the wire.
+///
+/// Used by `stack logs` and by `stack exec` alike: the cap is the same number
+/// for both, and it is applied to the *redacted* text. Classifying and masking
+/// the whole line before bounding it is load-bearing — truncating first
+/// disabled the drop-whole layer for exactly the lines that most needed it, a
+/// config dump whose value appears early and whose `DATABASE_URL` appears past
+/// the bound, which kept the value and lost the name that would have dropped it.
 pub(crate) fn redact_streamed_log_line(line: &str) -> String {
-    if line_names_a_secret(line) {
-        return REDACTED_LINE.to_owned();
-    }
-    redact_log_line(&truncate_chars(line, LOG_LINE_MAX_CHARS))
+    truncate_chars(&redact_log_line(line), STREAM_LINE_MAX_CHARS)
 }
 
 /// Mask credential-shaped values inside a single diagnostic string.
@@ -341,7 +507,7 @@ pub(crate) fn redact_secret_values(text: &str) -> String {
                 output.push_str(token);
                 continue;
             }
-            output.push_str(REDACTED_CREDENTIAL);
+            output.push_str(&mask_introduced_value(token));
             expecting_credential = false;
             continue;
         }
@@ -349,6 +515,26 @@ pub(crate) fn redact_secret_values(text: &str) -> String {
         expecting_credential = token_introduces_a_credential(token);
     }
     output
+}
+
+/// Mask a value the previous token introduced, keeping the structural
+/// punctuation around it so the surrounding JSON still reads.
+///
+/// A command's own output is as likely to be a config dump as a header line,
+/// and `"password": "hunter2",` has to come back as `"password": "…",` rather
+/// than losing the quote and the comma that make the rest of the object parse.
+fn mask_introduced_value(token: &str) -> String {
+    let lead = token.len() - token.trim_start_matches(TOKEN_TRIM).len();
+    let trail = token.len() - token.trim_end_matches(TOKEN_TRIM).len();
+    if lead + trail >= token.len() {
+        // Punctuation only: `"password": {` has no value to mask here.
+        return token.to_owned();
+    }
+    format!(
+        "{}{REDACTED_CREDENTIAL}{}",
+        &token[..lead],
+        &token[token.len() - trail..]
+    )
 }
 
 fn redact_secret_token(token: &str) -> String {
@@ -450,6 +636,10 @@ fn is_high_entropy_value(bare: &str) -> bool {
 }
 
 /// Whether this token's credential is the *next* token.
+///
+/// The name is trimmed again *after* the separator comes off, because JSON
+/// writes the same thing as `"password":` — one token whose punctuation sits on
+/// both sides of the quote the separator hides.
 fn token_introduces_a_credential(token: &str) -> bool {
     let bare = token.trim_matches(TOKEN_TRIM);
     if is_auth_scheme(bare) {
@@ -458,7 +648,13 @@ fn token_introduces_a_credential(token: &str) -> bool {
     let Some(name) = bare.strip_suffix([':', '=']) else {
         return false;
     };
-    CREDENTIAL_INTRODUCERS.contains(&name.to_ascii_lowercase().as_str())
+    let name = name
+        .trim_matches(TOKEN_TRIM)
+        .chars()
+        .filter(|character| *character != '-' && *character != '_')
+        .flat_map(char::to_lowercase)
+        .collect::<String>();
+    CREDENTIAL_INTRODUCERS.contains(&name.as_str())
 }
 
 /// An HTTP auth scheme word, which sits between the header and its credential.
@@ -657,6 +853,62 @@ impl Drop for SidecarProcessGroup {
     }
 }
 
+/// Read one `\n`-terminated line into `line`, keeping at most `limit` bytes.
+///
+/// `tokio::io::Lines::next_line` grows a `String` with no cap, so one remote
+/// line — `stack exec -- cat dist/bundle.js` on a minified artifact — became
+/// one unbounded host allocation, and [`redact_streamed_log_line`]'s character
+/// bound only applied once that line, its `serde_json::Value`, and an owned
+/// copy were already resident. Worst for `exec`, where the output is
+/// caller-controlled and the budget is an hour, but `logs` reads the same
+/// remote-controlled bytes, so both streaming verbs read through this.
+///
+/// Bytes past the cap are consumed and dropped rather than buffered, so the
+/// line still ends where the sidecar ended it and the *next* line is read from
+/// the right place. Returns `None` at end of input, otherwise whether the line
+/// lost bytes to the cap — a caller must not parse a cut line, and must not
+/// mistake one for the structured response.
+async fn read_capped_line<R>(
+    reader: &mut R,
+    limit: usize,
+    line: &mut Vec<u8>,
+) -> std::io::Result<Option<bool>>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt as _;
+
+    line.clear();
+    let mut read_anything = false;
+    let mut truncated = false;
+    loop {
+        let (consumed, complete) = {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                // A last line with no trailing newline is still a line.
+                return Ok(read_anything.then_some(truncated));
+            }
+            read_anything = true;
+            let newline = available.iter().position(|byte| *byte == b'\n');
+            let end = newline.unwrap_or(available.len());
+            truncated |= append_capped(line, &available[..end], limit);
+            (newline.map_or(end, |index| index + 1), newline.is_some())
+        };
+        reader.consume(consumed);
+        if complete {
+            return Ok(Some(truncated));
+        }
+    }
+}
+
+/// Append what fits, report whether anything did not.
+fn append_capped(buffer: &mut Vec<u8>, chunk: &[u8], limit: usize) -> bool {
+    let room = limit.saturating_sub(buffer.len());
+    let kept = room.min(chunk.len());
+    buffer.extend_from_slice(&chunk[..kept]);
+    kept < chunk.len()
+}
+
 /// `Child::wait_with_output` by reference.
 ///
 /// The owned version consumes the child, which would leave the timeout path
@@ -730,8 +982,9 @@ async fn run_sidecar(
         }
         let _ = child.kill().await;
         return Err(StackErrorCode::HostedSidecarTimeout.error(format!(
-            "the Modal sidecar did not finish `{verb}` within {}s and its process group was killed; set `{SIDECAR_TIMEOUT_ENV}` to allow longer",
-            deadline.as_secs()
+            "the Modal sidecar did not finish `{verb}` within {}s and its process group was killed; set `{}` to allow longer",
+            deadline.as_secs(),
+            timeout_override_env(verb)
         )));
     };
     let output = waited?;
@@ -786,6 +1039,12 @@ async fn run_sidecar(
 /// while the sandbox is still writing them. This reads stdout incrementally and
 /// hands each parsed object to `on_event` as it arrives.
 ///
+/// One streaming engine for both streaming verbs. `logs` and `exec` differ in
+/// what their events *mean* — a log line versus a command's output line plus a
+/// final `result` — but not in how the bytes are read, bounded, cancelled, or
+/// turned into a catalog failure, and two implementations of that would be two
+/// cancel semantics and two line bounds waiting to drift.
+///
 /// `keep_stdin_open` is the follow-cancel channel ADR 0001 §11 asks for. The
 /// sidecar reads its request as one line and then treats the rest of stdin as a
 /// cancel signal: closing this pipe makes it `terminate()` the **remote** exec
@@ -801,6 +1060,30 @@ async fn run_sidecar(
 /// cancel the remote exec and exit on its own, and only a sidecar that ignores
 /// that is signalled.
 pub(crate) async fn invoke_streaming<F, C>(
+    verb: &str,
+    request: &serde_json::Value,
+    keep_stdin_open: bool,
+    deadline: Option<Duration>,
+    interrupt: C,
+    on_event: F,
+) -> Result<StreamOutcome>
+where
+    F: FnMut(&serde_json::Value) -> Result<()>,
+    C: std::future::Future<Output = ()>,
+{
+    invoke_streaming_uncorrected(
+        verb,
+        request,
+        keep_stdin_open,
+        deadline,
+        interrupt,
+        on_event,
+    )
+    .await
+    .map_err(|error| retarget_suggestion(error, verb))
+}
+
+async fn invoke_streaming_uncorrected<F, C>(
     verb: &str,
     request: &serde_json::Value,
     keep_stdin_open: bool,
@@ -892,8 +1175,9 @@ where
         let _ = child.kill().await;
         capture.abort();
         return Err(StackErrorCode::HostedSidecarTimeout.error(format!(
-            "the Modal sidecar did not finish `{verb}` within {}s and its process group was killed; set `{SIDECAR_TIMEOUT_ENV}` to allow longer",
-            deadline.map_or(0, |deadline| deadline.as_secs())
+            "the Modal sidecar did not finish `{verb}` within {}s and its process group was killed; set `{}` to allow longer",
+            deadline.map_or(0, |deadline| deadline.as_secs()),
+            timeout_override_env(verb)
         )));
     }
     let interrupted = matches!(ending, StreamEnd::Interrupted);
@@ -980,20 +1264,36 @@ async fn stream_sidecar<F>(
 where
     F: FnMut(&serde_json::Value) -> Result<()>,
 {
-    use tokio::io::AsyncBufReadExt as _;
-
     let Some(stdout) = stdout else {
         return Err(StackErrorCode::HostedSdkUnavailable
             .error(format!("the Modal sidecar produced no stdout for `{verb}`")));
     };
-    let mut lines = tokio::io::BufReader::new(stdout).lines();
-    while let Some(line) = lines.next_line().await? {
+    let mut reader = tokio::io::BufReader::new(stdout);
+    let mut raw = Vec::new();
+    while let Some(truncated) = read_capped_line(&mut reader, SIDECAR_LINE_BYTES, &mut raw).await? {
+        if truncated {
+            // A cut line is not JSON any more. Saying so on the stream is the
+            // honest answer: silently dropping it would either lose a line the
+            // caller asked for or let a fragment masquerade as the structured
+            // response, which is how a lost line becomes a reported success.
+            progress.events.set(progress.events.get().saturating_add(1));
+            on_event(&serde_json::json!({
+                "ok": true,
+                "verb": verb,
+                "event": "line",
+                "stream": "stderr",
+                "line": "[sidecar: one line exceeded the host's line bound and was dropped]",
+            }))?;
+            continue;
+        }
+        let line = String::from_utf8_lossy(&raw);
+        let line = line.trim_end_matches('\r');
         if line.trim().is_empty() {
             continue;
         }
         // Non-JSON noise on stdout is ignored rather than fatal: it proves the
         // script ran, and a warning printed by `uv` must not end a follow.
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
         progress.events.set(progress.events.get().saturating_add(1));
@@ -1158,11 +1458,12 @@ fn sidecar_cache_error(error: std::io::Error) -> repobox_core::RepoboxError {
 mod tests {
     use super::{
         CONTROL_TIMEOUT_SECONDS, CREATE_TIMEOUT_SECONDS, EMBEDDED_IMAGE, EMBEDDED_SIDECAR,
-        LOG_LINE_MAX_CHARS, REDACTED_LINE, STATUS_LIVENESS_TIMEOUT_SECONDS, STDERR_TAIL_CHARS,
-        STDERR_TAIL_LINE_CHARS, STDERR_TAIL_LINES, materialize_embedded_sidecar,
-        redact_secret_values, redact_sidecar_stderr, redact_streamed_log_line,
-        resolve_sidecar_script, resolve_sidecar_script_from, sidecar_deadline,
-        status_liveness_deadline,
+        EXEC_DEADLINE_GRACE_SECONDS, EXEC_TIMEOUT_SECONDS, REDACTED_LINE, SIDECAR_LINE_BYTES,
+        SIDECAR_STREAM_LINE_CHARS, STATUS_LIVENESS_TIMEOUT_SECONDS, STDERR_TAIL_CHARS,
+        STDERR_TAIL_LINE_CHARS, STDERR_TAIL_LINES, STREAM_LINE_MAX_CHARS,
+        materialize_embedded_sidecar, read_capped_line, redact_secret_values,
+        redact_sidecar_stderr, redact_streamed_log_line, resolve_sidecar_script,
+        resolve_sidecar_script_from, sidecar_deadline, status_liveness_deadline,
     };
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -1480,11 +1781,14 @@ mod tests {
 
     /// A runaway line is capped rather than passed through, and the cap is far
     /// wider than the stderr tail's: a real traceback frame must survive.
+    ///
+    /// One cap for a log line and for a command's own output line, because one
+    /// function bounds both.
     #[test]
-    fn a_runaway_log_line_is_capped_at_the_log_limit_not_the_stderr_limit() {
-        let long = "x".repeat(LOG_LINE_MAX_CHARS * 2);
+    fn a_runaway_streamed_line_is_capped_at_the_stream_limit_not_the_stderr_limit() {
+        let long = "x".repeat(STREAM_LINE_MAX_CHARS * 2);
         let capped = redact_streamed_log_line(&long);
-        assert_eq!(capped.chars().count(), LOG_LINE_MAX_CHARS + 1);
+        assert_eq!(capped.chars().count(), STREAM_LINE_MAX_CHARS + 1);
         assert!(capped.ends_with('…'));
         let frame = format!(
             "  File \"/workspace/app.py\", line 41, in {}",
@@ -1504,6 +1808,12 @@ mod tests {
             sidecar_deadline("create").as_secs(),
             CREATE_TIMEOUT_SECONDS,
             "a cold image bake needs the ADR's generous budget"
+        );
+        assert_eq!(
+            sidecar_deadline("exec").as_secs(),
+            EXEC_TIMEOUT_SECONDS + EXEC_DEADLINE_GRACE_SECONDS,
+            "the host outlives the remote deadline by the grace window, so a hung \
+             command produces a structured failure instead of a bare SIGKILL"
         );
         assert_eq!(
             sidecar_deadline("terminate").as_secs(),
@@ -1558,5 +1868,279 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
             .count();
         assert_eq!(leftovers, 0);
+    }
+
+    /// Remote output is what the caller asked for, so the stream redactor keeps
+    /// the line's own whitespace — unlike the stderr tail, which is a one-line
+    /// diagnostic embedded in an envelope.
+    #[test]
+    fn stream_lines_keep_their_layout_while_values_are_masked() {
+        assert_eq!(
+            redact_streamed_log_line("    FAILED  tests/test_api.py::test_login   - 1 error"),
+            "    FAILED  tests/test_api.py::test_login   - 1 error"
+        );
+        assert_eq!(
+            redact_streamed_log_line("\tAuthError: token ghp_averyrealgithubtokenvalue rejected"),
+            "\tAuthError: token [redacted: token] rejected"
+        );
+        assert_eq!(redact_streamed_log_line(""), "");
+        assert_eq!(redact_streamed_log_line("   "), "   ");
+    }
+
+    /// A line that stands a credential name next to a value is dropped whole,
+    /// on a command's own output exactly as on a log line. `printenv NAME`
+    /// prints a bare value the name list cannot see, so the two layers are not
+    /// interchangeable and both have to be on this path.
+    #[test]
+    fn stream_lines_that_assign_a_secret_a_value_are_dropped_whole() {
+        for line in [
+            "GITHUB_TOKEN=ghp-canary-value",
+            "connecting to postgresql://user:p4ssw0rd-canary@host:5432/db",
+            "https://admin:hunter2@gateway.example/z",
+            "SESSION_COOKIE_PASSWORD: canary-value",
+        ] {
+            assert_eq!(
+                redact_streamed_log_line(line),
+                REDACTED_LINE,
+                "{line} was not dropped"
+            );
+        }
+        // A *mention* is not an assignment. This is the same rule the supervisor
+        // diagnostics rely on, and it is why a caller's own `grep DATABASE_URL`
+        // still shows them which file matched.
+        for line in ["DATABASE_URL is set", "SESSION_COOKIE_PASSWORD loaded"] {
+            assert_eq!(redact_streamed_log_line(line), line, "{line} was dropped");
+        }
+    }
+
+    /// One pathological line must not become unbounded memory in the caller.
+    #[test]
+    fn stream_lines_are_bounded() {
+        let redacted = redact_streamed_log_line(&"z".repeat(STREAM_LINE_MAX_CHARS * 3));
+        assert_eq!(redacted.chars().count(), STREAM_LINE_MAX_CHARS + 1);
+        assert!(redacted.ends_with('…'));
+    }
+
+    /// The bound must not disable the drop-whole layer. Truncating before
+    /// classifying meant a line whose value appeared early and whose secret
+    /// *name* appeared past the bound kept the value and lost the name — the
+    /// single-line config dump is exactly that shape.
+    #[test]
+    fn a_secret_name_past_the_bound_still_drops_the_whole_line() {
+        let line = format!(
+            "leakvalue-CANARY-abc123 {} GITHUB_TOKEN=ghp-canary",
+            "x".repeat(STREAM_LINE_MAX_CHARS + 1_000)
+        );
+        assert_eq!(redact_streamed_log_line(&line), REDACTED_LINE);
+        // The surviving-line path is still bounded.
+        let harmless = format!("value {}", "x".repeat(STREAM_LINE_MAX_CHARS + 1_000));
+        assert_eq!(
+            redact_streamed_log_line(&harmless).chars().count(),
+            STREAM_LINE_MAX_CHARS + 1
+        );
+    }
+
+    /// A name list cannot see a bare value, and the value shapes that actually
+    /// live in a hosted sandbox are wider than the Modal/GitHub/Slack set the
+    /// stderr tail was written for. `WORKOS_API_KEY` is the first entry of the
+    /// hosted allowlist, so `printenv WORKOS_API_KEY` prints an `sk_` value
+    /// into the transcript; `NPM_TOKEN` prints an `npm_` one.
+    /// Each shape is **assembled** from its provider prefix and a body that says
+    /// out loud it is not a key, rather than written as one literal.
+    ///
+    /// A literal in the shape of a live provider key is the exact thing this
+    /// repository's own `gitleaks` gate is built to find, and it scans history,
+    /// so a fixture written the obvious way fails the gate on every commit
+    /// forever after. The fix is not to allowlist the file — an allowlisted path
+    /// is where a real leak hides later — but to stop putting a key-shaped
+    /// literal in the tree at all. Nothing about the rule under test moves:
+    /// [`redact_secret_token`] sees the assembled string, which is the same
+    /// bytes a sandbox would have printed.
+    #[test]
+    fn provider_token_shapes_cover_the_keys_this_sandbox_actually_holds() {
+        for (context, prefix, body) in [
+            // `WORKOS_API_KEY` is the first entry of the hosted allowlist, so
+            // `printenv WORKOS_API_KEY` prints this shape into a transcript.
+            ("printenv says", "sk_", "test_EXAMPLE_workos_value_12345"),
+            ("registry auth", "npm_", "EXAMPLEregistrytokennotreal0123"),
+            ("aws id", "AKIA", "EXAMPLE7NOTAREALKEYID"),
+            ("sts id", "ASIA", "EXAMPLE7NOTAREALKEYID"),
+            ("stripe", "rk_", "live_EXAMPLErestrictedkeynotreal"),
+            ("gitlab", "glpat-", "EXAMPLEgitlabtokennotreal01"),
+        ] {
+            let value = format!("{prefix}{body}");
+            let line = format!("{context} {value} rejected");
+            let redacted = redact_streamed_log_line(&line);
+            assert!(!redacted.contains(body), "{body} survived: {redacted}");
+            assert!(
+                redacted.contains("[redacted: token]"),
+                "{line} was not masked: {redacted}"
+            );
+        }
+        // Ordinary uppercase prose must not be mistaken for an AWS key id.
+        assert_eq!(redact_streamed_log_line("ASIA REGION"), "ASIA REGION");
+    }
+
+    /// `NAME=value` is the env-pair shape; `"name": "value"` is the shape the
+    /// same output takes the moment a command prints JSON — a config dump, an
+    /// API response, `jq`, a failing assertion diff. The whitespace tokenizer
+    /// cannot see the second one, because the separator ends the token.
+    #[test]
+    fn json_and_yaml_name_value_pairs_are_masked_too() {
+        // The structural punctuation around the value survives, so the line
+        // still reads as the JSON the command printed.
+        assert_eq!(
+            redact_streamed_log_line(r#"  {"db": {"password": "EXAMPLE-NOT-A-SECRET"}}"#),
+            r#"  {"db": {"password": "[redacted: credential]"}}"#
+        );
+        assert_eq!(
+            redact_streamed_log_line(r#"{"api_key": "sekrit-canary", "host": "db.example"}"#),
+            r#"{"api_key": "[redacted: credential]", "host": "db.example"}"#
+        );
+        // The value-side rule still applies to the tokens a name did not claim.
+        assert_eq!(
+            redact_streamed_log_line(r#"{"note": "fine", "count": 3}"#),
+            r#"{"note": "fine", "count": 3}"#
+        );
+    }
+
+    /// A JWT and a session cookie carry no provider prefix, so the value layer
+    /// is blind to them and the header name is the only signal. `curl -v`, an
+    /// HTTP debug log, and a failing request dump all print one.
+    ///
+    /// The whole line is *not* dropped for it. Both lanes wanted this covered
+    /// and reached different answers; masking the value is the stronger one,
+    /// because a dropped line takes the request that failed with it, and the
+    /// credential is gone either way.
+    #[test]
+    fn credential_bearing_headers_mask_the_value_and_keep_the_line() {
+        for (line, expected) in [
+            (
+                "> Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.canarypayloadvalue.sigcanary",
+                "> Authorization: Bearer [redacted: credential]",
+            ),
+            (
+                "  authorization: Basic Y2FuYXJ5OnNlY3JldA==",
+                "  authorization: Basic [redacted: credential]",
+            ),
+            (
+                "x-api-key: canary-api-key-value",
+                "x-api-key: [redacted: credential]",
+            ),
+            (
+                "x-auth-token: canary-opaque-session",
+                "x-auth-token: [redacted: credential]",
+            ),
+            (
+                "Proxy-Authorization: Bearer canary",
+                "Proxy-Authorization: Bearer [redacted: credential]",
+            ),
+        ] {
+            assert_eq!(redact_streamed_log_line(line), expected, "{line}");
+        }
+        // The word alone is not a header, and eating the word after it would
+        // silently rewrite a caller's own test results — which is its own kind
+        // of dishonesty, and the reason the introducer list is closed.
+        for line in [
+            "authorization failed for user",
+            "tests/test_auth.py::test_authorization: PASSED",
+            "  x-api-keyring: rotated",
+        ] {
+            assert_eq!(redact_streamed_log_line(line), line, "{line} was altered");
+        }
+    }
+
+    /// One remote line must cost this process the cap, not the line. The
+    /// emitted bound alone did not do that: the whole line was resident before
+    /// anything truncated it, and `exec` is the one verb whose output is
+    /// caller-controlled on an hour-long budget.
+    #[tokio::test]
+    async fn one_enormous_line_costs_the_cap_and_not_the_line() {
+        let mut input = "x".repeat(4 * 1024 * 1024).into_bytes();
+        input.push(b'\n');
+        input.extend_from_slice(b"after\n");
+        let mut reader = tokio::io::BufReader::new(input.as_slice());
+        let mut line = Vec::new();
+
+        assert_eq!(
+            read_capped_line(&mut reader, 1_024, &mut line)
+                .await
+                .unwrap(),
+            Some(true),
+            "a cut line must report that it lost bytes"
+        );
+        assert_eq!(line.len(), 1_024, "the line was buffered past its cap");
+        assert!(line.capacity() < 4 * 1024 * 1024);
+
+        // The remainder was consumed, not left to corrupt the next line: the
+        // structured response is read off this same stream.
+        assert_eq!(
+            read_capped_line(&mut reader, 1_024, &mut line)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(line, b"after");
+        assert_eq!(
+            read_capped_line(&mut reader, 1_024, &mut line)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    /// Lines shorter than the cap survive whole, including a final line with no
+    /// trailing newline (which is what a killed sidecar leaves behind).
+    #[tokio::test]
+    async fn capped_reads_preserve_ordinary_lines() {
+        let mut reader = tokio::io::BufReader::new(&b"one\r\ntwo\n\nthree"[..]);
+        let mut line = Vec::new();
+        let mut seen = Vec::new();
+        while let Some(truncated) = read_capped_line(&mut reader, SIDECAR_LINE_BYTES, &mut line)
+            .await
+            .unwrap()
+        {
+            assert!(!truncated);
+            seen.push(
+                String::from_utf8_lossy(&line)
+                    .trim_end_matches('\r')
+                    .to_owned(),
+            );
+        }
+        assert_eq!(seen, ["one", "two", "", "three"]);
+    }
+
+    /// The sidecar's own per-line bound and this crate's must stay in step: the
+    /// byte cap has to hold the JSON encoding of a line the sidecar will emit,
+    /// even when every character escapes, or a legitimate line gets cut and
+    /// stops parsing as JSON.
+    #[test]
+    fn the_two_line_bounds_agree_with_the_python_sidecar() {
+        let declared = EMBEDDED_SIDECAR
+            .lines()
+            .find_map(|line| line.strip_prefix("STREAM_LINE_CHARS = "))
+            .expect("the sidecar declares its per-line bound")
+            .replace('_', "")
+            .parse::<usize>()
+            .expect("the sidecar's line bound is a number");
+        assert_eq!(
+            declared, SIDECAR_STREAM_LINE_CHARS,
+            "the sidecar's line bound and this crate's view of it drifted"
+        );
+        // The two ordering invariants are compile-time assertions beside the
+        // constants; this test is the cross-language half they cannot cover.
+    }
+
+    /// The deferral must not swallow a diagnostic: `AuthError:` names nothing.
+    #[test]
+    fn ordinary_colon_terminated_words_do_not_defer() {
+        assert_eq!(
+            redact_streamed_log_line("AuthError: token ghp_averyrealgithubtokenvalue rejected"),
+            "AuthError: token [redacted: token] rejected"
+        );
+        assert_eq!(
+            redact_streamed_log_line("FAILED: tests/test_api.py::test_login"),
+            "FAILED: tests/test_api.py::test_login"
+        );
     }
 }
