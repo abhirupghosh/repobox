@@ -29,8 +29,9 @@ const CONTROL_TIMEOUT_SECONDS: u64 = 300;
 /// describes it. Same `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS` override.
 const EXEC_TIMEOUT_SECONDS: u64 = 3_600;
 /// The *remote* process carries the exec budget itself
-/// (`Sandbox.exec(timeout=…)`), so a sidecar this host kills cannot leave the
-/// command running in a billed sandbox. The host's own deadline is that budget
+/// (`Sandbox.exec(timeout=…)`), which bounds how long a command can keep
+/// running in a billed sandbox after this host kills the sidecar — killing the
+/// sidecar does not itself cancel `sandbox.exec`. The host's own deadline is that budget
 /// plus a grace window, so the remote side times out first and the sidecar
 /// still reports a structured failure instead of dying to a `SIGKILL` that
 /// says nothing. The grace never exceeds the budget, so a deliberately tiny
