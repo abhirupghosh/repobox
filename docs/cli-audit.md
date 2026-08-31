@@ -17,7 +17,7 @@ $ scripts/audit-help.sh
 All command help pages include concrete examples.
 
 $ target/debug/repobox --json --version | jq -r '.command + " " + .data.version'
-version 0.2.0 (<12-char git sha>)
+version 0.3.0 (<12-char git sha>)
 
 $ repobox auth login --json --no-input --no-browser
 {"schema_version":1,"event":"auth_pending","data":{"status":"pending","method":"browser_oauth","verification_url":"https://...","user_code":"...","browser_opened":false,"expires_in_seconds":300}}

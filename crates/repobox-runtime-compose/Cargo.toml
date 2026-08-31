@@ -11,8 +11,8 @@ homepage.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-repobox-core = { path = "../repobox-core", version = "0.2.0" }
-repobox-process = { path = "../repobox-process", version = "0.2.0" }
+repobox-core = { path = "../repobox-core", version = "0.3.0" }
+repobox-process = { path = "../repobox-process", version = "0.3.0" }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
