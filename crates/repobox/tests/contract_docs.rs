@@ -820,3 +820,21 @@ fn the_hosted_reaps_honesty_rules_are_documented() {
         "an unproven terminate's cost must be stated"
     );
 }
+
+/// `lock_release` is the field an agent reads to decide whether a checkout is
+/// free again, so its whole vocabulary has to be documented — including the two
+/// tokens the reap adds to the lock's own five, and the failure shape.
+#[test]
+fn the_hosted_reaps_lock_release_vocabulary_is_documented() {
+    let contract = agent_contract();
+    assert!(
+        contract.contains(
+            "`unrecorded` when the record named no resolvable lock, `not_attempted` when the record was kept"
+        ),
+        "the two tokens the reap adds to the lock's own five must be documented"
+    );
+    assert!(
+        contract.contains("`failed:<error code>` when the removal itself errored"),
+        "a lock removal that errored must be documented as its own outcome, not as a release"
+    );
+}
