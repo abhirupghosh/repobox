@@ -143,24 +143,46 @@ def wait_and_write_public_urls(sandbox) -> tuple[str, str]:
     return gateway, minio
 
 
-def stream_exec_output(proc) -> None:
+# Bound on one line of remote output this sidecar will emit. A command that
+# prints a minified bundle on one line must not materialize it here, and the
+# launcher must not have to buffer it either. Wider than the launcher's own
+# 8000-character display bound on purpose: the launcher classifies a whole line
+# for secrets before truncating it, so its classifier window has to be wider
+# than what it displays. Kept in step by a launcher-side test.
+STREAM_LINE_CHARS = 20_000
+
+
+def stream_exec_output(proc) -> bool:
     """Interleave the remote process's stdout and stderr as they arrive.
 
     Draining one stream to exhaustion before touching the other can block
     behind a full buffer on the stream nobody is reading, so both are drained
     by threads onto one queue and emitted from this thread — `emit` stays
     single-writer and the launcher still sees one JSON object per line.
+
+    Returns False when a stream ended in an error rather than at end of file.
+    A caller cannot tell "the command printed nothing" from "we lost all of
+    the command's output" by looking at the stream, so the verb has to say it.
     """
     import queue
     import threading
 
     lines: queue.Queue = queue.Queue()
+    failures: list[str] = []
 
     def drain(name: str, reader) -> None:
         try:
+            if reader is None:
+                raise TypeError(f"{name} is not readable")
             for line in reader:
-                lines.put((name, line.rstrip("\r\n")))
+                if isinstance(line, bytes):
+                    line = line.decode("utf-8", "replace")
+                line = line.rstrip("\r\n")
+                if len(line) > STREAM_LINE_CHARS:
+                    line = line[:STREAM_LINE_CHARS] + "…"
+                lines.put((name, line))
         except Exception as exc:  # noqa: BLE001 - a broken stream must not hang exec
+            failures.append(name)
             lines.put(("stderr", f"[sidecar: {name} stream ended: {type(exc).__name__}]"))
         finally:
             lines.put(None)
@@ -181,6 +203,7 @@ def stream_exec_output(proc) -> None:
         emit({"stream": stream, "line": line})
     for worker in workers:
         worker.join(timeout=5)
+    return not failures
 
 
 def normalized_returncode(returncode) -> int:
