@@ -86,12 +86,12 @@ fn exec_returncode(response: &serde_json::Value) -> Result<u8> {
         .get("returncode")
         .and_then(serde_json::Value::as_i64)
         .ok_or_else(|| {
-            StackErrorCode::HostedSidecarFailed.error(
+            StackErrorCode::HostedSidecarFailed.exec_error(
                 "the Modal sidecar finished `exec` without a returncode, so the command's exit status is unknown",
             )
         })?;
     u8::try_from(raw).map_err(|_| {
-        StackErrorCode::HostedSidecarFailed.error(format!(
+        StackErrorCode::HostedSidecarFailed.exec_error(format!(
             "the Modal sidecar reported an out-of-range exec returncode `{raw}`"
         ))
     })
@@ -111,6 +111,11 @@ mod tests {
         ] {
             let error = exec_returncode(&response).unwrap_err();
             assert_eq!(error.code, StackErrorCode::HostedSidecarFailed.code());
+            // The suggestion is the field an agent acts on, and the catalog's
+            // launch text would have it tear down the sandbox that is still up.
+            let suggestion = error.suggestion.as_deref().expect("a suggestion");
+            assert!(!suggestion.contains("repobox stack down"), "{suggestion}");
+            assert!(suggestion.contains("repobox stack exec"), "{suggestion}");
         }
     }
 
