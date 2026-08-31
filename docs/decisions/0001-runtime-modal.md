@@ -127,13 +127,45 @@ process exit. Five deviations from the written increment, all forced by what Mod
    because command output is not a one-line diagnostic. §11 says logs go through `SecretRedactor`; on the exec path the host holds
    no values to build one from, and materializing them would re-create the very defect the audit found.
 4. **Exec carries its own deadline.** Neither the 300s control budget nor the 45-minute cold-bake budget describes a caller's test
-   suite. The remote process gets `Sandbox.exec(timeout=…)` (default 3600s, `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS`) so a sidecar
-   this host kills cannot leave the command billing, and the host deadline is that budget plus a grace window never larger than the
-   budget itself.
+   suite. The remote process gets `Sandbox.exec(timeout=…)` (default 3600s, `REPOBOX_MODAL_EXEC_TIMEOUT_SECONDS`, falling back to
+   `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS`) so a sidecar this host kills cannot leave the command billing, and the host deadline is
+   that budget plus a grace window never larger than the budget itself. The dedicated variable exists because one variable for
+   three unrelated budgets meant an operator lowering it to fail a hung bake fast silently capped every hosted test suite.
 5. **`stack exec --dry-run` previews instead of refusing.** A4 refused it while hosted exec did not exist. It now emits a receipt
    whose resource is `{command, environment, runtime, argv_head, workdir, executed: false}` and contacts nothing — no sidecar, no
    Modal, no secret store. It does **not** emit the local path's `plan` / `secret_sources` pair, because the hosted path composes
    neither.
+
+**A5.1 — corrections from the PR7 verification pass (amended 2026-08-31).** Executing the path rather than reading it found six
+defects, all of them on failure and redaction edges the increment's own tests did not reach. Recorded here because three of them
+change what §10 and §11 promise:
+
+- **Failure envelopes are verb-aware.** `exec` shares `hosted_sidecar_timeout`, `hosted_sidecar_failed`, and
+  `hosted_sdk_unavailable` with `stack up`, whose §10 suggestions say "clear the record the failed launch left behind, then retry
+  the launch". A failed `exec` leaves nothing behind, so that text destroys a live sandbox and then loops into
+  `hosted_stack_active` — the audit's headline class, re-opened. `StackErrorCode::exec_suggestion` carries the exec text and one
+  choke point in `invoke_inner` applies it. The catalog suggestion and the documented row still describe the launch path.
+- **Interrupts are honoured.** `app::run` already cancels the operation token for every stack verb; the hosted exec path never read
+  it, so Ctrl-C was swallowed and the caller waited out the whole command (measured: 20.02s of a 20s command, exit 0).
+  `hosted_stack_exec` now selects on the token and answers `operation_interrupted`. The remote command still runs to its own
+  deadline, which is what §11's "do not killpg the Python sidecar as a follow-cancel" implies and what the contract now says.
+- **Redaction covers the shapes this sandbox actually holds**, and says where it stops. `sk_` (WorkOS/Stripe), `npm_`, `rk_`,
+  `glpat-`, and AWS `AKIA`/`ASIA` were missing; `"name": "value"` was invisible to a whitespace tokenizer, so any command printing
+  JSON leaked; `Authorization: Bearer <jwt>` matched neither layer. All three are fixed, and the classifier now runs on the whole
+  line before the display bound truncates it. The residual exposure — a bare value with no shape, an AWS secret access key, a PEM
+  body — is stated in the agent contract rather than implied.
+- **Output is bounded on both sides.** The host read each line into an unbounded `String`, so one minified-bundle line cost ~3.3×
+  its size in RSS and a large enough one was OOM-killed. The host now caps the bytes it buffers per line and the sidecar caps the
+  characters it emits, with the sidecar's bound wider than the display bound so the secret classifier still sees a whole line.
+- **The sidecar stops guessing.** `normalized_returncode` fabricated exit 1 for an unreadable wait status, which made the
+  fail-closed guard unreachable and told an agent its suite had failed; it now returns nothing and the launcher's guard runs. A
+  drained stream that died reported `ok: true` with no output, indistinguishable from a command that printed nothing; it now sets
+  `output_truncated` and the launcher fails closed. The `except TypeError` workdir fallback silently ran the command somewhere
+  other than `/workspace/platform` while every receipt still promised it; support is probed with `inspect.signature`, the fallback
+  keeps the directory with an `sh -c 'cd … && exec "$@"'` wrapper that still passes argv as a vector, and the verb echoes the
+  directory it used so the launcher can refuse a mismatch.
+- **The Python verb has a gate.** Every other test drives a stub that imitates the sidecar, so none of the above was executed by
+  CI. `crates/repobox-runtime-modal/tests/python_sidecar_exec.rs` runs the shipped script against a fake `modal` module.
 
 PR7's status half was already delivered by the Wave-1 readiness work (`health_state` from the host HTTP class with post-200 502 as
 `unhealthy`, `pid: null` and `detail: in-sandbox process` on in-sandbox rows). Hosted exec deliberately does **not** poll liveness of
