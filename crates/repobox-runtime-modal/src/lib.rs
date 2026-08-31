@@ -3,6 +3,7 @@
 mod allowlist;
 mod lock;
 mod ready;
+mod reap;
 mod record;
 mod sidecar;
 mod supervisor;
@@ -34,14 +35,21 @@ pub use allowlist::{
 };
 pub use lock::{
     CheckoutLock as HostedCheckoutLock, CheckoutLockOwner as HostedCheckoutLockOwner,
-    CheckoutLockRelease as HostedCheckoutLockRelease, CheckoutLockState as HostedCheckoutLockState,
+    CheckoutLockRef as HostedCheckoutLockRef, CheckoutLockRelease as HostedCheckoutLockRelease,
+    CheckoutLockState as HostedCheckoutLockState,
 };
 pub use ready::{
     DEFAULT_READY_BUDGET_SECONDS, GATEWAY_HEALTH_PATH, MINIO_HEALTH_PATH, ReadinessProbe,
     ReadyBudget, ReadyLeg, binding_health, class_is_ready, gate_skipped_by_environment, health_url,
     observe_readiness, readiness_from_class, status_probe_enabled, wait_until_ready,
 };
-pub use record::{HostedRecord, mark_hosted_record_ready, record_path, write_hosted_record};
+pub use reap::{
+    HostedReapOutcome, HostedReapPlan, HostedReapReport, HostedReapSelection, plan_hosted_reap,
+    reap_hosted_records,
+};
+pub use record::{
+    HostedRecord, mark_hosted_record_ready, record_path, walk_hosted_records, write_hosted_record,
+};
 pub use sidecar::TTL_SECONDS as HOSTED_TTL_SECONDS;
 pub use supervisor::{
     DevLoginSecretSource, SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED,
@@ -268,7 +276,7 @@ impl ModalRuntime {
         // checkout on the failure path, and the surviving record is the handle
         // `stack prune` and `stack down --force` already use to reap the
         // sandbox that might still be billing.
-        let launch = self.create_reserved_sandbox(secrets).await?;
+        let launch = self.create_reserved_sandbox(secrets, &lock).await?;
         lock.retain();
         Ok(launch)
     }
@@ -341,26 +349,31 @@ impl ModalRuntime {
         launch_id: &str,
         record: &HostedRecord,
     ) -> std::result::Result<(), String> {
-        match invoke(
-            "terminate",
-            &sidecar_request(self, launch_id, record, record.sandbox_id.clone()),
-        )
+        terminate_recorded(&sidecar_request(
+            self,
+            launch_id,
+            record,
+            record.sandbox_id.clone(),
+        ))
         .await
-        {
-            Ok(response) if terminate_response_proves_identity(&response) => Ok(()),
-            Ok(_) => Err("the sidecar returned no sandbox_id".to_owned()),
-            Err(error) => Err(bounded_reason(&error.message)),
-        }
+        .map(|_already_gone| ())
     }
 
     async fn create_reserved_sandbox(
         &self,
         secrets: Option<&BTreeMap<String, String>>,
+        lock: &CheckoutLock,
     ) -> Result<HostedLaunch> {
         let launch_id = Uuid::new_v4().to_string();
         let sandbox_name = format!("rbx-{launch_id}");
         let mut record =
             HostedRecord::reservation(&sandbox_name, self.workspace_id, &self.environment);
+        // Stamped on the *reservation*, before create is called: a launch that
+        // dies mid-create leaves the record behind by design (ADR 0001 §8), and
+        // that record is the only handle a later `stack prune` has on the lock
+        // this launch is holding. Filling it in after create would leave
+        // exactly the crash window the reap exists to close.
+        record.checkout_lock = Some(lock.identity());
         let path = record_path(
             &self.paths,
             self.workspace_id,
@@ -509,9 +522,35 @@ async fn terminate_and_delete_if_proven(
     delete_hosted_record(path)
 }
 
+/// Terminate one recorded sandbox through the sidecar, best effort.
+///
+/// The single place any path asks Modal to kill a recorded launch, so teardown,
+/// a failed create's rollback, and the machine-wide TTL reap can never disagree
+/// about what counts as proof. `Ok(already_gone)` means the sidecar returned a
+/// sandbox id — the only proof this product accepts — and the flag says whether
+/// that id was already dead when the call landed, so a reap can report a kill
+/// it did not have to make. `Err` carries a bounded, already-redacted reason.
+///
+/// A request whose `sandbox_id` is null is the unproven-reservation case: the
+/// sidecar's `recover_sandbox_id` ladder (`Sandbox.list()` by name, then
+/// `Sandbox.from_name`) resolves an id from the recorded sandbox name, and
+/// `Err` is what "the ladder found nothing" looks like here.
+pub(crate) async fn terminate_recorded(
+    request: &serde_json::Value,
+) -> std::result::Result<bool, String> {
+    match invoke("terminate", request).await {
+        Ok(response) if terminate_response_proves_identity(&response) => Ok(response
+            .get("already_gone")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)),
+        Ok(_) => Err("the sidecar returned no sandbox_id".to_owned()),
+        Err(error) => Err(bounded_reason(&error.message)),
+    }
+}
+
 /// Keep a nested failure reason short enough to stay readable inside an error
 /// envelope. The input is already secret-redacted by the sidecar layer.
-fn bounded_reason(reason: &str) -> String {
+pub(crate) fn bounded_reason(reason: &str) -> String {
     const LIMIT: usize = 240;
     let collapsed = reason.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= LIMIT {

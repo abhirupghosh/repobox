@@ -217,13 +217,18 @@ def main() -> None:
         sandbox_id = request.get("sandbox_id")
         if not sandbox_id:
             sandbox_id = recover_sandbox_id(request)
+        already_gone = False
         try:
             modal.Sandbox.from_id(sandbox_id).terminate()
         except Exception as exc:  # noqa: BLE001 - already-gone is success only with a proven id
             message = str(exc).lower()
             if "not found" not in message and "notexist" not in message:
                 fail(f"terminate failed: {exc}")
-        emit({"ok": True, "verb": "terminate", "sandbox_id": sandbox_id})
+            # The id was proven and the sandbox is not there: nothing was
+            # terminated by this call. The TTL reap reports that distinction
+            # rather than claiming a kill it did not make.
+            already_gone = True
+        emit({"ok": True, "verb": "terminate", "sandbox_id": sandbox_id, "already_gone": already_gone})
         return
     fail(f"unsupported sidecar verb: {verb}")
 

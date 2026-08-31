@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::lock::CheckoutLockRef;
 use crate::sidecar::{IDLE_TIMEOUT_SECONDS, TTL_SECONDS};
 
 /// `expires_at` and `ttl_seconds` must describe the same TTL as the one handed
@@ -49,6 +50,15 @@ pub struct HostedRecord {
     /// `None` on records written before this field shipped.
     #[serde(default)]
     pub db_mode: Option<String>,
+    /// The checkout lock this launch published, by fingerprint and nonce.
+    ///
+    /// The lock is checkout-scoped and this record is workspace+environment
+    /// scoped, so without this the machine-wide reap could only find a lock by
+    /// matching its environment — which two checkouts on one machine share.
+    /// `None` on records written before this field shipped, and on those the
+    /// reap releases no lock at all rather than guessing at one.
+    #[serde(default)]
+    pub checkout_lock: Option<CheckoutLockRef>,
 }
 
 impl HostedRecord {
@@ -69,6 +79,7 @@ impl HostedRecord {
             tunnels: BTreeMap::new(),
             ready_at: None,
             db_mode: None,
+            checkout_lock: None,
         }
     }
 
@@ -177,38 +188,67 @@ pub fn list_hosted_records(
     Ok(records)
 }
 
-/// Every launch id that still holds a hosted record anywhere on this machine.
+/// One hosted record file found by the machine-wide walk.
+///
+/// The launch id comes off the *filename*, never a decode: a record this build
+/// cannot parse still proves its launch existed. Everything else about the
+/// launch — its workspace, environment, sandbox id, TTL — lives in the body,
+/// and a caller that needs those has to read and judge them itself.
+#[derive(Clone, Debug)]
+pub struct HostedRecordFile {
+    pub launch_id: String,
+    pub path: PathBuf,
+}
+
+/// Every hosted record file on this machine, in no particular order.
 ///
 /// `list_hosted_records` answers for one workspace environment, which is the
-/// wrong scope for a cleanup pass: the hosted cache directory is shared by
-/// every workspace and every checkout, so a pass that only knows its own
+/// wrong scope for a cleanup pass: the hosted state tree is shared by every
+/// workspace and every checkout, so a pass that only knows its own
 /// environment's records cannot tell another launch's live artifact from
-/// debris. This walks `workspaces/<id>/<environment>/hosted/modal` instead,
-/// and reads launch ids off the record filenames without decoding a record —
-/// a record this repobox cannot parse still proves its launch existed.
+/// debris. This walks `workspaces/<id>/<environment>/hosted/modal` instead.
 ///
 /// `None` means the tree could not be enumerated, and a caller deciding what
 /// to delete must then delete nothing: an unreadable directory is not an empty
-/// one, and reaping a live launch's plaintext bundle breaks that launch, while
-/// keeping an orphan only defers it to the next pass.
-pub fn recorded_launch_ids(paths: &RepoboxPaths) -> Option<HashSet<String>> {
-    let mut recorded = HashSet::new();
+/// one. For the secret sweep, reaping a live launch's plaintext bundle breaks
+/// that launch while keeping an orphan only defers it to the next pass; for the
+/// TTL reap, an empty-looking tree would report a clean machine it never
+/// inspected.
+pub fn walk_hosted_records(paths: &RepoboxPaths) -> Option<Vec<HostedRecordFile>> {
+    let mut found = Vec::new();
     for workspace in subdirectories(&paths.state_dir.join("workspaces"))? {
         for environment in subdirectories(&workspace)? {
-            collect_launch_ids(&environment.join("hosted/modal"), &mut recorded)?;
+            collect_record_files(&environment.join("hosted/modal"), &mut found)?;
         }
     }
-    Some(recorded)
+    Some(found)
 }
 
-fn collect_launch_ids(directory: &Path, recorded: &mut HashSet<String>) -> Option<()> {
+/// Every launch id that still holds a hosted record anywhere on this machine.
+///
+/// The ownership question the secret sweep asks, answered from the one walk
+/// above so the sweep and the TTL reap can never disagree about which launches
+/// this machine has records for.
+pub fn recorded_launch_ids(paths: &RepoboxPaths) -> Option<HashSet<String>> {
+    Some(
+        walk_hosted_records(paths)?
+            .into_iter()
+            .map(|record| record.launch_id)
+            .collect(),
+    )
+}
+
+fn collect_record_files(directory: &Path, found: &mut Vec<HostedRecordFile>) -> Option<()> {
     for entry in entries_or_absent(directory)? {
         let path = entry.path();
         if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
             continue;
         }
         if let Some(launch_id) = path.file_stem().and_then(|stem| stem.to_str()) {
-            recorded.insert(launch_id.to_owned());
+            found.push(HostedRecordFile {
+                launch_id: launch_id.to_owned(),
+                path,
+            });
         }
     }
     Some(())
