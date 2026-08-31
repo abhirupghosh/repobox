@@ -3,6 +3,7 @@
 mod allowlist;
 mod exec;
 mod lock;
+mod logs;
 mod ready;
 mod record;
 mod sidecar;
@@ -10,6 +11,7 @@ mod supervisor;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use repobox_core::Result;
@@ -21,7 +23,10 @@ use uuid::Uuid;
 use allowlist::HostedSecretFile;
 use lock::{CheckoutLock, CheckoutLockRelease};
 use record::{delete_hosted_record, list_hosted_records};
-use sidecar::{IDLE_TIMEOUT_SECONDS, TTL_SECONDS, invoke, invoke_with_secret_file};
+use sidecar::{
+    IDLE_TIMEOUT_SECONDS, TTL_SECONDS, invoke, invoke_with_secret_file, invoke_within,
+    sidecar_deadline, status_liveness_deadline,
+};
 
 // `write_hosted_secret_file` is deliberately **not** re-exported: it accepts
 // the launcher-owned control names, so "a vault name can never be a control
@@ -38,10 +43,15 @@ pub use lock::{
     CheckoutLock as HostedCheckoutLock, CheckoutLockOwner as HostedCheckoutLockOwner,
     CheckoutLockRelease as HostedCheckoutLockRelease, CheckoutLockState as HostedCheckoutLockState,
 };
+pub use logs::{
+    DEFAULT_HOSTED_LOG_SOURCE, HOSTED_LOG_DIR, HOSTED_LOG_SOURCES, HostedLogOutcome,
+    hosted_log_path, hosted_log_unavailable, resolve_hosted_log_source,
+};
 pub use ready::{
-    DEFAULT_READY_BUDGET_SECONDS, GATEWAY_HEALTH_PATH, MINIO_HEALTH_PATH, ReadinessProbe,
-    ReadyBudget, ReadyLeg, binding_health, class_is_ready, gate_skipped_by_environment, health_url,
-    observe_readiness, readiness_from_class, status_probe_enabled, wait_until_ready,
+    DEFAULT_READY_BUDGET_SECONDS, GATEWAY_HEALTH_PATH, Liveness, LivenessProbe, MINIO_HEALTH_PATH,
+    ReadinessProbe, ReadyBudget, ReadyLeg, binding_health, class_is_ready,
+    gate_skipped_by_environment, health_url, observe_readiness, readiness_from_class,
+    status_probe_enabled, wait_until_ready,
 };
 pub use record::{HostedRecord, mark_hosted_record_ready, record_path, write_hosted_record};
 pub use sidecar::{StreamSink as HostedStreamSink, TTL_SECONDS as HOSTED_TTL_SECONDS};
@@ -273,6 +283,70 @@ impl ModalRuntime {
         let launch = self.create_reserved_sandbox(secrets).await?;
         lock.retain();
         Ok(launch)
+    }
+
+    /// Ask the control plane whether a recorded sandbox is still running.
+    ///
+    /// Liveness, not readiness: `Sandbox.poll()` answers about the sandbox's
+    /// *task*, which is the question the audit's readiness gate never asked
+    /// while it probed a dead sandbox's gateway for four minutes.
+    ///
+    /// This never returns an error. A poll that could not be made is
+    /// [`Liveness::Unknown`], because a sidecar hiccup is not evidence a billed
+    /// sandbox died, and failing a launch or reporting a corpse on one would be
+    /// a worse lie than the one it exists to prevent. A record with no
+    /// `sandbox_id` describes a reservation rather than a sandbox and is
+    /// [`Liveness::NotChecked`] — there is nothing to poll.
+    ///
+    /// This is the **launch-path** poll and it runs under the bound its caller
+    /// hands it — for the readiness gate, the smaller of the gate's liveness
+    /// ceiling and the readiness budget still left. Never the bare
+    /// control-plane deadline: `stack up` is waiting on a budget measured in
+    /// minutes, and a poll begun near the end of it under a 300s deadline is
+    /// how that budget gets overshot. `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS`
+    /// can still lower it further, as it can for
+    /// [`Self::observe_sandbox_liveness_for_status`]; nothing can raise it.
+    pub async fn observe_sandbox_liveness_within(
+        &self,
+        record: &HostedRecord,
+        deadline: Duration,
+    ) -> Liveness {
+        self.poll_liveness(record, deadline.min(sidecar_deadline("poll")))
+            .await
+    }
+
+    /// The same poll under a read surface's short ceiling.
+    ///
+    /// `stack status` was a bounded read before liveness existed — one HTTP
+    /// probe, one 10s request timeout — and it stays one. A poll that does not
+    /// answer inside [`status_liveness_deadline`] is [`Liveness::Unknown`],
+    /// which is exactly what an unmade observation means, rather than a status
+    /// call that blocks for the launch-path budget.
+    pub async fn observe_sandbox_liveness_for_status(&self, record: &HostedRecord) -> Liveness {
+        self.poll_liveness(record, status_liveness_deadline()).await
+    }
+
+    async fn poll_liveness(&self, record: &HostedRecord, deadline: Duration) -> Liveness {
+        let Some(sandbox_id) = record
+            .sandbox_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return Liveness::NotChecked;
+        };
+        match invoke_within(
+            "poll",
+            &serde_json::json!({ "sandbox_id": sandbox_id }),
+            deadline,
+        )
+        .await
+        {
+            Ok(response) => liveness_from_poll(&response),
+            Err(error) => Liveness::Unknown {
+                reason: bounded_reason(&error.message),
+            },
+        }
     }
 
     pub async fn terminate_stub(&self) -> Result<Vec<String>> {
@@ -523,6 +597,69 @@ fn bounded_reason(reason: &str) -> String {
     format!("{kept}…")
 }
 
+/// A [`LivenessProbe`] over one recorded sandbox.
+///
+/// The `async_trait` impl lives here rather than in the CLI so the crate that
+/// owns "what a poll means" also owns how a gate consumes it; the CLI supplies
+/// only `on_observe`, which is where the `hosted_liveness` event is written.
+/// The callback runs on every observation, including `Unknown`, so a stream
+/// reader can tell a failed check apart from one that never happened. That is
+/// also why the poll honours the deadline the gate hands it: an observation the
+/// gate had to drop at its own backstop is a future that no longer exists, and
+/// a dropped future cannot emit its event.
+pub struct RecordedSandboxLiveness<'a> {
+    runtime: &'a ModalRuntime,
+    record: &'a HostedRecord,
+    on_observe: &'a (dyn Fn(&Liveness) + Sync),
+}
+
+impl<'a> RecordedSandboxLiveness<'a> {
+    pub fn new(
+        runtime: &'a ModalRuntime,
+        record: &'a HostedRecord,
+        on_observe: &'a (dyn Fn(&Liveness) + Sync),
+    ) -> Self {
+        Self {
+            runtime,
+            record,
+            on_observe,
+        }
+    }
+}
+
+#[async_trait]
+impl LivenessProbe for RecordedSandboxLiveness<'_> {
+    async fn observe(&self, deadline: Duration) -> Liveness {
+        let liveness = self
+            .runtime
+            .observe_sandbox_liveness_within(self.record, deadline)
+            .await;
+        (self.on_observe)(&liveness);
+        liveness
+    }
+}
+
+/// Read a sidecar `poll` response as a liveness verdict.
+///
+/// `running` is the discriminator and it is required: a response that omits it
+/// proves nothing, and defaulting either way would either invent a death (and
+/// fail a healthy launch) or invent a life (the bug this replaces). `Exited`
+/// keeps `returncode` optional because a provider can report a finished task
+/// without one, and `None` there must not read as exit `0`.
+fn liveness_from_poll(response: &serde_json::Value) -> Liveness {
+    match response.get("running").and_then(serde_json::Value::as_bool) {
+        Some(true) => Liveness::Running,
+        Some(false) => Liveness::Exited {
+            exit_code: response
+                .get("returncode")
+                .and_then(serde_json::Value::as_i64),
+        },
+        None => Liveness::Unknown {
+            reason: "the Modal sidecar poll reported no liveness".to_owned(),
+        },
+    }
+}
+
 fn terminate_response_proves_identity(response: &serde_json::Value) -> bool {
     response
         .get("sandbox_id")
@@ -639,8 +776,8 @@ impl RuntimeDriver for ModalRuntime {
 #[cfg(test)]
 mod tests {
     use super::{
-        HostedRuntimeSelector, extract_hosted_runtime, https_without_query, persist_create_tunnels,
-        terminate_response_proves_identity,
+        HostedRuntimeSelector, Liveness, extract_hosted_runtime, https_without_query,
+        liveness_from_poll, persist_create_tunnels, terminate_response_proves_identity,
     };
     use crate::record::HostedRecord;
     use repobox_core::stack_errors::StackErrorCode;
@@ -684,6 +821,40 @@ mod tests {
             "ok": true,
             "sandbox_id": "sb-1"
         })));
+    }
+
+    /// A poll response without `running` proves nothing. Defaulting it either
+    /// way is a lie: `true` reproduces the audit's dead-sandbox claim, `false`
+    /// would fail a healthy launch on a malformed line.
+    #[test]
+    fn a_poll_response_without_running_is_unknown_not_a_verdict() {
+        assert_eq!(
+            liveness_from_poll(&serde_json::json!({"ok": true, "running": true})),
+            Liveness::Running
+        );
+        assert_eq!(
+            liveness_from_poll(&serde_json::json!({"running": false, "returncode": 1})),
+            Liveness::Exited { exit_code: Some(1) }
+        );
+        assert_eq!(
+            liveness_from_poll(&serde_json::json!({"running": false})),
+            Liveness::Exited { exit_code: None },
+            "a death without a reported code is not exit 0"
+        );
+        assert_eq!(
+            liveness_from_poll(&serde_json::json!({"running": false, "returncode": null})),
+            Liveness::Exited { exit_code: None }
+        );
+        for malformed in [
+            serde_json::json!({"ok": true}),
+            serde_json::json!({"running": "yes"}),
+            serde_json::json!({"running": null}),
+        ] {
+            assert!(
+                matches!(liveness_from_poll(&malformed), Liveness::Unknown { .. }),
+                "{malformed} must not become a verdict"
+            );
+        }
     }
 
     #[test]

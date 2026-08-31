@@ -13,7 +13,10 @@ use repobox_core::{ErrorKind, RepoboxError, Result};
 
 use crate::ModalRuntime;
 use crate::record::HostedRecord;
-use crate::sidecar::{StreamSink, exec_remote_timeout_seconds, invoke_streaming};
+use crate::sidecar::{
+    StreamSink, exec_remote_timeout_seconds, invoke_streaming, redact_streamed_log_line,
+    sidecar_deadline,
+};
 
 /// Where the certified image mounts the workspace checkout (`image.py`:
 /// `add_local_dir(repo_root, "/workspace/platform")`).
@@ -42,7 +45,8 @@ impl ModalRuntime {
     /// stays one argument to one program instead of becoming syntax.
     ///
     /// `sink` receives each line of remote output, already redacted by
-    /// [`crate::sidecar::redact_stream_line`], as it arrives.
+    /// [`crate::sidecar::redact_streamed_log_line`], as it arrives — the same
+    /// redactor and the same per-line bound hosted `stack logs` uses.
     pub async fn exec_in_sandbox(
         &self,
         record: &HostedRecord,
@@ -68,7 +72,47 @@ impl ModalRuntime {
             "workdir": HOSTED_EXEC_WORKDIR,
             "exec_timeout_seconds": exec_remote_timeout_seconds(),
         });
-        let response = invoke_streaming("exec", &request, sink).await?;
+        // The one `result` event, kept rather than acted on line by line: every
+        // check below has to see the whole thing, and a missing one is a
+        // failure rather than a default.
+        let mut result = None;
+        invoke_streaming(
+            "exec",
+            &request,
+            // Nothing cancels a hosted exec through the pipe: the remote
+            // command carries its own budget, and this host's interrupt is
+            // handled by the caller. Stdin closes as soon as the request is
+            // written, which is what the sidecar's `exec` verb reads to EOF.
+            false,
+            Some(sidecar_deadline("exec")),
+            std::future::pending(),
+            |event| {
+                match event.get("event").and_then(serde_json::Value::as_str) {
+                    Some("line") => {
+                        let stream = event
+                            .get("stream")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("stdout");
+                        let raw = event
+                            .get("line")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default();
+                        // Redacted in this crate, not at the call site: a
+                        // caller that forgot would publish raw sandbox output.
+                        sink(stream, &redact_streamed_log_line(raw));
+                    }
+                    Some("result") => result = Some(event.clone()),
+                    _ => {}
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        let Some(response) = result else {
+            return Err(StackErrorCode::HostedSidecarFailed.exec_error(
+                "the Modal sidecar streamed `exec` without a final result, so the command's exit status is unknown",
+            ));
+        };
         exec_ran_in_the_requested_workdir(&response, HOSTED_EXEC_WORKDIR)?;
         exec_output_was_complete(&response)?;
         Ok(HostedExec {
