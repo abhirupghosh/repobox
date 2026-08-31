@@ -15,8 +15,8 @@ use repobox_core::redaction::SecretRedactor;
 use repobox_core::runtime::RuntimeDriver;
 use repobox_core::stack::{
     BindingHealth, BindingKind, BindingMode, EnvAssignment, EnvLayer, GuardApplication, GuardCode,
-    HostedRuntimeInfo, IsolationPlan, ModeSource, StackBinding, StackList, StackPlan, StackStatus,
-    StackStatusBinding, StackWarning,
+    HostedReadiness, HostedRuntimeInfo, IsolationPlan, ModeSource, StackBinding, StackList,
+    StackPlan, StackStatus, StackStatusBinding, StackWarning,
 };
 use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::workspace::{
@@ -30,8 +30,12 @@ use repobox_runtime_compose::{
     ImageBindingService, generate_project,
 };
 use repobox_runtime_modal::{
-    HostedRuntimeSelector, ModalRuntime, ensure_hosted_start_script, extract_hosted_runtime,
-    hosted_frontend_root, overlay_secret_allowlist, refuse_npmrc_tree, write_hosted_secret_file,
+    DevLoginSecretSource, GATEWAY_HEALTH_PATH, HostedRecord, HostedRuntimeSelector, ModalRuntime,
+    ReadinessProbe, ReadyBudget, ReadyLeg, SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED,
+    SUPERVISOR_DB_POSTGRES, SUPERVISOR_DB_XATA, SupervisorContract, compose_sandbox_env,
+    extract_hosted_runtime, hosted_frontend_root, is_supervisor_control, is_supervisor_generated,
+    mark_hosted_record_ready, observe_readiness, supervisor_control_env,
+    sweep_orphaned_hosted_secret_files, wait_until_ready,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -42,9 +46,9 @@ use crate::credentials::{CredentialStore, derive_stable_secret};
 use crate::environment::OperationCancellation;
 use crate::output::Output;
 use crate::secrets::{
-    INFISICAL_WRAPPER_PASSPHRASE, InfisicalSource, RailwaySource, SharedAppRoleInfisicalSource,
-    materialize_bundle_cancellable, materialize_hosted_infisical_bundles,
-    materialize_ordered_infisical,
+    HostedSecretBundle, INFISICAL_WRAPPER_PASSPHRASE, InfisicalSource, RailwaySource,
+    SharedAppRoleInfisicalSource, materialize_bundle_cancellable,
+    materialize_hosted_infisical_bundles, materialize_ordered_infisical,
 };
 use crate::stamp::{StampIdentity, StampRunner};
 use crate::supervisor::{
@@ -139,6 +143,22 @@ pub(crate) struct BindingTable {
     guard_outcomes: Vec<GuardOutcome>,
     overridden_guards: Vec<GuardOutcome>,
     hosted_runtime: Option<HostedRuntimeSelector>,
+    /// The observed hosted runtime, once a launch record exists.
+    ///
+    /// Populated from `HostedLaunch`/`HostedRecord` after a real launch and by
+    /// the hosted read surfaces; `None` means "selector only, nothing created"
+    /// and plan/status then fall back to the all-null dry-run block.
+    hosted_runtime_observed: Option<HostedRuntimeInfo>,
+}
+
+impl BindingTable {
+    /// The `runtime` block plan and status serialize: the observed launch when
+    /// one exists, otherwise the selector's all-null dry-run block.
+    fn resolved_hosted_runtime(&self) -> Option<HostedRuntimeInfo> {
+        self.hosted_runtime_observed
+            .clone()
+            .or_else(|| self.hosted_runtime.map(hosted_runtime_info))
+    }
 }
 
 /// Process-private closure of bindings needed by locally executed code.
@@ -822,47 +842,83 @@ fn hosted_modal_runtime(context: &WorkspaceContext, environment: &str) -> ModalR
 const HOSTED_SECRET_BUNDLE_FILE_ENV: &str = "REPOBOX_MODAL_SECRET_BUNDLE_FILE";
 const HOSTED_FRONTEND_ROOT_ENV: &str = "NEURA_MODAL_FRONTEND_ROOT";
 
+/// `--detach` is not a parameter here: a Modal sandbox is detached by
+/// construction (ADR 0001 §11), so the flag has nothing to change and must not
+/// become a readiness opt-out.
 async fn launch_hosted_modal_stub(
     output: &Output,
     context: &WorkspaceContext,
     table: &BindingTable,
     cancellation: &OperationCancellation,
 ) -> Result<()> {
-    ensure_hosted_start_script(&context.workspace_root)?;
-    let frontend_root = resolve_hosted_frontend_root(context);
-    refuse_npmrc_tree(&context.workspace_root)?;
-    if frontend_root != context.workspace_root {
-        refuse_npmrc_tree(&frontend_root)?;
-    }
-    let overlay = overlay_secret_allowlist(&hosted_secret_bundle(cancellation).await?);
-    let secret_file = write_hosted_secret_file(&context.paths, &overlay)?;
-    let launch = match hosted_modal_runtime(context, &table.environment)
-        .with_bake(resolve_hosted_frontend_root(context), hosted_db_mode(table))
-        .launch_stub_with_secrets(Some(&secret_file))
-        .await
-    {
-        Ok(launch) => launch,
-        Err(error) => {
-            let _ = fs::remove_file(&secret_file);
-            return Err(error);
-        }
-    };
-    let _ = fs::remove_file(&secret_file);
-    let allowlisted_names = overlay.keys().cloned().collect::<Vec<_>>();
-    let plan = stack_plan(
+    let contract = hosted_supervisor_contract(table);
+    let runtime = hosted_modal_runtime(context, &table.environment)
+        .with_bake(resolve_hosted_frontend_root(context), &contract.db_mode);
+    // Every cheap, named refusal — the certified entrypoint and the `.npmrc`
+    // walks over both trees — runs before a single declared path is read out
+    // of the secret store. The returned token is what the launch consumes, so
+    // this ordering cannot drift back.
+    let preflight = runtime.preflight()?;
+    let bundle = hosted_secret_bundle(context, cancellation).await?;
+    let (dev_login_secret, dev_login_source) = hosted_dev_login_secret(context, table)?;
+    let control = supervisor_control_env(&contract, dev_login_secret.as_deref());
+    let sandbox_env = compose_sandbox_env(&bundle.variables, &control)?;
+    let mut launch = runtime
+        .launch_stub_with_secrets(preflight, Some(&sandbox_env))
+        .await?;
+    let injected_names = sandbox_env.keys().cloned().collect::<Vec<_>>();
+    let control_names = control.keys().cloned().collect::<Vec<_>>();
+    let allowlisted_names = injected_names
+        .iter()
+        .filter(|name| !is_supervisor_control(name))
+        .cloned()
+        .collect::<Vec<_>>();
+    // The launch record now holds the sandbox identity and both tunnels, so
+    // every envelope from here on carries the gateway instead of loopback.
+    let mut table = table.clone();
+    table.hosted_runtime_observed = Some(hosted_runtime_info_from_record(
+        &launch.record,
+        HostedReadiness::NotChecked,
+    ));
+    apply_hosted_gateway_urls(
+        &mut table,
+        launch.record.gateway_url(),
+        launch.record.minio_url(),
+    );
+    let table = table;
+    // Computed once and carried by both the streamed plan and the closing
+    // mutation envelope: the boot-fatal compositions are still true after the
+    // readiness gate has run, and an agent that only reads the final envelope
+    // must not see them silently dropped.
+    let mut hosted_warnings = hosted_supervisor_warnings(&contract);
+    hosted_warnings.extend(hosted_divergence_warning(
+        &bundle.divergence_routed_names,
+        &context.config.secrets.bundle_divergence,
+    ));
+    let mut plan = stack_plan(
         context,
-        table,
+        &table,
         "up",
-        hosted_secret_assignments(&allowlisted_names),
+        hosted_secret_assignments(&injected_names, &bundle.provenance, dev_login_source),
         None,
     );
+    plan.warnings.extend(hosted_warnings.iter().cloned());
     output.stream("plan", &plan)?;
     output.stream(
         "hosted_secret_plan",
         &serde_json::json!({
             "allowlisted_names": allowlisted_names,
             "count": allowlisted_names.len(),
+            "injected_names": injected_names,
+            "injected_count": injected_names.len(),
+            "control_names": control_names,
+            "sources": bundle.sources,
+            "bundle_divergence_frontend_names": bundle.divergence_routed_names,
         }),
+    )?;
+    output.stream(
+        "hosted_supervisor_contract",
+        &hosted_supervisor_contract_event(&contract, &control_names, Some(dev_login_source)),
     )?;
     output.stream(
         "hosted_checkout_lock",
@@ -908,11 +964,300 @@ async fn launch_hosted_modal_stub(
             )?;
         }
     }
+    let readiness = gate_hosted_readiness(output, &mut launch, cancellation).await?;
+    let mut result = table;
+    result.hosted_runtime_observed =
+        Some(hosted_runtime_info_from_record(&launch.record, readiness));
+    let mut result = stack_plan(
+        context,
+        &result,
+        "up",
+        hosted_secret_assignments(&injected_names, &bundle.provenance, dev_login_source),
+        None,
+    );
+    result.warnings.extend(hosted_warnings);
     output.stream_mutation(
-        &plan,
+        &result,
         Some("repobox stack down".to_owned()),
         Some("terminate the hosted Modal sandbox".to_owned()),
     )
+}
+
+/// Prove the sandbox is serving before `stack up` may report success.
+///
+/// `Sandbox.create` returns once the tunnels are allocated, which is why the
+/// audit's live launch exited 0 in 29s for a sandbox whose entrypoint had
+/// already died. Readiness is only ever observed from the host (a sandbox
+/// cannot reliably reach its own public tunnel, platform#725): `000` and `502`
+/// are not-ready, only `200` is ready, and an exhausted budget is
+/// `hosted_not_ready_timeout` with the record left on disk so `stack down`
+/// can still clean up.
+///
+/// `--detach` does **not** opt out. ADR 0001 §11 makes the flag a no-op for a
+/// hosted stack ("`start()` always results in a detached Modal sandbox …
+/// `--detach` does not change the sandbox"), and the audit's live P0 repro
+/// passed `--detach` — so honouring it here would hand every CI invocation the
+/// exit-0-for-a-dead-sandbox bug back. The only opt-out is
+/// `REPOBOX_HOSTED_SKIP_READY=1`, which reports `not_checked`, never `ready`.
+async fn gate_hosted_readiness(
+    output: &Output,
+    launch: &mut repobox_runtime_modal::HostedLaunch,
+    cancellation: &OperationCancellation,
+) -> Result<HostedReadiness> {
+    if repobox_runtime_modal::gate_skipped_by_environment() {
+        return Ok(HostedReadiness::NotChecked);
+    }
+    let Some(gateway) = launch.record.gateway_url().map(str::to_owned) else {
+        return Ok(HostedReadiness::Unknown);
+    };
+    let budget = ReadyBudget::from_environment();
+    let probe = ReadinessProbe::new(budget.request_timeout)?;
+    let mut legs = vec![(ReadyLeg::Gateway, gateway)];
+    if let Some(minio) = launch.record.minio_url().map(str::to_owned) {
+        legs.push((ReadyLeg::Minio, minio));
+    }
+    // One budget covers the whole gate: two legs must not be able to spend two
+    // full cold-boot budgets back to back.
+    let started = std::time::Instant::now();
+    for (leg, origin) in legs {
+        let budget = budget.remaining_after(started.elapsed());
+        let attempts = wait_until_ready(&probe, leg, &origin, budget, |attempt, class| {
+            cancellation.check()?;
+            output.stream(
+                "hosted_not_ready",
+                &serde_json::json!({
+                    "path": leg.path(),
+                    "http_class": class,
+                    "attempt": attempt,
+                }),
+            )
+        })
+        .await?;
+        output.stream(
+            "hosted_ready",
+            &serde_json::json!({
+                "path": leg.path(),
+                "http_class": "200",
+                "attempt": attempts,
+            }),
+        )?;
+        // Remember that this launch served at least once, so a later non-200
+        // on `stack status` reads as unhealthy rather than still-starting.
+        // Stamped as soon as the gateway serves: a launch whose MinIO leg then
+        // times out has still been observed serving, and reporting `starting`
+        // for it would understate a stack that regressed.
+        if leg == ReadyLeg::Gateway {
+            mark_hosted_record_ready(&launch.record_path, &mut launch.record)?;
+        }
+    }
+    Ok(HostedReadiness::Ready)
+}
+
+/// The newest hosted launch record for this workspace and environment that
+/// proves a sandbox was actually created.
+///
+/// This is the seam the audit found broken: Phase C writes hosted records,
+/// Phase A's read surfaces only ever opened `stack/state.json`, so a live,
+/// billed sandbox was invisible to `status`, `url`, `list`, `logs`, and
+/// `restart` — each answering `stack_not_running` with a suggestion that
+/// loops an agent into `hosted_checkout_lock_held`.
+///
+/// The discriminator is `sandbox_id`, the same proof
+/// `terminate_response_proves_identity` demands before deleting a record. A
+/// reservation-only record — written before `create`, stranded when `create`
+/// fails — proves no sandbox, so answering `running: true` from it would be
+/// the same class of lie as the launch that exited 0 for a dead sandbox, and
+/// it would shadow a live *local* stack in this workspace forever. Those
+/// records fall through to the local path. Teardown is unaffected:
+/// `terminate_stub` walks every record on disk, proven or not.
+fn hosted_record_for(
+    context: &WorkspaceContext,
+    environment: &str,
+) -> Result<Option<HostedRecord>> {
+    Ok(hosted_modal_runtime(context, environment)
+        .records()?
+        .into_iter()
+        .find(hosted_record_proves_a_sandbox))
+}
+
+/// Whether a hosted record is evidence of a sandbox that was really created.
+///
+/// Expiry is deliberately *not* part of this test: nothing reaps hosted
+/// sandboxes yet, so an expired record can still describe a live, billed
+/// sandbox. Dropping it would hide that sandbox from every read surface while
+/// its checkout lock stayed held. `stack status` reports what a probe proves
+/// instead.
+fn hosted_record_proves_a_sandbox(record: &HostedRecord) -> bool {
+    record
+        .sandbox_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+}
+
+/// The URL map ADR 0001 §5 promises for a hosted stack.
+fn hosted_url_map(record: &HostedRecord) -> BTreeMap<String, String> {
+    let mut urls = BTreeMap::new();
+    if let Some(gateway) = record.gateway_url() {
+        let gateway = gateway.trim_end_matches('/');
+        urls.insert("web".to_owned(), format!("{gateway}/"));
+        urls.insert("api".to_owned(), format!("{gateway}/api-backend/"));
+        urls.insert(
+            "health".to_owned(),
+            format!("{gateway}{GATEWAY_HEALTH_PATH}"),
+        );
+    }
+    if let Some(minio) = record.minio_url() {
+        urls.insert("minio".to_owned(), minio.to_owned());
+    }
+    urls
+}
+
+/// Refuse a hosted lifecycle verb that this release has not shipped.
+///
+/// The honest answer is "not implemented for hosted stacks yet", not
+/// `stack_not_running` — which both denies a billed sandbox exists and sends
+/// the agent back to `repobox stack up`, straight into the checkout lock.
+///
+/// Only `logs` still answers this generic code; `exec` and `restart` carry
+/// their own `hosted_exec_unsupported` / `hosted_restart_unsupported`, whose
+/// suggestions can name the concrete recovery. Hosted log streaming is the one
+/// of the three still waiting on ADR 0001 PR5.
+fn hosted_operation_unsupported(verb: &str) -> RepoboxError {
+    StackErrorCode::HostedOperationUnsupported.error(format!(
+        "`repobox stack {verb}` has no hosted Modal implementation yet; a hosted sandbox is recorded for this workspace and environment, so falling back to the host would target a different stack"
+    ))
+}
+
+/// Report the database this hosted launch really baked, not the manifest default.
+///
+/// `--hosted modal` refuses shared Postgres outright
+/// (`hosted_shared_postgres_refused`), so a hosted record can never
+/// legitimately mean shared: the database is either in the sandbox
+/// (`postgres`) or a host Xata branch (`xata`). A status rebuilt from manifest
+/// defaults would otherwise name preprod.
+///
+/// A record with no `db_mode` — every record written before the field shipped —
+/// therefore resolves to the in-sandbox server rather than leaving the manifest
+/// default in place. Absent evidence must not be able to name production.
+fn apply_hosted_postgres_mode(table: &mut BindingTable, db_mode: Option<&str>) {
+    let mode = match db_mode {
+        Some(SUPERVISOR_DB_XATA) => BindingMode::Branch,
+        _ => BindingMode::Local,
+    };
+    for binding in &mut table.bindings {
+        if binding.wire.name == "postgres" && binding.wire.mode != BindingMode::Off {
+            binding.wire.mode = mode;
+            binding.wire.mode_source = ModeSource::Guard;
+        }
+    }
+}
+
+/// `stack status` for a workspace whose stack lives in a Modal sandbox.
+///
+/// One host-side probe of `{gateway}/api-health` decides `health_state`:
+/// `200` is healthy, `000`/`502` are starting (or unhealthy once this launch
+/// has already served a `200`), and no gateway or no probe is `unknown`. Code
+/// rows report `pid: null` and `detail: in-sandbox process` because there is
+/// no host child to report (ADR 0001 §4).
+/// Whether a live local stack shares this environment with a hosted sandbox.
+///
+/// Only ever true for a state that predates launch-time mutual exclusion, so
+/// it is reported rather than repaired: choosing which of the two to tear down
+/// is the operator's call, and `stack down` handles both halves.
+async fn local_stack_is_also_live(context: &WorkspaceContext, environment: &str) -> Result<bool> {
+    let state_path = stack_state_path(context, environment);
+    let Some(state) = with_stack_lock(&state_path, || read_stack_state_if_present(&state_path))?
+    else {
+        return Ok(false);
+    };
+    local_stack_is_running(context, &state).await
+}
+
+async fn hosted_stack_status(
+    output: &Output,
+    context: &WorkspaceContext,
+    environment: &str,
+    record: &HostedRecord,
+    local_also_live: bool,
+) -> Result<()> {
+    let readiness = observe_readiness(record.gateway_url(), ReadyLeg::Gateway).await;
+    let gateway_health =
+        repobox_runtime_modal::binding_health(readiness, record.ready_at.is_some());
+    let mut table = resolve_modes_with_hosted_runtime(
+        &context.config,
+        environment,
+        &ModeSelections::default(),
+        true,
+        Some(HostedRuntimeSelector::Modal),
+    )?;
+    table.hosted_runtime_observed = Some(hosted_runtime_info_from_record(record, readiness));
+    apply_hosted_postgres_mode(&mut table, record.db_mode.as_deref());
+    apply_hosted_gateway_urls(&mut table, record.gateway_url(), record.minio_url());
+    let observations = table
+        .bindings
+        .iter()
+        .map(|binding| {
+            let observation = if binding.wire.mode == BindingMode::Off {
+                BindingObservation {
+                    health: BindingHealth::NotApplicable,
+                    pid: None,
+                    detail: None,
+                }
+            } else {
+                BindingObservation {
+                    // Only the gateway is observed from the host; the rest of
+                    // the supervisor is inside the sandbox and this release
+                    // has no in-sandbox probe, so it must not be claimed.
+                    health: if binding.wire.kind == BindingKind::Code {
+                        gateway_health
+                    } else {
+                        BindingHealth::Unknown
+                    },
+                    pid: None,
+                    detail: Some("in-sandbox process".to_owned()),
+                }
+            };
+            (binding.wire.name.clone(), observation)
+        })
+        .collect::<BTreeMap<_, _>>();
+    let status = stack_status_from_table(&table, &observations);
+    let mut data = serde_json::to_value(status).map_err(|error| {
+        invalid_stack_state(format!("could not serialize hosted stack status: {error}"))
+    })?;
+    data.as_object_mut()
+        .expect("StackStatus serializes as an object")
+        .insert(
+            "instances".to_owned(),
+            serde_json::json!([{
+                "name": record.sandbox_name,
+                "member": null,
+                "driver": record.provider,
+                "services": [{
+                    "name": "sandbox",
+                    "state": readiness,
+                    "health": null,
+                    "instance": record.sandbox_id,
+                }],
+            }]),
+        );
+    if local_also_live {
+        // Additive, and only present when the conflict is real. The bindings
+        // above describe the sandbox; this says out loud that they are not the
+        // whole story for this environment, and that one `stack down` clears
+        // whichever half the operator decides to drop.
+        data.as_object_mut()
+            .expect("StackStatus serializes as an object")
+            .insert(
+                "conflict".to_owned(),
+                serde_json::json!({
+                    "code": "hosted_and_local_stack_both_live",
+                    "surfaces": ["hosted", "local"],
+                    "message": "a hosted Modal sandbox and a live local stack both claim this environment; the bindings reported here describe the sandbox only",
+                    "suggestion": "Run `repobox stack down` to clear the hosted sandbox (add `--force` if the teardown cannot prove it is gone), or stop the local stack, so one surface owns this environment.",
+                }),
+            );
+    }
+    output.data("stack status", &data)
 }
 
 fn resolve_hosted_frontend_root(context: &WorkspaceContext) -> PathBuf {
@@ -930,40 +1275,78 @@ fn resolve_hosted_frontend_root(context: &WorkspaceContext) -> PathBuf {
     )
 }
 
+/// Read the manifest's declared secret paths for the hosted sandbox.
+///
+/// The environment comes from `data.base_environment`, not a constant, and the
+/// descriptors come from `secrets.paths.backend` in declaration order — so a
+/// path the manifest declares (notably `/shared`, which holds the
+/// `SESSION_COOKIE_PASSWORD` the certified supervisor dereferences) reaches
+/// the sandbox, and a `required_keys` entry it declares is enforced.
 async fn hosted_secret_bundle(
+    context: &WorkspaceContext,
     cancellation: &OperationCancellation,
-) -> Result<BTreeMap<String, String>> {
+) -> Result<HostedSecretBundle> {
     if let Some(path) = env::var_os(HOSTED_SECRET_BUNDLE_FILE_ENV) {
         return read_injected_secret_bundle(&PathBuf::from(path));
     }
-    materialize_hosted_infisical_bundles(&InfisicalSource, cancellation).await
+    let secrets = &context.config.secrets;
+    if secrets.source != SecretSource::Infisical {
+        return Err(StackErrorCode::HostedSecretSourceUnsupported.error(
+            "`--hosted modal` can only compose an Infisical secret bundle for the sandbox",
+        ));
+    }
+    materialize_hosted_infisical_bundles(
+        &InfisicalSource,
+        &context.config.data.base_environment,
+        secrets.paths.backend.descriptors(),
+        &secrets.paths.frontend,
+        &secrets.bundle_divergence,
+        cancellation,
+    )
+    .await
 }
 
-fn read_injected_secret_bundle(path: &Path) -> Result<BTreeMap<String, String>> {
+fn read_injected_secret_bundle(path: &Path) -> Result<HostedSecretBundle> {
     let bytes = fs::read(path).map_err(|error| {
         StackErrorCode::SecretBundleFailed.error(format!(
             "could not read the hosted secret bundle file: {error}"
         ))
     })?;
-    serde_json::from_slice(&bytes).map_err(|_| {
+    let variables: BTreeMap<String, String> = serde_json::from_slice(&bytes).map_err(|_| {
         StackErrorCode::SecretBundleFailed
             .error("hosted secret bundle file was not a JSON object of string names and values")
+    })?;
+    let provenance = variables
+        .keys()
+        .map(|name| (name.clone(), "injected_bundle_file".to_owned()))
+        .collect();
+    Ok(HostedSecretBundle {
+        variables,
+        provenance,
+        sources: vec!["injected_bundle_file".to_owned()],
+        divergence_routed_names: Vec::new(),
     })
 }
 
-/// Refuse a host-side verb while a hosted Modal sandbox is recorded.
+/// Refuse a host-side verb while a hosted Modal sandbox really exists.
 ///
 /// Without this the verb resolves the *workspace's* bindings — shared preprod —
 /// and executes against them with the full preprod secret bundle, which is a
 /// different universe from the sandbox the agent believes it is addressing. In-
 /// sandbox exec/restart ship with ADR 0001 PR7; until then these fail closed.
+///
+/// The test is `hosted_record_for`, not "a record file exists": a reservation
+/// stranded by a failed `create` proves no sandbox, and refusing on one would
+/// brick host-side `exec` and `restart` in a workspace that has no sandbox and
+/// no reaper to clear the record. That is the same proof the read surfaces and
+/// teardown already demand.
 fn refuse_hosted_host_verb(
     context: &WorkspaceContext,
     environment: &str,
     code: StackErrorCode,
     verb: &str,
 ) -> Result<()> {
-    if hosted_modal_runtime(context, environment).has_records()? {
+    if hosted_record_for(context, environment)?.is_some() {
         return Err(code.error(format!(
             "a hosted Modal sandbox is recorded for `{environment}`, so `repobox stack {verb}` would act on this host against the workspace's own bindings, not on the sandbox"
         )));
@@ -977,10 +1360,56 @@ fn hosted_db_mode(table: &BindingTable) -> &'static str {
         .iter()
         .any(|binding| binding.wire.name == "postgres" && binding.wire.mode == BindingMode::Branch)
     {
-        "xata"
+        SUPERVISOR_DB_XATA
     } else {
-        "postgres"
+        SUPERVISOR_DB_POSTGRES
     }
+}
+
+/// Refuse a local `stack up` while a hosted Modal sandbox owns this environment.
+///
+/// Nothing reaps hosted sandboxes, so without this the two stacks coexist for
+/// one workspace and environment: `stack status` has to pick one to report,
+/// `stack down` tears down whichever it finds first, and the sandbox keeps
+/// billing behind a local stack the agent believes is the whole story.
+///
+/// The proof is `hosted_record_for`, not "a record file exists": a reservation
+/// stranded by a failed `create` describes no sandbox, and blocking a local
+/// launch on one would brick the local workflow in a workspace that has no
+/// sandbox and no reaper to clear the record.
+fn refuse_launch_over_hosted_sandbox(context: &WorkspaceContext, environment: &str) -> Result<()> {
+    if hosted_record_for(context, environment)?.is_some() {
+        return Err(StackErrorCode::HostedStackActive.error(format!(
+            "a hosted Modal sandbox is recorded for `{environment}`, so starting a local stack for the same environment would leave two stacks claiming it"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a hosted launch while a live local stack owns this environment.
+///
+/// The mirror of [`refuse_launch_over_hosted_sandbox`]. The checkout lock
+/// already stops a second *hosted* launch from the same checkout, but it says
+/// nothing about a local stack, so this is the half of the exclusion that was
+/// missing. Liveness is the test, not the presence of `stack/state.json`: a
+/// cold state file is leftover metadata, and refusing on it would make a
+/// hosted launch impossible until someone ran `stack down` for a stack that is
+/// not running.
+async fn refuse_launch_over_live_local_stack(
+    context: &WorkspaceContext,
+    environment: &str,
+) -> Result<()> {
+    let state_path = stack_state_path(context, environment);
+    let Some(state) = with_stack_lock(&state_path, || read_stack_state_if_present(&state_path))?
+    else {
+        return Ok(());
+    };
+    if local_stack_is_running(context, &state).await? {
+        return Err(StackErrorCode::LocalStackActive.error(format!(
+            "a local stack is running for `{environment}`, so launching a hosted Modal sandbox for the same environment would leave two stacks claiming it"
+        )));
+    }
+    Ok(())
 }
 
 /// Refuse `--hosted modal` with Postgres in Branch mode, at plan time.
@@ -990,8 +1419,14 @@ fn hosted_db_mode(table: &BindingTable) -> &'static str {
 /// and nothing injects `DATABASE_URL` (see `insert_database_url`'s wiring-gap
 /// note), so the sandbox would boot with no database at all. Refusing before the
 /// dry-run branch keeps `--dry-run` from advertising a plan that cannot work.
+///
+/// This refusal is temporary scaffolding. It replaced a
+/// `hosted_xata_database_url_missing` plan *warning*, which let an agent launch
+/// a provably database-less sandbox and pay for it. When ADR 0001 §9 wires host
+/// Xata provisioning to inject `DATABASE_URL`, this refusal is deleted and the
+/// warn-and-launch path returns.
 fn refuse_hosted_branch_postgres(table: &BindingTable) -> Result<()> {
-    if hosted_db_mode(table) == "xata" {
+    if hosted_db_mode(table) == SUPERVISOR_DB_XATA {
         return Err(StackErrorCode::HostedBranchUnsupported.error(
             "`--hosted modal` with Postgres in `branch` mode would bake a sandbox with no database: the image skips PostgreSQL for host Xata, and host Xata provisioning is not wired into the hosted launch",
         ));
@@ -999,15 +1434,181 @@ fn refuse_hosted_branch_postgres(table: &BindingTable) -> Result<()> {
     Ok(())
 }
 
-fn hosted_secret_assignments(names: &[String]) -> Vec<EnvAssignment> {
+/// Map the resolved binding modes onto the certified supervisor's three axes.
+fn hosted_supervisor_contract(table: &BindingTable) -> SupervisorContract {
+    SupervisorContract::from_db_mode(hosted_db_mode(table))
+}
+
+/// The secret-free `hosted_supervisor_contract` payload.
+///
+/// Shared by the dry-run preview and the launch so an agent reads the same
+/// axes before and after spending. `dev_login_secret_source` is absent on the
+/// preview, where no credential has been derived yet; it never carries a value.
+fn hosted_supervisor_contract_event(
+    contract: &SupervisorContract,
+    control_names: &[String],
+    dev_login_source: Option<DevLoginSecretSource>,
+) -> serde_json::Value {
+    let mut data = serde_json::json!({
+        "db_mode": contract.db_mode,
+        "data_mode": contract.data_mode,
+        "stack": contract.stack,
+        "control_names": control_names,
+    });
+    if let Some(source) = dev_login_source
+        && let Some(object) = data.as_object_mut()
+    {
+        object.insert(
+            "dev_login_secret_source".to_owned(),
+            serde_json::Value::String(source.as_str().to_owned()),
+        );
+    }
+    data
+}
+
+/// `DEV_LOGIN_SECRET` for the sandbox, and where it came from.
+///
+/// The platform manifest declares `DEV_LOGIN_SECRET` under
+/// `secrets.generated_stable`, and the local stack derives it with HKDF over
+/// the workspace master key. The hosted sandbox uses the same derivation, so
+/// the value stays out of every record and event and is still recomputable by
+/// a later command that needs to build a dev-login URL. When the manifest does
+/// not declare it, or no master key is reachable without a vault round-trip,
+/// the supervisor module falls back to a per-launch random value — exactly as
+/// unusable as the `openssl rand` fallback inside `start.sh`, and no worse.
+fn hosted_dev_login_secret(
+    context: &WorkspaceContext,
+    table: &BindingTable,
+) -> Result<(Option<String>, DevLoginSecretSource)> {
+    const DEV_LOGIN_SECRET: &str = "DEV_LOGIN_SECRET";
+    if !context
+        .config
+        .secrets
+        .generated_stable
+        .iter()
+        .any(|name| name == DEV_LOGIN_SECRET)
+    {
+        return Ok((None, DevLoginSecretSource::PerLaunchRandom));
+    }
+    let store = CredentialStore::new(context.paths.credentials_file());
+    // `no_input`: a hosted launch must never block on a prompt for this.
+    let master = match store.workspace_master_key(context.config.workspace.id, true) {
+        Ok(master) => master,
+        Err(error) if error.code == "workspace_master_key_missing" => {
+            return Ok((None, DevLoginSecretSource::PerLaunchRandom));
+        }
+        Err(error) => return Err(error),
+    };
+    Ok((
+        Some(derive_stable_secret(
+            master.as_bytes(),
+            context.config.workspace.id,
+            &table.environment,
+            DEV_LOGIN_SECRET,
+        )),
+        DevLoginSecretSource::WorkspaceMasterKey,
+    ))
+}
+
+/// Say out loud that a declared divergence collapses inside one sandbox.
+///
+/// Locally a `secrets.bundle_divergence` entry keeps the backend copy for
+/// every member and hands the frontend copy to the declared member alone. A
+/// Modal sandbox runs all of them in one environment, so the frontend copy
+/// wins for everybody — including the members the manifest did *not* name.
+/// That is the behaviour the certified launcher already has, but it is a
+/// difference from the local stack and nothing else reports it.
+fn hosted_divergence_warning(
+    routed_names: &[String],
+    divergence: &BTreeMap<String, String>,
+) -> Option<StackWarning> {
+    if routed_names.is_empty() {
+        return None;
+    }
+    let mut members = routed_names
+        .iter()
+        .filter_map(|name| divergence.get(name).cloned())
+        .collect::<Vec<_>>();
+    members.sort_unstable();
+    members.dedup();
+    let declared_for = if members.is_empty() {
+        "one member".to_owned()
+    } else {
+        format!("member `{}`", members.join("`, `"))
+    };
+    Some(StackWarning {
+        code: "hosted_bundle_divergence_collapsed".to_owned(),
+        message: format!(
+            "one sandbox environment cannot split `{names}`: the frontend copy declared for {declared_for} is what every member in the sandbox receives",
+            names = routed_names.join(", "),
+        ),
+        suggestion: Some(
+            "Confirm the frontend copy is safe for every member in one process space, or drop the secrets.bundle_divergence entry and align the two Infisical paths."
+                .to_owned(),
+        ),
+    })
+}
+
+/// Say out loud what the supervisor will do with the contract it was handed.
+///
+/// The case below is boot-fatal inside the sandbox and is not something the
+/// launcher can repair from here, so it is reported on the plan rather than
+/// silently launched into.
+///
+/// The companion `hosted_xata_database_url_missing` warning that used to live
+/// here is gone: `refuse_hosted_branch_postgres` now refuses that composition
+/// outright, before the dry-run branch, so the warning could never be reached.
+/// Both come back together if ADR 0001 §9 wires host Xata provisioning.
+fn hosted_supervisor_warnings(contract: &SupervisorContract) -> Vec<StackWarning> {
+    let mut warnings = Vec::new();
+    if contract.uses_in_sandbox_postgres() && contract.data_mode == SUPERVISOR_DATA_MODE_SEED {
+        warnings.push(StackWarning {
+            code: "hosted_seed_mode_superuser_role".to_owned(),
+            message:
+                "the certified supervisor's `seed` data mode leaves the app on the in-sandbox `postgres` superuser, and the API refuses to start under a role that can bypass RLS"
+                    .to_owned(),
+            suggestion: Some(
+                "Use a checkout whose scripts/modal_neura_start.sh mints a NOBYPASSRLS app role for seed data, or expect the sandbox entrypoint to exit before the gateway answers."
+                    .to_owned(),
+            ),
+        });
+    }
+    warnings
+}
+
+/// Plan rows for the sandbox environment: names, layer, provenance, secrecy.
+///
+/// Values never appear. Launcher-generated credentials are `secret: true`;
+/// the composition axes are not secrets and are reported as `derived`. A
+/// `DEV_LOGIN_SECRET` that came from the workspace master key is reported as
+/// `generated_stable` — the same word the local stack's plan uses for it —
+/// rather than `generated`, which would imply it dies with the sandbox.
+fn hosted_secret_assignments(
+    names: &[String],
+    provenance: &BTreeMap<String, String>,
+    dev_login_source: DevLoginSecretSource,
+) -> Vec<EnvAssignment> {
     names
         .iter()
         .map(|name| EnvAssignment {
             name: name.clone(),
             layer: EnvLayer::Base,
-            source: "infisical:preprod".to_owned(),
+            source: if name == "DEV_LOGIN_SECRET"
+                && dev_login_source == DevLoginSecretSource::WorkspaceMasterKey
+            {
+                "generated_stable".to_owned()
+            } else if is_supervisor_generated(name) {
+                "generated".to_owned()
+            } else if is_supervisor_control(name) {
+                "derived".to_owned()
+            } else {
+                provenance
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| "infisical".to_owned())
+            },
             build_arg: false,
-            secret: true,
+            secret: !is_supervisor_control(name) || is_supervisor_generated(name),
         })
         .collect()
 }
@@ -1078,8 +1679,11 @@ async fn terminate_hosted_modal_stub(
         } else {
             "hosted Modal sandbox terminated"
         },
+        // No `--detach`: it buys nothing under `--hosted modal` (the sandbox is
+        // detached either way) and suggesting it implies a fire-and-forget
+        // launch that no longer exists.
         Some(format!(
-            "repobox stack up --hosted modal --environment {environment} --detach --yes"
+            "repobox stack up --hosted modal --environment {environment} --yes"
         )),
         Some("relaunch the hosted Modal stub".to_owned()),
     )
@@ -1104,6 +1708,10 @@ fn postgres_would_be_shared(config: &WorkspaceConfig, args: &StackUpArgs) -> boo
     workspace_mode_to_wire(postgres.default_mode) == BindingMode::Shared
 }
 
+/// The hosted runtime block for a plan or status that has no launch record.
+///
+/// Ids and URLs are JSON `null` and readiness is `not_checked` — a dry-run has
+/// created nothing and probed nothing.
 fn hosted_runtime_info(selector: HostedRuntimeSelector) -> HostedRuntimeInfo {
     match selector {
         HostedRuntimeSelector::Modal => HostedRuntimeInfo {
@@ -1113,7 +1721,53 @@ fn hosted_runtime_info(selector: HostedRuntimeSelector) -> HostedRuntimeInfo {
             sandbox_name: None,
             gateway_url: None,
             minio_url: None,
+            readiness: HostedReadiness::NotChecked,
         },
+    }
+}
+
+/// The hosted runtime block for a launch that really happened.
+///
+/// The launch record already holds the sandbox identity and both https tunnels,
+/// so plan, status, and list envelopes carry the real gateway instead of the
+/// four hard-coded `null`s the audit found (stack.rs:1037-1049 on main).
+fn hosted_runtime_info_from_record(
+    record: &HostedRecord,
+    readiness: HostedReadiness,
+) -> HostedRuntimeInfo {
+    HostedRuntimeInfo {
+        driver: record.provider.clone(),
+        location: "sandbox".to_owned(),
+        sandbox_id: record.sandbox_id.clone(),
+        sandbox_name: Some(record.sandbox_name.clone()),
+        gateway_url: record.gateway_url().map(str::to_owned),
+        minio_url: record.minio_url().map(str::to_owned),
+        readiness,
+    }
+}
+
+/// Rewrite binding URLs so a hosted plan advertises the sandbox gateway.
+///
+/// Under `--hosted modal` nothing listens on this laptop and no code binding
+/// talks to preprod, so a `http://127.0.0.1:8000` or `https://api.preprod...`
+/// row in the envelope is a lie an agent will act on. ADR 0001 §5 fixes the
+/// mapping: `web` is the gateway root, `api` is `{gateway}/api-backend/`, the
+/// object store is the `:9000` presign tunnel, and everything else that only
+/// ever answered on sandbox loopback becomes `null`.
+fn apply_hosted_gateway_urls(table: &mut BindingTable, gateway: Option<&str>, minio: Option<&str>) {
+    for binding in &mut table.bindings {
+        if binding.wire.mode == BindingMode::Off {
+            continue;
+        }
+        let rewritten = match binding.wire.name.as_str() {
+            "web" => gateway.map(|gateway| format!("{}/", gateway.trim_end_matches('/'))),
+            "api" => {
+                gateway.map(|gateway| format!("{}/api-backend/", gateway.trim_end_matches('/')))
+            }
+            "blob" | "minio" | "storage" => minio.map(str::to_owned),
+            _ => None,
+        };
+        binding.wire.url = rewritten;
     }
 }
 
@@ -2057,6 +2711,7 @@ fn resolve_selected_modes(
         guard_outcomes: Vec::new(),
         overridden_guards: Vec::new(),
         hosted_runtime: None,
+        hosted_runtime_observed: None,
     };
     table.reachability = compute_state_reachability(&table)?;
     Ok(table)
@@ -4096,7 +4751,7 @@ fn stack_plan(
             .into_iter()
             .map(|plan| plan.target_path.display().to_string())
             .collect(),
-        runtime: table.hosted_runtime.map(hosted_runtime_info),
+        runtime: table.resolved_hosted_runtime(),
     }
 }
 
@@ -4131,7 +4786,7 @@ pub(crate) fn stack_status_from_table(
         environment: table.environment.clone(),
         bindings,
         isolation: table.isolation.clone(),
-        runtime: table.hosted_runtime.map(hosted_runtime_info),
+        runtime: table.resolved_hosted_runtime(),
     }
 }
 
@@ -8088,7 +8743,15 @@ pub async fn dispatch(
     command: StackCommand,
     cancellation: &OperationCancellation,
 ) -> Result<()> {
-    dispatch_with_workspace_branch(cli, output, repository, command, cancellation, None).await
+    Box::pin(dispatch_with_workspace_branch(
+        cli,
+        output,
+        repository,
+        command,
+        cancellation,
+        None,
+    ))
+    .await
 }
 
 pub(crate) async fn dispatch_with_workspace_branch(
@@ -8134,14 +8797,34 @@ pub(crate) async fn dispatch_with_workspace_branch(
             enforce_pinned_image_build_args(&context.config, &table, None, None)?;
 
             if cli.dry_run {
-                let plan = stack_plan(
+                let mut plan = stack_plan(
                     &context,
                     &table,
                     "up",
                     planned_stack_environment(&context.config, &table, &attachments, args.write)?,
                     generated_config.as_ref(),
                 );
+                // The preview is the only place a caller can read the hosted
+                // supervisor's boot-fatal compositions *before* a billed
+                // sandbox exists — and `repobox stack up --hosted modal
+                // --dry-run --json` is the documented way to look. Carrying
+                // the same warnings the launch carries is the whole point.
+                let hosted_contract = (hosted_runtime == Some(HostedRuntimeSelector::Modal))
+                    .then(|| hosted_supervisor_contract(&table));
+                if let Some(contract) = &hosted_contract {
+                    plan.warnings.extend(hosted_supervisor_warnings(contract));
+                }
                 output.stream("plan", &plan)?;
+                if let Some(contract) = &hosted_contract {
+                    let control_names = SUPERVISOR_CONTROL_NAMES
+                        .iter()
+                        .map(|name| (*name).to_owned())
+                        .collect::<Vec<_>>();
+                    output.stream(
+                        "hosted_supervisor_contract",
+                        &hosted_supervisor_contract_event(contract, &control_names, None),
+                    )?;
+                }
                 output.stream(
                     "runtime_groups",
                     &serde_json::json!({
@@ -8156,9 +8839,20 @@ pub(crate) async fn dispatch_with_workspace_branch(
                     Some("stop the planned stack processes".to_owned()),
                 );
             }
+            // Launch-time mutual exclusion. One workspace environment must
+            // never be able to *create* a second stack on the other side: the
+            // two do not see each other, and the loser keeps running (and, for
+            // a sandbox, keeps billing) behind whichever one the read surfaces
+            // happen to report. Enforced on the create path only — `--dry-run`
+            // creates nothing, and previewing the plan you would get after a
+            // teardown is legitimate.
             if hosted_runtime == Some(HostedRuntimeSelector::Modal) {
+                refuse_launch_over_live_local_stack(&context, &table.environment).await?;
+                // `args.detach` is deliberately not forwarded: the sandbox is
+                // already detached, and the readiness gate runs either way.
                 return launch_hosted_modal_stub(output, &context, &table, cancellation).await;
             }
+            refuse_launch_over_hosted_sandbox(&context, &table.environment)?;
             let state_path = stack_state_path(&context, &table.environment);
             ensure_process_lifecycle_supported()?;
             let _launch_reservation = StackLaunchReservation::acquire(&state_path)?;
@@ -8664,6 +9358,10 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 cli.dry_run,
             )
             .await?;
+            // Same refusal as `logs` and `restart`, for the same reason and
+            // with more at stake: without it, `stack exec` silently runs the
+            // command on the *host*, against this workspace's shared preprod
+            // environment, while the stack the agent means lives in a sandbox.
             refuse_hosted_host_verb(
                 &context,
                 &environment,
@@ -8830,6 +9528,13 @@ pub(crate) async fn dispatch_with_workspace_branch(
             let environment =
                 selected_environment(repository, args.environment.environment.as_deref(), false)
                     .await?;
+            // `stack down` is the other half of the orphan sweep: a launch
+            // killed by a `SIGKILL` leaves its plaintext bundle behind, and
+            // tearing the stack down is exactly when an operator expects the
+            // machine to be left clean. It reaps by launch-id ownership, so
+            // tearing one checkout down cannot strand another checkout's
+            // in-flight launch. Best effort, and never fatal.
+            sweep_orphaned_hosted_secret_files(&context.paths);
             // A checkout lock with no record is the stranded state a failed
             // create used to leave behind; `down` must be able to clear it even
             // though `has_records()` is false (ADR 0001 §8). The lock is
@@ -8922,6 +9627,21 @@ pub(crate) async fn dispatch_with_workspace_branch(
         StackCommand::Status(args) => {
             let environment =
                 selected_environment(repository, args.environment.as_deref(), false).await?;
+            if let Some(record) = hosted_record_for(&context, &environment)? {
+                // Launches are now mutually exclusive, but a state from before
+                // that landed — or one built by hand — can still hold both. Say
+                // so instead of silently reporting the hosted side and leaving
+                // a live local stack unmentioned.
+                let local_also_live = local_stack_is_also_live(&context, &environment).await?;
+                return hosted_stack_status(
+                    output,
+                    &context,
+                    &environment,
+                    &record,
+                    local_also_live,
+                )
+                .await;
+            }
             let state_path = stack_state_path(&context, &environment);
             let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
             let mut status = status_with_liveness(state.clone())?;
@@ -9001,6 +9721,41 @@ pub(crate) async fn dispatch_with_workspace_branch(
         }
         StackCommand::Url(args) => {
             let environment = selected_environment(repository, None, false).await?;
+            if let Some(record) = hosted_record_for(&context, &environment)? {
+                let urls = hosted_url_map(&record);
+                if let Some(binding) = args.binding.as_deref()
+                    && !urls.contains_key(binding)
+                {
+                    return Err(StackErrorCode::UnknownBinding.error(format!(
+                        "binding `{binding}` has no hosted URL; the hosted stack publishes {}",
+                        urls.keys().cloned().collect::<Vec<_>>().join(", ")
+                    )));
+                }
+                let filtered = urls
+                    .iter()
+                    .filter(|(name, _)| {
+                        args.binding
+                            .as_deref()
+                            .is_none_or(|binding| binding == name.as_str())
+                    })
+                    .map(|(name, url)| (name.clone(), url.clone()))
+                    .collect::<BTreeMap<_, _>>();
+                // Additive keys on the existing `{environment, urls}` envelope
+                // (ADR 0001 §5). `dev_login_url` is never one of them.
+                return output.data(
+                    "stack url",
+                    &serde_json::json!({
+                        "environment": environment,
+                        "urls": filtered,
+                        "gateway": record.gateway_url(),
+                        "tunnels": record.tunnels,
+                        "runtime": hosted_runtime_info_from_record(
+                            &record,
+                            HostedReadiness::NotChecked,
+                        ),
+                    }),
+                );
+            }
             let state_path = stack_state_path(&context, &environment);
             let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
             let urls = state
@@ -9039,6 +9794,9 @@ pub(crate) async fn dispatch_with_workspace_branch(
             let environment =
                 selected_environment(repository, args.environment.environment.as_deref(), false)
                     .await?;
+            if hosted_record_for(&context, &environment)?.is_some() {
+                return Err(hosted_operation_unsupported("logs"));
+            }
             let state_path = stack_state_path(&context, &environment);
             let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
             let bindings = state
@@ -9217,16 +9975,25 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 }
                 Ok(_) => with_stack_lock(&state_path, || read_stack_state_if_present(&state_path))?,
             };
-            let running = match state {
+            let local_running = match state {
                 None => false,
                 Some(state) => local_stack_is_running(&context, &state).await?,
             };
+            // A hosted launch never writes `stack/state.json`, so reading only
+            // that file reported `running: false` for a live, billed sandbox.
+            // `list` stays a cheap local read: it never probes the network, so
+            // the hosted runtime it reports is `readiness: not_checked`.
+            let hosted = hosted_record_for(&context, &environment)?;
+            let runtime = hosted
+                .as_ref()
+                .map(|record| hosted_runtime_info_from_record(record, HostedReadiness::NotChecked));
             output.data(
                 "stack list",
                 &StackList {
                     workspace: context.config.workspace.name.clone(),
                     environment,
-                    running,
+                    running: local_running || hosted.is_some(),
+                    runtime,
                 },
             )
         }
@@ -11364,6 +12131,7 @@ services:
             guard_outcomes: Vec::new(),
             overridden_guards: Vec::new(),
             hosted_runtime: None,
+            hosted_runtime_observed: None,
         }
     }
 
@@ -11481,11 +12249,12 @@ services:
     }
 
     #[test]
-    fn stack_list_json_uses_three_field_inventory_shape() {
+    fn stack_list_json_uses_the_local_inventory_shape() {
         let list = StackList {
             workspace: "demo".to_owned(),
             environment: "sandbox-demo".to_owned(),
             running: false,
+            runtime: None,
         };
         let envelope = SuccessEnvelope::new("stack list", list);
         let json = serde_json::to_value(&envelope).expect("serialize list envelope");
@@ -11496,7 +12265,8 @@ services:
             serde_json::json!({
                 "workspace": "demo",
                 "environment": "sandbox-demo",
-                "running": false
+                "running": false,
+                "runtime": null
             })
         );
 

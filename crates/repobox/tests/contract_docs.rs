@@ -369,13 +369,124 @@ fn hosted_secret_plan_event_is_documented_names_only() {
         "agent contract must name the hosted_secret_plan event"
     );
     assert!(
-        contract.contains("{allowlisted_names, count}"),
-        "hosted_secret_plan data must be documented as allowlisted_names and count"
+        contract.contains(
+            "{allowlisted_names, count, injected_names, injected_count, control_names, sources, bundle_divergence_frontend_names}"
+        ),
+        "hosted_secret_plan data must document the full injected-name payload"
     );
     assert!(
         contract.contains("names only, never values"),
         "hosted_secret_plan must be documented as names only"
     );
+}
+
+#[test]
+fn hosted_supervisor_contract_event_is_documented_names_only() {
+    let contract = agent_contract();
+    assert!(
+        contract.contains("`hosted_supervisor_contract`"),
+        "agent contract must name the hosted_supervisor_contract event"
+    );
+    assert!(
+        contract.contains("{db_mode, data_mode, stack, control_names}"),
+        "hosted_supervisor_contract data must be documented as its four keys"
+    );
+    for name in ["DEV_LOGIN_SECRET", "MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD"] {
+        assert!(
+            contract.contains(name),
+            "the generated credential {name} must be documented as never emitted"
+        );
+    }
+    assert!(
+        contract.contains("are never emitted"),
+        "hosted_supervisor_contract must document that generated values stay out of the stream"
+    );
+    assert!(
+        contract.contains("dev_login_secret_source"),
+        "the contract event must document where DEV_LOGIN_SECRET came from"
+    );
+}
+
+#[test]
+fn hosted_supervisor_plan_warnings_are_documented() {
+    let contract = agent_contract();
+    // The two warnings that survive, and they have different origins: one is
+    // read off the supervisor contract, the other off the secret bundle.
+    for code in [
+        "hosted_seed_mode_superuser_role",
+        "hosted_bundle_divergence_collapsed",
+    ] {
+        assert!(
+            contract.contains(code),
+            "agent contract must document the {code} plan warning"
+        );
+    }
+    // The warnings are worthless if an agent only meets them after paying for
+    // a sandbox, so the contract has to say the preview carries them too.
+    assert!(
+        contract.contains("`--dry-run` preview plan and the launch plan"),
+        "the contract must say which plans carry the hosted warnings"
+    );
+    // `--branch postgres` is a refusal now, not a warning. Pinning the code
+    // alone would pass on a stale paragraph that still called it a warning
+    // (this test did exactly that once), so pin the word that decides it.
+    assert!(
+        contract.contains("`--branch postgres` no longer warns"),
+        "the contract must say that branch postgres is refused rather than warned about"
+    );
+    assert!(
+        contract.contains("hosted_branch_unsupported"),
+        "the contract must name the refusal that replaced the xata plan warning"
+    );
+}
+
+/// The exclusion is only trustworthy if an agent can read which side loses and
+/// what clears it, so the contract has to name both codes and both escapes.
+#[test]
+fn launch_time_mutual_exclusion_is_documented_with_both_directions() {
+    let contract = agent_contract();
+    for code in ["hosted_stack_active", "local_stack_active"] {
+        assert!(
+            contract.contains(code),
+            "the contract must document the {code} launch refusal"
+        );
+    }
+    // The prose is hard-wrapped, so phrase pins compare against a
+    // whitespace-normalized copy rather than depending on where a line broke.
+    let flowed = contract.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flowed.contains("mutually exclusive"),
+        "the contract must state the exclusion in so many words"
+    );
+    // The two carve-outs an agent will otherwise hit and misread as a bug.
+    assert!(
+        flowed.contains("Neither fires on `--dry-run`"),
+        "the contract must say the exclusion does not refuse a preview"
+    );
+    assert!(
+        flowed.contains("does not block a local launch"),
+        "the contract must say a phantom reservation does not block a local launch"
+    );
+    // The pre-existing-conflict shape.
+    assert!(
+        contract.contains("hosted_and_local_stack_both_live"),
+        "the contract must document the status conflict payload"
+    );
+}
+
+#[test]
+fn hosted_modal_maturity_and_auth_posture_are_documented() {
+    let contract = agent_contract();
+    assert!(
+        contract.contains("Hosted Modal is control-plane-only in this release"),
+        "the contract must say plainly that a hosted sandbox does not serve yet"
+    );
+    for name in ["NEURA_SANDBOX_E2E_AUTH", "NEURA_FGA_STUB_ALLOW_ALL"] {
+        assert!(
+            contract.contains(name),
+            "the sandbox's auth posture ({name}) must be documented, not implied"
+        );
+    }
 }
 
 #[test]
@@ -444,6 +555,87 @@ fn checkout_lock_environment_scoping_is_documented() {
     assert!(
         contract.contains("never releases it"),
         "the contract must state that a foreign-environment down does not release the lock"
+    );
+}
+
+#[test]
+fn hosted_readiness_events_are_documented_with_the_000_502_200_rule() {
+    let contract = agent_contract();
+    for event in ["`hosted_not_ready`", "`hosted_ready`"] {
+        assert!(
+            contract.contains(event),
+            "agent contract must name the {event} event"
+        );
+    }
+    assert!(
+        contract.contains("{path, http_class, attempt}"),
+        "hosted readiness event data must be documented as path, http_class, and attempt"
+    );
+    assert!(
+        contract.contains("`000`\nand `502` are not ready, only `200` is ready")
+            || contract.contains("`000` and `502` are not ready, only `200` is ready"),
+        "the contract must state that only 200 is ready"
+    );
+    assert!(
+        contract.contains("/minio/health/ready"),
+        "the browser MinIO leg's health path must be documented"
+    );
+    assert!(
+        contract.contains("never exits 0 for\na stack that never served")
+            || contract.contains("never exits 0 for a stack that never served"),
+        "the contract must promise a hosted launch cannot report success for a dead stack"
+    );
+}
+
+#[test]
+fn the_contract_denies_that_detach_skips_the_hosted_readiness_gate() {
+    let contract = agent_contract();
+    assert!(
+        contract.contains("`--detach` does **not** skip the gate"),
+        "the contract must state that --detach cannot opt out of the readiness gate"
+    );
+    assert!(
+        contract.contains("`REPOBOX_HOSTED_SKIP_READY=1`"),
+        "the one readiness opt-out must be named"
+    );
+    assert!(
+        contract.contains("`REPOBOX_HOSTED_STATUS_PROBE=0`"),
+        "the status probe's cost and its opt-out must be documented"
+    );
+    assert!(
+        contract.contains("`stack exec`"),
+        "hosted `stack exec` must be documented as refused, not silently host-run"
+    );
+}
+
+#[test]
+fn hosted_read_surfaces_are_documented_including_the_readiness_opt_out() {
+    let contract = agent_contract();
+    assert!(
+        contract.contains("`runtime.readiness: \"not_checked\"`"),
+        "an opted-out gate must be documented as reporting not_checked readiness"
+    );
+    assert!(
+        contract.contains(
+            "{driver, location, sandbox_id, sandbox_name, gateway_url, minio_url, readiness}"
+        ),
+        "the runtime block's key set must be documented"
+    );
+    assert!(
+        contract.contains("`not_checked`, `unknown`, `not_ready`, or `ready`"),
+        "the readiness enum must be documented"
+    );
+    assert!(
+        contract.contains("data is `{workspace, environment, running, runtime}`"),
+        "stack list must document its hosted runtime key"
+    );
+    assert!(
+        contract.contains("`urls.api` = `{gateway}/api-backend/`"),
+        "stack url must document the hosted gateway mapping"
+    );
+    assert!(
+        contract.contains("`detail: in-sandbox process`"),
+        "hosted status rows must be documented as in-sandbox"
     );
 }
 

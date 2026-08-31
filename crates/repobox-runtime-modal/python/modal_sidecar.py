@@ -33,6 +33,19 @@ DENY_EXACT = {
 }
 
 try:
+    from allowlist import SUPERVISOR_CONTROL
+except ImportError:
+    SUPERVISOR_CONTROL = {
+        "DEV_LOGIN_ENABLED",
+        "DEV_LOGIN_SECRET",
+        "MINIO_ROOT_PASSWORD",
+        "MINIO_ROOT_USER",
+        "NEURA_MODAL_DB",
+        "NEURA_SANDBOX_DATA_MODE",
+        "NEURA_SANDBOX_STACK",
+    }
+
+try:
     from allowlist import SECRET_ALLOWLIST
 except ImportError:
     SECRET_ALLOWLIST = {
@@ -65,7 +78,11 @@ except ImportError:
 def accepted_from_dict(name: str) -> bool:
     if name in DENY_EXACT or name.startswith("RAILWAY_"):
         return False
-    return name == "DATABASE_URL" or name in SECRET_ALLOWLIST
+    return (
+        name == "DATABASE_URL"
+        or name in SECRET_ALLOWLIST
+        or name in SUPERVISOR_CONTROL
+    )
 
 
 def load_secret_dict() -> dict[str, str]:

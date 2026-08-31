@@ -170,7 +170,42 @@ Streams write one JSON object per line. `sequence` increases within the command 
 {"schema_version":1,"sequence":2,"timestamp":"2026-07-22T00:00:01Z","event":"log","data":{"service":"web","stream":"stdout","line":"ready"}}
 ```
 
-`--hosted modal` mutation streams also emit secret-free hosted events. `hosted_secret_plan` data is `{allowlisted_names, count}` — names only, never values. `hosted_image` data is `{cache_hit, db_mode, stack}` — no layer contents. `hosted_tunnel` data is `{port, role, url}` with https URLs and no query strings. Companion events already on this path: `hosted_runtime` `{provider, sandbox_id, sandbox_name, workspace_id, host_id}`, `hosted_record_written` `{path_basename, launch_id, mode}`, `hosted_record_deleted` `{launch_id}`, and `hosted_checkout_lock` `{held}`. `repobox stack down --force` additionally emits `hosted_sandbox_unreaped` `{launch_id, sandbox_id, sandbox_name, reason, forced}` for every record it cleared without proving the sandbox died — `reason` is a bounded failure summary passed through the same redactor as the sidecar's stderr (secret-named lines are dropped whole; credential-bearing URLs, database URLs, `NAME=value` for secret-shaped names, and provider token prefixes are masked), and the named sandbox may keep running until its TTL. `hosted_checkout_lock` `{held}` is read back from disk after the operation. The checkout lock is per-worktree but records its owning environment: a `stack down` for a different environment never releases it, so a live launch cannot be un-locked into a second concurrent sandbox.
+`--hosted modal` mutation streams also emit secret-free hosted events. `hosted_secret_plan` data is `{allowlisted_names, count, injected_names, injected_count, control_names, sources, bundle_divergence_frontend_names}` — names only, never values. `injected_names` is the complete environment the sandbox receives: the allowlisted Infisical overlay plus the supervisor control names. `sources` lists the manifest's declared secret paths in declaration order (`secrets.paths.backend` descriptors, then `secrets.paths.frontend`), read at `data.base_environment`. `bundle_divergence_frontend_names` lists names where a declared `secrets.bundle_divergence` entry resolved to the frontend bundle's copy, because one sandbox environment cannot hold both. `hosted_supervisor_contract` data is `{db_mode, data_mode, stack, control_names}`, plus `dev_login_secret_source` (`workspace_master_key` or `per_launch_random`) on a launch — the composition axes handed to `scripts/modal_neura_start.sh` and the names the launcher owns; values for the generated credentials (`DEV_LOGIN_SECRET`, `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD`) are never emitted. The axes are pinned rather than left to the supervisor's own defaults, so the sandbox's shape follows the modes reported on the plan even if a default moves. `repobox stack up --hosted modal --dry-run` emits this event too, without `dev_login_secret_source`, because no credential has been derived at preview time. `hosted_image` data is `{cache_hit, db_mode, stack}` — no layer contents. `hosted_tunnel` data is `{port, role, url}` with https URLs and no query strings. Companion events already on this path: `hosted_runtime` `{provider, sandbox_id, sandbox_name, workspace_id, host_id}`, `hosted_record_written` `{path_basename, launch_id, mode}`, `hosted_record_deleted` `{launch_id}`, and `hosted_checkout_lock` `{held}`. `repobox stack down --force` additionally emits `hosted_sandbox_unreaped` `{launch_id, sandbox_id, sandbox_name, reason, forced}` for every record it cleared without proving the sandbox died — `reason` is a bounded failure summary passed through the same redactor as the sidecar's stderr (secret-named lines are dropped whole; credential-bearing URLs, database URLs, `NAME=value` for secret-shaped names, and provider token prefixes are masked), and the named sandbox may keep running until its TTL. `hosted_checkout_lock` `{held}` is read back from disk after the operation. The checkout lock is per-worktree but records its owning environment: a `stack down` for a different environment never releases it, so a live launch cannot be un-locked into a second concurrent sandbox.
+
+One hosted plan warning reports a supervisor composition the launcher cannot repair. `hosted_seed_mode_superuser_role` fires for in-sandbox Postgres: the certified supervisor's `seed` data mode leaves the app on the `postgres` superuser, and the API refuses to start under a role that can bypass RLS. A second warning comes from a different place — the secret bundle rather than the supervisor contract. `hosted_bundle_divergence_collapsed` fires when a declared `secrets.bundle_divergence` name resolved to the frontend copy: one sandbox environment cannot split it, so every member receives the copy the manifest declared for one of them. Both are `warnings[]` entries, not errors, and both appear on **both** the `--dry-run` preview plan and the launch plan (and on the `warnings[]` of the result envelope), so an agent that previews first sees them before any sandbox is billed. `--branch postgres` no longer warns: it is refused outright at plan time with `hosted_branch_unsupported`, because the image skips the PostgreSQL install for `NEURA_MODAL_DB=xata` and nothing injects a `DATABASE_URL`, so the sandbox it would bake has no database at all. That refusal is scaffolding — when ADR 0001 §9 wires host Xata provisioning, it is removed and a `hosted_xata_database_url_missing` warning takes its place again.
+
+**Hosted Modal is control-plane-only in this release.** `--hosted modal` creates, images, tunnels, records, and tears down a sandbox, and injects the full environment described above — but the sandbox's API does not currently reach a ready state: the certified supervisor's `seed` data mode leaves it on the in-sandbox `postgres` superuser, which the app refuses (`hosted_seed_mode_superuser_role` says so on every plan). Repairing that needs a supervisor-side change, not a repobox-side one. Two further facts about the sandbox's posture, unchanged from the certified launcher and not repobox's to set: `NEURA_SANDBOX_E2E_AUTH` defaults to `1` (frontend auth bypass) and `NEURA_FGA_STUB_ALLOW_ALL` to `1`, on tunnels that are publicly reachable. Treat a hosted sandbox as an unauthenticated environment and put nothing in it you would not publish.
+
+After the tunnels exist, `stack up --hosted modal` runs a **host-side** readiness
+gate before it may report success: tunnel-up is not service-up, and a sandbox
+cannot reliably probe its own public tunnel. `hosted_not_ready` data is
+`{path, http_class, attempt}` and `hosted_ready` data is
+`{path, http_class, attempt}`; `path` is `/api-health` for the gateway and
+`/minio/health/ready` for the browser MinIO leg. `http_class` is `000` for a
+transport failure or timeout and otherwise the observed status code — **`000`
+and `502` are not ready, only `200` is ready**. When the budget expires the
+command fails with `hosted_not_ready_timeout` and leaves the sandbox and its
+record in place so `repobox stack down` can still clean up; it never exits 0 for
+a stack that never served. `--detach` does **not** skip the gate: a Modal
+sandbox is detached by construction, so the flag is a no-op there and a
+detached launch still fails closed. The only opt-out is
+`REPOBOX_HOSTED_SKIP_READY=1`, which reports `runtime.readiness: "not_checked"`
+— never `ready`.
+
+A hosted sandbox and a local stack are **mutually exclusive** for one workspace
+and environment, enforced when either is created. A local `stack up` over a
+recorded sandbox is refused with `hosted_stack_active`; a `stack up --hosted
+modal` over a live local stack is refused with `local_stack_active`. Both
+refusals name the `repobox stack down` that clears the other side. Neither
+fires on `--dry-run`, which creates nothing — previewing the plan you would get
+after a teardown is legitimate. A hosted record that no sandbox was ever
+created for (a reservation stranded by a failed `create`) does not block a
+local launch, for the same reason it does not make the read surfaces claim a
+sandbox exists. A state built before this rule landed can still hold both; in
+that case `stack status --json` reports the sandbox as usual and adds an
+additive `conflict` object — `{code: "hosted_and_local_stack_both_live",
+surfaces, message, suggestion}` — so the live local stack is named rather than
+silently omitted. The key is absent whenever there is no conflict.
 
 Diagnostics, progress, warnings, update notices, and errors use stderr. JSON errors have this minimum shape:
 
@@ -185,7 +220,7 @@ No ANSI reaches a non-TTY stream. JSON mode never emits ANSI.
 `stack up --dry-run --json` emits a `stack_plan` and exits without mutating
 providers or local state. `stack status --json` emits a `stack_status`.
 `stack list --json` (without `--remote`) emits a one-shot SuccessEnvelope whose
-data is `{workspace, environment, running}` — a cold workspace is success with
+data is `{workspace, environment, running, runtime}` — a cold workspace is success with
 `running: false`, not `stack_not_running`. `running` is `LiveExact` native
 supervisors or workloads, or live Compose/image inspect (`docker compose ps`), not leftover
 cleanup journals or recorded image digests. Their committed schemas are
@@ -195,6 +230,47 @@ cleanup journals or recorded image digests. Their committed schemas are
 Xata branch listing and is not this payload. Every resolved binding
 carries `mode` and `mode_source` (`flag`, `env`, `guard`, or `manifest`), and
 may carry a `guard` object whose `code` is one of the stable stack error codes.
+
+### Hosted stacks on the read surfaces
+
+A `--hosted modal` launch records its sandbox outside the durable local stack
+state, so `stack status`, `stack url`, and bare `stack list` answer from that
+record instead of denying the sandbox exists. Only a record that names a
+created sandbox counts: a launch that failed before `create` leaves a
+reservation record behind, and those surfaces fall through to the local stack
+rather than report a sandbox that never existed.
+
+- `runtime` on `stack_plan`, `stack_status`, and `stack list` is
+  `{driver, location, sandbox_id, sandbox_name, gateway_url, minio_url, readiness}`.
+  Ids and URLs stay JSON `null` until a launch record and tunnels exist; https
+  tunnel URLs never carry a query string.
+  `readiness` is one of `not_checked`, `unknown`, `not_ready`, or `ready`, and
+  only an observed HTTP 200 is `ready`.
+- `stack status --json` runs one host-side probe of `{gateway}/api-health` and
+  reports its class as `health_state`: `200` is `healthy`, `000`/`502` are
+  `starting` (or `unhealthy` once this launch has already served a 200), and an
+  unprobeable gateway is `unknown`. In-sandbox rows report `pid: null` and
+  `detail: in-sandbox process` — there is no host child. That probe is a
+  blocking network call: against an unreachable gateway it costs one request
+  timeout (10s) per call, so a polling agent should set
+  `REPOBOX_HOSTED_STATUS_PROBE=0`, which skips it and reports
+  `readiness: not_checked` with `health_state: unknown`.
+- A hosted stack never reports `shared` Postgres. `--hosted modal` refuses
+  shared Postgres outright, so `stack status` reports the data plane the launch
+  baked — `local` for the in-sandbox server, `branch` for a host Xata fork —
+  with `mode_source: guard`, even when the manifest default is `shared`.
+- `stack url --json` adds `gateway` (the `:8080` tunnel), `tunnels`
+  (`8080`/`9000`), and `runtime` to the existing `{environment, urls}` envelope,
+  with `urls.web` = `{gateway}/`, `urls.api` = `{gateway}/api-backend/`,
+  `urls.health` = `{gateway}/api-health`, and `urls.minio` = the `:9000` tunnel.
+  `dev_login_url` is never emitted.
+- bare `stack list --json` reports `running: true` and the hosted `runtime`
+  while a created sandbox is recorded. It never probes the network, so its
+  `runtime.readiness` is always `not_checked`.
+- `stack logs`, `stack restart`, and `stack exec` fail with
+  `hosted_operation_unsupported` (exit 2) rather than `stack_not_running` or,
+  for `exec`, silently running the command on the host against a different
+  stack; hosted streaming, exec, and restart land in Wave 2.
 
 ## Database connection profile
 
@@ -539,6 +615,11 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 | `hosted_exec_unsupported` | 2 | A hosted Modal record exists, so `stack exec` would run on the host against the workspace's own bindings instead of in the sandbox. | Run `repobox stack down` to release the hosted Modal sandbox before using `repobox stack exec` on this host, adding `--force` if the teardown cannot prove the sandbox is gone; in-sandbox exec ships with ADR 0001 PR7. |
 | `hosted_restart_unsupported` | 2 | A hosted Modal record exists, so `stack restart` would act on host processes instead of the sandbox. | Run `repobox stack down` (add `--force` if the teardown cannot prove the sandbox is gone) and then `repobox stack up --hosted modal` to replace the sandbox; in-sandbox restart ships with ADR 0001 PR7. |
 | `hosted_branch_unsupported` | 2 | `--hosted modal` resolved Postgres to `branch` mode, which would bake a sandbox with no database because host Xata provisioning is not wired. | Re-run with `--local postgres` for in-sandbox Postgres; `--branch postgres` under `--hosted modal` needs host Xata provisioning that is not wired yet. |
+| `hosted_stack_active` | 2 | A hosted Modal sandbox is recorded for this environment, so a local `stack up` for the same environment is refused: the two stacks do not see each other and the sandbox keeps billing behind the local one. | Run `repobox stack down` to terminate the hosted Modal sandbox recorded for this environment before starting a local stack for it, adding `--force` if the teardown cannot prove the sandbox is gone. |
+| `local_stack_active` | 2 | A live local stack owns this environment, so launching a hosted Modal sandbox for the same environment is refused. | Run `repobox stack down` to stop the local stack for this environment before launching a hosted Modal sandbox for it. |
+| `hosted_not_ready_timeout` | 1 | The host-side readiness gate never observed HTTP 200 on the hosted gateway (or the MinIO browser leg) before the budget expired. The sandbox is still running and still recorded. | Re-probe with `repobox stack status --json`; the sandbox is still recorded, so run `repobox stack down` to terminate it. Hosted `repobox stack logs` streaming lands in Wave 2. |
+| `hosted_operation_unsupported` | 2 | A hosted Modal sandbox is recorded for this workspace and environment, and the requested stack verb has no hosted implementation in this release. Only `stack logs` still answers this code; `exec` and `restart` carry their own. | Use `repobox stack status --json` or `repobox stack url --json` to observe the hosted sandbox, and `repobox stack down` to terminate it; hosted log streaming lands in Wave 2 (ADR 0001 PR5). |
+| `hosted_secret_source_unsupported` | 2 | `--hosted modal` was selected for a workspace whose `secrets.source` the Modal runtime cannot compose. | Set `secrets.source: infisical` in the workspace manifest, or drop `--hosted modal` until the Modal runtime can compose your secret source. |
 
 ## Compatibility
 

@@ -266,16 +266,36 @@ async fn stack_command_with_factory(
             let mut peek = args.clone();
             let hosted = crate::stack::take_hosted_runtime(&workspace.config, &mut peek)?;
             if hosted == Some(repobox_runtime_modal::HostedRuntimeSelector::Modal) && !cli.dry_run {
-                return crate::stack::dispatch(cli, output, repository, command, cancellation)
-                    .await;
+                return Box::pin(crate::stack::dispatch(
+                    cli,
+                    output,
+                    repository,
+                    command,
+                    cancellation,
+                ))
+                .await;
             }
         }
         if !crate::stack::command_requests_workspace_branch(&workspace.config, &command) {
-            return crate::stack::dispatch(cli, output, repository, command, cancellation).await;
+            return Box::pin(crate::stack::dispatch(
+                cli,
+                output,
+                repository,
+                command,
+                cancellation,
+            ))
+            .await;
         }
         confirm_workspace_branch(cli)?;
         if cli.dry_run {
-            return crate::stack::dispatch(cli, output, repository, command, cancellation).await;
+            return Box::pin(crate::stack::dispatch(
+                cli,
+                output,
+                repository,
+                command,
+                cancellation,
+            ))
+            .await;
         }
         let descriptor = workspace
             .config
@@ -319,7 +339,7 @@ async fn stack_command_with_factory(
                 "the configured Xata base branch did not resolve to exactly one immutable ID",
             ));
         };
-        return crate::stack::dispatch_with_workspace_branch(
+        return Box::pin(crate::stack::dispatch_with_workspace_branch(
             cli,
             output,
             repository,
@@ -330,7 +350,7 @@ async fn stack_command_with_factory(
                 stamp_runner: factory.stamp_runner(),
                 parent_id: parent.id.clone(),
             }),
-        )
+        ))
         .await;
     }
     if matches!(&command, StackCommand::Prune(_)) {

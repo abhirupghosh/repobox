@@ -1,12 +1,97 @@
 {
+  "$defs": {
+    "HostedReadiness": {
+      "description": "What a host-side readiness probe proved about a hosted runtime.\n\n`not_checked` is the honest answer whenever no probe ran — a `--dry-run`\nplan, or a `--detach` launch that deliberately skipped the gate. It never\nmeans \"ready\". `ready` is only ever set by an observed HTTP `200` from the\nhost; `000` and `502` are `not_ready`, and `unknown` covers \"no gateway URL\nexists yet\" or \"the probe itself could not run\".",
+      "oneOf": [
+        {
+          "const": "not_checked",
+          "description": "No readiness probe was performed. Never implies the stack is up.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A host-side probe ran but could not classify the gateway.",
+          "type": "string"
+        },
+        {
+          "const": "not_ready",
+          "description": "A host-side probe ran and the gateway is not serving yet.",
+          "type": "string"
+        },
+        {
+          "const": "ready",
+          "description": "A host-side probe observed HTTP 200 on the gateway health path.",
+          "type": "string"
+        }
+      ]
+    },
+    "HostedRuntimeInfo": {
+      "description": "Whole-stack hosted runtime selected for a plan or status snapshot.\n\nIds and URLs are always present and JSON `null` until a launch record and\ntunnels exist. Location is `sandbox` for Modal; it is not a `BindingMode`.\n`readiness` is the host-side probe verdict and defaults to `not_checked`.",
+      "properties": {
+        "driver": {
+          "type": "string"
+        },
+        "gateway_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "location": {
+          "type": "string"
+        },
+        "minio_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "readiness": {
+          "$ref": "#/$defs/HostedReadiness"
+        },
+        "sandbox_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sandbox_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "driver",
+        "location",
+        "sandbox_id",
+        "sandbox_name",
+        "gateway_url",
+        "minio_url",
+        "readiness"
+      ],
+      "type": "object"
+    }
+  },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Local running inventory for `repobox stack list` without `--remote`.\n\n`running` is this workspace and environment's local supervised stack:\n`LiveExact` native supervisors or workloads, or live Compose/image inspect. Incomplete\ncleanup journals and recorded image digests are leftover metadata. A cold\nworkspace is success with `running: false`. Remote Xata listing stays on\n`stack list --remote`.",
+  "description": "Local running inventory for `repobox stack list` without `--remote`.\n\n`running` is this workspace and environment's local supervised stack:\n`LiveExact` native supervisors or workloads, or live Compose/image inspect. Incomplete\ncleanup journals and recorded image digests are leftover metadata. A cold\nworkspace is success with `running: false`. Remote Xata listing stays on\n`stack list --remote`.\n\nA hosted launch record for this workspace and environment also counts as\nrunning: `runtime` then carries the hosted provider, its sandbox identity,\nand its gateway URL. `stack list` never probes the network, so hosted\n`runtime.readiness` on this payload is always `not_checked` — use\n`stack status` for a live readiness verdict.",
   "properties": {
     "environment": {
       "type": "string"
     },
     "running": {
       "type": "boolean"
+    },
+    "runtime": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/HostedRuntimeInfo"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "workspace": {
       "type": "string"
@@ -15,7 +100,8 @@
   "required": [
     "workspace",
     "environment",
-    "running"
+    "running",
+    "runtime"
   ],
   "title": "StackList",
   "type": "object"

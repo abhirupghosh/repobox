@@ -461,6 +461,32 @@ fn assert_stack_error(
     assert_eq!(envelope["error"]["suggestion"], code.suggestion());
 }
 
+/// The names the certified `scripts/modal_neura_start.sh` needs that no
+/// secret store owns; the launcher generates or derives every one of them.
+const SUPERVISOR_CONTROL_NAMES: [&str; 7] = [
+    "DEV_LOGIN_ENABLED",
+    "DEV_LOGIN_SECRET",
+    "MINIO_ROOT_PASSWORD",
+    "MINIO_ROOT_USER",
+    "NEURA_MODAL_DB",
+    "NEURA_SANDBOX_DATA_MODE",
+    "NEURA_SANDBOX_STACK",
+];
+
+/// The exact environment a `--local postgres` hosted launch must inject when
+/// the Infisical bundle carries `NPM_TOKEN` and `WORKOS_API_KEY`.
+const EXPECTED_SANDBOX_ENV_NAMES: [&str; 9] = [
+    "DEV_LOGIN_ENABLED",
+    "DEV_LOGIN_SECRET",
+    "MINIO_ROOT_PASSWORD",
+    "MINIO_ROOT_USER",
+    "NPM_TOKEN",
+    "NEURA_MODAL_DB",
+    "NEURA_SANDBOX_DATA_MODE",
+    "NEURA_SANDBOX_STACK",
+    "WORKOS_API_KEY",
+];
+
 const FAKE_SIDECAR_PRELUDE: &str = r#"#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -735,7 +761,16 @@ fn isolated_hosted_command(repository: &Path) -> Command {
     let bundle = plant_hosted_secret_bundle(repository, serde_json::json!({}));
     let mut command = isolated_command(repository);
     command.env("REPOBOX_MODAL_SECRET_BUNDLE_FILE", bundle);
+    skip_hosted_readiness_gate(&mut command);
     command
+}
+
+/// These tests assert the launch's secret, record, and lock behaviour against a
+/// fake sidecar whose tunnels point at a host that never answers, so the
+/// host-side readiness gate would spend its whole budget on every one of them.
+/// The gate itself is covered end to end in `tests/hosted_lifecycle.rs`.
+fn skip_hosted_readiness_gate(command: &mut Command) {
+    command.env("REPOBOX_HOSTED_SKIP_READY", "1");
 }
 
 fn hosted_workspace() -> tempfile::TempDir {
@@ -751,7 +786,9 @@ fn hosted_workspace() -> tempfile::TempDir {
     directory
 }
 
-fn hosted_modal_up_args() -> [&'static str; 12] {
+/// No `--detach`: under `--hosted modal` it is a no-op (the sandbox is
+/// detached by construction) and must never read as a readiness opt-out.
+fn hosted_modal_up_args() -> [&'static str; 11] {
     [
         "stack",
         "up",
@@ -761,7 +798,6 @@ fn hosted_modal_up_args() -> [&'static str; 12] {
         "postgres",
         "--environment",
         "feature/modal",
-        "--detach",
         "--yes",
         "--json",
         "--no-input",
@@ -1644,7 +1680,6 @@ fn live_hosted_modal_branch_postgres_refuses_at_plan_time() {
             "postgres",
             "--environment",
             "feature/modal",
-            "--detach",
             "--yes",
             "--json",
             "--no-input",
@@ -1719,6 +1754,7 @@ fn live_hosted_modal_secret_plan_filters_deny_list_and_unlinks_file() {
             plant_hosted_secret_bundle(directory.path(), bundle),
         )
         .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .env("REPOBOX_HOSTED_SKIP_READY", "1")
         .args(hosted_modal_up_args())
         .output()
         .unwrap();
@@ -1739,6 +1775,25 @@ fn live_hosted_modal_secret_plan_filters_deny_list_and_unlinks_file() {
         serde_json::json!(["NPM_TOKEN", "WORKOS_API_KEY"])
     );
     assert_eq!(secret_plan["data"]["count"], 2);
+    assert_eq!(
+        secret_plan["data"]["injected_names"],
+        serde_json::json!(EXPECTED_SANDBOX_ENV_NAMES)
+    );
+    assert_eq!(
+        secret_plan["data"]["injected_count"],
+        EXPECTED_SANDBOX_ENV_NAMES.len()
+    );
+    assert_eq!(
+        secret_plan["data"]["control_names"],
+        serde_json::json!(SUPERVISOR_CONTROL_NAMES)
+    );
+    let supervisor = events
+        .iter()
+        .find(|event| event["event"] == "hosted_supervisor_contract")
+        .expect("hosted_supervisor_contract");
+    assert_eq!(supervisor["data"]["db_mode"], "postgres");
+    assert_eq!(supervisor["data"]["data_mode"], "seed");
+    assert_eq!(supervisor["data"]["stack"], "full");
     let plan = events
         .iter()
         .find(|event| event["event"] == "plan")
@@ -1750,21 +1805,42 @@ fn live_hosted_modal_secret_plan_filters_deny_list_and_unlinks_file() {
         .iter()
         .filter_map(|row| row["name"].as_str())
         .collect();
-    assert_eq!(assignment_names, ["NPM_TOKEN", "WORKOS_API_KEY"]);
-    assert!(
-        assignments
-            .iter()
-            .all(|row| row["secret"].as_bool() == Some(true))
-    );
+    assert_eq!(assignment_names, EXPECTED_SANDBOX_ENV_NAMES);
+    for row in assignments {
+        let name = row["name"].as_str().expect("assignment name");
+        let expected_secret = !matches!(
+            name,
+            "DEV_LOGIN_ENABLED"
+                | "NEURA_MODAL_DB"
+                | "NEURA_SANDBOX_DATA_MODE"
+                | "NEURA_SANDBOX_STACK"
+        );
+        assert_eq!(
+            row["secret"].as_bool(),
+            Some(expected_secret),
+            "{name} secrecy"
+        );
+    }
     assert!(assignments.iter().all(|row| row.get("value").is_none()));
+    assert!(
+        plan["data"]["warnings"]
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .any(|warning| warning["code"] == "hosted_seed_mode_superuser_role"),
+        "an in-sandbox-postgres launch must warn about the seed-mode superuser role"
+    );
     let create = fake_sidecar_log(&sidecar)
         .into_iter()
         .find(|entry| entry["verb"] == "create")
         .expect("create invoked");
     assert_eq!(
         create["secret_names"],
-        serde_json::json!(["NPM_TOKEN", "WORKOS_API_KEY"])
+        serde_json::json!(EXPECTED_SANDBOX_ENV_NAMES),
+        "the sandbox receives exactly the composed boot contract"
     );
+    assert_eq!(create["db_mode"], "postgres");
+    assert_eq!(create["stack"], "full");
     assert_eq!(create["secret_mode"].as_u64(), Some(0o600));
     let serialized = serde_json::to_string(&create).unwrap();
     for fixture in fixtures {
@@ -1833,6 +1909,7 @@ fn live_hosted_modal_accepts_npmrc_env_ref() {
             ),
         )
         .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .env("REPOBOX_HOSTED_SKIP_READY", "1")
         .args(hosted_modal_up_args())
         .output()
         .unwrap();
@@ -1918,7 +1995,8 @@ fn stack_list_reports_a_cold_workspace_as_not_running() {
         serde_json::json!({
             "workspace": "platform",
             "environment": "sandbox-demo",
-            "running": false
+            "running": false,
+            "runtime": null
         })
     );
     assert!(value.get("event").is_none());
