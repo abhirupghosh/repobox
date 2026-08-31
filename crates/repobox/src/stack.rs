@@ -35,8 +35,8 @@ use repobox_runtime_modal::{
     SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES,
     SUPERVISOR_DB_XATA, SupervisorContract, compose_sandbox_env, extract_hosted_runtime,
     hosted_frontend_root, is_supervisor_control, is_supervisor_generated, mark_hosted_record_ready,
-    observe_readiness, supervisor_control_env, sweep_orphaned_hosted_secret_files,
-    wait_until_ready,
+    observe_readiness, plan_hosted_reap, reap_hosted_records, supervisor_control_env,
+    sweep_orphaned_hosted_secret_files, wait_until_ready,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -7799,6 +7799,11 @@ pub(crate) async fn dispatch_remote(
         }
         StackCommand::Prune(args) => {
             let ttl = parse_prune_ttl(args.older_than.as_deref())?;
+            // The hosted union (ADR 0001 §9). Local, machine-wide, and first:
+            // everything below this line talks to a control plane that may be
+            // slow or down, and the sandbox this reap is chasing bills by the
+            // hour. The Xata half is untouched by it.
+            let hosted = drive_hosted_reap(cli, output, dependencies.paths, ttl).await?;
             let mut selections = Vec::new();
             let mut progress = PruneProgress::default();
             for target in &dependencies.targets {
@@ -7845,6 +7850,7 @@ pub(crate) async fn dispatch_remote(
                         "targets": dependencies.targets,
                         "branches": rows,
                         "delete_calls": 0,
+                        "hosted": hosted,
                     }),
                 );
             }
@@ -7873,6 +7879,7 @@ pub(crate) async fn dispatch_remote(
                     "deleted": progress.deleted,
                     "reconciled_absent": progress.reconciled_absent,
                     "targets": dependencies.targets,
+                    "hosted": hosted,
                 }),
                 "expired, identity-verified Xata sandbox branches were pruned",
                 Some("No automatic restore is available for deleted provider branches.".to_owned()),
@@ -7930,6 +7937,113 @@ pub(crate) fn xata_targets<'a>(
             },
         )
         .collect())
+}
+
+/// Drive ADR 0001 §9's hosted TTL reap and stream its events.
+///
+/// The hosted half of `stack prune`. Additive to the Xata half in every
+/// direction: its own events, its own key on the envelope, no shared state. The
+/// two halves share only `--older-than`, `--dry-run`, and the confirmation gate.
+///
+/// It runs *before* the Xata half deliberately. This is local work — a state
+/// walk plus a sidecar terminate — and it is the named backstop for a sandbox
+/// that may be billing right now, so a slow or unreachable Xata control plane
+/// must not be able to hold it up.
+///
+/// `--dry-run` reaches `plan_hosted_reap` and stops there. That is structural,
+/// not a promise per branch: planning only reads, and every mutation lives
+/// behind the `reap_hosted_records` call this function makes in one place.
+async fn drive_hosted_reap(
+    cli: &Cli,
+    output: &Output,
+    paths: &RepoboxPaths,
+    older_than: chrono::Duration,
+) -> Result<repobox_runtime_modal::HostedReapReport> {
+    let mut report = plan_hosted_reap(paths, older_than, chrono::Utc::now());
+    for plan in report.planned_rows() {
+        output.stream(
+            "hosted_reap_planned",
+            &serde_json::json!({
+                "sandbox_id": plan.sandbox_id,
+                "reason": plan.reason.as_str(),
+                "owned_xata": plan.owned_xata,
+                "launch_id": plan.launch_id,
+                "sandbox_name": plan.sandbox_name,
+                "environment": plan.environment,
+                "expires_at": plan.expires_at,
+                "proven": plan.proven,
+            }),
+        )?;
+    }
+    if cli.dry_run {
+        return Ok(report);
+    }
+    report = reap_hosted_records(paths, report).await;
+    for outcome in report.reaped.iter().flatten() {
+        output.stream(
+            "hosted_reaped",
+            &serde_json::json!({
+                "sandbox_id": outcome.sandbox_id,
+                "already_gone": outcome.already_gone,
+                "launch_id": outcome.launch_id,
+                "record_deleted": outcome.record_deleted,
+                "lock_release": outcome.lock_release,
+                "unproven": outcome.unproven,
+            }),
+        )?;
+    }
+    Ok(report)
+}
+
+/// `stack prune` when the Xata registry could not be resolved.
+///
+/// The hosted reap is machine-wide: which workspace the operator happens to be
+/// standing in has nothing to do with which sandboxes this laptop is billing
+/// for. Refusing the whole command because *this* manifest has no
+/// `state.postgres.branch` would leave a billed sandbox with no reaper, so when
+/// this machine holds hosted records the hosted half runs and the Xata half is
+/// reported as `null` plus the refusal that produced it — ADR 0001 §9's
+/// "unreachable backends `null` + note, never a fake zero".
+///
+/// A machine with no hosted records gets the original refusal, unchanged.
+pub(crate) async fn dispatch_hosted_only_prune(
+    cli: &Cli,
+    output: &Output,
+    paths: &RepoboxPaths,
+    older_than: Option<&str>,
+    refusal: RepoboxError,
+) -> Result<()> {
+    let ttl = parse_prune_ttl(older_than)?;
+    let report = drive_hosted_reap(cli, output, paths, ttl).await?;
+    let body = serde_json::json!({
+        "dry_run": cli.dry_run,
+        "provider": serde_json::Value::Null,
+        "targets": serde_json::Value::Null,
+        "branches": serde_json::Value::Null,
+        "deleted": serde_json::Value::Null,
+        "reconciled_absent": serde_json::Value::Null,
+        "xata_unavailable": refusal.code,
+        "hosted": report,
+    });
+    if cli.dry_run {
+        return output.data("stack prune", &body);
+    }
+    output.mutation(
+        "stack prune",
+        &body,
+        "expired hosted Modal sandboxes were reaped; no Xata registry was reachable from here",
+        Some("No automatic restore is available for terminated sandboxes.".to_owned()),
+        Some("Prune is irreversible; run `repobox stack up --hosted modal` to launch a new sandbox if one is still needed.".to_owned()),
+    )
+}
+
+/// Whether this machine holds any hosted record at all.
+///
+/// Fail-closed: an un-enumerable state tree answers `false`, so a Xata refusal
+/// is reported as itself rather than being replaced by a hosted-only prune that
+/// could not have inspected anything.
+pub(crate) fn machine_has_hosted_records(paths: &RepoboxPaths) -> bool {
+    repobox_runtime_modal::walk_hosted_records(paths).is_some_and(|records| !records.is_empty())
 }
 
 fn parse_prune_ttl(value: Option<&str>) -> Result<chrono::Duration> {
@@ -11210,6 +11324,99 @@ services:
         assert_eq!(state.direct_url_calls, 0);
         assert_eq!(state.delete_calls, 0);
         assert_eq!(*stamp.inspect_calls.lock().unwrap(), 0);
+    }
+
+    /// Seed one hosted launch record for the machine-wide reap to find.
+    fn seed_hosted_record(
+        paths: &RepoboxPaths,
+        launch_id: &str,
+        expires_in: chrono::Duration,
+    ) -> std::path::PathBuf {
+        let workspace_id = uuid::Uuid::nil();
+        let mut record = repobox_runtime_modal::HostedRecord::reservation(
+            format!("rbx-{launch_id}"),
+            workspace_id,
+            "feature/hosted-union",
+        );
+        record.sandbox_id = Some(format!("sb-{launch_id}"));
+        record.expires_at = chrono::Utc::now() + expires_in;
+        let path = repobox_runtime_modal::record_path(
+            paths,
+            workspace_id,
+            "feature/hosted-union",
+            launch_id,
+        );
+        repobox_runtime_modal::write_hosted_record(&path, &record).expect("seed hosted record");
+        path
+    }
+
+    /// The hosted union is additive: the Xata half makes exactly the same calls
+    /// it made before the reap existed, and a hosted launch inside its own TTL
+    /// is not collateral damage of a Xata prune.
+    #[tokio::test]
+    async fn the_hosted_union_leaves_the_xata_half_unchanged() {
+        let temp = tempdir().unwrap();
+        let (config, paths, branch, stamp) = remote_fixture(temp.path(), "feature-union");
+        let hosted = seed_hosted_record(&paths, "live", chrono::Duration::hours(5));
+        let provider = FakeProvider::with_listing(ObservedBranchListing {
+            branches: vec![branch.branch.clone()],
+            observed_at: branch.observed_at,
+        });
+        super::dispatch_remote(
+            &prune_cli(false),
+            &Output::new(false, ColorChoice::Never),
+            StackCommand::Prune(StackPruneArgs {
+                older_than: Some("72h".to_owned()),
+            }),
+            &OperationCancellation::default(),
+            super::RemoteStackDependencies {
+                project_id: config.project.id,
+                repository: temp.path(),
+                paths: &paths,
+                provider: &provider,
+                stamp_runner: &stamp,
+                targets: super::remote_xata_targets(&config).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let state = provider.0.lock().unwrap();
+        // Byte-for-byte the expectations of
+        // `prune_drives_verified_delete_and_persists_terminal_job`.
+        assert_eq!(state.list_calls, 1);
+        assert_eq!(state.get_calls, 2, "selection is re-read before deletion");
+        assert_eq!(state.direct_url_calls, 3);
+        assert_eq!(state.delete_calls, 1);
+        assert_eq!(state.events.last(), Some(&"delete"));
+        assert!(
+            hosted.exists(),
+            "a hosted launch inside its TTL must survive a Xata prune"
+        );
+    }
+
+    /// The driver's dry-run half at the `stack` layer: it plans, it reports,
+    /// and it reaches no mutation — including the sidecar, which is why this
+    /// test can run without one.
+    #[tokio::test]
+    async fn the_hosted_reap_driver_plans_without_reaping_on_a_dry_run() {
+        let temp = tempdir().unwrap();
+        let (_, paths, _, _) = remote_fixture(temp.path(), "feature-dry-hosted");
+        let expired = seed_hosted_record(&paths, "expired", -chrono::Duration::hours(1));
+
+        let report = super::drive_hosted_reap(
+            &prune_cli(true),
+            &Output::new(false, ColorChoice::Never),
+            &paths,
+            chrono::Duration::hours(72),
+        )
+        .await
+        .expect("dry-run reap");
+
+        assert_eq!(report.planned_rows().len(), 1);
+        assert!(report.reaped.is_none(), "a dry run performs no reap");
+        assert!(report.orphaned_secret_bundles.is_none());
+        assert!(expired.exists(), "a dry run deletes no record");
     }
 
     #[tokio::test]

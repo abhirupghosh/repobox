@@ -223,7 +223,7 @@ impl RemoteStackFactory for ProductionRemoteStackFactory {
     fn confirm_prune(&self, cli: &Cli) -> Result<()> {
         confirm(
             cli,
-            "Prune identity-verified expired Xata sandbox branches?",
+            "Prune identity-verified expired Xata sandbox branches and reap expired hosted Modal sandboxes?",
         )
     }
 
@@ -363,8 +363,19 @@ async fn stack_command_with_factory(
     // This provider gate is deliberately before CredentialStore construction:
     // local stack commands and unsupported remote configurations must not load
     // a secret or authenticate just because a user asked for registry help.
-    let context = RemoteRegistryContext::load(repository)?;
-    let targets = context.targets()?;
+    //
+    // Only these two *configuration* refusals divert to the hosted-only prune.
+    // `factory.provider` failing means a credential is broken, not that this
+    // machine has no Xata registry, and answering that with a partial success
+    // would hide it.
+    let context = match RemoteRegistryContext::load(repository) {
+        Ok(context) => context,
+        Err(refusal) => return hosted_only_prune_or(cli, output, &command, refusal).await,
+    };
+    let targets = match context.targets() {
+        Ok(targets) => targets,
+        Err(refusal) => return hosted_only_prune_or(cli, output, &command, refusal).await,
+    };
     let provider = factory.provider(&context)?;
     let paths = factory.paths(&context);
     crate::stack::dispatch_remote(
@@ -380,6 +391,44 @@ async fn stack_command_with_factory(
             stamp_runner: factory.stamp_runner(),
             targets,
         },
+    )
+    .await
+}
+
+/// Run the hosted half of `stack prune` when the Xata registry is not
+/// configured here, or re-raise the refusal that got us here.
+///
+/// The hosted TTL reap is machine-wide: which workspace the operator happens to
+/// be standing in has nothing to do with which sandboxes this laptop is being
+/// billed for. Refusing the whole command because *this* manifest carries no
+/// `state.postgres.branch` would leave a billed sandbox with no reaper at all,
+/// which is the one thing ADR 0001 §9 exists to prevent.
+///
+/// Everything else keeps today's behaviour exactly: `stack list --remote` still
+/// refuses, and so does a `stack prune` on a machine holding no hosted record —
+/// including one whose state tree could not be read, because a hosted-only
+/// prune there would have inspected nothing.
+async fn hosted_only_prune_or(
+    cli: &Cli,
+    output: &Output,
+    command: &StackCommand,
+    refusal: RepoboxError,
+) -> Result<()> {
+    let StackCommand::Prune(args) = command else {
+        return Err(refusal);
+    };
+    let Ok(paths) = RepoboxPaths::discover() else {
+        return Err(refusal);
+    };
+    if !crate::stack::machine_has_hosted_records(&paths) {
+        return Err(refusal);
+    }
+    crate::stack::dispatch_hosted_only_prune(
+        cli,
+        output,
+        &paths,
+        args.older_than.as_deref(),
+        refusal,
     )
     .await
 }

@@ -1,0 +1,515 @@
+#![cfg(unix)]
+
+//! ADR 0001 §9's TTL reap, end to end through `repobox stack prune` and the
+//! stub-sidecar seam (`REPOBOX_MODAL_SIDECAR`). No Modal launch happens here.
+//!
+//! The reap is the named backstop for the double-bill window ADR 0001 §8
+//! accepts: a create that fails without proving its sandbox died leaves its
+//! record behind on purpose, and nothing else on the machine will ever clear
+//! it. Every assertion below is one of the ways that backstop can be wrong —
+//! reaping a live launch, releasing another checkout's lock, claiming a
+//! terminate it never proved, or touching state on a dry run.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+
+use assert_cmd::Command;
+use chrono::{Duration, Utc};
+use repobox_core::paths::RepoboxPaths;
+use repobox_runtime_modal::{
+    HostedCheckoutLock, HostedCheckoutLockRef, HostedRecord, record_path, write_hosted_record,
+};
+use serde_json::Value;
+use uuid::Uuid;
+
+const ENVIRONMENT: &str = "feature/hosted-reap";
+const WORKSPACE_ID: &str = "0a6d2cb9-23ea-4b7f-a74f-70855a32e681";
+
+/// Deliberately carries no `state.postgres.branch`: this is the shape a hosted
+/// workspace has, and the shape whose `stack prune` used to refuse outright —
+/// leaving a billed sandbox with no reaper anywhere on the machine.
+const MANIFEST: &str = r#"version: 1
+workspace:
+  id: 0a6d2cb9-23ea-4b7f-a74f-70855a32e681
+  name: hosted-reap
+members:
+  - { name: backend, repo: abhirupghosh/hosted-reap, path: ., git: { base_branch: main } }
+data:
+  base_environment: preprod
+bindings:
+  api:
+    member: backend
+    role: http
+    shared: { url: https://api.preprod.abhirupghosh.com, health: /health }
+    local: { exec: [sh, -c, "exit 0"], url: "http://127.0.0.1:8000", health: /health }
+    consumes: [postgres]
+state:
+  postgres:
+    default_mode: local
+    local: { image: "pgvector/pgvector:pg18", host_port: 16432, container_port: 5432, command: [postgres] }
+    env: { DATABASE_URL: pooled }
+secrets:
+  source: infisical
+  paths: { backend: /api, frontend: /frontend, tooling: /repobox }
+  generated_stable: []
+  overrides: {}
+"#;
+
+struct Fixture {
+    directory: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().expect("hosted reap fixture");
+        let root = directory.path();
+        let init = std::process::Command::new("git")
+            .current_dir(root)
+            .args(["init", "-q", "-b", ENVIRONMENT, "."])
+            .status()
+            .expect("git init");
+        assert!(
+            init.success(),
+            "git init failed for the hosted reap fixture"
+        );
+        fs::write(root.join("repobox.workspace.yml"), MANIFEST).unwrap();
+        Self { directory }
+    }
+
+    fn path(&self) -> &Path {
+        self.directory.path()
+    }
+
+    fn paths(&self) -> RepoboxPaths {
+        #[cfg(target_os = "macos")]
+        {
+            let support = self
+                .path()
+                .join(".test-home/Library/Application Support/dev.abhirupghosh.repobox");
+            return RepoboxPaths {
+                config_dir: support.clone(),
+                state_dir: support,
+                cache_dir: self
+                    .path()
+                    .join(".test-home/Library/Caches/dev.abhirupghosh.repobox"),
+            };
+        }
+        #[cfg(not(target_os = "macos"))]
+        RepoboxPaths {
+            config_dir: self.path().join(".test-xdg/config/repobox"),
+            state_dir: self.path().join(".test-xdg/state/repobox"),
+            cache_dir: self.path().join(".test-xdg/cache/repobox"),
+        }
+    }
+
+    /// A stub sidecar whose `terminate` answers exactly as the Python one does.
+    ///
+    /// `mode` picks which half of the contract is under test: a proven kill, an
+    /// already-dead sandbox, or a control-plane refusal that proves nothing.
+    fn sidecar(&self, mode: &str) -> PathBuf {
+        let path = self.path().join(format!("stub-sidecar-{mode}"));
+        let terminate = match mode {
+            "proven" => {
+                r#"printf '{"ok":true,"verb":"terminate","sandbox_id":"sb-proven","already_gone":false}\n'"#
+            }
+            "already-gone" => {
+                r#"printf '{"ok":true,"verb":"terminate","sandbox_id":"sb-proven","already_gone":true}\n'"#
+            }
+            // What `recover_sandbox_id` does when the ladder finds nothing, and
+            // what a terminate against an unreachable control plane looks like.
+            "refused" => {
+                r#"printf '{"ok":false,"error":"terminate failed: NotFoundError","kind":"sidecar_failed"}\n'; exit 1"#
+            }
+            other => panic!("unknown stub mode {other}"),
+        };
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\ncase \"$1\" in\n  terminate) {terminate} ;;\n  *) printf '{{\"ok\":false,\"error\":\"unsupported stub verb\"}}\\n'; exit 1 ;;\nesac\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn command(&self, mode: &str) -> Command {
+        let mut command = Command::cargo_bin("repobox").expect("repobox binary");
+        command
+            .current_dir(self.path())
+            .env("HOME", self.path().join(".test-home"))
+            .env("XDG_CONFIG_HOME", self.path().join(".test-xdg/config"))
+            .env("XDG_STATE_HOME", self.path().join(".test-xdg/state"))
+            .env("XDG_CACHE_HOME", self.path().join(".test-xdg/cache"))
+            .env("REPOBOX_NO_UPDATE_CHECK", "1")
+            .env("REPOBOX_MODAL_SIDECAR", self.sidecar(mode))
+            .env_remove("REPOBOX_ENV");
+        command
+    }
+
+    fn prune(&self, mode: &str, extra: &[&str]) -> std::process::Output {
+        self.command(mode)
+            .args(["stack", "prune", "--older-than", "0h"])
+            .args(extra)
+            .args(["--json", "--no-input"])
+            .output()
+            .expect("run stack prune")
+    }
+
+    /// Seed one launch record, optionally proven and optionally holding a lock.
+    fn seed(&self, launch_id: &str, expires_in: Duration, sandbox_id: Option<&str>) -> PathBuf {
+        let workspace_id = Uuid::parse_str(WORKSPACE_ID).unwrap();
+        let mut record =
+            HostedRecord::reservation(format!("rbx-{launch_id}"), workspace_id, ENVIRONMENT);
+        record.sandbox_id = sandbox_id.map(str::to_owned);
+        record.expires_at = Utc::now() + expires_in;
+        let path = record_path(&self.paths(), workspace_id, ENVIRONMENT, launch_id);
+        write_hosted_record(&path, &record).expect("seed hosted record");
+        path
+    }
+
+    /// Take a checkout lock and hand its identity back the way a launch does.
+    fn lock(&self, checkout: &Path) -> HostedCheckoutLockRef {
+        fs::create_dir_all(checkout).unwrap();
+        let lock = HostedCheckoutLock::acquire(&self.paths(), checkout, ENVIRONMENT)
+            .expect("checkout lock");
+        let reference = lock.identity();
+        lock.retain();
+        reference
+    }
+
+    fn attach_lock(record_path: &Path, reference: &HostedCheckoutLockRef) {
+        let mut record: HostedRecord =
+            serde_json::from_slice(&fs::read(record_path).unwrap()).unwrap();
+        record.checkout_lock = Some(reference.clone());
+        write_hosted_record(record_path, &record).unwrap();
+    }
+
+    /// Every file under XDG state with its bytes: the state-tree diff that
+    /// proves a dry run touched nothing.
+    fn state_tree(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut tree = BTreeMap::new();
+        let mut stack = vec![self.paths().state_dir];
+        while let Some(directory) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&directory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(bytes) = fs::read(&path) {
+                    tree.insert(path, bytes);
+                }
+            }
+        }
+        tree
+    }
+}
+
+fn stream(output: &std::process::Output) -> Vec<Value> {
+    serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter::<Value>()
+        .map(|value| value.expect("JSON stdout value"))
+        .collect()
+}
+
+fn events<'a>(stream: &'a [Value], name: &str) -> Vec<&'a Value> {
+    stream
+        .iter()
+        .filter(|envelope| envelope["event"] == name)
+        .map(|envelope| &envelope["data"])
+        .collect()
+}
+
+/// The `stack prune` receipt: the last envelope carrying `data.hosted`.
+fn receipt(stream: &[Value]) -> Value {
+    stream
+        .iter()
+        .rev()
+        .find(|envelope| !envelope["data"]["hosted"].is_null())
+        .unwrap_or_else(|| panic!("no prune receipt in {stream:#?}"))["data"]
+        .clone()
+}
+
+#[test]
+fn an_expired_proven_record_is_reaped_end_to_end() {
+    let fixture = Fixture::new();
+    let record = fixture.seed("expired", -Duration::minutes(1), Some("sb-proven"));
+    let checkout = fixture.path().join("worktree");
+    let reference = fixture.lock(&checkout);
+    Fixture::attach_lock(&record, &reference);
+
+    let output = fixture.prune("proven", &["--yes"]);
+    assert!(
+        output.status.success(),
+        "prune failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stream = stream(&output);
+
+    let planned = events(&stream, "hosted_reap_planned");
+    assert_eq!(planned.len(), 1);
+    assert_eq!(planned[0]["reason"], "expired");
+    assert_eq!(planned[0]["sandbox_id"], "sb-proven");
+    assert_eq!(
+        planned[0]["owned_xata"], false,
+        "no hosted record owns a Xata branch until A4's provisioning lands"
+    );
+
+    let reaped = events(&stream, "hosted_reaped");
+    assert_eq!(reaped.len(), 1);
+    assert_eq!(reaped[0]["sandbox_id"], "sb-proven");
+    assert_eq!(reaped[0]["already_gone"], false);
+    assert_eq!(reaped[0]["record_deleted"], true);
+    assert_eq!(reaped[0]["lock_release"], "released");
+    assert!(reaped[0]["unproven"].is_null());
+
+    assert!(!record.exists(), "the reaped record must be deleted");
+    assert!(
+        !HostedCheckoutLock::is_held(&fixture.paths(), &checkout),
+        "the reaped launch's checkout lock must be released"
+    );
+    let receipt = receipt(&stream);
+    assert_eq!(receipt["hosted"]["reaped"][0]["launch_id"], "expired");
+    assert_eq!(receipt["hosted"]["orphaned_secret_bundles"], 0);
+    assert_eq!(
+        receipt["xata_unavailable"], "workspace_branch_xata_invalid",
+        "the Xata half must be reported as unavailable, not as a clean zero"
+    );
+    assert!(
+        receipt["deleted"].is_null(),
+        "no Xata branch count was observed"
+    );
+}
+
+/// A launch inside its own TTL is not prune's business, whatever floor the
+/// operator passed. `--older-than 0h` here is the most aggressive floor there
+/// is, and it still must not touch a live sandbox.
+#[test]
+fn a_record_inside_its_own_ttl_survives_the_most_aggressive_floor() {
+    let fixture = Fixture::new();
+    let record = fixture.seed("live", Duration::hours(5), Some("sb-live"));
+    let checkout = fixture.path().join("worktree");
+    let reference = fixture.lock(&checkout);
+    Fixture::attach_lock(&record, &reference);
+
+    let output = fixture.prune("proven", &["--yes"]);
+    assert!(output.status.success());
+    let stream = stream(&output);
+
+    assert!(
+        events(&stream, "hosted_reap_planned").is_empty(),
+        "a live launch is never planned for reaping"
+    );
+    assert!(events(&stream, "hosted_reaped").is_empty());
+    assert!(record.exists(), "a live launch's record must survive prune");
+    assert!(
+        HostedCheckoutLock::is_held(&fixture.paths(), &checkout),
+        "a live launch keeps its checkout lock"
+    );
+    let receipt = receipt(&stream);
+    assert_eq!(receipt["hosted"]["planned"][0]["reason"], "live");
+    assert_eq!(receipt["hosted"]["planned"][0]["selected"], false);
+    assert_eq!(
+        receipt["hosted"]["reaped"].as_array().map(Vec::len),
+        Some(0),
+        "the pass ran and reaped nothing, which is not the same as not running"
+    );
+}
+
+/// The failed-create case ADR 0001 §8 leaves behind: a reservation that never
+/// got a sandbox id. Past its own TTL the recovery ladder is all there is, and
+/// when the ladder finds nothing the record is still cleared — otherwise the
+/// checkout it locked stays wedged forever — and what could not be proven is
+/// reported rather than dressed up as a kill.
+#[test]
+fn an_expired_unproven_reservation_is_reaped_and_reported_unproven() {
+    let fixture = Fixture::new();
+    let record = fixture.seed("stranded", -Duration::hours(1), None);
+    let checkout = fixture.path().join("worktree");
+    let reference = fixture.lock(&checkout);
+    Fixture::attach_lock(&record, &reference);
+
+    let output = fixture.prune("refused", &["--yes"]);
+    assert!(output.status.success());
+    let stream = stream(&output);
+
+    let planned = events(&stream, "hosted_reap_planned");
+    assert_eq!(planned.len(), 1);
+    assert_eq!(planned[0]["proven"], false);
+    assert!(planned[0]["sandbox_id"].is_null());
+
+    let reaped = events(&stream, "hosted_reaped");
+    assert_eq!(reaped[0]["record_deleted"], true);
+    assert_eq!(reaped[0]["lock_release"], "released");
+    let unproven = reaped[0]["unproven"].as_str().expect("an honest reason");
+    assert!(
+        !unproven.is_empty() && reaped[0]["already_gone"] == false,
+        "an unrecovered reservation must not be reported as a proven kill: {unproven}"
+    );
+
+    assert!(
+        !record.exists(),
+        "an expired reservation must not wedge its checkout"
+    );
+    assert!(!HostedCheckoutLock::is_held(&fixture.paths(), &checkout));
+    let notes = receipt(&stream)["hosted"]["notes"]
+        .as_array()
+        .expect("notes")
+        .clone();
+    assert!(
+        notes.iter().any(|note| note
+            .as_str()
+            .is_some_and(|note| note.contains("was not proven terminated"))),
+        "the receipt must say the sandbox may still be billing: {notes:?}"
+    );
+}
+
+/// A proven record whose terminate was refused keeps both halves. ADR 0001 §9:
+/// do not mark a record down without an SDK terminate when `from_id` still
+/// exists — the id is the handle the next prune needs.
+#[test]
+fn a_refused_terminate_leaves_a_proven_record_and_its_lock_alone() {
+    let fixture = Fixture::new();
+    let record = fixture.seed("refused", -Duration::hours(1), Some("sb-refused"));
+    let checkout = fixture.path().join("worktree");
+    let reference = fixture.lock(&checkout);
+    Fixture::attach_lock(&record, &reference);
+
+    let output = fixture.prune("refused", &["--yes"]);
+    assert!(output.status.success());
+    let stream = stream(&output);
+
+    let reaped = events(&stream, "hosted_reaped");
+    assert_eq!(reaped.len(), 1);
+    assert_eq!(reaped[0]["record_deleted"], false);
+    assert_eq!(
+        reaped[0]["lock_release"], "not_attempted",
+        "a kept record keeps its lock: releasing it would free the checkout for a second billed launch"
+    );
+    assert!(
+        reaped[0]["unproven"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty())
+    );
+    assert!(
+        reaped[0]["already_gone"] == false,
+        "nothing was proven gone"
+    );
+
+    assert!(
+        record.exists(),
+        "the only handle on a live sandbox must survive"
+    );
+    assert!(HostedCheckoutLock::is_held(&fixture.paths(), &checkout));
+}
+
+/// An already-dead sandbox is a successful reap that killed nothing, and the
+/// receipt says so rather than claiming a terminate.
+#[test]
+fn an_already_gone_sandbox_is_reaped_without_claiming_a_kill() {
+    let fixture = Fixture::new();
+    let record = fixture.seed("gone", -Duration::hours(7), Some("sb-proven"));
+
+    let output = fixture.prune("already-gone", &["--yes"]);
+    assert!(output.status.success());
+    let reaped = stream(&output);
+    let reaped = events(&reaped, "hosted_reaped");
+    assert_eq!(reaped[0]["already_gone"], true);
+    assert_eq!(reaped[0]["record_deleted"], true);
+    assert_eq!(
+        reaped[0]["lock_release"], "unrecorded",
+        "a record written before checkout_lock shipped names no lock to release"
+    );
+    assert!(!record.exists());
+}
+
+/// `--dry-run` lists and touches nothing — asserted as a byte-for-byte diff of
+/// the whole state tree, not as an absence of one particular write.
+#[test]
+fn a_dry_run_plans_the_reap_and_touches_no_state() {
+    let fixture = Fixture::new();
+    let expired = fixture.seed("expired", -Duration::hours(2), Some("sb-proven"));
+    let live = fixture.seed("live", Duration::hours(3), Some("sb-live"));
+    let checkout = fixture.path().join("worktree");
+    let reference = fixture.lock(&checkout);
+    Fixture::attach_lock(&expired, &reference);
+
+    let before = fixture.state_tree();
+    let output = fixture.prune("proven", &["--dry-run"]);
+    let after = fixture.state_tree();
+    assert!(
+        output.status.success(),
+        "dry-run prune failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stream = stream(&output);
+    assert_eq!(
+        events(&stream, "hosted_reap_planned").len(),
+        1,
+        "a dry run still lists what it would reap"
+    );
+    assert!(
+        events(&stream, "hosted_reaped").is_empty(),
+        "a dry run never reaps"
+    );
+    let receipt = receipt(&stream);
+    assert_eq!(receipt["dry_run"], true);
+    assert!(
+        receipt["hosted"]["reaped"].is_null(),
+        "a dry run performed no reap, which is not a reap that found nothing"
+    );
+    assert!(receipt["hosted"]["orphaned_secret_bundles"].is_null());
+
+    assert_eq!(before, after, "a dry run must not change one byte of state");
+    assert!(expired.exists() && live.exists());
+    assert!(HostedCheckoutLock::is_held(&fixture.paths(), &checkout));
+}
+
+/// Two checkouts on one machine, same environment: the case where ownership
+/// alone cannot tell two locks apart, and where a reap that matched on
+/// environment would free a live launch's checkout for a second billed launch.
+#[test]
+fn a_reap_never_releases_another_checkouts_lock() {
+    let fixture = Fixture::new();
+    let mine = fixture.path().join("wt-mine");
+    let theirs = fixture.path().join("wt-theirs");
+    let my_reference = fixture.lock(&mine);
+    fixture.lock(&theirs);
+    let record = fixture.seed("expired", -Duration::hours(1), Some("sb-proven"));
+    Fixture::attach_lock(&record, &my_reference);
+    // A second, live launch from the other checkout, so the reap has a
+    // same-environment neighbour it could get wrong.
+    fixture.seed("neighbour", Duration::hours(4), Some("sb-live"));
+
+    let output = fixture.prune("proven", &["--yes"]);
+    assert!(output.status.success());
+
+    assert!(!HostedCheckoutLock::is_held(&fixture.paths(), &mine));
+    assert!(
+        HostedCheckoutLock::is_held(&fixture.paths(), &theirs),
+        "a foreign checkout's lock must survive a reap of a same-environment record"
+    );
+    assert_eq!(
+        HostedCheckoutLock::owner(&fixture.paths(), &theirs)
+            .expect("the foreign lock keeps its owner")
+            .environment,
+        ENVIRONMENT
+    );
+}
+
+/// A machine with no hosted records gets the Xata refusal it always got. The
+/// hosted union may not turn an unrelated misconfiguration into a success.
+#[test]
+fn a_machine_with_no_hosted_records_still_gets_the_xata_refusal() {
+    let fixture = Fixture::new();
+    let output = fixture.prune("proven", &["--yes"]);
+
+    assert!(!output.status.success(), "the refusal must survive");
+    let error: Value = serde_json::from_slice(&output.stderr).expect("JSON error envelope");
+    assert_eq!(error["error"]["code"], "workspace_branch_xata_invalid");
+}
