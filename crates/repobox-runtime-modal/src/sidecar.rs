@@ -10,6 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::allowlist::{SECRET_ALLOWLIST, SECRET_FILE_ENV};
+use crate::supervisor::SUPERVISOR_GENERATED_NAMES;
 
 const SIDECAR_PATH_ENV: &str = "REPOBOX_MODAL_SIDECAR";
 const EMBEDDED_SIDECAR: &str = include_str!("../python/modal_sidecar.py");
@@ -24,6 +25,15 @@ const SIDECAR_TIMEOUT_ENV: &str = "REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS";
 const CREATE_TIMEOUT_SECONDS: u64 = 2_700;
 /// `reserve` and `terminate` are control-plane calls; they never bake an image.
 const CONTROL_TIMEOUT_SECONDS: u64 = 300;
+/// Ceiling on the liveness poll a **read** surface makes.
+///
+/// `stack status` is a bounded read: before liveness it cost one HTTP probe
+/// with a 10s request timeout and nothing else. A control-plane poll under the
+/// ordinary 300s control deadline would let a hung sidecar — or a cold `uv`
+/// cache resolving `--with modal` — hold a status call for five minutes. The
+/// poll is allowed to fail: an unanswered poll is `Liveness::Unknown`, which is
+/// the honest answer, so a short ceiling costs a verdict rather than the truth.
+const STATUS_LIVENESS_TIMEOUT_SECONDS: u64 = 15;
 /// Bounds on the sidecar stderr tail surfaced in an error envelope.
 const STDERR_TAIL_LINES: usize = 12;
 const STDERR_TAIL_LINE_CHARS: usize = 200;
@@ -31,6 +41,14 @@ const STDERR_TAIL_CHARS: usize = 1_200;
 /// What a whole line becomes when it names a secret. One constant so the tail
 /// and the log stream cannot disagree about it.
 const REDACTED_LINE: &str = "[redacted: line named a secret]";
+/// What a value introduced by a credential *header* becomes. Distinct from
+/// `[redacted: token]` so a reader can tell "this was masked because of the
+/// word before it" from "this was masked because of its own shape".
+const REDACTED_CREDENTIAL: &str = "[redacted: credential]";
+/// What a bare, high-entropy value becomes. Named separately because it is the
+/// only mask that fires on entropy alone, and a reader deserves to know that a
+/// checksum-shaped token may have been caught by it.
+const REDACTED_ENTROPY: &str = "[redacted: high-entropy value]";
 /// Cap on one streamed sandbox log line. Long enough for a real traceback
 /// frame or a JSON access-log record, short enough that a runaway line cannot
 /// blow up an agent's stream buffer.
@@ -40,8 +58,9 @@ const LOG_LINE_MAX_CHARS: usize = 4_096;
 /// unbounded read.
 const STREAMED_STDERR_CAPTURE_BYTES: u64 = 64 * 1024;
 /// Provider token prefixes that identify a credential by shape, not by name.
-/// Modal (`ak-`/`as-`), GitHub, OpenAI-style, Slack, `DigitalOcean`.
-const TOKEN_PREFIXES: [&str; 11] = [
+/// Modal (`ak-`/`as-`), GitHub, OpenAI-style, Slack, `DigitalOcean`, and `eyJ`
+/// — the base64url of `{"`, which is how every JWT header starts.
+const TOKEN_PREFIXES: [&str; 12] = [
     "ak-",
     "as-",
     "ghp_",
@@ -53,16 +72,105 @@ const TOKEN_PREFIXES: [&str; 11] = [
     "xoxb-",
     "xoxp-",
     "dop_v1_",
+    "eyJ",
 ];
 
+/// Minimum length of a bare alphanumeric run treated as a credential by
+/// entropy alone. The launcher's own generated values are the floor this has to
+/// clear: `MINIO_ROOT_PASSWORD` and `DEV_LOGIN_SECRET` are `random_token(24)`,
+/// i.e. 48 hex characters.
+const HIGH_ENTROPY_MIN_CHARS: usize = 32;
+
+/// Punctuation stripped from both ends of a token before it is classified, and
+/// put back afterwards: `(PEPPER_API_URL=…)` must not lose its parenthesis just
+/// because the value inside it was masked.
+const TOKEN_TRIM: [char; 7] = ['"', '\'', '(', ')', ',', ';', '`'];
+
+/// Header and banner names whose credential is the **next** whitespace-separated
+/// token rather than part of the same one.
+///
+/// A closed list rather than [`name_is_secret_ish`]: this rule masks a token
+/// purely because of the word before it, so a loose match here would eat the
+/// word after every ordinary `[supervisor] session: starting` diagnostic. These
+/// are the shapes that actually appear in the surfaces repobox streams — HTTP
+/// request/response headers in `nginx-access.log` and `nginx.log`, and the
+/// `MinIO` startup banner in `minio.log`.
+const CREDENTIAL_INTRODUCERS: [&str; 13] = [
+    "accesskey",
+    "apikey",
+    "api-key",
+    "authorization",
+    "cookie",
+    "passwd",
+    "password",
+    "proxy-authorization",
+    "rootpass",
+    "rootuser",
+    "secretkey",
+    "set-cookie",
+    "x-api-key",
+];
+
+/// Allowlisted names that carry no credential material at all: two service
+/// URLs, a cookie's *name*, a redirect URI, an SSO provider list and an SSO
+/// redirect URI.
+///
+/// They stay in [`SECRET_ALLOWLIST`] because that list decides what the
+/// launcher injects, not what a log line may say. Treating a mention of one as
+/// a reason to delete a whole log line is what made the certified supervisor's
+/// own `[supervisor] starting frontend (next start, PEPPER_API_URL=…)` line
+/// disappear. Layer two still masks their assigned values.
+const NON_CREDENTIAL_ALLOWLIST_NAMES: [&str; 6] = [
+    "NEXT_PUBLIC_WORKOS_REDIRECT_URI",
+    "PEPPER_API_URL",
+    "NEURA_API_BASE_URL",
+    "WORKOS_COOKIE_NAME",
+    "WORKOS_SSO_PROVIDERS",
+    "WORKOS_SSO_REDIRECT_URI",
+];
+
+/// Names that must never be inside a sandbox or a sidecar's output at all, so
+/// a bare *mention* is enough to drop the line: the host's own control-plane
+/// and secret-store credentials, and the post-allowlist secret tempfile.
+const DENIED_NAME_MARKERS: [&str; 6] = [
+    "MODAL_TOKEN",
+    "INFISICAL_",
+    "XATA_",
+    "RAILWAY_",
+    "dev_login",
+    SECRET_FILE_ENV,
+];
+
+/// URL schemes and hosts that carry a credential in the string itself.
+const CREDENTIAL_URL_MARKERS: [&str; 4] = ["postgres://", "postgresql://", "mysql://", "xata.sh"];
+
 pub async fn invoke(verb: &str, request: &serde_json::Value) -> Result<serde_json::Value> {
-    invoke_with_secret_file(verb, request, None).await
+    invoke_within(verb, request, sidecar_deadline(verb)).await
+}
+
+/// [`invoke`] with an explicit deadline, for a caller that is cheaper than the
+/// verb's default budget allows — see [`status_liveness_deadline`].
+pub(crate) async fn invoke_within(
+    verb: &str,
+    request: &serde_json::Value,
+    deadline: Duration,
+) -> Result<serde_json::Value> {
+    invoke_with_secret_file_within(verb, request, None, deadline).await
 }
 
 pub async fn invoke_with_secret_file(
     verb: &str,
     request: &serde_json::Value,
     secret_file: Option<&Path>,
+) -> Result<serde_json::Value> {
+    invoke_with_secret_file_within(verb, request, secret_file, sidecar_deadline(verb)).await
+}
+
+async fn invoke_with_secret_file_within(
+    verb: &str,
+    request: &serde_json::Value,
+    secret_file: Option<&Path>,
+    deadline: Duration,
 ) -> Result<serde_json::Value> {
     let payload = serde_json::to_vec(request).map_err(|error| {
         RepoboxError::new(
@@ -80,7 +188,7 @@ pub async fn invoke_with_secret_file(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let result = run_sidecar(verb, command, &payload).await;
+    let result = run_sidecar(verb, command, &payload, deadline).await;
     if let Some(path) = secret_file {
         let _ = std::fs::remove_file(path);
     }
@@ -102,14 +210,25 @@ pub(crate) fn sidecar_deadline(verb: &str) -> Duration {
     Duration::from_secs(seconds)
 }
 
+/// The bound a read surface's liveness poll runs under.
+///
+/// The minimum of the ordinary control deadline and
+/// [`STATUS_LIVENESS_TIMEOUT_SECONDS`], so `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS`
+/// can still make it *shorter* — an operator can tighten a read surface but
+/// cannot accidentally unbound one by raising the launch budget.
+pub(crate) fn status_liveness_deadline() -> Duration {
+    sidecar_deadline("poll").min(Duration::from_secs(STATUS_LIVENESS_TIMEOUT_SECONDS))
+}
+
 /// A bounded, secret-redacted tail of the sidecar's stderr.
 ///
-/// Two layers. Name-list filtering drops whole lines that name an allowlisted
-/// secret, the secret-file env var, `DATABASE_URL`, or that carry a
-/// database/Xata URL or userinfo-bearing URL. Every surviving line then goes
-/// through [`redact_secret_values`], which masks credential-shaped *values* a
-/// name list cannot see (`AuthError: token ak-…` names nothing). A traceback
-/// line that merely says `modal.exception.NotFoundError` survives intact.
+/// Two layers, the same two every hosted log line goes through
+/// ([`redact_log_line`]): [`line_names_a_secret`] drops whole lines that assign
+/// a credential-bearing name a value, mention a denied name, or carry a
+/// database/userinfo URL. Every surviving line then goes through
+/// [`redact_secret_values`], which masks credential-shaped *values* a name list
+/// cannot see (`AuthError: token ak-…` names nothing). A traceback line that
+/// merely says `modal.exception.NotFoundError` survives intact.
 ///
 /// The tail is the *newest* lines: the exception type and message are the last
 /// thing a Python traceback prints, so the character budget is spent from the
@@ -154,10 +273,10 @@ pub(crate) fn redact_sidecar_stderr(raw: &str) -> String {
 /// The one redactor every line that leaves a sandbox or a sidecar goes through.
 ///
 /// Two layers, the same two [`redact_sidecar_stderr`] has always applied:
-/// a line that *names* an allowlisted secret, the secret-file env var, a
-/// database/Xata URL, or a userinfo-bearing URL is dropped whole; every
-/// surviving line is masked by *shape*, which is what catches the values a
-/// name list cannot see (`AuthError: token ak-…` names nothing).
+/// a line that *assigns* a credential-bearing name a value, mentions a name the
+/// sandbox is denied outright, or carries a database/userinfo URL is dropped
+/// whole; every surviving line is masked by *shape*, which is what catches the
+/// values a name list cannot see (`AuthError: token ak-…` names nothing).
 ///
 /// Hosted `stack logs` sends every streamed line through this rather than
 /// growing a second redactor: the sandbox's `supervisor.log` is the certified
@@ -165,10 +284,10 @@ pub(crate) fn redact_sidecar_stderr(raw: &str) -> String {
 /// invocations and `MinIO` startup banners, so it is exactly the surface a
 /// second, weaker implementation would leak from.
 ///
-/// One deliberate cost: [`redact_secret_values`] normalizes runs of whitespace,
-/// so indentation in a streamed line is not preserved. Splitting on whitespace
-/// is how shape-masking finds token boundaries at all, and a second
-/// whitespace-preserving variant would be a second redactor.
+/// What this is **not**: a literal-value redactor. It never sees the launch's
+/// resolved bundle, so it recognizes credentials by name-adjacency and by
+/// shape, not by comparing against the values that were injected. ADR 0001 §17
+/// A5 records that deviation and what it costs.
 pub(crate) fn redact_log_line(line: &str) -> String {
     if line_names_a_secret(line) {
         return REDACTED_LINE.to_owned();
@@ -188,43 +307,166 @@ pub(crate) fn redact_streamed_log_line(line: &str) -> String {
 ///
 /// Used where dropping the whole string is not an option — the sidecar's own
 /// structured `error` field is the only description of the failure, and it
-/// reaches an error envelope and the `hosted_sandbox_unreaped` JSONL event. It
-/// masks what a name list misses: URLs carrying credentials, database URLs,
-/// `NAME=value` for secret-ish names, and provider token prefixes.
+/// reaches an error envelope and the `hosted_sandbox_unreaped` JSONL event; and
+/// every hosted log line, where deleting the line is exactly the failure mode
+/// this release is fixing. It masks what a name list misses: URLs carrying
+/// credentials, database URLs, presigned-URL query credentials, `NAME=value`
+/// for secret-ish names, provider token prefixes, the object-store key repobox
+/// mints itself, and bare high-entropy values.
+///
+/// Whitespace is preserved byte for byte. Splitting on whitespace is how shape
+/// masking finds token boundaries, but rejoining on a single space is not part
+/// of that: it destroys the indentation of every traceback frame and the column
+/// alignment of `nginx-access.log`, in lines that hold no secret at all.
 pub(crate) fn redact_secret_values(text: &str) -> String {
-    text.split_whitespace()
-        .map(redact_secret_token)
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut output = String::with_capacity(text.len());
+    let mut expecting_credential = false;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let gap = rest
+            .find(|character: char| !character.is_whitespace())
+            .unwrap_or(rest.len());
+        output.push_str(&rest[..gap]);
+        rest = &rest[gap..];
+        if rest.is_empty() {
+            break;
+        }
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = &rest[..end];
+        rest = &rest[end..];
+        if expecting_credential {
+            // `Authorization: Bearer <value>` puts a scheme word between the
+            // header and its credential; the value is the token after it.
+            if is_auth_scheme(token) {
+                output.push_str(token);
+                continue;
+            }
+            output.push_str(REDACTED_CREDENTIAL);
+            expecting_credential = false;
+            continue;
+        }
+        output.push_str(&redact_secret_token(token));
+        expecting_credential = token_introduces_a_credential(token);
+    }
+    output
 }
 
 fn redact_secret_token(token: &str) -> String {
-    let bare = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | ';' | '`'));
-    if bare.is_empty() {
+    let lead = token.len() - token.trim_start_matches(TOKEN_TRIM).len();
+    let trail = token.len() - token.trim_end_matches(TOKEN_TRIM).len();
+    let Some(bare) = token
+        .get(lead..token.len() - trail)
+        .filter(|bare| !bare.is_empty())
+    else {
         return token.to_owned();
-    }
-    if ["postgres://", "postgresql://", "mysql://", "xata.sh"]
+    };
+    let (prefix, suffix) = (&token[..lead], &token[token.len() - trail..]);
+    let wrap = |mask: &str| format!("{prefix}{mask}{suffix}");
+    if CREDENTIAL_URL_MARKERS
         .iter()
         .any(|marker| bare.contains(marker))
     {
-        return "[redacted: database url]".to_owned();
+        return wrap("[redacted: database url]");
     }
     if userinfo_url(bare) {
-        return "[redacted: url with credentials]".to_owned();
+        return wrap("[redacted: url with credentials]");
+    }
+    if let Some(masked) = redact_query_credentials(bare) {
+        return wrap(&masked);
     }
     if let Some((name, value)) = split_assignment(bare)
         && !value.is_empty()
         && name_is_secret_ish(name)
     {
-        return format!("{name}=[redacted]");
+        return wrap(&format!("{name}=[redacted]"));
     }
     if TOKEN_PREFIXES
         .iter()
         .any(|prefix| bare.len() > prefix.len() + 4 && bare.starts_with(prefix))
+        || is_minted_object_store_key(bare)
     {
-        return "[redacted: token]".to_owned();
+        return wrap("[redacted: token]");
+    }
+    if is_high_entropy_value(bare) {
+        return wrap(REDACTED_ENTROPY);
     }
     token.to_owned()
+}
+
+/// Mask the credential-bearing parameters of a presigned URL in place.
+///
+/// `nginx-access.log` is a first-class log source and every `MinIO` browser
+/// upload it records is a SigV4-presigned URL: `X-Amz-Signature` is the
+/// credential, and `X-Amz-Credential` names the access key. Masking the two
+/// parameters rather than the whole token keeps the request line — method,
+/// path, status — which is the reason to read that log at all.
+fn redact_query_credentials(token: &str) -> Option<String> {
+    let (target, query) = token.split_once('?')?;
+    if !target.contains("://") && !target.starts_with('/') {
+        return None;
+    }
+    let mut masked_any = false;
+    let masked = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((name, value)) if !value.is_empty() && name_is_secret_ish(name) => {
+                masked_any = true;
+                format!("{name}=[redacted]")
+            }
+            _ => pair.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    masked_any.then(|| format!("{target}?{masked}"))
+}
+
+/// The `MinIO` access key repobox mints for every launch: `rbx` plus the hex of
+/// `random_token(8)` (`crate::supervisor`). The prefix exists to make a sandbox
+/// credential recognizable in a `MinIO` audit log, which makes it recognizable
+/// here too — and it is 19 characters, far under any entropy threshold.
+fn is_minted_object_store_key(bare: &str) -> bool {
+    let Some(suffix) = bare.strip_prefix("rbx") else {
+        return false;
+    };
+    suffix.len() >= 12 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// A bare value long and mixed enough that nothing but a credential looks like
+/// it: 32+ characters, alphanumeric only, carrying both digits and letters.
+///
+/// This is the rule that catches the values a name list cannot: the launcher's
+/// own `MINIO_ROOT_PASSWORD` and `DEV_LOGIN_SECRET` are 48 hex characters, and
+/// `mc alias set …` prints them with no name anywhere on the line.
+///
+/// The cost, stated: a 32+ character checksum, a git object id, or an opaque
+/// request id is masked too. That is the trade a shape rule makes, and it is
+/// the right side of it — the alternative is a launch-generated root password
+/// on an agent's stdout.
+fn is_high_entropy_value(bare: &str) -> bool {
+    bare.len() >= HIGH_ENTROPY_MIN_CHARS
+        && bare.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        && bare.bytes().any(|byte| byte.is_ascii_digit())
+        && bare.bytes().any(|byte| byte.is_ascii_alphabetic())
+}
+
+/// Whether this token's credential is the *next* token.
+fn token_introduces_a_credential(token: &str) -> bool {
+    let bare = token.trim_matches(TOKEN_TRIM);
+    if is_auth_scheme(bare) {
+        return true;
+    }
+    let Some(name) = bare.strip_suffix([':', '=']) else {
+        return false;
+    };
+    CREDENTIAL_INTRODUCERS.contains(&name.to_ascii_lowercase().as_str())
+}
+
+/// An HTTP auth scheme word, which sits between the header and its credential.
+fn is_auth_scheme(token: &str) -> bool {
+    matches!(
+        token.trim_matches(TOKEN_TRIM).to_ascii_lowercase().as_str(),
+        "bearer" | "basic" | "digest"
+    )
 }
 
 /// `NAME=value` and `NAME:value`, the two shapes an echoed env pair takes.
@@ -240,10 +482,30 @@ fn name_is_secret_ish(name: &str) -> bool {
     SECRET_ALLOWLIST
         .iter()
         .any(|allowed| upper.contains(allowed))
-        || upper.contains(SECRET_FILE_ENV)
-        || ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "APIKEY", "API_KEY"]
+        || SUPERVISOR_GENERATED_NAMES
             .iter()
-            .any(|marker| upper.contains(marker))
+            .any(|generated| upper.contains(generated))
+        || upper.contains(SECRET_FILE_ENV)
+        || [
+            "TOKEN",
+            "SECRET",
+            "PASSWORD",
+            "PASSWD",
+            "PASSPHRASE",
+            "APIKEY",
+            "API_KEY",
+            "AUTHORIZATION",
+            "CREDENTIAL",
+            "SIGNATURE",
+            "SESSION",
+            "COOKIE",
+            "ROOT_USER",
+            "ROOTUSER",
+            "ROOT_PASS",
+            "ROOTPASS",
+        ]
+        .iter()
+        .any(|marker| upper.contains(marker))
         || upper.ends_with("_KEY")
         || upper.contains("DATABASE_URL")
         || upper.contains("INFISICAL_")
@@ -252,24 +514,72 @@ fn name_is_secret_ish(name: &str) -> bool {
         || upper.contains("DEV_LOGIN")
 }
 
+/// Every name whose *assignment* is reason enough to delete the whole line.
+///
+/// The allowlist minus its non-credential entries, plus the names the launcher
+/// generates itself and `DATABASE_URL`, which is composed rather than injected.
+fn credential_names() -> impl Iterator<Item = &'static str> {
+    SECRET_ALLOWLIST
+        .iter()
+        .copied()
+        .filter(|name| !NON_CREDENTIAL_ALLOWLIST_NAMES.contains(name))
+        .chain(SUPERVISOR_GENERATED_NAMES.iter().copied())
+        .chain(std::iter::once("DATABASE_URL"))
+}
+
+/// Whether a whole line must be dropped rather than masked.
+///
+/// Three reasons, and *naming* a secret is deliberately not one of them. The
+/// certified supervisor's own diagnostics are name-dense — `FATAL:
+/// NEURA_MODAL_DB=xata requires DATABASE_URL from the launcher`, `WARNING no
+/// HARNESS_REPO_TOKEN/GITHUB_TOKEN — private git deps will fail` — and dropping
+/// those deletes exactly the lines `hosted_sandbox_exited` and
+/// `hosted_not_ready_timeout` send an agent to `stack logs` to read. A name
+/// with no value next to it carries nothing.
 fn line_names_a_secret(line: &str) -> bool {
-    if SECRET_ALLOWLIST.iter().any(|name| line.contains(name)) {
-        return true;
-    }
-    if line.contains("DATABASE_URL")
-        || line.contains(SECRET_FILE_ENV)
-        || line.contains("MODAL_TOKEN")
-        || line.contains("INFISICAL_")
-        || line.contains("XATA_")
-        || line.contains("RAILWAY_")
-        || line.contains("dev_login")
-    {
-        return true;
-    }
-    ["postgres://", "postgresql://", "mysql://", "xata.sh"]
+    // A URL that carries its own credentials, wherever it appears.
+    if CREDENTIAL_URL_MARKERS
         .iter()
         .any(|marker| line.contains(marker))
         || userinfo_url(line)
+    {
+        return true;
+    }
+    // A name the sandbox is denied outright: the host's control-plane and
+    // secret-store credentials have no business being mentioned at all.
+    if DENIED_NAME_MARKERS
+        .iter()
+        .any(|marker| line.contains(marker))
+    {
+        return true;
+    }
+    // A credential name standing next to a value.
+    credential_names().any(|name| line_assigns_a_value(line, name))
+}
+
+/// Whether `name` appears in `line` followed by an assigned value.
+///
+/// `NAME=v`, `NAME: v`, `'NAME': 'v'` and `"NAME":"v"` all count — the quoting a
+/// JSON body or a Python `repr` adds is skipped on both sides of the separator.
+/// `NAME` followed by prose does not.
+fn line_assigns_a_value(line: &str, name: &str) -> bool {
+    let mut rest = line;
+    while let Some(index) = rest.find(name) {
+        let after = &rest[index + name.len()..];
+        if assigns_a_value(after) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn assigns_a_value(after: &str) -> bool {
+    const QUOTING: [char; 4] = ['"', '\'', ' ', '\t'];
+    let after = after.trim_start_matches(QUOTING);
+    after
+        .strip_prefix(['=', ':'])
+        .is_some_and(|value| !value.trim_start_matches(QUOTING).is_empty())
 }
 
 /// `scheme://user:password@host` — credentials embedded in a URL.
@@ -385,6 +695,7 @@ async fn run_sidecar(
     verb: &str,
     mut command: Command,
     payload: &[u8],
+    deadline: Duration,
 ) -> Result<serde_json::Value> {
     #[cfg(unix)]
     command.process_group(0);
@@ -408,7 +719,6 @@ async fn run_sidecar(
         stdin.write_all(payload).await?;
         stdin.shutdown().await?;
     }
-    let deadline = sidecar_deadline(verb);
     let Ok(waited) = tokio::time::timeout(deadline, wait_with_piped_output(&mut child)).await
     else {
         // The child is still ours here — `wait_with_output` was avoided so the
@@ -848,10 +1158,11 @@ fn sidecar_cache_error(error: std::io::Error) -> repobox_core::RepoboxError {
 mod tests {
     use super::{
         CONTROL_TIMEOUT_SECONDS, CREATE_TIMEOUT_SECONDS, EMBEDDED_IMAGE, EMBEDDED_SIDECAR,
-        LOG_LINE_MAX_CHARS, STDERR_TAIL_CHARS, STDERR_TAIL_LINE_CHARS, STDERR_TAIL_LINES,
-        materialize_embedded_sidecar, redact_secret_values, redact_sidecar_stderr,
-        redact_streamed_log_line, resolve_sidecar_script, resolve_sidecar_script_from,
-        sidecar_deadline,
+        LOG_LINE_MAX_CHARS, REDACTED_LINE, STATUS_LIVENESS_TIMEOUT_SECONDS, STDERR_TAIL_CHARS,
+        STDERR_TAIL_LINE_CHARS, STDERR_TAIL_LINES, materialize_embedded_sidecar,
+        redact_secret_values, redact_sidecar_stderr, redact_streamed_log_line,
+        resolve_sidecar_script, resolve_sidecar_script_from, sidecar_deadline,
+        status_liveness_deadline,
     };
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -1042,6 +1353,131 @@ mod tests {
         }
     }
 
+    /// The values the launcher itself mints, and the header shapes the
+    /// certified image's own services print, must not reach an agent's stream.
+    ///
+    /// Every string here is a value repobox generates (`crate::supervisor`:
+    /// `MINIO_ROOT_USER` is `rbx` + `random_token(8)`, `MINIO_ROOT_PASSWORD`
+    /// and `DEV_LOGIN_SECRET` are `random_token(24)`) or a header the certified
+    /// image emits into a log source repobox exposes — `minio.log`,
+    /// `nginx.log`, `nginx-access.log`. Each one is a bare *value*: no
+    /// allowlisted name stands next to it, so layer one cannot see it, and none
+    /// carries a provider prefix, so the original layer two could not either.
+    #[test]
+    fn bare_launch_minted_credentials_never_reach_a_log_stream() {
+        const MINTED_USER: &str = "rbx0a6d2cb923ea4b7f";
+        const MINTED_PASS: &str = "9f2ac41be7d05a3388120e6b4fd7c19a55e3b8710d24cafe";
+        for (raw, canary) in [
+            (format!("RootUser: {MINTED_USER}"), MINTED_USER),
+            (format!("RootPass: {MINTED_PASS}"), MINTED_PASS),
+            (
+                format!("mc alias set sandbox http://127.0.0.1:9000 {MINTED_USER} {MINTED_PASS}"),
+                MINTED_PASS,
+            ),
+            (
+                format!("[supervisor] dev login ready with secret {MINTED_PASS}"),
+                MINTED_PASS,
+            ),
+            (
+                "api request Authorization: Bearer CANARYBEARERTOKENVALUE".to_owned(),
+                "CANARYBEARERTOKENVALUE",
+            ),
+            (
+                "GET /api/x cookie=wos-session=CANARYSEALEDCOOKIEVALUE".to_owned(),
+                "CANARYSEALEDCOOKIEVALUE",
+            ),
+            (
+                "\"GET /b/o?X-Amz-Credential=CANARYAKID%2F20260831&X-Amz-Signature=canarysignature0123456789 HTTP/1.1\" 200".to_owned(),
+                "canarysignature0123456789",
+            ),
+            (
+                "issued token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.CANARYSIGNATUREVALUE".to_owned(),
+                "CANARYSIGNATUREVALUE",
+            ),
+        ] {
+            let redacted = redact_streamed_log_line(&raw);
+            assert!(
+                !redacted.contains(canary),
+                "`{canary}` survived redaction: {redacted}"
+            );
+            // The stderr tail reaches the same verdict, so there is one policy.
+            assert!(!redact_sidecar_stderr(&raw).contains(canary), "{raw}");
+        }
+        // The access-log line keeps the request it describes; only the two
+        // credential parameters are masked.
+        let access = redact_streamed_log_line(
+            "\"GET /b/o?X-Amz-Credential=CANARYAKID&X-Amz-Expires=900&X-Amz-Signature=canarysignature0123456789 HTTP/1.1\" 200",
+        );
+        assert!(access.contains("X-Amz-Expires=900"), "{access}");
+        assert!(access.contains("X-Amz-Signature=[redacted]"), "{access}");
+        assert!(access.ends_with("HTTP/1.1\" 200"), "{access}");
+    }
+
+    /// The certified supervisor's own diagnostics survive.
+    ///
+    /// Every line is a real `echo` from
+    /// `scripts/modal_neura_start.sh` (line numbers in the 2026-08 certified
+    /// copy: 80, 83-89, 143, 215, 659, 1312). All of them *name* an allowlisted
+    /// secret or `DATABASE_URL`; none of them carries a value. Dropping them
+    /// deletes exactly the output `hosted_sandbox_exited` and
+    /// `hosted_not_ready_timeout` send an agent to `stack logs` to read.
+    #[test]
+    fn the_supervisors_own_fatal_and_warning_lines_survive_redaction() {
+        for line in [
+            "[supervisor] FATAL: NEURA_MODAL_DB=xata requires DATABASE_URL from the launcher",
+            "[supervisor] WARNING no HARNESS_REPO_TOKEN/GITHUB_TOKEN - private git deps will fail",
+            "[supervisor] npm registry auth: NPM_TOKEN present for /workspace/.npmrc",
+            "[supervisor] db=xata - using injected DATABASE_URL (no in-sandbox postgres)",
+            "[supervisor] FATAL: /workspace/.npmrc authenticates to GitHub Packages with ${NPM_TOKEN},",
+            "[supervisor]   and NPM_TOKEN is unset - bun would send that literal string as the",
+            "[supervisor]   so HARNESS_REPO_TOKEN/GITHUB_TOKEN are not substitutes. The launcher",
+            "[supervisor] seed: skipping local postgres - DATABASE_URL is remote",
+            "[supervisor] minio ready after 7s",
+        ] {
+            assert_eq!(
+                redact_streamed_log_line(line),
+                line,
+                "the supervisor's own diagnostic was altered"
+            );
+        }
+        // The one line that does carry a value keeps its message; only the
+        // value is masked, and the line is not deleted.
+        assert_eq!(
+            redact_streamed_log_line(
+                "[supervisor] starting frontend (next start, PEPPER_API_URL=http://127.0.0.1:8000)"
+            ),
+            "[supervisor] starting frontend (next start, PEPPER_API_URL=[redacted])"
+        );
+    }
+
+    /// Layer one still fires the moment a credential name stands next to a
+    /// value, in every quoting a log line puts around it.
+    #[test]
+    fn a_credential_name_next_to_a_value_still_drops_the_whole_line() {
+        for line in [
+            "env GITHUB_TOKEN=ghp-canaryvalue",
+            "secrets={'WORKOS_API_KEY': 'canaryvalue'}",
+            "{\"NPM_TOKEN\":\"canaryvalue\"}",
+            "DATABASE_URL = redacted-by-someone-else",
+            "MINIO_ROOT_PASSWORD: canaryvalue",
+            // A denied name is dropped on a bare mention: the host's own
+            // control-plane credentials have no business being logged at all.
+            "modal.exception.AuthError: MODAL_TOKEN_ID is invalid",
+        ] {
+            assert_eq!(redact_streamed_log_line(line), REDACTED_LINE, "{line}");
+        }
+    }
+
+    /// Whitespace is a fact about the line, not noise: a traceback frame's
+    /// indentation and an access log's column alignment both survive.
+    #[test]
+    fn redaction_preserves_the_lines_own_whitespace() {
+        let frame = "    File \"/workspace/app.py\", line 3, in main";
+        assert_eq!(redact_streamed_log_line(frame), frame);
+        let aligned = "2026-08-31 10:00:00   INFO    started\tin 3s";
+        assert_eq!(redact_streamed_log_line(aligned), aligned);
+    }
+
     /// A runaway line is capped rather than passed through, and the cap is far
     /// wider than the stderr tail's: a real traceback frame must survive.
     #[test]
@@ -1076,6 +1512,24 @@ mod tests {
         assert_eq!(
             sidecar_deadline("reserve").as_secs(),
             CONTROL_TIMEOUT_SECONDS
+        );
+    }
+
+    /// A read surface's poll is bounded far under the launch-path deadline.
+    ///
+    /// `stack status` cost one HTTP probe and a 10s request timeout before
+    /// liveness existed. Under the control deadline a hung control plane — or
+    /// a cold `uv` cache resolving `--with modal` — could hold it for five
+    /// minutes, which is not a read surface any more.
+    #[test]
+    fn a_read_surfaces_liveness_poll_is_bounded_far_under_the_control_deadline() {
+        assert_eq!(
+            status_liveness_deadline().as_secs(),
+            STATUS_LIVENESS_TIMEOUT_SECONDS
+        );
+        assert!(
+            status_liveness_deadline() < sidecar_deadline("poll"),
+            "a read surface must not inherit the launch-path budget"
         );
     }
 

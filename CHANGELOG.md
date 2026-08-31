@@ -74,18 +74,28 @@ All notable changes to Repobox will be documented here.
   sandbox — the certified supervisor's own `LOG_DIR` — rather than reading the
   entrypoint stdout, which is only the supervisor's stream, has no bounded tail
   and no exit code. The optional argument names a source (`supervisor` by
-  default, plus `api`, `frontend`, `frontend-build`, `nginx`, `nginx-access`,
-  `minio`, `postgres`, `temporal`, `temporal-worker`, `alembic`, `seed`), and
+  default, plus every other file the certified `start.sh` writes under
+  `LOG_DIR`: `api`, `frontend`, `frontend-build`, `nginx`, `nginx-access`,
+  `minio`, `postgres`, `temporal`, `temporal-worker`, `alembic`, `seed`, and
+  the one-shot database diagnostics `branch-baseline`, `pg-restore`,
+  `rls-gate-post`, `tenant-probe-baseline`, `tenant-probe-post`), and
   manifest binding names map onto it (`web` -> `frontend`, `blob` -> `minio`,
   `worker` -> `temporal-worker`, `workflows` -> `temporal`, `gateway` ->
   `nginx`). Anything else fails `hosted_log_source_unknown` (exit 2) with the
   full list. **Every line goes through the same two-layer redactor as the
-  sidecar's stderr tail** — whole-line drop for a line naming a secret or
-  carrying a database/credential URL, shape masking for credential-shaped
-  values — and is capped at 4096 characters. JSONL: `hosted_log_source`
+  sidecar's stderr tail** — whole-line drop for a line that assigns a
+  credential-bearing name a value, mentions a denied name, or carries a
+  database/credential URL, and shape masking on every surviving line for
+  provider token prefixes, JWTs, `NAME=value`, presigned-URL signatures,
+  the value after a credential header, and bare 32+ character alphanumeric
+  values (the shape of every credential the launcher generates). It is a
+  *shape* redactor, not a literal-value one, and the agent contract states
+  that limit next to the guarantee. Lines are capped at 4096 characters and
+  their whitespace is preserved. JSONL: `hosted_log_source`
   `{binding, source, path, tail, follow, sandbox_id}` once, `hosted_log`
-  `{binding, stream, line}` per line, and `hosted_log_eof`
-  `{binding, source, lines, exit_code, reason}` to close. `exit_code` is the
+  `{binding, source, stream, line}` per line, and `hosted_log_eof`
+  `{binding, source, lines, stream_errors, exit_code, reason}` to close.
+  `exit_code` is the
   in-sandbox reader's and stays `null` when none was observed; a non-zero one
   fails `hosted_log_unavailable` (exit 1) instead of returning an empty
   success. `--follow` has no call deadline and ends on an interrupt, which
@@ -104,7 +114,9 @@ All notable changes to Repobox will be documented here.
   verdict either way), or `not_checked`. Hosted `stack status --json` carries
   the same object as an additive `liveness` key, polled only when its HTTP
   probe did not prove the gateway is serving, and reports
-  `health_state: unhealthy` for an exited sandbox rather than `starting`.
+  `health_state: unhealthy` for an exited sandbox rather than `starting`. The
+  status poll runs under a 15s ceiling of its own rather than the 300s
+  control-plane deadline, so a hosted `stack status` stays a bounded read.
 - `stack status`, `stack url`, and bare `stack list` are hosted-record-aware.
   `status` reports the sandbox with a `health_state` derived from one live
   host-side probe, `pid: null`, and `detail: in-sandbox process`; `url` adds

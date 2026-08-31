@@ -160,16 +160,21 @@ LOG_DIR = "/tmp/neura-logs"
 LOG_SOURCES = {
     "alembic": "alembic.log",
     "api": "api.log",
+    "branch-baseline": "branch-baseline.log",
     "frontend": "frontend.log",
     "frontend-build": "frontend-build.log",
     "minio": "minio.log",
     "nginx": "nginx.log",
     "nginx-access": "nginx-access.log",
+    "pg-restore": "pg-restore.log",
     "postgres": "postgres.log",
+    "rls-gate-post": "rls-gate-post.log",
     "seed": "seed.log",
     "supervisor": "supervisor.log",
     "temporal": "temporal.log",
     "temporal-worker": "temporal-worker.log",
+    "tenant-probe-baseline": "tenant-probe-baseline.log",
+    "tenant-probe-post": "tenant-probe-post.log",
 }
 
 # A remote `tail -n N` must not be able to hand the launcher an unbounded first

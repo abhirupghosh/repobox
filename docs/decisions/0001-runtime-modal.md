@@ -500,11 +500,18 @@ alive.
 
 Deviations from §11's sketch, all additive:
 
-- **Twelve sources, not five.** §11 listed
-  `supervisor|api|frontend|nginx|frontend-build`. The certified `start.sh` also
-  writes `minio.log`, `postgres.log`, `temporal.log`, `temporal-worker.log`,
-  `alembic.log`, `seed.log` and `nginx-access.log` under the same `LOG_DIR`;
-  refusing those would be an arbitrary gap. Manifest binding names are
+- **Seventeen sources, not five.** §11 listed
+  `supervisor|api|frontend|nginx|frontend-build`. The table is now *every* file
+  the certified `start.sh` writes under `LOG_DIR`, verified by grep against the
+  script rather than by memory: the long-running services (`minio.log`,
+  `postgres.log`, `temporal.log`, `temporal-worker.log`, `alembic.log`,
+  `seed.log`, `nginx-access.log`) and the one-shot database diagnostics
+  (`branch-baseline.log`, `tenant-probe-baseline.log`, `pg-restore.log`,
+  `rls-gate-post.log`, `tenant-probe-post.log`). The last five are the RLS-gate
+  and restore transcripts — the surface that explains the
+  `hosted_seed_mode_superuser_role` failure hosted mode currently dies on — and
+  an earlier draft of this entry claimed twelve was the whole set, which the
+  script refutes. Manifest binding names are
   translated onto sources (`web` -> `frontend`, `blob` -> `minio`, `worker` ->
   `temporal-worker`, `workflows` -> `temporal`, `gateway` -> `nginx`) because
   the binding name is what an agent reads off `stack status`.
@@ -525,6 +532,50 @@ Deviations from §11's sketch, all additive:
   the in-sandbox exit code (`null` when none was observed).
 - New codes `hosted_log_source_unknown` (exit 2) and `hosted_log_unavailable`
   (exit 1), each with an agent-contract row and a `contract_docs` pin.
+- **`SecretRedactor` is not what redacts `hosted_log`.** §7, §10, §11 and §14
+  all name `crates/repobox-core/src/redaction.rs`'s `SecretRedactor`, and §14
+  calls it a shipping gate. It is a *literal-value* redactor: it works by
+  holding the resolved secret values and substituting them. `stack logs` is a
+  separate process from `stack up`, and the values that leak loudest here are
+  the ones the launcher **generates** per launch — `MINIO_ROOT_USER` is `rbx` +
+  `random_token(8)`, `MINIO_ROOT_PASSWORD` and `DEV_LOGIN_SECRET` are
+  `random_token(24)`, and `minio.log` is a first-class source on a `MinIO` the
+  certified image publishes on its own public tunnel. Seeding a `SecretRedactor`
+  in the `logs` process would mean persisting those values next to the 0600
+  record, which contradicts `supervisor.rs`'s standing invariant that nothing it
+  returns is ever written to a record, an event, or a log line, and would put a
+  root password on disk for the life of the record rather than the life of the
+  sandbox. What ships instead is a *shape* redactor in
+  `crates/repobox-runtime-modal/src/sidecar.rs`, extended for this: bare
+  high-entropy values (32+ alphanumeric, the shape of every generated
+  credential), the `rbx`-prefixed object-store key repobox mints itself, JWTs,
+  presigned-URL `X-Amz-Signature`/`X-Amz-Credential` parameters, and the value
+  after a credential header (`Authorization:`, `Cookie:`, `RootPass:`). The
+  guarantee is weaker than §14's and the agent contract now says so in the same
+  paragraph that makes the claim. Reinstating the literal-value path — by
+  filtering inside the sandbox, where the values are already in the environment,
+  the way the certified `start.sh` does when it tails `minio.log` — is the
+  follow-up, and it needs a live gate this lane is not allowed to run.
+- **Naming a secret is not a reason to delete a log line.** The redactor's
+  first layer was written for a twelve-line sidecar stderr tail, where dropping
+  any line that *mentions* an allowlisted name is cheap. On a log stream it
+  deleted the supervisor's own `FATAL:` and `WARNING` diagnostics — twelve
+  `echo`s in the certified `start.sh`, including the three-line explanation of
+  the `${NPM_TOKEN}`-literal `.npmrc` failure — none of which carries a value.
+  Layer one now fires on an *assignment* (`NAME=v`, `NAME: v`, `'NAME': 'v'`),
+  and the allowlist's six non-credential entries (`PEPPER_API_URL`,
+  `NEURA_API_BASE_URL`, `WORKOS_COOKIE_NAME`, the two redirect URIs, the SSO
+  provider list) are no longer drop triggers at all; layer two still masks their
+  assigned values. Names the sandbox is denied outright still drop on a bare
+  mention.
+- **Whitespace is preserved.** The value masker split on whitespace and rejoined
+  on single spaces, which destroyed the indentation of every traceback frame and
+  the column alignment of `nginx-access.log` — in lines with no secret in them.
+- **`hosted_log_eof` gained `stream_errors`, `hosted_log` gained `source`.**
+  `lines` counted a broken-stream marker as a log line, reporting `N + 1` for a
+  read that lost the tail. And the two events' `binding` keys mean different
+  things by design (typed argument versus resolved source), so joining them on
+  `binding` yielded nothing; `source` is identical in both.
 
 **Liveness is added to the §5 readiness gate.** §5 specified readiness only,
 and the audit's live P0 showed why that is not enough: the gate probed a
@@ -539,6 +590,20 @@ is `unknown` and never a verdict. New event `hosted_liveness`
 liveness it observed instead of asserting one. `stack status` carries the same
 object as an additive `liveness` key and reports an exited sandbox as
 `health_state: unhealthy` rather than `starting`.
+
+That status poll runs under a **15-second ceiling of its own**, not the 300s
+control-plane deadline. `stack status` was a bounded read before liveness
+existed — one HTTP probe, one 10s request timeout — and a sidecar spawn under
+the launch budget would have let a hung control plane, or a cold `uv` cache
+resolving `--with modal`, hold a read surface for five minutes.
+`REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS` can lower the ceiling but not raise it,
+and a poll that expires is `Liveness::Unknown`, which is already the correct
+non-verdict.
+
+**PR size.** This lane is ~1000 non-test source lines, over §15's ≤600 per-PR
+cap. It carries PR5, the liveness fix the audit's live P0 requires, and the
+streaming transport both depend on; splitting them would have shipped a log
+reader that still could not tell an agent its sandbox was dead.
 
 **Still open after A5:** PR6 (TTL/reap via `stack prune`) and PR7 (in-sandbox
 `exec`, `restart`, and the `hosted_exec` event). `hosted_exec_unsupported` and
