@@ -320,7 +320,7 @@ pub enum StackCommand {
     Prune(StackPruneArgs),
     /// Stream logs for sandbox members.
     #[command(
-        after_long_help = "EXAMPLES:\n  repobox stack logs --follow\n  repobox stack logs web --tail 50 --json"
+        after_long_help = "EXAMPLES:\n  repobox stack logs --follow\n  repobox stack logs web --tail 50 --json\n\nHOSTED MODAL SOURCES:\n  Under `--hosted modal` the argument names a log under the sandbox's\n  /tmp/neura-logs: alembic, api, branch-baseline, frontend,\n  frontend-build, minio, nginx, nginx-access, pg-restore, postgres,\n  rls-gate-post, seed, supervisor, temporal, temporal-worker,\n  tenant-probe-baseline, tenant-probe-post.\n  Manifest binding names map onto them (web -> frontend, blob -> minio,\n  worker -> temporal-worker, workflows -> temporal, gateway -> nginx), and\n  omitting the argument reads the supervisor log. Every line is redacted by\n  shape, which is not the same as by value: see docs/agent-contract.md."
     )]
     Logs(StackLogsArgs),
     /// Restart a sandbox member.
@@ -421,7 +421,8 @@ pub struct StackPruneArgs {
 
 #[derive(Clone, Debug, Args)]
 pub struct StackLogsArgs {
-    /// Binding name. Omit to show every sandbox member.
+    /// Binding name. Omit for every sandbox member, or for the supervisor log
+    /// of a hosted Modal sandbox.
     pub binding: Option<String>,
 
     #[command(flatten)]
