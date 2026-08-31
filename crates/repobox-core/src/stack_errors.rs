@@ -458,9 +458,51 @@ impl StackErrorCode {
         }
     }
 
+    /// The catalog entry carrying this stable code, when there is one.
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|entry| entry.code() == code)
+    }
+
+    /// Recovery guidance for a failure raised while running a caller's own
+    /// command inside a sandbox that is already up.
+    ///
+    /// The catalog suggestions for the sidecar codes were written for
+    /// `stack up`: they tell an agent to clear the record a failed launch left
+    /// behind and then retry the launch. On the `exec` path both halves are
+    /// wrong. Nothing was left behind — the sandbox is live, healthy, and still
+    /// recorded — so `stack down --force` destroys a working stack, and
+    /// `stack up --hosted modal` then answers `hosted_stack_active` or
+    /// `hosted_checkout_lock_held`. That guaranteed-failure loop is exactly the
+    /// class the hosted audit raised, so `exec` answers with its own text and
+    /// says out loud that the sandbox survives its command's failure.
+    pub const fn exec_suggestion(self) -> Option<&'static str> {
+        match self {
+            Self::HostedSidecarTimeout => Some(
+                "The sandbox is still running and still recorded, so do not run `repobox stack down`: raise `REPOBOX_MODAL_EXEC_TIMEOUT_SECONDS` for a command that legitimately needs longer, then re-run `repobox stack exec`.",
+            ),
+            Self::HostedSidecarFailed => Some(
+                "Read the redacted sidecar stderr in the message and fix the reported Modal failure, then re-run `repobox stack exec`; the sandbox is still running and still recorded, so do not run `repobox stack down` to clear it.",
+            ),
+            Self::HostedSdkUnavailable => Some(
+                "Install uv with Python 3.12 so `uv run --with modal --python 3.12` can start the Modal sidecar, then re-run `repobox stack exec`; the sandbox is still running and still recorded, so do not run `repobox stack down` to clear it.",
+            ),
+            _ => None,
+        }
+    }
+
     /// Build the standard Repobox error envelope payload for this code.
     pub fn error(self, message: impl Into<String>) -> RepoboxError {
         RepoboxError::new(self.kind(), self.code(), message).with_suggestion(self.suggestion())
+    }
+
+    /// [`Self::error`] for a failure raised on the hosted `exec` path, carrying
+    /// [`Self::exec_suggestion`] when this code has one.
+    pub fn exec_error(self, message: impl Into<String>) -> RepoboxError {
+        let error = self.error(message);
+        match self.exec_suggestion() {
+            Some(suggestion) => error.with_suggestion(suggestion),
+            None => error,
+        }
     }
 }
 
@@ -689,6 +731,83 @@ mod tests {
                 code.code()
             );
         }
+    }
+
+    /// The three sidecar codes `exec` shares with `stack up` must not send an
+    /// agent to tear down the sandbox its command just failed in. The launch
+    /// suggestions say "clear the record and retry the launch", which on this
+    /// path destroys a live stack and then loops into `hosted_stack_active`.
+    #[test]
+    fn exec_failures_never_suggest_tearing_down_the_sandbox_they_ran_in() {
+        for code in [
+            StackErrorCode::HostedSidecarTimeout,
+            StackErrorCode::HostedSidecarFailed,
+            StackErrorCode::HostedSdkUnavailable,
+        ] {
+            let suggestion = code
+                .exec_suggestion()
+                .unwrap_or_else(|| panic!("{} needs an exec suggestion", code.code()));
+            assert_eq!(
+                code.exec_error("boom").suggestion.as_deref(),
+                Some(suggestion),
+                "{} must carry its exec suggestion",
+                code.code()
+            );
+            assert!(
+                suggestion.contains("do not run `repobox stack down`"),
+                "{} must tell an agent not to destroy the live sandbox: {suggestion}",
+                code.code()
+            );
+            assert!(
+                !suggestion.contains("stack down --force"),
+                "{} sends an agent to destroy a live sandbox: {suggestion}",
+                code.code()
+            );
+            assert!(
+                !suggestion.contains("repobox stack up"),
+                "{} loops an agent into hosted_stack_active: {suggestion}",
+                code.code()
+            );
+            assert!(
+                suggestion.contains("repobox stack exec"),
+                "{} must name the command to re-run: {suggestion}",
+                code.code()
+            );
+            assert!(
+                suggestion.contains("still running and still recorded"),
+                "{} must say the sandbox survived: {suggestion}",
+                code.code()
+            );
+            // The launch text is the thing being replaced, so they must differ.
+            assert_ne!(
+                suggestion,
+                code.suggestion(),
+                "{} exec suggestion is the launch suggestion",
+                code.code()
+            );
+        }
+        // Codes that cannot be raised by `exec` keep exactly one suggestion.
+        assert!(
+            StackErrorCode::HostedRestartUnsupported
+                .exec_suggestion()
+                .is_none()
+        );
+        assert!(StackErrorCode::StackNotRunning.exec_suggestion().is_none());
+        assert_eq!(
+            StackErrorCode::StackNotRunning
+                .exec_error("nothing")
+                .suggestion
+                .as_deref(),
+            Some(StackErrorCode::StackNotRunning.suggestion())
+        );
+    }
+
+    #[test]
+    fn every_stable_code_round_trips_through_from_code() {
+        for code in StackErrorCode::ALL {
+            assert_eq!(StackErrorCode::from_code(code.code()), Some(*code));
+        }
+        assert_eq!(StackErrorCode::from_code("hosted_exec_unsupported"), None);
     }
 
     #[test]
