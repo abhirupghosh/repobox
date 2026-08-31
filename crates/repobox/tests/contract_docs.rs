@@ -622,9 +622,83 @@ fn the_contract_denies_that_detach_skips_the_hosted_readiness_gate() {
         contract.contains("`REPOBOX_HOSTED_STATUS_PROBE=0`"),
         "the status probe's cost and its opt-out must be documented"
     );
+}
+
+/// Hosted `stack exec` used to be a refusal, and the pin that guarded it was a
+/// bare `` `stack exec` `` substring — satisfiable by any prose, including prose
+/// announcing the refusal's removal. These pin the *live* behaviour instead:
+/// the event and its exact payload, exit-code propagation, argv-as-a-vector,
+/// and the redaction guarantee on streamed output.
+#[test]
+fn hosted_exec_is_documented_with_exit_code_propagation_and_redaction() {
+    let contract = agent_contract();
+    let flowed = contract.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        contract.contains("`stack exec`"),
-        "hosted `stack exec` must be documented as refused, not silently host-run"
+        contract.contains("`hosted_exec`"),
+        "agent contract must name the hosted_exec event"
+    );
+    assert!(
+        contract.contains("{argv_head, returncode}"),
+        "hosted_exec data must be documented as argv_head and returncode"
+    );
+    assert!(
+        flowed.contains("`argv_head` is `argv[0]` alone, never the command's arguments"),
+        "the contract must say the command's own arguments never reach the event"
+    );
+    assert!(
+        flowed.contains("runs **inside the sandbox**"),
+        "the contract must say hosted exec runs in the sandbox, not on the host"
+    );
+    assert!(
+        flowed.contains("The command's own exit status is then this process's exit status"),
+        "exit-code propagation is the whole point of this increment and must be promised"
+    );
+    assert!(
+        flowed.contains("fails with `hosted_sidecar_failed` rather than reporting success"),
+        "a returncode-less response must be documented as a failure, not a zero"
+    );
+    assert!(
+        flowed.contains("never joined into a shell string"),
+        "argv must be documented as a vector so an agent knows quoting is not needed"
+    );
+    assert!(
+        flowed.contains("`[redacted: line named a secret]`"),
+        "streamed remote output must document what a dropped line looks like"
+    );
+    assert!(
+        contract.contains(r#"{service: "sandbox", stream, line}"#),
+        "the streamed log event's shape must be documented"
+    );
+    assert!(
+        flowed.contains("`{command, environment, runtime, argv_head, workdir, executed: false}`"),
+        "the hosted exec preview's receipt shape must be documented"
+    );
+}
+
+/// The restart refusal survives, so its pin must be the *reason* — a pin on the
+/// code alone would still pass if the row degraded back to "not implemented
+/// yet", which is the claim this increment proved wrong.
+#[test]
+fn hosted_restart_refusal_documents_why_modal_cannot_restart_in_place() {
+    let contract = agent_contract();
+    let flowed = contract.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        contract.contains("hosted_restart_unsupported"),
+        "the contract must name the restart refusal"
+    );
+    assert!(
+        flowed.contains("Modal has no in-place restart"),
+        "the contract must say why restart is refused, not merely that it is"
+    );
+    assert!(
+        flowed.contains("a sandbox's entrypoint is the sandbox"),
+        "the contract must give the reason in Modal's own terms"
+    );
+    assert!(
+        flowed.contains(
+            "Use `repobox stack down` then `repobox stack up --hosted modal` for that, or `repobox stack exec` to run something inside the sandbox you already have."
+        ),
+        "the contract must name what to do instead"
     );
 }
 

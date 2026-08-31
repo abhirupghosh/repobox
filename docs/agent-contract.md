@@ -267,10 +267,37 @@ rather than report a sandbox that never existed.
 - bare `stack list --json` reports `running: true` and the hosted `runtime`
   while a created sandbox is recorded. It never probes the network, so its
   `runtime.readiness` is always `not_checked`.
-- `stack logs`, `stack restart`, and `stack exec` fail with
-  `hosted_operation_unsupported` (exit 2) rather than `stack_not_running` or,
-  for `exec`, silently running the command on the host against a different
-  stack; hosted streaming, exec, and restart land in Wave 2.
+- `stack exec -- COMMAND [ARGS...]` runs **inside the sandbox**. The argv is
+  handed to `Sandbox.exec` as a vector, never joined into a shell string, so an
+  argument containing `;` or `$(...)` is an argument. The working directory is
+  `/workspace/platform`, where the image mounts the checkout. Remote stdout and
+  stderr stream as `log` events `{service: "sandbox", stream, line}` while the
+  command runs, and each line is redacted first: a line that *names* an
+  allowlisted secret, `DATABASE_URL`, a database/Xata URL, or URL userinfo is
+  replaced whole with `[redacted: line named a secret]`, and credential-shaped
+  values (provider token prefixes, `NAME=value` for secret-shaped names) are
+  masked on the lines that survive. The host composes **no** secret bundle for
+  this path — the sandbox already holds the environment its launch injected —
+  so the redaction is by shape, not by a list of live values. Completion emits
+  `hosted_exec` `{argv_head, returncode}`: `argv_head` is `argv[0]` alone, never
+  the command's arguments, and no environment is reported. The command's own
+  exit status is then this process's exit status, exactly as for a local
+  `stack exec` (see **Exit codes**); a remote signal death arrives as
+  `128+signal`, and a sidecar that finishes without a usable `returncode` fails
+  with `hosted_sidecar_failed` rather than reporting success. The remote command
+  carries its own deadline (default one hour, `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS`),
+  so a sidecar this host kills cannot leave it running in a billed sandbox.
+  `stack exec --dry-run` contacts nothing and returns a receipt whose resource is
+  `{command, environment, runtime, argv_head, workdir, executed: false}`.
+- `stack restart` fails with `hosted_restart_unsupported` (exit 2), and that is
+  the shipped answer rather than a missing increment: Modal exposes create,
+  exec, terminate, and wait, so a sandbox's entrypoint *is* the sandbox and
+  "restart" could only mean terminating this one and creating a different one
+  with a new id and new tunnels. Use `repobox stack down` then
+  `repobox stack up --hosted modal` for that, or `repobox stack exec` to run
+  something inside the sandbox you already have.
+- `stack logs` fails with `hosted_operation_unsupported` (exit 2) rather than
+  `stack_not_running`; hosted log streaming lands with ADR 0001 PR5.
 
 ## Database connection profile
 
@@ -296,7 +323,7 @@ project.
 | 5 | conflict | Treat existing/in-progress/destructive-state conflict explicitly. |
 | 6 | permission | Fix provider token grants; blind retries will not help. |
 
-The 0–6 table is the frozen `ErrorKind` mapping. One exception: after a `stack exec` child that started and completed — including a non-zero wait status, including Unix signal death mapped as `128+signal` — Repobox emits a JSONL `result` event that carries `exit_code` and then terminates with that same code. There is no error envelope in that case. Distinguisher for agents: a `result` event means the process exit is the child's code; an error envelope on stderr means a Repobox kind (still 1–6). Spawn and setup failures still use `native_runtime_failed` at exit 1 with no `result`. Interrupts keep their existing interrupt codes. `stack up` local launches still map a non-zero child onto `native_runtime_failed`.
+The 0–6 table is the frozen `ErrorKind` mapping. One exception: after a `stack exec` child that started and completed — including a non-zero wait status, including Unix signal death mapped as `128+signal` — Repobox emits a JSONL `result` event that carries `exit_code` and then terminates with that same code. There is no error envelope in that case. Distinguisher for agents: a `result` event means the process exit is the child's code; an error envelope on stderr means a Repobox kind (still 1–6). Spawn and setup failures still use `native_runtime_failed` at exit 1 with no `result`. Interrupts keep their existing interrupt codes. `stack up` local launches still map a non-zero child onto `native_runtime_failed`. A hosted `stack exec` is the same contract with the child in a Modal sandbox: the remote `returncode` (signal deaths normalized to `128+signal`) is carried on `hosted_exec` and on the `result` event's `exit_code`, and becomes the process exit; a response with no usable `returncode` is `hosted_sidecar_failed` at exit 1, never a success.
 
 ## Authentication
 
@@ -612,8 +639,7 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 | `hosted_sidecar_failed` | 1 | The Modal sidecar ran and the operation failed; the message carries a bounded, secret-redacted tail of its stderr. | Read the redacted sidecar stderr in the message, fix the reported Modal failure, then retry `repobox stack up --hosted modal`; run `repobox stack down --force` first if a hosted record was left behind. |
 | `hosted_sidecar_timeout` | 1 | The Modal sidecar exceeded its deadline for this verb and was killed. | Retry `repobox stack up --hosted modal`, or raise `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS` when a cold image bake legitimately needs longer; run `repobox stack down --force` to clear the record the timed-out launch left behind. |
 | `hosted_terminate_unproven` | 2 | `stack down` could not prove the recorded Modal sandbox is gone, so the record and the checkout lock were kept. | Re-run `repobox stack down --force` to delete the hosted record named in this message and release the checkout lock; the Modal sandbox may still be running until its TTL, so terminate it in the Modal dashboard too. |
-| `hosted_exec_unsupported` | 2 | A hosted Modal record exists, so `stack exec` would run on the host against the workspace's own bindings instead of in the sandbox. | Run `repobox stack down` to release the hosted Modal sandbox before using `repobox stack exec` on this host, adding `--force` if the teardown cannot prove the sandbox is gone; in-sandbox exec ships with ADR 0001 PR7. |
-| `hosted_restart_unsupported` | 2 | A hosted Modal record exists, so `stack restart` would act on host processes instead of the sandbox. | Run `repobox stack down` (add `--force` if the teardown cannot prove the sandbox is gone) and then `repobox stack up --hosted modal` to replace the sandbox; in-sandbox restart ships with ADR 0001 PR7. |
+| `hosted_restart_unsupported` | 2 | A hosted Modal record exists and Modal has no in-place restart: a sandbox's entrypoint is the sandbox, so replacing it means terminating this one and creating a new one with a new id and new tunnels. | Run `repobox stack down` (add `--force` if the teardown cannot prove the sandbox is gone) and then `repobox stack up --hosted modal` to replace the sandbox; to run a command inside the sandbox you already have, use `repobox stack exec` instead. |
 | `hosted_branch_unsupported` | 2 | `--hosted modal` resolved Postgres to `branch` mode, which would bake a sandbox with no database because host Xata provisioning is not wired. | Re-run with `--local postgres` for in-sandbox Postgres; `--branch postgres` under `--hosted modal` needs host Xata provisioning that is not wired yet. |
 | `hosted_stack_active` | 2 | A hosted Modal sandbox is recorded for this environment, so a local `stack up` for the same environment is refused: the two stacks do not see each other and the sandbox keeps billing behind the local one. | Run `repobox stack down` to terminate the hosted Modal sandbox recorded for this environment before starting a local stack for it, adding `--force` if the teardown cannot prove the sandbox is gone. |
 | `local_stack_active` | 2 | A live local stack owns this environment, so launching a hosted Modal sandbox for the same environment is refused. | Run `repobox stack down` to stop the local stack for this environment before launching a hosted Modal sandbox for it. |
