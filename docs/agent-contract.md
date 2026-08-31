@@ -275,7 +275,9 @@ rather than report a sandbox that never existed.
   same `{sandbox_id, state, exit_code}` shape as the `hosted_liveness` event.
   It is polled only when the HTTP probe did **not** prove the gateway is
   serving: a `200` needs no second opinion, and `REPOBOX_HOSTED_STATUS_PROBE=0`
-  skips the liveness poll too, reporting `state: not_checked`. A sandbox whose
+  skips the liveness poll too, reporting `state: not_checked`. Budget for it —
+  a liveness poll is a control-plane round trip through the sidecar, dearer
+  than the HTTP probe, so a polling agent should set that variable. A sandbox whose
   `liveness.state` is `exited` reports `health_state: unhealthy` whatever the
   HTTP class said and whether or not it ever served — a corpse is not a stack
   that is still starting.
