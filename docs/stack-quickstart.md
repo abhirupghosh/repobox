@@ -51,14 +51,15 @@ The one place the split leaks into error messages is registry resolution. `stack
 
 ## Get a binary that has `stack`
 
-The tagged path is the GitHub Release. `stack` ships in v0.2.0; see
+The tagged path is the GitHub Release. `stack` first shipped in v0.2.0 and the current tag is
+v0.3.0; see
 [CHANGELOG.md](../CHANGELOG.md) and the [README Install section](../README.md#install).
 
-> UNTESTED against v0.2.0 — GitHub Release assets are produced when the tag is cut.
+> UNTESTED against v0.3.0 — GitHub Release assets are produced when the tag is cut.
 
 ```sh
 # POSIX sh; no jq. From a clone. Private repo: export GH_TOKEN or GITHUB_TOKEN first (never printed).
-./scripts/install.sh v0.2.0
+./scripts/install.sh v0.3.0
 ```
 
 Default bindir is `~/.local/bin`. Confirm the SHA before trusting PATH:
@@ -68,7 +69,7 @@ repobox --version
 repobox --json --version
 ```
 
-A current binary prints `repobox 0.2.0 (<12-char git sha>)`, and JSON `data.version` is the same
+A current binary prints `repobox 0.3.0 (<12-char git sha>)`, and JSON `data.version` is the same
 string. A stale 0.1.0 on PATH still answers `unrecognized subcommand 'stack'` and still prints
 `repobox 0.1.0` with no SHA — **`--version` now tells them apart.**
 
@@ -119,7 +120,7 @@ repobox 0.1.0
 ```
 
 Exit 0. That d5cad80 source build predates the compile-time SHA embed, so it still prints the
-bare package version. A v0.2.0 binary prints `repobox 0.2.0 (<sha>)` instead.
+bare package version. A v0.3.0 binary prints `repobox 0.3.0 (<sha>)` instead.
 `REPOBOX_NO_UPDATE_CHECK=1` suppresses the release check.
 
 ### Pinning the ref
