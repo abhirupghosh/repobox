@@ -32,7 +32,10 @@ pub use allowlist::{
     hosted_secret_directory, insert_database_url, overlay_secret_allowlist, refuse_frontend_npmrc,
     refuse_npmrc_tree, sweep_orphaned_hosted_secret_files,
 };
-pub use lock::{CheckoutLock as HostedCheckoutLock, CheckoutLockOwner as HostedCheckoutLockOwner};
+pub use lock::{
+    CheckoutLock as HostedCheckoutLock, CheckoutLockOwner as HostedCheckoutLockOwner,
+    CheckoutLockState as HostedCheckoutLockState,
+};
 pub use ready::{
     DEFAULT_READY_BUDGET_SECONDS, GATEWAY_HEALTH_PATH, MINIO_HEALTH_PATH, ReadinessProbe,
     ReadyBudget, ReadyLeg, binding_health, class_is_ready, gate_skipped_by_environment, health_url,
@@ -178,6 +181,14 @@ impl ModalRuntime {
         CheckoutLock::is_held_by(&self.paths, &self.checkout, &self.environment)
     }
 
+    /// Whether this checkout holds a lock whose owning environment cannot be
+    /// read. `stack down` must still *see* it — otherwise `--force`, the one
+    /// thing that clears it, could never reach it — even though no
+    /// environment-scoped teardown may remove it.
+    pub fn checkout_lock_owner_unknown(&self) -> bool {
+        CheckoutLock::owner_unknown(&self.paths, &self.checkout)
+    }
+
     pub fn checkout_lock_path(&self) -> PathBuf {
         CheckoutLock::path_for(&self.paths, &self.checkout)
     }
@@ -309,6 +320,7 @@ impl ModalRuntime {
             &self.paths,
             &self.checkout,
             &self.environment,
+            force,
         )?;
         Ok(HostedTermination {
             deleted,
