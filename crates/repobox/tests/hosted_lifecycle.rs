@@ -759,9 +759,12 @@ fn a_reservation_that_never_became_a_sandbox_does_not_shadow_the_local_stack() {
         data["runtime"]
     );
 
-    // logs/restart/exec must fall through to the local path rather than claim
-    // a hosted sandbox exists.
+    // url/logs/restart/exec must fall through to the local path rather than
+    // answer for a sandbox that never existed. `url` in particular used to
+    // return a success envelope holding `{gateway: null, tunnels: {}, urls:
+    // {}}`.
     for argv in [
+        vec!["stack", "url", "--json", "--no-input"],
         vec!["stack", "logs", "--json", "--no-input"],
         vec!["stack", "restart", "api", "--json", "--no-input"],
         vec!["stack", "exec", "--json", "--no-input", "--", "true"],
