@@ -2,6 +2,7 @@
 
 mod allowlist;
 mod lock;
+mod logs;
 mod ready;
 mod record;
 mod sidecar;
@@ -35,6 +36,10 @@ pub use allowlist::{
 pub use lock::{
     CheckoutLock as HostedCheckoutLock, CheckoutLockOwner as HostedCheckoutLockOwner,
     CheckoutLockRelease as HostedCheckoutLockRelease, CheckoutLockState as HostedCheckoutLockState,
+};
+pub use logs::{
+    DEFAULT_HOSTED_LOG_SOURCE, HOSTED_LOG_DIR, HOSTED_LOG_SOURCES, HostedLogOutcome,
+    hosted_log_path, hosted_log_unavailable, resolve_hosted_log_source,
 };
 pub use ready::{
     DEFAULT_READY_BUDGET_SECONDS, GATEWAY_HEALTH_PATH, Liveness, LivenessProbe, MINIO_HEALTH_PATH,
