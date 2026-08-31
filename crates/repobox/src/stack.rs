@@ -30,12 +30,13 @@ use repobox_runtime_compose::{
     ImageBindingService, generate_project,
 };
 use repobox_runtime_modal::{
-    DevLoginSecretSource, GATEWAY_HEALTH_PATH, HostedRecord, HostedRuntimeSelector, ModalRuntime,
-    ReadinessProbe, ReadyBudget, ReadyLeg, SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED,
-    SUPERVISOR_DB_POSTGRES, SUPERVISOR_DB_XATA, SupervisorContract, compose_sandbox_env,
-    extract_hosted_runtime, hosted_frontend_root, is_supervisor_control, is_supervisor_generated,
-    mark_hosted_record_ready, observe_readiness, supervisor_control_env,
-    sweep_orphaned_hosted_secret_files, wait_until_ready,
+    DevLoginSecretSource, GATEWAY_HEALTH_PATH, HostedCheckoutLockRelease, HostedRecord,
+    HostedRuntimeSelector, ModalRuntime, ReadinessProbe, ReadyBudget, ReadyLeg,
+    SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES,
+    SUPERVISOR_DB_XATA, SupervisorContract, compose_sandbox_env, extract_hosted_runtime,
+    hosted_frontend_root, is_supervisor_control, is_supervisor_generated, mark_hosted_record_ready,
+    observe_readiness, supervisor_control_env, sweep_orphaned_hosted_secret_files,
+    wait_until_ready,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1656,12 +1657,16 @@ async fn terminate_hosted_modal_stub(
     // Read the filesystem back rather than trusting the teardown's own report:
     // `held` is the state an agent will act on next.
     let lock_still_held = termination.is_some() && runtime.checkout_lock_held();
-    if termination.is_some() {
+    let lock_release = termination
+        .as_ref()
+        .map(|termination| termination.lock_release);
+    if let Some(release) = lock_release {
         output.stream(
             "hosted_checkout_lock",
-            &serde_json::json!({ "held": lock_still_held }),
+            &serde_json::json!({ "held": lock_still_held, "release": release.as_str() }),
         )?;
     }
+    let lock_superseded = lock_release == Some(HostedCheckoutLockRelease::Superseded);
     output.mutation(
         "stack down",
         &serde_json::json!({
@@ -1677,6 +1682,11 @@ async fn terminate_hosted_modal_stub(
             // No record existed: say so rather than claim a termination that
             // never happened.
             "hosted Modal checkout lock released; no launch record remained to terminate"
+        } else if lock_superseded {
+            // A newer launch took the checkout while this teardown ran. Its
+            // lock is not ours to clear, and saying "terminated" would imply
+            // this environment is now free when a live launch owns it.
+            "hosted Modal records cleared, but the checkout lock now belongs to a newer launch and was left alone"
         } else if terminated == 0 && lock_still_held {
             // The only way to get here is a lock this teardown was not allowed
             // to clear: its owning environment could not be read. Claiming a
