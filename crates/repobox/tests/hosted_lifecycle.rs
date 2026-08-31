@@ -178,6 +178,41 @@ esac
             .expect("run hosted stack exec")
     }
 
+    /// [`Self::exec`] on a `std::process::Command`, so a test can hold the
+    /// child's pid and signal it. `assert_cmd` only hands back finished output.
+    fn spawn_exec(&self, environment: &[(&str, &str)], argv: &[&str]) -> std::process::Child {
+        let sidecar = self.sidecar(DEAD_GATEWAY, DEAD_MINIO);
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_repobox"));
+        command
+            .current_dir(self.path())
+            .env("HOME", self.path().join(".test-home"))
+            .env("XDG_CONFIG_HOME", self.path().join(".test-xdg/config"))
+            .env("XDG_STATE_HOME", self.path().join(".test-xdg/state"))
+            .env("XDG_CACHE_HOME", self.path().join(".test-xdg/cache"))
+            .env("REPOBOX_NO_UPDATE_CHECK", "1")
+            .env("NEURA_MODAL_FRONTEND_ROOT", self.path())
+            .env(
+                "REPOBOX_MODAL_SECRET_BUNDLE_FILE",
+                self.path().join("secret-bundle.json"),
+            )
+            .env("REPOBOX_MODAL_SIDECAR", sidecar)
+            .env_remove("REPOBOX_ENV")
+            .env_remove("REPOBOX_LOCAL")
+            .env_remove("REPOBOX_SHARED")
+            .env_remove("REPOBOX_BRANCH")
+            .env_remove("REPOBOX_OFF");
+        for (name, value) in environment {
+            command.env(name, value);
+        }
+        command
+            .args(["stack", "exec", "--json", "--no-input", "--"])
+            .args(argv)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn hosted stack exec")
+    }
+
     fn paths(&self) -> RepoboxPaths {
         #[cfg(target_os = "macos")]
         {
@@ -1278,6 +1313,46 @@ fn hosted_exec_honours_the_sidecar_deadline() {
     assert_exec_failure_spares_the_sandbox(&error);
 }
 
+/// A caller's command has nothing to do with a cold image bake, so it carries
+/// its own budget. On the shared variable alone, an operator who lowered it to
+/// fail a hung launch fast silently capped every hosted test suite.
+#[test]
+fn the_exec_budget_is_separate_from_the_launch_budget() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    // The dedicated variable alone bounds the command.
+    let output = fixture.exec(
+        &[
+            ("STUB_EXEC_SLEEP", "30"),
+            ("REPOBOX_MODAL_EXEC_TIMEOUT_SECONDS", "1"),
+        ],
+        &["sleep", "30"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        error_envelope(&output)["error"]["code"],
+        "hosted_sidecar_timeout"
+    );
+
+    // And it wins over a launch budget too small for this command, which is
+    // the whole point: one variable for three unrelated budgets meant tuning
+    // the bake capped the test suite.
+    let output = fixture.exec(
+        &[
+            ("STUB_EXEC_SLEEP", "2"),
+            ("REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS", "1"),
+            ("REPOBOX_MODAL_EXEC_TIMEOUT_SECONDS", "60"),
+        ],
+        &["sleep", "2"],
+    );
+    assert!(
+        output.status.success(),
+        "the exec budget must override the shared one; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// The sidecar itself never started: uv, Python, or the script is missing. The
 /// envelope is `hosted_sdk_unavailable`, and its launch suggestion is the third
 /// one that would have an agent tear down a healthy sandbox.
@@ -1296,6 +1371,52 @@ fn hosted_exec_without_a_sidecar_still_spares_the_sandbox() {
     let error = error_envelope(&output);
     assert_eq!(error["error"]["code"], "hosted_sdk_unavailable");
     assert_exec_failure_spares_the_sandbox(&error);
+}
+
+/// Ctrl-C must answer. `app::run` cancels the operation token for every stack
+/// verb, but the hosted exec path never read it, so an interrupt was swallowed
+/// and the caller waited out the whole command and then read exit 0 — measured
+/// at 59s of a 60s command. The local `stack exec` honours Ctrl-C, so this was
+/// a silent divergence from the path hosted exec claims parity with.
+#[test]
+fn hosted_exec_answers_an_interrupt_instead_of_waiting_out_the_command() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    let child = fixture.spawn_exec(&[("STUB_EXEC_SLEEP", "20")], &["sleep", "20"]);
+    // The signal handler is installed when the stack verb starts, so give the
+    // process time to reach it; before that, the default disposition applies.
+    std::thread::sleep(std::time::Duration::from_millis(1_500));
+    let started = std::time::Instant::now();
+    let signalled = std::process::Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("send SIGINT");
+    assert!(signalled.success(), "SIGINT was not delivered");
+    let output = child.wait_with_output().expect("the interrupted process");
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "the interrupt must not wait out the command: {elapsed:?}"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "an interrupt is a runtime failure, not a success; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let error: Value = serde_json::from_slice(&output.stderr).expect("an error envelope");
+    assert_eq!(error["error"]["code"], "operation_interrupted");
+    let suggestion = error["error"]["suggestion"].as_str().expect("a suggestion");
+    assert!(
+        suggestion.contains("still running and still recorded"),
+        "an interrupt leaves the sandbox up and must say so: {suggestion}"
+    );
+    assert!(
+        suggestion.contains("keeps running until its own deadline"),
+        "the interrupt must not overclaim what it cancelled: {suggestion}"
+    );
 }
 
 /// `--dry-run` on a hosted stack previews and touches nothing: no sidecar, no
