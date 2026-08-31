@@ -315,7 +315,7 @@ pub enum StackCommand {
     List(StackListArgs),
     /// Delete stale sandboxes.
     #[command(
-        after_long_help = "EXAMPLES:\n  repobox stack prune --dry-run --json\n  repobox stack prune --older-than 168h --yes\n\nREMOTE TARGETS:\n  Resolved from `repobox.workspace.yml` (`state.postgres.branch`) whenever one\n  is discoverable at or above the working directory, and from `.repobox.yml`\n  otherwise. When both exist the workspace manifest wins, because sandbox\n  branches on those targets are stamped with its `workspace.id` and only that\n  anchor can satisfy the identity gate."
+        after_long_help = "EXAMPLES:\n  repobox stack prune --dry-run --json\n  repobox stack prune --older-than 168h --yes\n\nREMOTE TARGETS:\n  Resolved from `repobox.workspace.yml` (`state.postgres.branch`) whenever one\n  is discoverable at or above the working directory, and from `.repobox.yml`\n  otherwise. When both exist the workspace manifest wins, because sandbox\n  branches on those targets are stamped with its `workspace.id` and only that\n  anchor can satisfy the identity gate.\n\nHOSTED MODAL:\n  Prune also reaps expired `--hosted modal` sandboxes recorded on THIS machine:\n  it terminates them through the sidecar, deletes their records, releases the\n  checkout locks those records named, and sweeps the secret bundles they\n  orphaned. Each record's own expiry decides — `expires_at`, or\n  `launched_at + ttl_seconds` when that cannot be read; `--older-than` is the\n  floor only for records naming no expiry at all, so prune never ends a sandbox\n  inside a TTL it can read (use `repobox stack down`). `--older-than` is still\n  REQUIRED, because the Xata half needs it: run `--older-than 0h` to reap the\n  hosted half under each record's own TTL. `--dry-run` lists without\n  terminating. The hosted registry is per-machine: a clean run here says nothing\n  about sandboxes another host launched on the same Modal account."
     )]
     Prune(StackPruneArgs),
     /// Stream logs for sandbox members.
@@ -415,6 +415,11 @@ pub struct StackListArgs {
 #[derive(Clone, Debug, Args)]
 pub struct StackPruneArgs {
     /// Only reap identity-stamped Xata sandboxes strictly older than this duration (for example `168h`).
+    ///
+    /// A hosted Modal record is governed by its own `expires_at` instead — the
+    /// timeout its sandbox was created with — so this duration never shortens a
+    /// live sandbox's TTL. It is the floor only for hosted records that carry
+    /// no readable expiry.
     #[arg(long, value_name = "DURATION")]
     pub older_than: Option<String>,
 }

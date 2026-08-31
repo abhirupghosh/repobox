@@ -2,7 +2,7 @@
 
 - **Status:** accepted
 - **Date:** 2026-08-28
-- **Deciders:** Phase C design panel (synthesized + revised against verifier); orchestrator review (A1–A3); user accepted 2026-08-28; Wave-2 fix train (A5–A8, 2026-08-31)
+- **Deciders:** Phase C design panel (synthesized + revised against verifier); orchestrator review (A1–A3); user accepted 2026-08-28; Wave-2 fix train (A5–A9, 2026-08-31)
 - **Path:** `docs/decisions/0001-runtime-modal.md`
 - **Build:** `CARGO_TARGET_DIR=/tmp/repobox-target-phase-c`
 - **Stance:** STANCE A retained and tightened. `--hosted modal` is a reserved runtime selector intercepted after clap parse, never a `BindingMode` value and never a workspace binding named `modal`.
@@ -354,6 +354,103 @@ Union this machine's hosted records with existing Xata `select_prune_candidates`
 - Unreachable Modal or Xata listings report `null` + note, never a fake zero.
 - Owned Xata (`owned=true`) deleted on down/reap/failed-provision. Caller-supplied (`owned=false`) never deleted. Failed create after a branch exists deletes the owned branch before propagating. If Infisical `/repobox` is down at teardown, surface `xata_cleanup_failed` without hiding a live Modal id.
 
+**A9 — how PR6 shipped, and where it departs from §9/§15 (amended 2026-08-31).**
+
+- **No machine index.** §8 reserved `{state_dir}/hosted/modal/index/{launch_id}.json` so prune could scan
+  without enumerating every workspace. It was not built. An index is a second source of truth for the
+  same fact, and a stale or missing entry makes the reap miss a record — fail-*open*, which is precisely
+  the failure a billing backstop cannot have. Prune instead walks
+  `workspaces/<id>/<environment>/hosted/modal` directly, through the same `walk_hosted_records` the
+  Wave-1 orphaned-bundle sweep now reads ownership from: one walker, one fail-closed semantic
+  (un-enumerable tree ⇒ classify nothing, reap nothing, report `null`). The index's stated motive was
+  scan cost, which does not bind at per-machine scale; revisit it only with a measurement.
+- **No standalone `Sandbox.list()` recovery verb.** §9 and §15 describe a list sweep filtered by
+  `purpose=repobox-hosted` AND `host_id=this` AND a local reservation row. The third conjunct makes the
+  first two redundant: a record is required either way, and the sidecar's existing `recover_sandbox_id`
+  ladder (`Sandbox.list()` by name, then `Sandbox.from_name`) already resolves a *recorded* name into an
+  id. Terminating on a tag match alone remains forbidden, and is now structurally impossible: the reap
+  iterates records, never a listing.
+- **`owned_xata` is always `false`, and `xata_cleanup_failed` is not emitted by the reap.** A4 refuses
+  `--branch postgres` under `--hosted modal` until host Xata provisioning exists, so no hosted record
+  owns a branch to delete. The field is still reported (§10 pins it) so a reader can tell "owns no
+  branch" from "not reported". Wiring the code, and the `xata_cleanup_failed` row, belongs to the
+  increment that writes provisioning — a catalog entry nothing can emit is dead contract.
+- **`--older-than` vs `expires_at`.** §9 says "older than TTL" without saying which wins. Decision: the
+  record's own expiry governs alone, because it *is* the timeout handed to `Sandbox.create`;
+  `--older-than` is the floor only for a record that names no readable expiry at all. So
+  `stack prune --older-than 0h` cannot end a sandbox inside its TTL — that stays `stack down`'s job —
+  and a long floor cannot spare a record its own expiry condemns. "Its own expiry" is `expires_at`, or
+  `launched_at + ttl_seconds` when `expires_at` cannot be read: §8 writes the two together to describe
+  the same timeout, and without the fallback the lenient decode that exists to survive schema drift was
+  itself the thing that dropped a seconds-old launch onto the floor, where `--older-than 0h` ended it.
+  A record that names neither is still floored, and `expired_by_floor` is reported under its own name
+  precisely because it is the one selection whose subject's remaining TTL is unknown.
+- **`--older-than` is required to reach the hosted half.** `stack prune` has always required it and the
+  Xata half still does, so the backstop is unreachable without a duration even though the floor now
+  governs almost nothing. Defaulting it silently would make one flag mean two different things
+  depending on which half you were reading; the help, the contract, and the changelog say instead that
+  `--older-than 0h` is how you ask for "each record's own TTL, nothing more".
+- **Records gained `checkout_lock: {fingerprint, nonce}`** (additive, `serde(default)`, secret-free,
+  written at reservation time). Locks are checkout-scoped and records are workspace+environment scoped,
+  so without it a machine-wide reap could only have matched locks by *environment* — which two checkouts
+  on one laptop share. Release goes through `CheckoutLock::release_recorded`, which delegates to the
+  same nonce-checked `remove_if_mine` critical section `release` and `Drop` use: one removal path, and an
+  unresolvable reference touches nothing.
+- **Asymmetric failure policy.** A record with a proven `sandbox_id` whose terminate failed keeps both
+  record and lock (§9: do not mark a record down without an SDK terminate when `from_id` still exists —
+  the id is the next prune's handle). An expired record with no proven id is cleared once the recovery
+  ladder has actually run against it and found nothing: past its own TTL Modal has already expired it,
+  and keeping it would wedge its checkout forever, which is the deadlock the 2026-08-30 audit
+  reproduced. What could not be proven is reported, never dressed up as a kill. The exception is a
+  terminate that never reached Modal — `hosted_sdk_unavailable`, `hosted_sidecar_timeout`, a missing or
+  unrunnable sidecar — which keeps its record and lock whether or not the id was proven: no ladder ran,
+  nothing was observed, and clearing every expired reservation on the machine off the back of a broken
+  local toolchain would be a mass deletion justified by evidence that was never gathered. That is why
+  `terminate_recorded` returns the error **code** alongside the bounded reason; flattening it to a
+  string made a missing `uv` indistinguishable from Modal answering "no such sandbox".
+- **The reap streams per record, not per pass.** `hosted_reaped` is emitted the moment one record's
+  outcome is known and before the next is touched, and the loop checks the operation's cancellation
+  between records. Batching the events until the loop finished meant an interrupted prune had already
+  terminated sandboxes and deleted their records while reporting none of them — the one class of event
+  a billing backstop cannot lose — and each terminate can sit on the sidecar's 300s control deadline,
+  so `Ctrl-C` has to be able to land between records. A pass that stops early reports how many selected
+  records it never examined.
+- **A failure to determine is not an absence.** Review found the reap's own inversion: an expired reservation
+  names only a sandbox name, so the sidecar's ladder is the only source of truth about it, and a *lookup*
+  failure arrived under the same `hosted_sidecar_failed` code as "the ladder ran and found nothing". The
+  record was therefore deleted on both — destroying the only handle to a sandbox that may still be running
+  and billing, which is the orphan class this reap exists to back-stop, produced by the reap. The sidecar now
+  distinguishes the two: a ladder that ran against a **readable** inventory and found the name in neither
+  `Sandbox.list()` nor the name index fails as `sandbox_absent` (new catalog code `hosted_sandbox_absent`),
+  and every other shape keeps its code. Only proven absence deletes; everything else keeps the record and its
+  lock, reports the code and reason per record, and is retried by the next pass. This is the same rule the
+  Wave-1 orphaned-bundle sweep encodes — a directory it cannot enumerate is *nothing to reap*, never *nothing
+  there* — and stating it once in `TerminateFailure::proves_absence` let the older
+  `proves_nothing_about_modal` classifier go: a local toolchain failure cannot prove absence either, so it
+  was a special case of the general rule rather than a rule of its own.
+
+- **Increment size overruns §15's ≤600.** The reap landed at 509 non-comment, non-test code lines and
+  then took an adversarial review whose findings — gating the divert on the refusal's meaning, running
+  the backstop before a credential refusal, streaming per record, keeping records a broken toolchain
+  could say nothing about, and deriving the expiry that makes the TTL promise true — added 151 more, for
+  660 (1,103 raw non-test lines including doc comments). Flagged rather than trimmed: every line of the
+  overrun is a correctness fix for a billing backstop, and splitting it into a follow-up would ship the
+  known-wrong version first. §15's cap is a review-load heuristic, not a safety property.
+- **Prune reachability.** `stack prune` resolved Xata coordinates before anything else, so a hosted-only
+  workspace (no `state.postgres.branch`) refused outright and could never reach the machine-wide reap.
+  A refusal that means *no Xata registry is configured here* — `config_not_found`,
+  `workspace_branch_xata_invalid`, `provider_operation_unsupported` — now diverts to a hosted-only
+  prune **when this machine holds hosted records**, reporting the Xata half as `null` plus the refusal
+  code (§9's "unreachable backends `null` + note, never a fake zero"). The gate is on the refusal's
+  code, not on which call raised it: `RemoteRegistryContext::load` also reports a malformed manifest and
+  an unparseable project config, and diverting on position turned those into exit 0. A refusal that
+  means *a configured registry could not be read* — a broken manifest, a credential that will not load
+  — is still raised as itself, but a credential refusal now runs the machine-wide reap first and raises
+  the refusal after it, because refusing before the backstop ran is exactly the shape the audit
+  reproduced (`--older-than 1s --dry-run` failing at `xata_api_key_missing` without considering a single
+  hosted record). `stack list --remote` is unchanged; a machine with no hosted records gets the original
+  refusal.
+
 ## 10. JSONL event contract additions
 
 Additive events under the existing stream-v1 envelope. `schema_version` stays `1`. Event names are free strings. Documented in `docs/agent-contract.md` and pinned by `crates/repobox/tests/contract_docs.rs`. Data never includes secret values, query strings, `DATABASE_URL`, Xata URLs, layer contents, or `dev_login_url`.
@@ -371,8 +468,8 @@ Additive events under the existing stream-v1 envelope. `schema_version` stays `1
 | `hosted_ready` | `{path: /api-health, http_class: 200}` | PR4 |
 | `hosted_log` | `{binding, stream, line}` after `SecretRedactor` | PR5 |
 | `hosted_exec` | `{argv_head, returncode}` — no env | PR7 |
-| `hosted_reap_planned` | `{sandbox_id, reason, owned_xata: bool}` | PR6 |
-| `hosted_reaped` | `{sandbox_id, already_gone: bool}` | PR6 |
+| `hosted_reap_planned` | `{sandbox_id, reason, owned_xata: bool, launch_id, sandbox_name, environment, expires_at, proven: bool}` | PR6 |
+| `hosted_reaped` | `{sandbox_id, already_gone: bool, launch_id, record_deleted: bool, lock_release, unproven}` | PR6 |
 
 Do not overload `prune_deleted` for Modal. Existing Xata prune events remain.
 
@@ -693,8 +790,8 @@ reader that still could not tell an agent its sandbox was dead.
 
 *(A5 was written before PR7 landed. A6–A8 record PR7 as built: `exec` ships,
 `hosted_exec_unsupported` is removed from the catalog, and
-`hosted_restart_unsupported` becomes permanent rather than a deferral. PR6
-remains the one open increment, and its amendment takes A9.)*
+`hosted_restart_unsupported` becomes permanent rather than a deferral. A9 then
+records PR6, the last of the three, so nothing in this list is still open.)*
 
 ## 18. A8 — merging the Wave-2 lanes (amended 2026-08-31)
 

@@ -30,6 +30,49 @@ pub struct CheckoutLockOwner {
     pub nonce: String,
 }
 
+/// The identity of one published checkout lock, as a launch record carries it.
+///
+/// A hosted record is workspace+environment scoped; the lock that launch
+/// published is *checkout* scoped and lives under a fingerprint of the checkout
+/// path, which the record otherwise has no way to name. Two checkouts on one
+/// machine routinely run the same environment, so a machine-wide reap that
+/// matched locks by environment would release a live launch's lock — the exact
+/// failure [`CheckoutLock::release_checkout_owned_by`] exists to prevent.
+/// Carrying the fingerprint *and* the per-acquire nonce lets a reap release the
+/// one lock its record published, through the same identity-checked removal
+/// path `release` and `Drop` use.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CheckoutLockRef {
+    /// File name of the lock under `{state_dir}/hosted/modal/locks`. A hash of
+    /// the canonical checkout path, so it names the lock without recording the
+    /// checkout path itself.
+    pub fingerprint: String,
+    /// The nonce the publishing acquire wrote into the lock body.
+    pub nonce: String,
+}
+
+impl CheckoutLockRef {
+    /// The lock file this reference names, or `None` when it names none.
+    ///
+    /// A reference is only resolvable when both halves are intact: a
+    /// fingerprint that is exactly the hex digest this module writes, and a
+    /// non-empty nonce. Anything else — a truncated record, a hand-edited
+    /// field, a `..` segment — resolves to nothing and therefore touches
+    /// nothing, rather than being joined onto the locks directory.
+    fn resolve(&self, paths: &RepoboxPaths) -> Option<PathBuf> {
+        let fingerprint_is_a_digest = self.fingerprint.len() == FINGERPRINT_HEX_LEN
+            && self
+                .fingerprint
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        (fingerprint_is_a_digest && !self.nonce.is_empty())
+            .then(|| locks_dir(paths).join(&self.fingerprint))
+    }
+}
+
+/// Length of the hex SHA-256 digest [`lock_path`] names locks by.
+const FINGERPRINT_HEX_LEN: usize = 64;
+
 /// What a removal attempt found and did.
 ///
 /// `stack down` reports this rather than a bare boolean, because "I did not
@@ -340,6 +383,45 @@ impl CheckoutLock {
     pub fn path_for(paths: &RepoboxPaths, checkout: &Path) -> PathBuf {
         lock_path(paths, checkout)
     }
+
+    /// The identity of the lock this guard published, for a launch record.
+    ///
+    /// Recorded at reservation time — before `Sandbox.create` returns — so a
+    /// launch that dies mid-create still leaves a record that names its lock.
+    /// That record is the only handle a later reap has on both.
+    pub fn identity(&self) -> CheckoutLockRef {
+        CheckoutLockRef {
+            fingerprint: self
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_owned(),
+            nonce: self.nonce.clone(),
+        }
+    }
+
+    /// Release the lock a launch record names, if it is still that same lock.
+    ///
+    /// This is the machine-wide reap's only way to a lock: it delegates to
+    /// [`remove_if_mine`], the same nonce-checked critical section `release`
+    /// and `Drop` use, so there is exactly one removal path in this module and
+    /// a reap can never unlink a replacement lock by pathname.
+    ///
+    /// `Ok(None)` means the reference named no resolvable lock — a truncated or
+    /// hand-edited `checkout_lock`, or a record written before the field
+    /// shipped. Nothing was read and nothing was touched, which is the only
+    /// safe answer: a reference that cannot be trusted to identify a lock must
+    /// not be allowed to delete one.
+    pub fn release_recorded(
+        paths: &RepoboxPaths,
+        reference: &CheckoutLockRef,
+    ) -> Result<Option<CheckoutLockRelease>> {
+        let Some(path) = reference.resolve(paths) else {
+            return Ok(None);
+        };
+        remove_if_mine(&path, &reference.nonce, None).map(Some)
+    }
 }
 
 impl Drop for CheckoutLock {
@@ -483,14 +565,15 @@ fn remove_lock_file(path: &Path) -> Result<()> {
     }
 }
 
+fn locks_dir(paths: &RepoboxPaths) -> PathBuf {
+    paths.state_dir.join("hosted/modal/locks")
+}
+
 fn lock_path(paths: &RepoboxPaths, checkout: &Path) -> PathBuf {
     let canonical = fs::canonicalize(checkout).unwrap_or_else(|_| checkout.to_path_buf());
-    paths
-        .state_dir
-        .join("hosted/modal/locks")
-        .join(hex::encode(Sha256::digest(
-            canonical.to_string_lossy().as_bytes(),
-        )))
+    locks_dir(paths).join(hex::encode(Sha256::digest(
+        canonical.to_string_lossy().as_bytes(),
+    )))
 }
 
 fn lock_io(error: io::Error) -> RepoboxError {
