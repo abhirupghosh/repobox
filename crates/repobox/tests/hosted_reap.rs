@@ -655,7 +655,11 @@ fn a_broken_xata_credential_reaps_before_it_fails_as_itself() {
     Fixture::attach_lock(&record, &reference);
 
     let output = fixture.prune("proven", &["--yes"]);
-    assert!(!output.status.success(), "a broken credential still fails");
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "the authentication exit code must survive the reap that now precedes it"
+    );
     let error: Value = serde_json::from_slice(&output.stderr).expect("JSON error envelope");
     assert_eq!(
         error["error"]["code"], "xata_api_key_missing",
@@ -682,7 +686,7 @@ fn a_broken_xata_credential_still_lists_the_hosted_half_on_a_dry_run() {
     let output = fixture.prune("proven", &["--dry-run"]);
     let after = fixture.state_tree();
 
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(4));
     let error: Value = serde_json::from_slice(&output.stderr).expect("JSON error envelope");
     assert_eq!(error["error"]["code"], "xata_api_key_missing");
     let stream = stream(&output);
