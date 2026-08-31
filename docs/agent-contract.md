@@ -182,8 +182,11 @@ transport failure or timeout and otherwise the observed status code — **`000`
 and `502` are not ready, only `200` is ready**. When the budget expires the
 command fails with `hosted_not_ready_timeout` and leaves the sandbox and its
 record in place so `repobox stack down` can still clean up; it never exits 0 for
-a stack that never served. `stack up --hosted modal --detach` skips the gate,
-and then reports `runtime.readiness: "not_checked"` — never `ready`.
+a stack that never served. `--detach` does **not** skip the gate: a Modal
+sandbox is detached by construction, so the flag is a no-op there and a
+detached launch still fails closed. The only opt-out is
+`REPOBOX_HOSTED_SKIP_READY=1`, which reports `runtime.readiness: "not_checked"`
+— never `ready`.
 
 Diagnostics, progress, warnings, update notices, and errors use stderr. JSON errors have this minimum shape:
 
@@ -213,7 +216,10 @@ may carry a `guard` object whose `code` is one of the stable stack error codes.
 
 A `--hosted modal` launch records its sandbox outside the durable local stack
 state, so `stack status`, `stack url`, and bare `stack list` answer from that
-record instead of denying the sandbox exists:
+record instead of denying the sandbox exists. Only a record that names a
+created sandbox counts: a launch that failed before `create` leaves a
+reservation record behind, and those surfaces fall through to the local stack
+rather than report a sandbox that never existed.
 
 - `runtime` on `stack_plan`, `stack_status`, and `stack list` is
   `{driver, location, sandbox_id, sandbox_name, gateway_url, minio_url, readiness}`.
@@ -225,18 +231,27 @@ record instead of denying the sandbox exists:
   reports its class as `health_state`: `200` is `healthy`, `000`/`502` are
   `starting` (or `unhealthy` once this launch has already served a 200), and an
   unprobeable gateway is `unknown`. In-sandbox rows report `pid: null` and
-  `detail: in-sandbox process` — there is no host child.
+  `detail: in-sandbox process` — there is no host child. That probe is a
+  blocking network call: against an unreachable gateway it costs one request
+  timeout (10s) per call, so a polling agent should set
+  `REPOBOX_HOSTED_STATUS_PROBE=0`, which skips it and reports
+  `readiness: not_checked` with `health_state: unknown`.
+- A hosted stack never reports `shared` Postgres. `--hosted modal` refuses
+  shared Postgres outright, so `stack status` reports the data plane the launch
+  baked — `local` for the in-sandbox server, `branch` for a host Xata fork —
+  with `mode_source: guard`, even when the manifest default is `shared`.
 - `stack url --json` adds `gateway` (the `:8080` tunnel), `tunnels`
   (`8080`/`9000`), and `runtime` to the existing `{environment, urls}` envelope,
   with `urls.web` = `{gateway}/`, `urls.api` = `{gateway}/api-backend/`,
   `urls.health` = `{gateway}/api-health`, and `urls.minio` = the `:9000` tunnel.
   `dev_login_url` is never emitted.
 - bare `stack list --json` reports `running: true` and the hosted `runtime`
-  while a launch record exists. It never probes the network, so its
+  while a created sandbox is recorded. It never probes the network, so its
   `runtime.readiness` is always `not_checked`.
-- `stack logs` and `stack restart` fail with `hosted_operation_unsupported`
-  (exit 2) rather than `stack_not_running`; hosted streaming, exec, and restart
-  land in Wave 2.
+- `stack logs`, `stack restart`, and `stack exec` fail with
+  `hosted_operation_unsupported` (exit 2) rather than `stack_not_running` or,
+  for `exec`, silently running the command on the host against a different
+  stack; hosted streaming, exec, and restart land in Wave 2.
 
 ## Database connection profile
 

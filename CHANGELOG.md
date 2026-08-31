@@ -43,11 +43,17 @@ All notable changes to Repobox will be documented here.
   `hosted_ready`. The budget defaults to the ADR's 45-minute cold boot and can
   be shortened with `REPOBOX_HOSTED_READY_TIMEOUT_SECONDS` /
   `REPOBOX_HOSTED_READY_INTERVAL_MILLIS` (no new CLI flag). The probe is always
-  host-side: a sandbox cannot reliably reach its own public tunnel.
+  host-side: a sandbox cannot reliably reach its own public tunnel. `--detach`
+  does not opt out — a Modal sandbox is already detached, so the flag is a
+  no-op there; `REPOBOX_HOSTED_SKIP_READY=1` is the one opt-out, and it reports
+  `not_checked`.
 - `runtime` on `stack_plan`, `stack_status`, and `stack list` carries a new
   schema'd `readiness` field: `not_checked`, `unknown`, `not_ready`, or `ready`.
-  `stack up --hosted modal --detach` skips the readiness gate and reports
-  `not_checked`; nothing ever implies a readiness that was not observed.
+  A launch that skipped the gate reports `not_checked`; nothing ever implies a
+  readiness that was not observed.
+- `REPOBOX_HOSTED_STATUS_PROBE=0` skips hosted `stack status`'s single
+  host-side probe (a blocking call that costs one 10s request timeout against
+  an unreachable gateway) and reports `readiness: not_checked`.
 - `stack status`, `stack url`, and bare `stack list` are hosted-record-aware.
   `status` reports the sandbox with a `health_state` derived from one live
   host-side probe, `pid: null`, and `detail: in-sandbox process`; `url` adds
@@ -72,14 +78,30 @@ All notable changes to Repobox will be documented here.
   hosted sandbox exists. They previously read only the durable local stack
   state, which a hosted launch never writes, and answered `stack_not_running`
   with a suggestion that led straight back into `hosted_checkout_lock_held`.
-- `stack logs` and `stack restart` answer the new `hosted_operation_unsupported`
-  (exit 2) while a hosted record exists, naming Wave 2, instead of claiming the
-  stack is not running.
+- `stack logs`, `stack restart`, and `stack exec` answer the new
+  `hosted_operation_unsupported` (exit 2) while a hosted sandbox is recorded,
+  naming Wave 2, instead of claiming the stack is not running. `stack exec`
+  previously ran the command on the *host*, against the workspace's shared
+  preprod environment, while the stack the agent meant lived in the sandbox.
 - Hosted `stack status` names the database the launch actually baked. The
   launch record now carries `db_mode`, so a workspace whose manifest defaults
   Postgres to shared preprod (which `--hosted modal` refuses outright) is
   reported as in-sandbox `local` (or `branch` for a host Xata fork) rather than
-  pointing an agent at preprod.
+  pointing an agent at preprod. A record with no `db_mode` — every record
+  written before 0.2.1 — resolves the same way: a hosted record can never mean
+  shared Postgres, so absent evidence never leaves the manifest default in
+  place.
+- The hosted read surfaces branch on a sandbox that was really created, not on
+  a record file. A reservation stranded by a failed `create` no longer reports
+  `running: true`, no longer answers `hosted_operation_unsupported`, and no
+  longer shadows a live local stack in the same workspace and environment.
+  `stack down` still deletes those records.
+- `hosted_not_ready_timeout` reports the whole gate's elapsed wait and budget.
+  A MinIO leg that inherited the remainder of a 45-minute gate used to describe
+  it as a handful of seconds.
+- A hosted launch stamps `ready_at` as soon as the gateway leg serves `200`,
+  not only after both legs pass, so a stack whose MinIO leg then times out is
+  later reported as `unhealthy` rather than still `starting`.
 - `off.tier_override.storage` rewrites `infrastructure.storage.tier` (the key
   the Neura app reads) instead of a root-level `storage.tier` the config
   loader discards. Sibling keys under `infrastructure` stay intact.
