@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use repobox_core::paths::RepoboxPaths;
 use repobox_core::stack_errors::StackErrorCode;
 use repobox_runtime_modal::{
-    HostedCheckoutLock, HostedCheckoutLockState, HostedRecord, record_path, write_hosted_record,
+    HostedCheckoutLock, HostedCheckoutLockRelease, HostedCheckoutLockState, HostedRecord,
+    record_path, write_hosted_record,
 };
 use uuid::Uuid;
 
@@ -97,9 +98,10 @@ fn retained_checkout_lock_outlives_the_guard() {
         .expect("lock")
         .retain();
     assert!(HostedCheckoutLock::is_held(&paths, &checkout));
-    assert!(
+    assert_eq!(
         HostedCheckoutLock::release_checkout_owned_by(&paths, &checkout, "feature/modal", false)
-            .expect("release checkout")
+            .expect("release checkout"),
+        HostedCheckoutLockRelease::Released
     );
     assert!(!HostedCheckoutLock::is_held(&paths, &checkout));
 }
@@ -137,9 +139,10 @@ fn another_environment_cannot_release_this_environments_lock() {
         .retain();
 
     assert!(!HostedCheckoutLock::is_held_by(&paths, &checkout, "main"));
-    assert!(
-        !HostedCheckoutLock::release_checkout_owned_by(&paths, &checkout, "main", false)
+    assert_eq!(
+        HostedCheckoutLock::release_checkout_owned_by(&paths, &checkout, "main", false)
             .expect("foreign release"),
+        HostedCheckoutLockRelease::ForeignOwner,
         "a foreign environment must not remove the lock"
     );
     assert!(HostedCheckoutLock::is_held(&paths, &checkout));
@@ -153,9 +156,10 @@ fn another_environment_cannot_release_this_environments_lock() {
         &checkout,
         "feature/modal"
     ));
-    assert!(
+    assert_eq!(
         HostedCheckoutLock::release_checkout_owned_by(&paths, &checkout, "feature/modal", false)
-            .expect("owner release")
+            .expect("owner release"),
+        HostedCheckoutLockRelease::Released
     );
     assert!(!HostedCheckoutLock::is_held(&paths, &checkout));
 }
@@ -197,22 +201,24 @@ fn an_unreadable_lock_is_held_by_unknown_and_only_force_clears_it() {
                 !HostedCheckoutLock::is_held_by(&paths, &checkout, environment),
                 "{body:?} must not read as owned by `{environment}`"
             );
-            assert!(
-                !HostedCheckoutLock::release_checkout_owned_by(
+            assert_eq!(
+                HostedCheckoutLock::release_checkout_owned_by(
                     &paths,
                     &checkout,
                     environment,
                     false
                 )
                 .expect("unforced release"),
+                HostedCheckoutLockRelease::OwnerUnknown,
                 "{body:?} must survive an unforced `down --environment {environment}`"
             );
             assert!(HostedCheckoutLock::is_held(&paths, &checkout));
         }
         // `--force` is the one escape, so the state stays recoverable.
-        assert!(
+        assert_eq!(
             HostedCheckoutLock::release_checkout_owned_by(&paths, &checkout, "main", true)
-                .expect("forced release")
+                .expect("forced release"),
+            HostedCheckoutLockRelease::Released
         );
         assert!(!HostedCheckoutLock::is_held(&paths, &checkout));
     }
