@@ -369,13 +369,78 @@ fn hosted_secret_plan_event_is_documented_names_only() {
         "agent contract must name the hosted_secret_plan event"
     );
     assert!(
-        contract.contains("{allowlisted_names, count}"),
-        "hosted_secret_plan data must be documented as allowlisted_names and count"
+        contract.contains(
+            "{allowlisted_names, count, injected_names, injected_count, control_names, sources, bundle_divergence_frontend_names}"
+        ),
+        "hosted_secret_plan data must document the full injected-name payload"
     );
     assert!(
         contract.contains("names only, never values"),
         "hosted_secret_plan must be documented as names only"
     );
+}
+
+#[test]
+fn hosted_supervisor_contract_event_is_documented_names_only() {
+    let contract = agent_contract();
+    assert!(
+        contract.contains("`hosted_supervisor_contract`"),
+        "agent contract must name the hosted_supervisor_contract event"
+    );
+    assert!(
+        contract.contains("{db_mode, data_mode, stack, control_names}"),
+        "hosted_supervisor_contract data must be documented as its four keys"
+    );
+    for name in ["DEV_LOGIN_SECRET", "MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD"] {
+        assert!(
+            contract.contains(name),
+            "the generated credential {name} must be documented as never emitted"
+        );
+    }
+    assert!(
+        contract.contains("are never emitted"),
+        "hosted_supervisor_contract must document that generated values stay out of the stream"
+    );
+    assert!(
+        contract.contains("dev_login_secret_source"),
+        "the contract event must document where DEV_LOGIN_SECRET came from"
+    );
+}
+
+#[test]
+fn hosted_supervisor_plan_warnings_are_documented() {
+    let contract = agent_contract();
+    for code in [
+        "hosted_seed_mode_superuser_role",
+        "hosted_xata_database_url_missing",
+        "hosted_bundle_divergence_collapsed",
+    ] {
+        assert!(
+            contract.contains(code),
+            "agent contract must document the {code} plan warning"
+        );
+    }
+    // The warnings are worthless if an agent only meets them after paying for
+    // a sandbox, so the contract has to say the preview carries them too.
+    assert!(
+        contract.contains("`--dry-run` preview plan and the launch plan"),
+        "the contract must say which plans carry the hosted warnings"
+    );
+}
+
+#[test]
+fn hosted_modal_maturity_and_auth_posture_are_documented() {
+    let contract = agent_contract();
+    assert!(
+        contract.contains("Hosted Modal is control-plane-only in this release"),
+        "the contract must say plainly that a hosted sandbox does not serve yet"
+    );
+    for name in ["NEURA_SANDBOX_E2E_AUTH", "NEURA_FGA_STUB_ALLOW_ALL"] {
+        assert!(
+            contract.contains(name),
+            "the sandbox's auth posture ({name}) must be documented, not implied"
+        );
+    }
 }
 
 #[test]

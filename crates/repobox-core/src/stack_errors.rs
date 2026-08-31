@@ -58,6 +58,7 @@ pub enum StackErrorCode {
     HostedStartScriptMissing,
     HostedNotReadyTimeout,
     HostedOperationUnsupported,
+    HostedSecretSourceUnsupported,
 }
 
 impl StackErrorCode {
@@ -116,6 +117,7 @@ impl StackErrorCode {
         Self::HostedStartScriptMissing,
         Self::HostedNotReadyTimeout,
         Self::HostedOperationUnsupported,
+        Self::HostedSecretSourceUnsupported,
     ];
 
     /// The stable `snake_case` value carried in a JSON error envelope.
@@ -176,6 +178,7 @@ impl StackErrorCode {
             Self::HostedStartScriptMissing => "hosted_start_script_missing",
             Self::HostedNotReadyTimeout => "hosted_not_ready_timeout",
             Self::HostedOperationUnsupported => "hosted_operation_unsupported",
+            Self::HostedSecretSourceUnsupported => "hosted_secret_source_unsupported",
         }
     }
 
@@ -213,7 +216,8 @@ impl StackErrorCode {
             | Self::HostedSecretNotAllowlisted
             | Self::HostedNpmrcLiteralCredential
             | Self::HostedStartScriptMissing
-            | Self::HostedOperationUnsupported => ErrorKind::Usage,
+            | Self::HostedOperationUnsupported
+            | Self::HostedSecretSourceUnsupported => ErrorKind::Usage,
             Self::SharedTemporalRefused
             | Self::MigrationAgainstSharedDataRefused
             | Self::RedisNeverShared
@@ -398,6 +402,9 @@ impl StackErrorCode {
             }
             Self::HostedOperationUnsupported => {
                 "Use `repobox stack status --json` or `repobox stack url --json` to observe the hosted sandbox, and `repobox stack down` to terminate it; hosted logs, exec, and restart land in Wave 2."
+            }
+            Self::HostedSecretSourceUnsupported => {
+                "Set `secrets.source: infisical` in the workspace manifest, or drop `--hosted modal` until the Modal runtime can compose your secret source."
             }
         }
     }
