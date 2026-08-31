@@ -63,7 +63,7 @@ Release only through a manual dispatch of the reviewed workflow on `main`. Given
 release tag, use:
 
 ```sh
-TAG=v0.2.0
+TAG=v0.3.0
 COMMIT_SHA="$(git rev-parse "${TAG}^{commit}")"
 gh workflow run release.yml --ref main -f tag="$TAG" -f commit="$COMMIT_SHA"
 ```

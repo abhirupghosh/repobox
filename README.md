@@ -21,14 +21,14 @@ Linux and macOS (x86_64 and arm64) GitHub Release archives, with SHA-256 checksu
 
 ```sh
 ./scripts/install.sh          # latest tagged release
-./scripts/install.sh v0.2.0   # a specific tag
+./scripts/install.sh v0.3.0   # a specific tag
 ```
 
 The default bindir is `~/.local/bin` (`REPOBOX_BINDIR` overrides it). The script constructs the host archive name from `uname`, downloads it from the GitHub Release, and verifies `SHA256SUMS` when that asset is present.
 
 Releases are private while this repository is private. Set `GH_TOKEN` or `GITHUB_TOKEN` so the script can authorize the download via the GitHub releases API (`/releases/assets/{id}`); the public `releases/download` URL 404s for private assets. The token is written to a mode-600 curl config and is never printed. `python3` is required when a token is set.
 
-`repobox --version` and `repobox --json --version` report the package version plus the compile-time 12-character git SHA. Two 0.2.0 binaries are therefore distinguishable.
+`repobox --version` and `repobox --json --version` report the package version plus the compile-time 12-character git SHA. Two 0.3.0 binaries are therefore distinguishable.
 
 To build from source instead:
 
@@ -150,14 +150,22 @@ repobox job resume EXACT_UUID --yes --json --no-input
 
 ## Project status
 
-The offline v0.1 implementation and test suite are complete. v0.2.0 is the
+The offline v0.1 implementation and test suite are complete. v0.2.0 was the
 first tagged GitHub Release (private while this repository is private), with
-linux/mac x86_64 and arm64 archives. crates.io and Homebrew stay optional
-until publication credentials exist. A public crates.io cut remains gated on
-rerunning the complete [live PlanetScale smoke](docs/live-smoke.md), resolving
-the OAuth-client authorization decision, and configuring those credentials.
+linux/mac x86_64 and arm64 archives; **v0.3.0 is the current cut**. crates.io
+and Homebrew stay optional until publication credentials exist. A public
+crates.io cut remains gated on rerunning the complete
+[live PlanetScale smoke](docs/live-smoke.md), resolving the OAuth-client
+authorization decision, and configuring those credentials.
 
-Hosted application execution on Modal, E2B, or similar providers is a planned runtime adapter, not a v0.1 claim. The initial architecture keeps that seam without adding a daemon or hosted control plane.
+Hosted application execution on Modal ships in v0.3.0: `stack up --hosted modal`
+bakes the certified image, publishes encrypted tunnels, and proves readiness
+from the host before reporting success, with `stack status`, `url`, `logs`,
+`exec` and a TTL reap through `stack prune` on top. It is a runtime adapter
+behind the same seam the initial architecture reserved — no daemon, no hosted
+control plane. E2B and similar providers remain planned rather than shipped.
+See [ADR 0001](docs/decisions/0001-runtime-modal.md) and the
+[golden-dogfood gate](docs/golden-dogfood.md).
 
 ## Documentation
 
