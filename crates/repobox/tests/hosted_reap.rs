@@ -57,12 +57,38 @@ secrets:
   overrides: {}
 "#;
 
+/// The same workspace with a full `state.postgres.branch` Xata descriptor —
+/// the shape whose prune *does* resolve Xata coordinates and therefore reaches
+/// the credential gate. Values track the committed platform fixture's.
+fn manifest_with_a_xata_branch() -> String {
+    MANIFEST.replace(
+        "    default_mode: local\n",
+        concat!(
+            "    default_mode: local\n",
+            "    branch:\n",
+            "      provider: xata\n",
+            "      organization: org000\n",
+            "      project: prj_00000000000000000000000000\n",
+            "      base_branch: preprod\n",
+            "      region: us-west-2\n",
+            "      instance_type: xata.small\n",
+            "      postgres_version: \"18\"\n",
+            "      replicas: 1\n",
+            "      runtime_role: pepper_app\n",
+        ),
+    )
+}
+
 struct Fixture {
     directory: tempfile::TempDir,
 }
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_manifest(MANIFEST)
+    }
+
+    fn with_manifest(manifest: &str) -> Self {
         let directory = tempfile::tempdir().expect("hosted reap fixture");
         let root = directory.path();
         let init = std::process::Command::new("git")
@@ -74,7 +100,7 @@ impl Fixture {
             init.success(),
             "git init failed for the hosted reap fixture"
         );
-        fs::write(root.join("repobox.workspace.yml"), MANIFEST).unwrap();
+        fs::write(root.join("repobox.workspace.yml"), manifest).unwrap();
         Self { directory }
     }
 
@@ -127,6 +153,16 @@ impl Fixture {
             "refused" => {
                 r#"printf '{"ok":false,"error":"terminate failed: NotFoundError","kind":"sidecar_failed"}\n'; exit 1"#
             }
+            // Proves the streaming order from inside the loop: every terminate
+            // after the first asserts that the previous record's `hosted_reaped`
+            // is already on the redirected stdout file.
+            "sequenced" => {
+                concat!(
+                    r#"echo call >>"$RBX_CALLS"; "#,
+                    r#"if [ "$(wc -l <"$RBX_CALLS")" -gt 1 ] && ! grep -q hosted_reaped "$RBX_OUT"; then echo late >>"$RBX_LATE"; fi; "#,
+                    r#"printf '{"ok":true,"verb":"terminate","sandbox_id":"sb-proven","already_gone":false}\n'"#
+                )
+            }
             other => panic!("unknown stub mode {other}"),
         };
         fs::write(
@@ -141,7 +177,19 @@ impl Fixture {
     }
 
     fn command(&self, mode: &str) -> Command {
-        let mut command = Command::cargo_bin("repobox").expect("repobox binary");
+        Command::from_std(self.bare(&self.sidecar(mode)))
+    }
+
+    /// The same invocation as [`Fixture::command`], as a plain
+    /// `std::process::Command` so a test can redirect stdout to a file (the
+    /// stream ordering proof) or point `REPOBOX_MODAL_SIDECAR` at a path that
+    /// does not exist (the toolchain-failure proof).
+    ///
+    /// The Xata credential environment is cleared explicitly: a developer's own
+    /// `XATA_API_KEY` must not decide which branch of `stack prune` these tests
+    /// take.
+    fn bare(&self, sidecar: &Path) -> std::process::Command {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_repobox"));
         command
             .current_dir(self.path())
             .env("HOME", self.path().join(".test-home"))
@@ -149,8 +197,10 @@ impl Fixture {
             .env("XDG_STATE_HOME", self.path().join(".test-xdg/state"))
             .env("XDG_CACHE_HOME", self.path().join(".test-xdg/cache"))
             .env("REPOBOX_NO_UPDATE_CHECK", "1")
-            .env("REPOBOX_MODAL_SIDECAR", self.sidecar(mode))
-            .env_remove("REPOBOX_ENV");
+            .env("REPOBOX_MODAL_SIDECAR", sidecar)
+            .env_remove("REPOBOX_ENV")
+            .env_remove("XATA_API_KEY")
+            .env_remove("REPOBOX_XATA_API_KEY");
         command
     }
 
@@ -287,6 +337,19 @@ fn an_expired_proven_record_is_reaped_end_to_end() {
     assert!(
         receipt["deleted"].is_null(),
         "no Xata branch count was observed"
+    );
+    // The hosted-only receipt mirrors the unified one's key set for the same
+    // `--dry-run` state, with the Xata values `null`. A missing key is not a
+    // `null`, so a reader diffing the two must find the Xata half reported as
+    // unknown rather than reported in a different shape.
+    let keys = receipt.as_object().expect("receipt object");
+    for key in ["provider", "deleted", "reconciled_absent", "targets"] {
+        assert!(keys[key].is_null(), "{key} must be reported as unknown");
+    }
+    assert!(
+        !keys.contains_key("dry_run") && !keys.contains_key("delete_calls"),
+        "the unified mutation receipt carries neither key, so neither may appear here: {:?}",
+        keys.keys().collect::<Vec<_>>()
     );
 }
 
@@ -469,6 +532,15 @@ fn a_dry_run_plans_the_reap_and_touches_no_state() {
         "a dry run performed no reap, which is not a reap that found nothing"
     );
     assert!(receipt["hosted"]["orphaned_secret_bundles"].is_null());
+    // Mirrors the unified dry-run receipt's key set, Xata values `null`.
+    let keys = receipt.as_object().expect("receipt object");
+    for key in ["provider", "targets", "branches", "delete_calls"] {
+        assert!(
+            keys.contains_key(key) && keys[key].is_null(),
+            "the unified dry run reports {key}, so this one must report it as unknown: {:?}",
+            keys.keys().collect::<Vec<_>>()
+        );
+    }
 
     assert_eq!(before, after, "a dry run must not change one byte of state");
     assert!(expired.exists() && live.exists());
@@ -517,6 +589,203 @@ fn a_machine_with_no_hosted_records_still_gets_the_xata_refusal() {
     assert!(!output.status.success(), "the refusal must survive");
     let error: Value = serde_json::from_slice(&output.stderr).expect("JSON error envelope");
     assert_eq!(error["error"]["code"], "workspace_branch_xata_invalid");
+}
+
+/// A refusal that means *the manifest is broken* must not be answered with a
+/// reap. The hosted union diverts on what a refusal means, never on which call
+/// raised it — `RemoteRegistryContext::load` reports "no Xata descriptor" and
+/// "this manifest does not parse" from the same place, and turning the second
+/// into an exit 0 would hide a configuration error behind a billing backstop.
+///
+/// The second case is also the invariant that makes
+/// `workspace_branch_xata_invalid` safe to read as *absent*: a descriptor that
+/// is present and wrong is rejected earlier, by `WorkspaceConfig::validate`, so
+/// that code can only ever reach the divert from the missing-descriptor branch.
+#[test]
+fn a_malformed_workspace_manifest_still_fails_as_itself() {
+    for (label, manifest) in [
+        (
+            "an unparseable manifest",
+            MANIFEST.replace(
+                "members:\n",
+                "members: \"this should be a list\"\nignored_members:\n",
+            ),
+        ),
+        (
+            "a present but invalid Xata descriptor",
+            manifest_with_a_xata_branch().replace("runtime_role: pepper_app", "runtime_role: nope"),
+        ),
+    ] {
+        let fixture = Fixture::with_manifest(&manifest);
+        let record = fixture.seed("expired", -Duration::hours(1), Some("sb-proven"));
+        let checkout = fixture.path().join("worktree");
+        let reference = fixture.lock(&checkout);
+        Fixture::attach_lock(&record, &reference);
+
+        let output = fixture.prune("proven", &["--yes"]);
+        assert!(
+            !output.status.success(),
+            "{label} must not exit 0: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let error: Value = serde_json::from_slice(&output.stderr).expect("JSON error envelope");
+        assert_eq!(
+            error["error"]["code"], "workspace_manifest_invalid",
+            "{label} must name the manifest"
+        );
+        assert!(
+            events(&stream(&output), "hosted_reaped").is_empty(),
+            "{label}: nothing may be reaped behind a broken manifest"
+        );
+        assert!(record.exists(), "{label}: the record must survive");
+        assert!(HostedCheckoutLock::is_held(&fixture.paths(), &checkout));
+    }
+}
+
+/// The audit's own repro: a normally configured hosted workspace whose Xata
+/// credential will not load. The refusal is still the credential's — code and
+/// exit status unchanged — but it no longer cancels the billing backstop, which
+/// was the only reaper this machine had.
+#[test]
+fn a_broken_xata_credential_reaps_before_it_fails_as_itself() {
+    let fixture = Fixture::with_manifest(&manifest_with_a_xata_branch());
+    let record = fixture.seed("expired", -Duration::hours(1), Some("sb-proven"));
+    let checkout = fixture.path().join("worktree");
+    let reference = fixture.lock(&checkout);
+    Fixture::attach_lock(&record, &reference);
+
+    let output = fixture.prune("proven", &["--yes"]);
+    assert!(!output.status.success(), "a broken credential still fails");
+    let error: Value = serde_json::from_slice(&output.stderr).expect("JSON error envelope");
+    assert_eq!(
+        error["error"]["code"], "xata_api_key_missing",
+        "the credential failure must be reported as itself, not as a partial success"
+    );
+
+    let stream = stream(&output);
+    let reaped = events(&stream, "hosted_reaped");
+    assert_eq!(reaped.len(), 1, "the hosted half still ran");
+    assert_eq!(reaped[0]["record_deleted"], true);
+    assert_eq!(reaped[0]["lock_release"], "released");
+    assert!(!record.exists(), "the billed sandbox's record was cleared");
+    assert!(!HostedCheckoutLock::is_held(&fixture.paths(), &checkout));
+}
+
+/// The same path under `--dry-run`: listing what is billing must not require a
+/// working Xata credential either, and it still must not touch a byte.
+#[test]
+fn a_broken_xata_credential_still_lists_the_hosted_half_on_a_dry_run() {
+    let fixture = Fixture::with_manifest(&manifest_with_a_xata_branch());
+    let record = fixture.seed("expired", -Duration::hours(1), Some("sb-proven"));
+
+    let before = fixture.state_tree();
+    let output = fixture.prune("proven", &["--dry-run"]);
+    let after = fixture.state_tree();
+
+    assert!(!output.status.success());
+    let error: Value = serde_json::from_slice(&output.stderr).expect("JSON error envelope");
+    assert_eq!(error["error"]["code"], "xata_api_key_missing");
+    let stream = stream(&output);
+    assert_eq!(
+        events(&stream, "hosted_reap_planned").len(),
+        1,
+        "a dry run must be able to say what is billing"
+    );
+    assert!(events(&stream, "hosted_reaped").is_empty());
+    assert_eq!(before, after, "a dry run must not change one byte of state");
+    assert!(record.exists());
+}
+
+/// A reap kills billed sandboxes and deletes the only local record of them, so
+/// the report cannot wait for the loop to end: an interrupt lands between
+/// records. Proven from inside the loop — every terminate after the first
+/// asserts the previous record's `hosted_reaped` is already flushed to stdout.
+#[test]
+fn each_reaped_record_is_streamed_before_the_next_terminate() {
+    let fixture = Fixture::new();
+    let first = fixture.seed("a-first", -Duration::hours(1), Some("sb-proven"));
+    let second = fixture.seed("b-second", -Duration::hours(2), Some("sb-proven"));
+    let third = fixture.seed("c-third", -Duration::hours(3), Some("sb-proven"));
+    let calls = fixture.path().join("terminate-calls");
+    let late = fixture.path().join("late-report");
+    let stdout = fixture.path().join("prune-stdout.json");
+
+    let status = fixture
+        .bare(&fixture.sidecar("sequenced"))
+        .args(["stack", "prune", "--older-than", "0h", "--yes"])
+        .args(["--json", "--no-input"])
+        .env("RBX_CALLS", &calls)
+        .env("RBX_LATE", &late)
+        .env("RBX_OUT", &stdout)
+        .stdout(fs::File::create(&stdout).expect("stdout file"))
+        .status()
+        .expect("run stack prune");
+
+    assert!(status.success());
+    assert_eq!(
+        fs::read_to_string(&calls)
+            .expect("terminate calls")
+            .lines()
+            .count(),
+        3,
+        "every expired record is terminated"
+    );
+    assert!(
+        !late.exists(),
+        "a terminate ran while a previous record's `hosted_reaped` was still unreported"
+    );
+    assert!(!first.exists() && !second.exists() && !third.exists());
+}
+
+/// A failure that never reached Modal proves nothing about any sandbox, so it
+/// must not be allowed to clear records — least of all every expired
+/// reservation on the machine, whose deletion is only defensible when the
+/// sidecar's recovery ladder actually ran and found nothing.
+#[test]
+fn a_missing_sidecar_keeps_every_record_it_could_not_ask_about() {
+    let fixture = Fixture::new();
+    let reservation = fixture.seed("stranded", -Duration::hours(1), None);
+    let proven = fixture.seed("expired", -Duration::hours(1), Some("sb-proven"));
+    let checkout = fixture.path().join("worktree");
+    let reference = fixture.lock(&checkout);
+    Fixture::attach_lock(&reservation, &reference);
+
+    let output = fixture
+        .bare(&fixture.path().join("no-such-sidecar"))
+        .args(["stack", "prune", "--older-than", "0h", "--yes"])
+        .args(["--json", "--no-input"])
+        .output()
+        .expect("run stack prune");
+    assert!(output.status.success());
+    let stream = stream(&output);
+
+    let reaped = events(&stream, "hosted_reaped");
+    assert_eq!(reaped.len(), 2);
+    for outcome in &reaped {
+        assert_eq!(
+            outcome["record_deleted"], false,
+            "a toolchain failure is not evidence about a sandbox: {outcome:#?}"
+        );
+        assert_eq!(outcome["lock_release"], "not_attempted");
+    }
+    assert!(
+        reservation.exists() && proven.exists(),
+        "no record may be cleared by a sidecar that never ran"
+    );
+    assert!(
+        HostedCheckoutLock::is_held(&fixture.paths(), &checkout),
+        "the kept record keeps its lock with it"
+    );
+    let notes = receipt(&stream)["hosted"]["notes"]
+        .as_array()
+        .expect("notes")
+        .clone();
+    assert!(
+        notes.iter().any(|note| note
+            .as_str()
+            .is_some_and(|note| note.contains("record and checkout lock were kept"))),
+        "the receipt must say the checkout is still held: {notes:?}"
+    );
 }
 
 /// The field lists in `docs/agent-contract.md` are parsed and compared against

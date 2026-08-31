@@ -44,8 +44,8 @@ pub use ready::{
     observe_readiness, readiness_from_class, status_probe_enabled, wait_until_ready,
 };
 pub use reap::{
-    HostedReapOutcome, HostedReapPlan, HostedReapReport, HostedReapSelection, plan_hosted_reap,
-    reap_hosted_records,
+    HostedReapObserver, HostedReapOutcome, HostedReapPlan, HostedReapReport, HostedReapSelection,
+    plan_hosted_reap, reap_hosted_records,
 };
 pub use record::{
     HostedRecord, mark_hosted_record_ready, record_path, walk_hosted_records, write_hosted_record,
@@ -357,6 +357,7 @@ impl ModalRuntime {
         ))
         .await
         .map(|_proof| ())
+        .map_err(|failure| failure.reason)
     }
 
     async fn create_reserved_sandbox(
@@ -532,24 +533,56 @@ pub(crate) struct TerminateProof {
     pub already_gone: bool,
 }
 
+/// Why a recorded terminate could not be proven.
+///
+/// The code travels with the reason because the two say different things. A
+/// `hosted_sidecar_failed` means the sidecar ran, reached Modal, and Modal
+/// answered — including "the recovery ladder found nothing". A
+/// `hosted_sdk_unavailable` or `hosted_sidecar_timeout` means the call never
+/// got that far, so it is evidence about this machine and none at all about a
+/// sandbox. A caller deciding whether to delete a record has to be able to tell
+/// those apart; a flattened string cannot.
+pub(crate) struct TerminateFailure {
+    /// The stable error code the sidecar layer raised.
+    pub code: String,
+    /// Bounded, already-redacted reason.
+    pub reason: String,
+}
+
+impl TerminateFailure {
+    /// Whether this failure happened entirely on this host, so it proves
+    /// nothing about the sandbox: a missing `uv`, a missing or unrunnable
+    /// sidecar script, an SDK that would not import, a request that would not
+    /// encode, or a child killed at its deadline.
+    pub fn proves_nothing_about_modal(&self) -> bool {
+        matches!(
+            self.code.as_str(),
+            "hosted_sdk_unavailable" | "hosted_sidecar_timeout" | "hosted_sidecar_encode_failed"
+        )
+    }
+}
+
 /// Terminate one recorded sandbox through the sidecar, best effort.
 ///
 /// The single place any path asks Modal to kill a recorded launch, so teardown,
 /// a failed create's rollback, and the machine-wide TTL reap can never disagree
 /// about what counts as proof: a returned sandbox id, and nothing weaker.
-/// `Err` carries a bounded, already-redacted reason.
+/// `Err` carries a bounded, already-redacted reason and the code behind it.
 ///
 /// A request whose `sandbox_id` is null is the unproven-reservation case: the
 /// sidecar's `recover_sandbox_id` ladder (`Sandbox.list()` by name, then
-/// `Sandbox.from_name`) resolves an id from the recorded sandbox name, and
-/// `Err` is what "the ladder found nothing" looks like here.
+/// `Sandbox.from_name`) resolves an id from the recorded sandbox name, and a
+/// `hosted_sidecar_failed` is what "the ladder found nothing" looks like here.
 pub(crate) async fn terminate_recorded(
     request: &serde_json::Value,
-) -> std::result::Result<TerminateProof, String> {
+) -> std::result::Result<TerminateProof, TerminateFailure> {
     match invoke("terminate", request).await {
         Ok(response) => {
             let Some(sandbox_id) = proven_sandbox_id(&response) else {
-                return Err("the sidecar returned no sandbox_id".to_owned());
+                return Err(TerminateFailure {
+                    code: StackErrorCode::HostedTerminateUnproven.code().to_owned(),
+                    reason: "the sidecar returned no sandbox_id".to_owned(),
+                });
             };
             Ok(TerminateProof {
                 sandbox_id,
@@ -559,7 +592,10 @@ pub(crate) async fn terminate_recorded(
                     .unwrap_or(false),
             })
         }
-        Err(error) => Err(bounded_reason(&error.message)),
+        Err(error) => Err(TerminateFailure {
+            reason: bounded_reason(&error.message),
+            code: error.code,
+        }),
     }
 }
 
