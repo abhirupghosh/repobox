@@ -35,6 +35,9 @@ class FakeProcess:
             self.stdout = iter([b"bytes-line\n"])
         elif mode == "long":
             self.stdout = iter(["y" * 60000 + "\n"])
+        elif mode == "flood":
+            count = int(os.environ.get("FAKE_STDOUT_LINES") or 0)
+            self.stdout = iter(["line-%d\n" % index for index in range(count)])
         else:
             self.stdout = iter(["first\n", "second\n"])
         self.stderr = iter(["warned\n"])
@@ -320,6 +323,53 @@ fn one_enormous_remote_line_is_bounded_by_the_sidecar() {
         .expect("a streamed stdout line");
     assert_eq!(line.chars().count(), 20_001);
     assert!(line.ends_with('…'));
+}
+
+/// A command that prints faster than the launcher reads must be *slowed*, not
+/// truncated. The queue between the reader threads and the emitter is bounded,
+/// and the bound is blocking backpressure rather than a drop policy — so a
+/// flood many times deeper than the queue still arrives whole and in order.
+///
+/// The unbounded version grew until the sidecar was OOM-killed, which loses the
+/// command's remaining output *and* its exit status; `output_truncated` exists
+/// so a caller never reads a clean exit over output that went missing, and a
+/// drop policy would have had to either raise that flag on every chatty command
+/// or quietly stop meaning it.
+#[test]
+fn a_flood_of_short_lines_is_slowed_rather_than_dropped() {
+    // Ten times the sidecar's 256-line queue bound, so the readers block on a
+    // full queue many times over rather than never reaching it.
+    const FLOOD: usize = 2_560;
+
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.exec(
+        &[
+            ("FAKE_STDOUT_MODE", "flood"),
+            ("FAKE_STDOUT_LINES", &FLOOD.to_string()),
+            ("FAKE_WAIT", "0"),
+        ],
+        &["true"],
+    );
+
+    let streamed = streamed(&lines);
+    let stdout = streamed
+        .iter()
+        .filter(|(stream, _)| *stream == "stdout")
+        .map(|(_, line)| *line)
+        .collect::<Vec<_>>();
+    assert_eq!(stdout.len(), FLOOD, "every line must survive the bound");
+    // In order, and none of them coalesced or replaced by a drop marker.
+    for (index, line) in stdout.iter().enumerate() {
+        assert_eq!(*line, format!("line-{index}"), "line {index} was altered");
+    }
+    // And the exit status still comes back, which is what an OOM-killed
+    // sidecar could not deliver.
+    let response = response(&lines);
+    assert_eq!(response["event"], "result");
+    assert_eq!(response["returncode"], 0);
+    assert_eq!(response.get("output_truncated"), None);
 }
 
 /// The argv validator runs before anything touches Modal.

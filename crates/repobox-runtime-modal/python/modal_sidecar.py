@@ -159,6 +159,16 @@ def wait_and_write_public_urls(sandbox) -> tuple[str, str]:
 # than what it displays. Kept in step by a launcher-side test.
 STREAM_LINE_CHARS = 20_000
 
+# How many lines may sit between the reader threads and the emitter.
+#
+# The bound is the point: two readers filling one unbounded queue is an
+# amplifier, and a command that prints faster than the launcher reads — `cat` on
+# a large log, a verbose test suite — grew it until this process was OOM-killed,
+# which loses the command's remaining output *and* its exit status. Small enough
+# that the worst case is a few MB rather than the whole output, large enough to
+# absorb ordinary jitter between a burst of prints and one `emit`.
+OUTPUT_QUEUE_LINES = 256
+
 
 def stream_exec_output(proc) -> bool:
     """Interleave the remote process's stdout and stderr as they arrive.
@@ -167,6 +177,22 @@ def stream_exec_output(proc) -> bool:
     behind a full buffer on the stream nobody is reading, so both are drained
     by threads onto one queue and emitted from this thread — `emit` stays
     single-writer and the launcher still sees one JSON object per line.
+
+    The queue is **bounded and blocking**, which is backpressure rather than a
+    drop policy: a full queue stops the reader thread, which stops draining the
+    remote pipe, which slows the remote command down — exactly what happens to
+    any program piped into a slower consumer. Nothing is discarded, so a chatty
+    command is slower under `exec` than in a terminal but its output is still
+    complete. The alternative, dropping lines to keep the readers running, was
+    rejected because this verb already promises the opposite: `output_truncated`
+    makes the launcher fail closed precisely so a caller never reads a clean
+    exit over output we silently lost. A drop policy would either have to raise
+    that flag — failing every fast test suite — or quietly weaken the one
+    guarantee it exists to make.
+
+    Blocking cannot deadlock here: the emitter loop below runs until both
+    readers have signalled end of stream, so it is always draining, and the
+    launcher reads this process's stdout to EOF under its own deadline.
 
     Every line is an `ok`-bearing `line` event, the same envelope `run_logs`
     emits: the launcher reads both streaming verbs through one loop, and a
@@ -178,7 +204,7 @@ def stream_exec_output(proc) -> bool:
     """
     import queue
 
-    lines: queue.Queue = queue.Queue()
+    lines: queue.Queue = queue.Queue(maxsize=OUTPUT_QUEUE_LINES)
     failures: list[str] = []
 
     def drain(name: str, reader) -> None:

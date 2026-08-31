@@ -342,7 +342,13 @@ rather than report a sandbox that never existed.
   deadline or by interrupt — does not stop the remote command immediately, but
   that deadline bounds how long it can keep running in a billed sandbox. An
   interrupt (Ctrl-C or SIGTERM) fails the command with `operation_interrupted`
-  (exit 1) instead of waiting it out. Every hosted `exec` failure leaves the
+  (exit 1) instead of waiting it out; that envelope says the command's exit
+  status is **unknown** and that it keeps running in the sandbox until it
+  finishes or its own deadline expires — it does not claim a cleanup, because
+  there is none to claim. Output is never dropped to keep up: a command that
+  prints faster than this host reads is slowed by backpressure rather than
+  truncated, so a chatty command can run slower under `exec` than in a terminal
+  and still print everything. Every hosted `exec` failure leaves the
   sandbox running and recorded, so their suggestions say to re-run
   `repobox stack exec` and **not** to run `repobox stack down`.
   `stack exec --dry-run` contacts nothing and returns a receipt whose resource is
