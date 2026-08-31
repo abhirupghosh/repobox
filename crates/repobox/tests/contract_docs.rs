@@ -763,18 +763,35 @@ fn hosted_reap_events_and_their_selection_rule_are_documented() {
         "the contract must say a dry run reaps nothing"
     );
     assert!(
-        contract.contains("A record's own `expires_at` governs, alone"),
+        contract.contains("A record's own expiry governs, alone"),
         "the expiry-vs-`--older-than` precedence must be stated, not inferred"
     );
     assert!(
         contract.contains("cannot terminate a sandbox that is inside its TTL"),
         "the contract must promise prune never ends a live hosted launch"
     );
+    // The promise above is only true because an unreadable `expires_at` still
+    // has `launched_at + ttl_seconds` behind it. Without the fallback named
+    // here, one mangled timestamp drops a seconds-old launch onto the floor and
+    // `--older-than 0h` ends it — the contract would be promising something the
+    // product does not do.
+    assert!(
+        contract.contains("or `launched_at + ttl_seconds` when `expires_at` cannot be read"),
+        "the derived expiry that makes the TTL promise true must be documented"
+    );
     assert!(
         contract.contains(
-            "`--older-than` is the floor only for a record with no readable `expires_at`"
+            "`--older-than` is the floor only for a record with no readable expiry at all"
         ),
         "the floor's narrow role must be documented"
+    );
+    assert!(
+        contract.contains("the one classification that can end a launch whose remaining TTL nothing on disk can name"),
+        "the residual case the floor still decides must not be hidden"
+    );
+    assert!(
+        contract.contains("`stack prune` requires `--older-than DURATION`"),
+        "the flag the hosted backstop is unreachable without must be documented as required"
     );
 }
 
@@ -818,6 +835,26 @@ fn the_hosted_reaps_honesty_rules_are_documented() {
     assert!(
         contract.contains("may keep billing until its own timeout"),
         "an unproven terminate's cost must be stated"
+    );
+    assert!(
+        contract.contains(
+            "A terminate that never reached Modal at all keeps its record and its lock too"
+        ),
+        "a local toolchain failure must not read as evidence about a sandbox"
+    );
+    assert!(
+        contract.contains("still names every sandbox it already terminated"),
+        "the per-record streaming guarantee is what an interrupted prune is read from"
+    );
+    assert!(
+        contract.contains(
+            "a credential refusal runs the machine-wide hosted reap **before** it is raised"
+        ),
+        "the credential path must document that the billing backstop still runs"
+    );
+    assert!(
+        contract.contains("a malformed workspace manifest, a project config that will not parse"),
+        "the refusals that are raised as themselves rather than diverted must be named"
     );
 }
 

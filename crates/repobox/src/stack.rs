@@ -7803,7 +7803,8 @@ pub(crate) async fn dispatch_remote(
             // everything below this line talks to a control plane that may be
             // slow or down, and the sandbox this reap is chasing bills by the
             // hour. The Xata half is untouched by it.
-            let hosted = drive_hosted_reap(cli, output, dependencies.paths, ttl).await?;
+            let hosted =
+                drive_hosted_reap(cli, output, dependencies.paths, ttl, cancellation).await?;
             let mut selections = Vec::new();
             let mut progress = PruneProgress::default();
             for target in &dependencies.targets {
@@ -7958,6 +7959,7 @@ async fn drive_hosted_reap(
     output: &Output,
     paths: &RepoboxPaths,
     older_than: chrono::Duration,
+    cancellation: &OperationCancellation,
 ) -> Result<repobox_runtime_modal::HostedReapReport> {
     let mut report = plan_hosted_reap(paths, older_than, chrono::Utc::now());
     for plan in report.planned_rows() {
@@ -7978,9 +7980,42 @@ async fn drive_hosted_reap(
     if cli.dry_run {
         return Ok(report);
     }
-    report = reap_hosted_records(paths, report).await;
-    for outcome in report.reaped.iter().flatten() {
-        output.stream(
+    let mut stream = HostedReapStream {
+        output,
+        cancellation,
+        failure: None,
+    };
+    report = reap_hosted_records(paths, report, &mut stream).await;
+    match stream.failure {
+        Some(failure) => Err(failure),
+        None => Ok(report),
+    }
+}
+
+/// Streams each reaped record the moment its outcome is known, and stops the
+/// pass on cancellation.
+///
+/// The reap kills billed sandboxes and deletes the only local record naming
+/// them, so batching the events until the loop finished meant an interrupted
+/// pass reported *none* of the sandboxes it had already terminated — the one
+/// class of event a billing backstop cannot lose. Each terminate can also sit
+/// on the sidecar's control deadline, so `Ctrl-C` has to be able to land
+/// between records rather than after the last one.
+struct HostedReapStream<'a> {
+    output: &'a Output,
+    cancellation: &'a OperationCancellation,
+    /// A stream write that failed. The reap keeps its own record of what it
+    /// did; this is raised once the pass is over.
+    failure: Option<RepoboxError>,
+}
+
+impl repobox_runtime_modal::HostedReapObserver for HostedReapStream<'_> {
+    fn proceed(&mut self) -> bool {
+        !self.cancellation.is_cancelled()
+    }
+
+    fn observed(&mut self, outcome: &repobox_runtime_modal::HostedReapOutcome) -> bool {
+        let streamed = self.output.stream(
             "hosted_reaped",
             &serde_json::json!({
                 "sandbox_id": outcome.sandbox_id,
@@ -7990,9 +8025,13 @@ async fn drive_hosted_reap(
                 "lock_release": outcome.lock_release,
                 "unproven": outcome.unproven,
             }),
-        )?;
+        );
+        if let Err(failure) = streamed {
+            self.failure = Some(failure);
+            return false;
+        }
+        !self.cancellation.is_cancelled()
     }
-    Ok(report)
 }
 
 /// `stack prune` when the Xata registry could not be resolved.
@@ -8006,35 +8045,74 @@ async fn drive_hosted_reap(
 /// "unreachable backends `null` + note, never a fake zero".
 ///
 /// A machine with no hosted records gets the original refusal, unchanged.
+///
+/// Each branch mirrors the key set the unified `stack prune` emits for the same
+/// `--dry-run` state, with the Xata-side values `null`: a reader diffing the two
+/// receipts should find the Xata half reported as unknown, not a different
+/// shape. An absent key is not a `null`, so the keys stay.
 pub(crate) async fn dispatch_hosted_only_prune(
     cli: &Cli,
     output: &Output,
     paths: &RepoboxPaths,
     older_than: Option<&str>,
     refusal: RepoboxError,
+    cancellation: &OperationCancellation,
 ) -> Result<()> {
     let ttl = parse_prune_ttl(older_than)?;
-    let report = drive_hosted_reap(cli, output, paths, ttl).await?;
-    let body = serde_json::json!({
-        "dry_run": cli.dry_run,
-        "provider": serde_json::Value::Null,
-        "targets": serde_json::Value::Null,
-        "branches": serde_json::Value::Null,
-        "deleted": serde_json::Value::Null,
-        "reconciled_absent": serde_json::Value::Null,
-        "xata_unavailable": refusal.code,
-        "hosted": report,
-    });
+    let report = drive_hosted_reap(cli, output, paths, ttl, cancellation).await?;
     if cli.dry_run {
-        return output.data("stack prune", &body);
+        return output.data(
+            "stack prune",
+            &serde_json::json!({
+                "dry_run": true,
+                "provider": serde_json::Value::Null,
+                "targets": serde_json::Value::Null,
+                "branches": serde_json::Value::Null,
+                "delete_calls": serde_json::Value::Null,
+                "xata_unavailable": refusal.code,
+                "hosted": report,
+            }),
+        );
     }
     output.mutation(
         "stack prune",
-        &body,
+        &serde_json::json!({
+            "provider": serde_json::Value::Null,
+            "deleted": serde_json::Value::Null,
+            "reconciled_absent": serde_json::Value::Null,
+            "targets": serde_json::Value::Null,
+            "xata_unavailable": refusal.code,
+            "hosted": report,
+        }),
         "expired hosted Modal sandboxes were reaped; no Xata registry was reachable from here",
         Some("No automatic restore is available for terminated sandboxes.".to_owned()),
         Some("Prune is irreversible; run `repobox stack up --hosted modal` to launch a new sandbox if one is still needed.".to_owned()),
     )
+}
+
+/// Run the machine-wide hosted reap, then raise the Xata refusal that follows
+/// it.
+///
+/// A Xata *credential* that will not load is a failure, not an absent registry,
+/// so it is reported as itself rather than diverted into a partial success. But
+/// the reap is the backstop for a sandbox that is billing right now, and
+/// refusing before it ran is exactly what the 2026-08-30 audit reproduced:
+/// `stack prune --older-than 1s --dry-run` failed at `xata_api_key_missing`
+/// without ever considering a hosted record, on a workspace that had no other
+/// reaper. The reap's own events say what it did — they are on the stream
+/// before the refusal, in JSON and human output alike — and the exit code and
+/// error identity are unchanged.
+pub(crate) async fn reap_hosted_before_refusal(
+    cli: &Cli,
+    output: &Output,
+    paths: &RepoboxPaths,
+    older_than: Option<&str>,
+    refusal: RepoboxError,
+    cancellation: &OperationCancellation,
+) -> Result<()> {
+    let ttl = parse_prune_ttl(older_than)?;
+    drive_hosted_reap(cli, output, paths, ttl, cancellation).await?;
+    Err(refusal)
 }
 
 /// Whether this machine holds any hosted record at all.
@@ -11409,6 +11487,7 @@ services:
             &Output::new(false, ColorChoice::Never),
             &paths,
             chrono::Duration::hours(72),
+            &OperationCancellation::default(),
         )
         .await
         .expect("dry-run reap");

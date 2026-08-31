@@ -35,19 +35,24 @@ use crate::terminate_recorded;
 /// Why a hosted record was or was not selected for reaping.
 ///
 /// Precedence between a record's own TTL and `--older-than` is fixed here: a
-/// record that can name its own `expires_at` is judged by it and by nothing
-/// else, because that timestamp is the very timeout handed to `Sandbox.create`
-/// and therefore the moment Modal itself expires the sandbox. `--older-than`
-/// is the floor for records that cannot — it never shortens a live launch's
-/// TTL, so `stack prune --older-than 0h` cannot be turned into a teardown of
-/// running sandboxes. Ending a live launch is `stack down`'s job.
+/// record that can name its own expiry — `expires_at`, or `launched_at +
+/// ttl_seconds` when `expires_at` cannot be read — is judged by it and by
+/// nothing else, because that timestamp is the very timeout handed to
+/// `Sandbox.create` and therefore the moment Modal itself expires the sandbox.
+/// `--older-than` is the floor for records that cannot name one at all — it
+/// never shortens a TTL this machine can still read, so `stack prune
+/// --older-than 0h` cannot be turned into a teardown of running sandboxes whose
+/// records are intact. Ending a live launch is `stack down`'s job.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostedReapSelection {
-    /// The record's own `expires_at` has passed.
+    /// The record's own expiry has passed.
     Expired,
-    /// No readable `expires_at`; the `--older-than` floor has passed since the
-    /// recorded launch time.
+    /// The record names no readable expiry at all — neither `expires_at` nor
+    /// `launched_at + ttl_seconds` — and the `--older-than` floor has passed
+    /// since the recorded launch time. This is the only classification that can
+    /// select a record whose remaining TTL is unknown, which is why it is
+    /// reported under its own name.
     ExpiredByFloor,
     /// Inside its TTL, or inside the floor. Left alone.
     Live,
@@ -90,6 +95,9 @@ pub struct HostedReapPlan {
     /// — not `host_id`, which every workspace on one laptop shares — is what
     /// distinguishes one launch from another.
     pub host_id: Option<String>,
+    /// The expiry this classification used: the record's `expires_at`, or the
+    /// `launched_at + ttl_seconds` it was derived from when `expires_at` could
+    /// not be read. `None` when the record names no TTL at all.
     pub expires_at: Option<DateTime<Utc>>,
     pub reason: HostedReapSelection,
     pub selected: bool,
@@ -205,6 +213,26 @@ pub fn plan_hosted_reap(
     }
 }
 
+/// The driver's hooks into the reap loop.
+///
+/// A reap terminates billed sandboxes and deletes the only local record of
+/// them, so the pass cannot batch its reporting: an operator who interrupts it
+/// — or a process the OS kills mid-loop — must still be left with a stream that
+/// names every sandbox this pass already touched. [`observed`] is therefore
+/// called between records, not after all of them, and both hooks can stop the
+/// pass so a requested cancellation is not answered with one more terminate.
+///
+/// [`observed`]: HostedReapObserver::observed
+pub trait HostedReapObserver {
+    /// Called before a record is touched. `false` stops the pass with that
+    /// record untouched.
+    fn proceed(&mut self) -> bool;
+
+    /// Called as soon as one record's outcome is known and before the next is
+    /// touched. `false` stops the pass.
+    fn observed(&mut self, outcome: &HostedReapOutcome) -> bool;
+}
+
 /// Execute a plan: terminate what it selected, delete those records, release
 /// the locks they named, then sweep the secret bundles they orphaned.
 ///
@@ -213,18 +241,40 @@ pub fn plan_hosted_reap(
 pub async fn reap_hosted_records(
     paths: &RepoboxPaths,
     mut report: HostedReapReport,
+    observer: &mut dyn HostedReapObserver,
 ) -> HostedReapReport {
     let mut reaped = Vec::new();
     let mut notes = Vec::new();
-    for plan in report.selected() {
+    let selected = report.selected().count();
+    let mut unexamined = 0;
+    for (position, plan) in report.selected().enumerate() {
+        if !observer.proceed() {
+            unexamined = selected - position;
+            break;
+        }
         let outcome = reap_one(paths, plan).await;
         if let Some(reason) = &outcome.unproven {
+            let kept = if outcome.record_deleted {
+                ""
+            } else {
+                "; its record and checkout lock were kept for the next prune"
+            };
             notes.push(format!(
-                "hosted sandbox `{}` was not proven terminated ({reason}); it may keep billing until its own timeout",
+                "hosted sandbox `{}` was not proven terminated ({reason}); it may keep billing until its own timeout{kept}",
                 plan.sandbox_name.as_deref().unwrap_or(&plan.launch_id)
             ));
         }
+        let carry_on = observer.observed(&outcome);
         reaped.push(outcome);
+        if !carry_on {
+            unexamined = selected - position - 1;
+            break;
+        }
+    }
+    if unexamined > 0 {
+        notes.push(format!(
+            "the reap stopped before finishing; {unexamined} selected record(s) were not examined and may still be billing"
+        ));
     }
     report.notes.extend(notes);
     // After the deletions: a bundle is an orphan exactly when no record claims
@@ -238,7 +288,7 @@ pub async fn reap_hosted_records(
 /// Terminate, delete, and unlock one selected record.
 async fn reap_one(paths: &RepoboxPaths, plan: &HostedReapPlan) -> HostedReapOutcome {
     let termination = terminate_selected(plan).await;
-    // The two failure policies differ, and deliberately.
+    // The failure policies differ, and deliberately.
     //
     // A *proven* record names a sandbox id: that id stays a usable handle for
     // the next prune, so a terminate that failed for a control-plane reason
@@ -246,14 +296,24 @@ async fn reap_one(paths: &RepoboxPaths, plan: &HostedReapPlan) -> HostedReapOutc
     // erase it. ADR 0001 §9: do not mark a record down without an SDK
     // terminate when `from_id` still exists. The record and its lock stay.
     //
-    // An *unproven reservation* names only a sandbox name, and the sidecar's
-    // recovery ladder — `Sandbox.list()` then `Sandbox.from_name` — has just
-    // been run against it and found nothing. Past its own TTL, which is the
-    // timeout `Sandbox.create` was given, Modal has already expired whatever
-    // that name referred to. Keeping the record would wedge the checkout lock
-    // it holds forever, which is the deadlock the 2026-08-30 audit reproduced.
-    // It is deleted, and what could not be proven is reported.
-    let keep_record = termination.unproven.is_some() && plan.proven;
+    // An *unproven reservation* names only a sandbox name, and deleting it is
+    // only defensible when the sidecar's recovery ladder — `Sandbox.list()`
+    // then `Sandbox.from_name` — actually ran against it and found nothing.
+    // Past its own TTL, which is the timeout `Sandbox.create` was given, Modal
+    // has already expired whatever that name referred to, and keeping the
+    // record would wedge the checkout lock it holds forever: the deadlock the
+    // 2026-08-30 audit reproduced. So it is deleted, and what could not be
+    // proven is reported.
+    //
+    // But a failure that never reached Modal — no `uv`, a missing sidecar
+    // script, an SDK that would not import, a child killed at its deadline —
+    // ran no ladder and observed nothing. Clearing every expired reservation on
+    // the machine off the back of a broken local toolchain would be a mass
+    // deletion justified by evidence that was never gathered, so those keep
+    // their record and their lock too. The condition is local and fixable, and
+    // the note says which sandboxes are still waiting on it.
+    let keep_record =
+        termination.unproven.is_some() && (plan.proven || termination.proves_nothing_about_modal);
     let mut outcome = HostedReapOutcome {
         launch_id: plan.launch_id.clone(),
         sandbox_id: termination.sandbox_id,
@@ -304,6 +364,9 @@ struct Termination {
     sandbox_id: Option<String>,
     already_gone: bool,
     unproven: Option<String>,
+    /// Whether the failure behind `unproven` happened entirely on this host, so
+    /// it is evidence about the toolchain and none at all about the sandbox.
+    proves_nothing_about_modal: bool,
 }
 
 async fn terminate_selected(plan: &HostedReapPlan) -> Termination {
@@ -312,6 +375,10 @@ async fn terminate_selected(plan: &HostedReapPlan) -> Termination {
             sandbox_id: None,
             already_gone: false,
             unproven: Some("the record named neither a sandbox id nor a sandbox name".to_owned()),
+            // Nothing on Modal's side is ever going to change this answer: the
+            // record names nothing to look up, so keeping it would wedge its
+            // checkout on a lookup that can never be run.
+            proves_nothing_about_modal: false,
         };
     }
     match terminate_recorded(&terminate_request(plan)).await {
@@ -322,11 +389,13 @@ async fn terminate_selected(plan: &HostedReapPlan) -> Termination {
             sandbox_id: Some(proof.sandbox_id),
             already_gone: proof.already_gone,
             unproven: None,
+            proves_nothing_about_modal: false,
         },
-        Err(reason) => Termination {
+        Err(failure) => Termination {
             sandbox_id: plan.sandbox_id.clone(),
             already_gone: false,
-            unproven: Some(reason),
+            proves_nothing_about_modal: failure.proves_nothing_about_modal(),
+            unproven: Some(failure.reason),
         },
     }
 }
@@ -384,8 +453,15 @@ fn classify(
             checkout_lock: None,
         };
     };
-    let expires_at = timestamp(&body, "expires_at");
     let launched_at = timestamp(&body, "launched_at");
+    // `expires_at` and `ttl_seconds` are written together and describe the same
+    // timeout `Sandbox.create` was given, so a record whose `expires_at` is
+    // missing or unparseable can still name its own expiry. Deriving it is what
+    // keeps "`--older-than` never shortens a TTL this machine can read" true
+    // for exactly the records the lenient decode exists to tolerate: without
+    // this, one mangled timestamp would drop a launch created seconds ago onto
+    // the floor, and `--older-than 0h` would end it.
+    let expires_at = timestamp(&body, "expires_at").or_else(|| expiry_from_ttl(&body, launched_at));
     let reason = if let Some(expires_at) = expires_at {
         // The record's own TTL governs, alone. `--older-than` is not consulted:
         // it must never be able to shorten a live launch's TTL.
@@ -395,7 +471,8 @@ fn classify(
             HostedReapSelection::Live
         }
     } else if let Some(launched_at) = launched_at {
-        // No expiry to read, so the floor decides.
+        // The record names a launch time but no TTL at all, so nothing on disk
+        // can say whether it is live. The floor is the only rule left.
         if now - launched_at >= older_than {
             HostedReapSelection::ExpiredByFloor
         } else {
@@ -422,6 +499,22 @@ fn classify(
             .get("checkout_lock")
             .and_then(|value| serde_json::from_value::<CheckoutLockRef>(value.clone()).ok()),
     }
+}
+
+/// The expiry a record's `launched_at + ttl_seconds` names, when it names one.
+///
+/// The fallback for a record whose `expires_at` could not be read. A negative
+/// or absurd `ttl_seconds` names no expiry rather than an arbitrary one: an
+/// overflow here would otherwise decide a live sandbox's fate.
+fn expiry_from_ttl(
+    body: &serde_json::Value,
+    launched_at: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    let seconds = body
+        .get("ttl_seconds")
+        .and_then(serde_json::Value::as_i64)
+        .filter(|seconds| *seconds >= 0)?;
+    launched_at?.checked_add_signed(Duration::try_seconds(seconds)?)
 }
 
 /// A non-empty string field, or `None`.
@@ -547,6 +640,71 @@ mod tests {
             week_floor.get("expired"),
             Some(&HostedReapSelection::Expired),
             "a floor far longer than the TTL must not spare a record its own expiry condemns"
+        );
+    }
+
+    /// The lenient decode's own hazard, closed: a record whose `expires_at`
+    /// cannot be read still names its TTL through `launched_at + ttl_seconds`,
+    /// so a mangled timestamp cannot drop a seconds-old launch onto the floor
+    /// where `--older-than 0h` would end it.
+    #[test]
+    fn an_unreadable_expiry_falls_back_to_launched_at_plus_ttl_seconds() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = paths(directory.path());
+        let just_now = (Utc::now() - Duration::seconds(1)).to_rfc3339();
+        let long_ago = (Utc::now() - Duration::hours(9)).to_rfc3339();
+        // Mangled beyond parsing, exactly as a newer or corrupted writer might
+        // leave it — the shape the lenient decode exists to tolerate.
+        seed_raw(
+            &paths,
+            "mangled-but-fresh",
+            format!(
+                r#"{{"sandbox_id":"sb-1","launched_at":"{just_now}","expires_at":"2026-13-45T99:99:99Z","ttl_seconds":21600}}"#
+            )
+            .as_bytes(),
+        );
+        // No `expires_at` key at all, and its derived TTL has passed.
+        seed_raw(
+            &paths,
+            "absent-and-stale",
+            format!(r#"{{"sandbox_id":"sb-2","launched_at":"{long_ago}","ttl_seconds":21600}}"#)
+                .as_bytes(),
+        );
+        // A TTL that names no duration must not be invented into one.
+        seed_raw(
+            &paths,
+            "negative-ttl",
+            format!(r#"{{"sandbox_id":"sb-3","launched_at":"{just_now}","ttl_seconds":-1}}"#)
+                .as_bytes(),
+        );
+
+        let reasons = plan_reasons(&paths, Duration::zero());
+        assert_eq!(
+            reasons.get("mangled-but-fresh"),
+            Some(&HostedReapSelection::Live),
+            "a launch one second old must survive `--older-than 0h` on its recorded TTL"
+        );
+        assert_eq!(
+            reasons.get("absent-and-stale"),
+            Some(&HostedReapSelection::Expired),
+            "a derived expiry that has passed condemns the record on its own terms, not the floor's"
+        );
+        assert_eq!(
+            reasons.get("negative-ttl"),
+            Some(&HostedReapSelection::ExpiredByFloor),
+            "an unusable `ttl_seconds` names no expiry, so the floor is all that is left"
+        );
+
+        let planned = plan_hosted_reap(&paths, Duration::zero(), Utc::now())
+            .planned
+            .expect("tree");
+        let derived = planned
+            .iter()
+            .find(|plan| plan.launch_id == "mangled-but-fresh")
+            .expect("the fresh record is classified");
+        assert!(
+            derived.expires_at.is_some(),
+            "the reported expiry is the one the classification used, derived or recorded"
         );
     }
 
@@ -765,6 +923,115 @@ mod tests {
         assert_eq!(
             release_recorded_lock(&paths, plan.checkout_lock.as_ref()),
             "released"
+        );
+    }
+
+    /// Records the reap can finish without a sidecar: naming neither a sandbox
+    /// id nor a sandbox name, `terminate_selected` short-circuits before any
+    /// process is spawned, which is what lets the loop's control flow be tested
+    /// on its own.
+    fn seed_sidecar_free(paths: &RepoboxPaths, launch_id: &str) -> PathBuf {
+        let launched_at = (Utc::now() - Duration::hours(9)).to_rfc3339();
+        let expires_at = (Utc::now() - Duration::hours(3)).to_rfc3339();
+        seed_raw(
+            paths,
+            launch_id,
+            format!(r#"{{"launched_at":"{launched_at}","expires_at":"{expires_at}"}}"#).as_bytes(),
+        )
+    }
+
+    /// An observer that answers a fixed script and records what it saw.
+    struct ScriptedObserver {
+        proceed: bool,
+        continue_after: bool,
+        seen: Vec<String>,
+    }
+
+    impl super::HostedReapObserver for ScriptedObserver {
+        fn proceed(&mut self) -> bool {
+            self.proceed
+        }
+
+        fn observed(&mut self, outcome: &super::HostedReapOutcome) -> bool {
+            self.seen.push(outcome.launch_id.clone());
+            self.continue_after
+        }
+    }
+
+    /// A cancellation that lands before the first record leaves every record
+    /// where it was, and says how many it never looked at. A backstop that
+    /// stopped early must not be readable as one that found nothing to do.
+    #[tokio::test]
+    async fn a_pass_stopped_before_it_starts_touches_nothing_and_says_so() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = paths(directory.path());
+        let first = seed_sidecar_free(&paths, "a-first");
+        let second = seed_sidecar_free(&paths, "b-second");
+
+        let mut observer = ScriptedObserver {
+            proceed: false,
+            continue_after: true,
+            seen: Vec::new(),
+        };
+        let report = super::reap_hosted_records(
+            &paths,
+            plan_hosted_reap(&paths, Duration::zero(), Utc::now()),
+            &mut observer,
+        )
+        .await;
+
+        assert!(observer.seen.is_empty());
+        assert_eq!(report.reaped.as_deref().map(<[_]>::len), Some(0));
+        assert!(
+            first.exists() && second.exists(),
+            "no record may be touched"
+        );
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|note| note.contains("2 selected record(s) were not examined")),
+            "an interrupted pass must report what it never examined: {:?}",
+            report.notes
+        );
+    }
+
+    /// The property an interrupt depends on: each record is reported before the
+    /// next one is touched. Stopping after the first outcome must leave exactly
+    /// the second record intact — not "both gone, one reported".
+    #[tokio::test]
+    async fn each_record_is_observed_before_the_next_one_is_touched() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = paths(directory.path());
+        let first = seed_sidecar_free(&paths, "a-first");
+        let second = seed_sidecar_free(&paths, "b-second");
+
+        let mut observer = ScriptedObserver {
+            proceed: true,
+            continue_after: false,
+            seen: Vec::new(),
+        };
+        let report = super::reap_hosted_records(
+            &paths,
+            plan_hosted_reap(&paths, Duration::zero(), Utc::now()),
+            &mut observer,
+        )
+        .await;
+
+        assert_eq!(observer.seen, ["a-first"]);
+        assert_eq!(report.reaped.as_deref().map(<[_]>::len), Some(1));
+        assert!(!first.exists(), "the observed record was reaped");
+        assert!(
+            second.exists(),
+            "the record after the stop must be untouched, not reaped unreported"
+        );
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|note| note.contains("1 selected record(s) were not examined")),
+            "{:?}",
+            report.notes
         );
     }
 
