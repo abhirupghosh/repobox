@@ -1224,11 +1224,26 @@ fn the_hosted_reaps_honesty_rules_are_documented() {
         contract.contains("may keep billing until its own timeout"),
         "an unproven terminate's cost must be stated"
     );
+    // The general rule, not the special case it replaced. A local toolchain
+    // failure was only ever one shape of "we did not observe anything"; an
+    // unreadable listing and a lookup that errored are others, and the earlier
+    // pin on the toolchain sentence alone would have passed while those two
+    // still deleted a live sandbox's only handle.
     assert!(
-        contract.contains(
-            "A terminate that never reached Modal at all keeps its record and its lock too"
-        ),
-        "a local toolchain failure must not read as evidence about a sandbox"
+        contract.contains("**Every other failure keeps the record and its lock**"),
+        "only proven absence may delete; every other failure must be documented as kept"
+    );
+    assert!(
+        contract.contains("a fate that could not be determined is not a sandbox that is gone"),
+        "the contract must name the inversion this reap must never perform"
+    );
+    assert!(
+        contract.contains("which the sidecar reports as `hosted_sandbox_absent`"),
+        "the one code that licenses a delete must be named, not left implicit"
+    );
+    assert!(
+        contract.contains("the next prune pass retries it"),
+        "keeping a record is only honest if the retry is documented"
     );
     assert!(
         contract.contains("still names every sandbox it already terminated"),
