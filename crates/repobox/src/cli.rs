@@ -365,7 +365,10 @@ pub struct StackUpArgs {
     #[arg(long)]
     pub write: bool,
 
-    /// Leave sandbox services running after the command exits.
+    /// Leave sandbox services running after the command exits. Under
+    /// `--hosted modal` the sandbox is already detached, so this flag is a
+    /// no-op: the launch still waits for the host-side readiness gate and
+    /// still fails with `hosted_not_ready_timeout` if nothing ever serves.
     #[arg(long)]
     pub detach: bool,
 

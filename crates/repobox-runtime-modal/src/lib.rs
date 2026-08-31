@@ -2,8 +2,10 @@
 
 mod allowlist;
 mod lock;
+mod ready;
 mod record;
 mod sidecar;
+mod supervisor;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,24 +17,43 @@ use repobox_core::runtime::{RuntimeDetection, RuntimeDriver, RuntimeStatus};
 use repobox_core::stack_errors::StackErrorCode;
 use uuid::Uuid;
 
+use allowlist::HostedSecretFile;
 use lock::CheckoutLock;
 use record::{delete_hosted_record, list_hosted_records};
 use sidecar::{IDLE_TIMEOUT_SECONDS, TTL_SECONDS, invoke, invoke_with_secret_file};
 
+// `write_hosted_secret_file` is deliberately **not** re-exported: it accepts
+// the launcher-owned control names, so "a vault name can never be a control
+// name" would stop being an invariant the moment a second producer could call
+// it. `HostedSecretFile::write` is the only way in, and `compose_sandbox_env`
+// is the only producer of what it writes.
 pub use allowlist::{
-    SECRET_ALLOWLIST, SECRET_FILE_ENV, hosted_frontend_root, insert_database_url,
-    overlay_secret_allowlist, refuse_frontend_npmrc, refuse_npmrc_tree, write_hosted_secret_file,
+    SECRET_ALLOWLIST, SECRET_FILE_ENV, compose_sandbox_env, hosted_frontend_root,
+    hosted_secret_directory, insert_database_url, overlay_secret_allowlist, refuse_frontend_npmrc,
+    refuse_npmrc_tree, sweep_orphaned_hosted_secret_files,
 };
 pub use lock::{CheckoutLock as HostedCheckoutLock, CheckoutLockOwner as HostedCheckoutLockOwner};
-pub use record::{HostedRecord, record_path, write_hosted_record};
+pub use ready::{
+    DEFAULT_READY_BUDGET_SECONDS, GATEWAY_HEALTH_PATH, MINIO_HEALTH_PATH, ReadinessProbe,
+    ReadyBudget, ReadyLeg, binding_health, class_is_ready, gate_skipped_by_environment, health_url,
+    observe_readiness, readiness_from_class, status_probe_enabled, wait_until_ready,
+};
+pub use record::{HostedRecord, mark_hosted_record_ready, record_path, write_hosted_record};
 pub use sidecar::TTL_SECONDS as HOSTED_TTL_SECONDS;
+pub use supervisor::{
+    DevLoginSecretSource, SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED,
+    SUPERVISOR_DB_POSTGRES, SUPERVISOR_DB_XATA, SUPERVISOR_GENERATED_NAMES, SUPERVISOR_STACK_FULL,
+    SupervisorContract, is_supervisor_control, is_supervisor_generated, supervisor_control_env,
+};
 
 /// Exact `--hosted` token reserved as a whole-stack runtime selector.
 pub const HOSTED_RUNTIME_TOKEN_MODAL: &str = "modal";
 /// Certified supervisor entrypoint, mapped to `/workspace/start.sh` in the image.
 pub const HOSTED_START_SCRIPT: &str = "scripts/modal_neura_start.sh";
 const HOSTED_FRONTEND_ROOT_ENV: &str = "NEURA_MODAL_FRONTEND_ROOT";
-const HOSTED_STACK: &str = "full";
+/// The bake's stack shape. Same constant the injected `NEURA_SANDBOX_STACK`
+/// carries, so the image and the supervisor can never disagree about it.
+const HOSTED_STACK: &str = SUPERVISOR_STACK_FULL;
 
 /// Reserved runtime selector intercepted after clap parse.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,6 +85,17 @@ pub struct ModalRuntime {
     paths: RepoboxPaths,
     frontend_root: PathBuf,
     db_mode: String,
+}
+
+/// Proof that [`ModalRuntime::preflight`] ran and refused nothing.
+///
+/// Only `preflight` can build one, and `launch_stub_with_secrets` consumes
+/// one, so a launch cannot skip the refusals — and a caller that materializes
+/// secrets before launching is forced to put them after the refusals.
+#[derive(Debug)]
+#[must_use = "a preflight is proof for a launch; dropping it wastes the walk"]
+pub struct HostedPreflight {
+    _sealed: (),
 }
 
 pub struct HostedLaunch {
@@ -150,24 +182,78 @@ impl ModalRuntime {
         CheckoutLock::path_for(&self.paths, &self.checkout)
     }
 
-    pub async fn launch_stub(&self) -> Result<HostedLaunch> {
-        self.launch_stub_with_secrets(None).await
+    /// Every hosted launch record for this workspace and environment, newest
+    /// launch first. This is the durable fact the read surfaces answer from:
+    /// the hosted path never writes `stack/state.json`, so `status`, `url`,
+    /// and `list` would otherwise deny a live sandbox exists.
+    pub fn records(&self) -> Result<Vec<HostedRecord>> {
+        let mut records = list_hosted_records(&self.paths, self.workspace_id, &self.environment)?
+            .into_iter()
+            .map(|(_, _, record)| record)
+            .collect::<Vec<_>>();
+        records.sort_by_key(|record| std::cmp::Reverse(record.launched_at));
+        Ok(records)
     }
 
-    pub async fn launch_stub_with_secrets(
-        &self,
-        secret_file: Option<&Path>,
-    ) -> Result<HostedLaunch> {
+    /// The newest hosted launch record, if this checkout has one.
+    pub fn latest_record(&self) -> Result<Option<HostedRecord>> {
+        Ok(self.records()?.into_iter().next())
+    }
+
+    /// Every refusal that must precede materializing secrets.
+    ///
+    /// The checkout must carry the certified entrypoint and no `.npmrc` in
+    /// either tree may hold a literal credential.  Both are local, cheap, and
+    /// named — and a caller that has to fetch a bundle before it can launch
+    /// must run them **first**, or a refused launch has already pulled every
+    /// declared path out of the secret store for nothing.  Returning a token
+    /// the launch consumes keeps that ordering enforced by the type system
+    /// instead of by a comment, and keeps the tree walked exactly once.
+    pub fn preflight(&self) -> Result<HostedPreflight> {
         ensure_hosted_start_script(&self.checkout)?;
         refuse_npmrc_tree(&self.checkout)?;
         if self.frontend_root != self.checkout {
             refuse_npmrc_tree(&self.frontend_root)?;
         }
+        Ok(HostedPreflight { _sealed: () })
+    }
+
+    pub async fn launch_stub(&self) -> Result<HostedLaunch> {
+        let preflight = self.preflight()?;
+        self.launch_stub_with_secrets(preflight, None).await
+    }
+
+    /// Launch, taking the composed sandbox environment **by value**.
+    ///
+    /// The bundle is handed over in memory and only reaches disk inside
+    /// `create_reserved_sandbox`, immediately before the sidecar that consumes
+    /// it is spawned.  Everything that can refuse a launch — the start-script
+    /// check and the `.npmrc` walks (already proven by `preflight`), the
+    /// checkout lock, the reservation record — runs first, so none of those
+    /// failure paths can orphan a plaintext file.
+    pub async fn launch_stub_with_secrets(
+        &self,
+        _preflight: HostedPreflight,
+        secrets: Option<&BTreeMap<String, String>>,
+    ) -> Result<HostedLaunch> {
+        // A killed launch cannot unlink its own bundle; sweep before taking
+        // the lock so every `stack up` reaps whatever a dead one stranded.
+        // Safe to run while other checkouts are launching: the sweep reaps by
+        // launch-id ownership, and this launch's own record does not exist yet.
+        sweep_orphaned_hosted_secret_files(&self.paths);
         let lock = CheckoutLock::acquire(&self.paths, &self.checkout, &self.environment)?;
         // RAII: every `?` and every early return below releases the checkout
-        // lock, which is ADR 0001 §8's "release the checkout lock on ... failed
-        // create". Only a launch that produced a sandbox retains it.
-        let launch = self.create_reserved_sandbox(secret_file).await?;
+        // lock, which is ADR 0001 §8's "Release the checkout lock on down or
+        // failed create". Only a launch that produced a sandbox retains it.
+        //
+        // A failed create can leave its reservation record behind when
+        // terminate could not prove the sandbox never existed, and the lock is
+        // released anyway. That is deliberate and it is the ADR's call: the
+        // alternative — holding the lock alongside the record — deadlocks the
+        // checkout on the failure path, and the surviving record is the handle
+        // `stack prune` and `stack down --force` already use to reap the
+        // sandbox that might still be billing.
+        let launch = self.create_reserved_sandbox(secrets).await?;
         lock.retain();
         Ok(launch)
     }
@@ -250,7 +336,10 @@ impl ModalRuntime {
         }
     }
 
-    async fn create_reserved_sandbox(&self, secret_file: Option<&Path>) -> Result<HostedLaunch> {
+    async fn create_reserved_sandbox(
+        &self,
+        secrets: Option<&BTreeMap<String, String>>,
+    ) -> Result<HostedLaunch> {
         let launch_id = Uuid::new_v4().to_string();
         let sandbox_name = format!("rbx-{launch_id}");
         let mut record =
@@ -268,13 +357,28 @@ impl ModalRuntime {
             let _ = delete_hosted_record(&path);
             return Err(error);
         }
-        match invoke_with_secret_file(
+        // Last possible moment: the bundle exists on disk only across the
+        // sidecar invocation below, and the guard unlinks it on every exit.
+        let secret_file = match secrets {
+            Some(secrets) => match HostedSecretFile::write(&self.paths, &launch_id, secrets) {
+                Ok(file) => Some(file),
+                Err(error) => {
+                    let _ = delete_hosted_record(&path);
+                    return Err(error);
+                }
+            },
+            None => None,
+        };
+        let created = invoke_with_secret_file(
             "create",
             &sidecar_request(self, &launch_id, &record, None),
-            secret_file,
+            secret_file.as_ref().map(HostedSecretFile::path),
         )
-        .await
-        {
+        .await;
+        if let Some(file) = secret_file {
+            file.remove();
+        }
+        match created {
             Ok(created) => {
                 let sandbox_id = created
                     .get("sandbox_id")
@@ -293,6 +397,13 @@ impl ModalRuntime {
                 {
                     record.sandbox_name = name.to_owned();
                 }
+                record.db_mode = Some(
+                    created
+                        .get("db_mode")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(&self.db_mode)
+                        .to_owned(),
+                );
                 if let Err(error) = persist_create_tunnels(&mut record, &created) {
                     let _ = terminate_and_delete_if_proven(
                         self,
@@ -474,11 +585,16 @@ impl RuntimeDriver for ModalRuntime {
     }
 
     async fn start(&self, environment: &BTreeMap<String, String>, _detach: bool) -> Result<()> {
-        let overlay = overlay_secret_allowlist(environment);
-        let secret_file = write_hosted_secret_file(&self.paths, &overlay)?;
-        let result = self.launch_stub_with_secrets(Some(&secret_file)).await;
-        let _ = std::fs::remove_file(&secret_file);
-        result.map(|_| ())
+        // Refuse before composing: this driver path has no vault round-trip of
+        // its own, but the ordering is the same one `stack up` depends on.
+        let preflight = self.preflight()?;
+        let sandbox_env = compose_sandbox_env(
+            environment,
+            &supervisor_control_env(&SupervisorContract::from_db_mode(&self.db_mode), None),
+        )?;
+        self.launch_stub_with_secrets(preflight, Some(&sandbox_env))
+            .await
+            .map(|_| ())
     }
 
     async fn stop(&self) -> Result<()> {

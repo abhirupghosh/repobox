@@ -2,11 +2,14 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use repobox_core::paths::RepoboxPaths;
 use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::{ErrorKind, RepoboxError, Result};
-use uuid::Uuid;
+
+use crate::record::recorded_launch_ids;
+use crate::supervisor::is_supervisor_control;
 
 /// Env var carrying the path of the post-allowlist secret tempfile. Never argv.
 pub const SECRET_FILE_ENV: &str = "REPOBOX_MODAL_SECRET_FILE";
@@ -89,9 +92,38 @@ pub fn insert_database_url(
     ensure_from_dict_keys(overlay)
 }
 
+/// Compose the exact environment the sandbox receives.
+///
+/// The Infisical bundle is narrowed to the allowlist first, so the injection
+/// allowlist stays an intersection no manifest can widen.  The supervisor's
+/// launcher-owned control names are then applied on top, and any copy of those
+/// names that came out of the secret store is dropped first: a control name is
+/// the launcher's to set, never the vault's.
+pub fn compose_sandbox_env(
+    bundle: &BTreeMap<String, String>,
+    control: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    for name in control.keys() {
+        if !is_supervisor_control(name) {
+            return Err(StackErrorCode::HostedSecretNotAllowlisted.error(format!(
+                "hosted Modal supervisor variable `{name}` is not a launcher-owned control name"
+            )));
+        }
+    }
+    let mut environment = overlay_secret_allowlist(bundle);
+    environment.retain(|name, _| !is_supervisor_control(name));
+    for (name, value) in control {
+        environment.insert(name.clone(), value.clone());
+    }
+    ensure_from_dict_keys(&environment)?;
+    Ok(environment)
+}
+
 pub fn ensure_from_dict_keys(secrets: &BTreeMap<String, String>) -> Result<()> {
     for name in secrets.keys() {
-        if is_denied_secret(name) || (name != "DATABASE_URL" && !is_allowlisted(name)) {
+        let accepted =
+            name == "DATABASE_URL" || is_allowlisted(name) || is_supervisor_control(name);
+        if is_denied_secret(name) || !accepted {
             return Err(StackErrorCode::HostedSecretNotAllowlisted.error(format!(
                 "hosted Modal secret `{name}` is not allowlisted for sandbox injection"
             )));
@@ -255,14 +287,151 @@ fn env_ref_name(value: &str) -> Option<String> {
     Some(name.to_owned())
 }
 
+/// Where the post-allowlist plaintext bundle lives for the seconds between
+/// spawning the sidecar and the sidecar's own `os.unlink`.
+pub fn hosted_secret_directory(paths: &RepoboxPaths) -> PathBuf {
+    paths.cache_dir.join("hosted/modal")
+}
+
+const SECRET_FILE_PREFIX: &str = "secrets-";
+const SECRET_FILE_SUFFIX: &str = ".json";
+
+/// Age past which a bundle *whose launch left no record* is debris.
+///
+/// Age alone is not an ownership signal. The sidecar reads and unlinks the
+/// file at the top of `create` (`python/modal_sidecar.py` `load_secret_dict`),
+/// but the window before that is the sidecar's spawn time, and a slow `uv`
+/// resolve or a cold bake can genuinely reach minutes — so any wall-clock
+/// bound that reaps a live bundle is only a question of how loaded the machine
+/// is. The hosted cache directory is shared by every workspace and every
+/// checkout while the checkout lock is per checkout, so the bundle a bound
+/// like that deletes belongs to *another* launch, which then fails in
+/// `load_secret_dict` on a path that no longer exists.
+///
+/// Ownership is what decides, and the launch's hosted record carries it. This
+/// threshold is the secondary guard, and it covers the two cases no record
+/// can: a bundle written by a repobox old enough to have named it randomly,
+/// and the moment on the failure path after `delete_hosted_record` and before
+/// the guard's `unlink`.
+const ORPHAN_SECRET_FILE_AGE: Duration = Duration::from_mins(5);
+
+/// Remove plaintext bundles whose owning launch is provably gone.
+///
+/// Every in-process deletion path needs the repobox process to survive; a
+/// `SIGKILL` between the write and the sidecar's unlink defeats all of them,
+/// and this pass is the backstop for exactly that. It is not the primary
+/// cleanup — the success path and the RAII guard are — so it errs toward
+/// keeping a file: a bundle is deleted only when its launch id has no hosted
+/// record anywhere on the machine **and** it is older than
+/// `ORPHAN_SECRET_FILE_AGE`. Best effort by construction: a sweep failure must
+/// never fail a launch.
+pub fn sweep_orphaned_hosted_secret_files(paths: &RepoboxPaths) -> usize {
+    let directory = hosted_secret_directory(paths);
+    let Ok(entries) = fs::read_dir(&directory) else {
+        return 0;
+    };
+    // The candidate list is taken before the records are read, and that order
+    // is load-bearing. A launch writes its record before its bundle, so a
+    // bundle already listed here had its record written earlier still, and the
+    // read below is guaranteed to see it. Reading records first would leave
+    // room for a launch to slip its whole record-then-bundle sequence into the
+    // gap and be reaped as an orphan.
+    let candidates: Vec<(PathBuf, String)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let launch_id = bundle_launch_id(entry.file_name().to_str()?)?.to_owned();
+            Some((entry.path(), launch_id))
+        })
+        .collect();
+    let Some(recorded) = recorded_launch_ids(paths) else {
+        return 0;
+    };
+    let mut swept = 0;
+    for (path, launch_id) in candidates {
+        if recorded.contains(&launch_id) {
+            continue;
+        }
+        let orphaned = fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| {
+                SystemTime::now()
+                    .duration_since(modified)
+                    .is_ok_and(|age| age >= ORPHAN_SECRET_FILE_AGE)
+            });
+        if orphaned && fs::remove_file(&path).is_ok() {
+            swept += 1;
+        }
+    }
+    swept
+}
+
+/// The launch id a bundle filename carries, or `None` if it is not a bundle.
+fn bundle_launch_id(name: &str) -> Option<&str> {
+    name.strip_prefix(SECRET_FILE_PREFIX)?
+        .strip_suffix(SECRET_FILE_SUFFIX)
+        .filter(|launch_id| !launch_id.is_empty())
+}
+
+/// A `0600` plaintext bundle that is removed when this value is dropped.
+///
+/// The guard exists so the file cannot outlive the call that needs it: every
+/// `?`, every panic, and every early return past the write site unlinks it.
+#[derive(Debug)]
+pub struct HostedSecretFile {
+    path: PathBuf,
+}
+
+impl HostedSecretFile {
+    /// Write the bundle as late as possible — immediately before the sidecar
+    /// that consumes it is spawned.
+    ///
+    /// `launch_id` must be the id of the launch whose hosted record is already
+    /// on disk: it names the file, and it is the only thing that lets a
+    /// concurrent checkout's sweep tell this live bundle from debris.
+    pub fn write(
+        paths: &RepoboxPaths,
+        launch_id: &str,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<Self> {
+        Ok(Self {
+            path: write_hosted_secret_file(paths, launch_id, secrets)?,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Remove the file now, before the guard goes out of scope.
+    pub fn remove(self) {
+        drop(self);
+    }
+}
+
+impl Drop for HostedSecretFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 pub fn write_hosted_secret_file(
     paths: &RepoboxPaths,
+    launch_id: &str,
     secrets: &BTreeMap<String, String>,
 ) -> Result<PathBuf> {
     ensure_from_dict_keys(secrets)?;
-    let directory = paths.cache_dir.join("hosted/modal");
+    let file_name = secret_file_name(launch_id)?;
+    let directory = hosted_secret_directory(paths);
     fs::create_dir_all(&directory).map_err(secret_file_io)?;
-    let path = directory.join(format!("secrets-{}.json", Uuid::new_v4()));
+    // The bundle is plaintext; the directory listing should not be world
+    // readable either. Applied after creation so a pre-existing directory is
+    // tightened too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&directory, fs::Permissions::from_mode(0o700));
+    }
+    let path = directory.join(file_name);
     let bytes = serde_json::to_vec(secrets).map_err(|error| {
         RepoboxError::new(
             ErrorKind::Runtime,
@@ -289,6 +458,29 @@ pub fn write_hosted_secret_file(
     Ok(path)
 }
 
+/// `secrets-<launch id>.json`, refusing a launch id that is not one component.
+///
+/// The id is a UUID everywhere in this crate. Refusing anything outside
+/// `[A-Za-z0-9-]` keeps the bundle inside the hosted directory whatever a
+/// future caller passes, and keeps the name round-trippable back to the record
+/// the sweep reads ownership from.
+fn secret_file_name(launch_id: &str) -> Result<String> {
+    if launch_id.is_empty()
+        || !launch_id
+            .chars()
+            .all(|character| character == '-' || character.is_ascii_alphanumeric())
+    {
+        return Err(RepoboxError::new(
+            ErrorKind::Runtime,
+            "hosted_secret_launch_id_invalid",
+            "the hosted secret bundle needs a launch id of ASCII letters, digits, and dashes",
+        ));
+    }
+    Ok(format!(
+        "{SECRET_FILE_PREFIX}{launch_id}{SECRET_FILE_SUFFIX}"
+    ))
+}
+
 fn secret_file_io(error: std::io::Error) -> RepoboxError {
     if error.kind() == std::io::ErrorKind::PermissionDenied {
         StackErrorCode::HostedRecordPermission.error(format!(
@@ -302,16 +494,24 @@ fn secret_file_io(error: std::io::Error) -> RepoboxError {
 #[cfg(test)]
 mod tests {
     use super::{
-        SECRET_ALLOWLIST, env_ref_name, hosted_frontend_root, insert_database_url,
+        HostedSecretFile, ORPHAN_SECRET_FILE_AGE, SECRET_ALLOWLIST, compose_sandbox_env,
+        env_ref_name, hosted_frontend_root, hosted_secret_directory, insert_database_url,
         is_denied_secret, overlay_secret_allowlist, refuse_frontend_npmrc, refuse_npmrc_tree,
-        write_hosted_secret_file,
+        sweep_orphaned_hosted_secret_files, write_hosted_secret_file,
+    };
+    use crate::record::{HostedRecord, record_path, write_hosted_record};
+    use crate::supervisor::{
+        SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DB_POSTGRES, SupervisorContract,
+        supervisor_control_env,
     };
     use repobox_core::paths::RepoboxPaths;
     use repobox_core::stack_errors::StackErrorCode;
     use std::collections::BTreeMap;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::time::{Duration, SystemTime};
+    use uuid::Uuid;
 
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -326,53 +526,50 @@ mod tests {
         command
     }
 
-    fn quoted_python_set_names(source: &str) -> Vec<String> {
-        let mut names = source
-            .lines()
-            .filter_map(|line| {
-                let line = line.trim().trim_end_matches(',');
-                let name = line.strip_prefix('"')?.strip_suffix('"')?;
-                name.chars()
-                    .all(|character| {
-                        character == '_'
-                            || character.is_ascii_uppercase()
-                            || character.is_ascii_digit()
-                    })
-                    .then(|| name.to_owned())
-            })
-            .collect::<Vec<_>>();
+    /// Import a python module by path and dump the named sets as sorted JSON.
+    fn python_name_sets(script: &Path, sets: &[&str]) -> serde_json::Value {
+        let program = format!(
+            "import importlib.util, json, sys; \
+spec = importlib.util.spec_from_file_location('dumped', sys.argv[1]); \
+module = importlib.util.module_from_spec(spec); \
+sys.path.insert(0, str(__import__('pathlib').Path(sys.argv[1]).resolve().parent)); \
+spec.loader.exec_module(module); \
+print(json.dumps({{name: sorted(getattr(module, name)) for name in {sets:?}}}, \
+separators=(',', ':'), sort_keys=True), end='')"
+        );
+        let output = python3()
+            .args(["-c", &program, script.to_str().expect("utf-8 script path")])
+            .output()
+            .expect("python3 can dump the requested name sets");
+        assert!(
+            output.status.success(),
+            "python name-set dump failed for {}: {}",
+            script.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("python name-set json")
+    }
+
+    fn sorted_json(names: &[&str]) -> serde_json::Value {
+        let mut names = names.to_vec();
         names.sort_unstable();
-        names
+        serde_json::to_value(names).expect("serialize rust names")
     }
 
     #[test]
     fn rust_and_python_secret_allowlists_match() {
-        let mut names = SECRET_ALLOWLIST.to_vec();
-        names.sort_unstable();
-        let rust = serde_json::to_string(&names).expect("serialize rust allowlist");
-        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/allowlist.py");
-        let python_source = fs::read_to_string(&script).expect("read python/allowlist.py");
-        let python = serde_json::to_string(&quoted_python_set_names(&python_source))
-            .expect("serialize python allowlist");
-        assert_eq!(python, rust);
-
-        let sidecar = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/modal_sidecar.py");
-        let sidecar_output = python3()
-            .args([
-                "-c",
-                "import importlib.util, json, sys; spec = importlib.util.spec_from_file_location('modal_sidecar', sys.argv[1]); module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module); print(json.dumps(sorted(module.SECRET_ALLOWLIST), separators=(',', ':')), end='')",
-                sidecar.to_str().expect("utf-8 sidecar path"),
-            ])
-            .output()
-            .expect("python3 can dump sidecar SECRET_ALLOWLIST");
-        assert!(
-            sidecar_output.status.success(),
-            "sidecar allowlist dump failed: {}",
-            String::from_utf8_lossy(&sidecar_output.stderr)
-        );
-        let sidecar_json =
-            String::from_utf8(sidecar_output.stdout).expect("utf-8 sidecar allowlist json");
-        assert_eq!(sidecar_json, rust);
+        let expected = serde_json::json!({
+            "SECRET_ALLOWLIST": sorted_json(&SECRET_ALLOWLIST),
+            "SUPERVISOR_CONTROL": sorted_json(&SUPERVISOR_CONTROL_NAMES),
+        });
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for script in ["python/allowlist.py", "python/modal_sidecar.py"] {
+            let dumped = python_name_sets(
+                &manifest.join(script),
+                &["SECRET_ALLOWLIST", "SUPERVISOR_CONTROL"],
+            );
+            assert_eq!(dumped, expected, "{script} drifted from the Rust constants");
+        }
     }
 
     #[test]
@@ -381,7 +578,7 @@ mod tests {
         let output = python3()
             .args([
                 "-c",
-                "import importlib.util, json, sys; spec = importlib.util.spec_from_file_location('modal_sidecar', sys.argv[1]); module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module); names = ['NPM_TOKEN', 'DATABASE_URL', 'MODAL_TOKEN_SECRET', 'RAILWAY_TOKEN', 'UNRELATED']; print(json.dumps({name: module.accepted_from_dict(name) for name in names}, separators=(',', ':'), sort_keys=True), end='')",
+                "import importlib.util, json, sys; spec = importlib.util.spec_from_file_location('modal_sidecar', sys.argv[1]); module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module); names = ['NPM_TOKEN', 'DATABASE_URL', 'MODAL_TOKEN_SECRET', 'RAILWAY_TOKEN', 'UNRELATED', 'NEURA_MODAL_DB', 'MINIO_ROOT_PASSWORD', 'NEURA_SANDBOX_ERROR_DEMO']; print(json.dumps({name: module.accepted_from_dict(name) for name in names}, separators=(',', ':'), sort_keys=True), end='')",
                 sidecar.to_str().expect("utf-8 sidecar path"),
             ])
             .output()
@@ -397,9 +594,12 @@ mod tests {
             accepted,
             serde_json::json!({
                 "DATABASE_URL": true,
+                "MINIO_ROOT_PASSWORD": true,
                 "MODAL_TOKEN_SECRET": false,
                 "NPM_TOKEN": true,
                 "RAILWAY_TOKEN": false,
+                "NEURA_MODAL_DB": true,
+                "NEURA_SANDBOX_ERROR_DEMO": false,
                 "UNRELATED": false
             })
         );
@@ -642,6 +842,246 @@ mod tests {
         );
     }
 
+    fn test_paths(directory: &std::path::Path) -> RepoboxPaths {
+        RepoboxPaths {
+            config_dir: directory.join("config"),
+            state_dir: directory.join("state"),
+            cache_dir: directory.join("cache"),
+        }
+    }
+
+    #[test]
+    fn compose_puts_the_supervisor_contract_beside_the_allowlisted_overlay() {
+        let bundle = BTreeMap::from([
+            ("WORKOS_API_KEY".to_owned(), "allowlisted-workos".to_owned()),
+            (
+                "SESSION_COOKIE_PASSWORD".to_owned(),
+                "allowlisted-session".to_owned(),
+            ),
+            ("MODAL_TOKEN_ID".to_owned(), "denied-modal-id".to_owned()),
+            ("UNRELATED".to_owned(), "dropped-fixture".to_owned()),
+        ]);
+        let control = supervisor_control_env(
+            &SupervisorContract::from_db_mode(SUPERVISOR_DB_POSTGRES),
+            None,
+        );
+        let environment = compose_sandbox_env(&bundle, &control).expect("compose sandbox env");
+        assert_eq!(
+            names_only(&environment),
+            [
+                "DEV_LOGIN_ENABLED",
+                "DEV_LOGIN_SECRET",
+                "MINIO_ROOT_PASSWORD",
+                "MINIO_ROOT_USER",
+                "NEURA_MODAL_DB",
+                "NEURA_SANDBOX_DATA_MODE",
+                "NEURA_SANDBOX_STACK",
+                "SESSION_COOKIE_PASSWORD",
+                "WORKOS_API_KEY",
+            ]
+        );
+        assert_eq!(environment["NEURA_MODAL_DB"], "postgres");
+        assert!(!environment.keys().any(|name| is_denied_secret(name)));
+    }
+
+    #[test]
+    fn infisical_can_never_supply_a_supervisor_control_name() {
+        let mut bundle = BTreeMap::from([("NPM_TOKEN".to_owned(), "allowlisted-npm".to_owned())]);
+        for name in SUPERVISOR_CONTROL_NAMES {
+            bundle.insert(name.to_owned(), format!("vault-supplied-{name}"));
+        }
+        let control = supervisor_control_env(
+            &SupervisorContract::from_db_mode(SUPERVISOR_DB_POSTGRES),
+            None,
+        );
+        let environment = compose_sandbox_env(&bundle, &control).expect("compose sandbox env");
+        for name in SUPERVISOR_CONTROL_NAMES {
+            assert_eq!(
+                environment.get(name),
+                control.get(name),
+                "{name} must come from the launcher, not the secret store"
+            );
+        }
+    }
+
+    #[test]
+    fn compose_refuses_a_control_map_carrying_an_unowned_name() {
+        let control = BTreeMap::from([("WORKOS_API_KEY".to_owned(), "smuggled".to_owned())]);
+        let error = compose_sandbox_env(&BTreeMap::new(), &control).unwrap_err();
+        assert_eq!(
+            error.code,
+            StackErrorCode::HostedSecretNotAllowlisted.code()
+        );
+        assert!(error.message.contains("WORKOS_API_KEY"));
+        assert!(!error.message.contains("smuggled"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_guard_removes_the_bundle_on_drop_and_tightens_the_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = test_paths(directory.path());
+        let secrets = BTreeMap::from([("NPM_TOKEN".to_owned(), "allowlisted-npm".to_owned())]);
+        let path = {
+            let guard = HostedSecretFile::write(&paths, "launch-a", &secrets)
+                .expect("write guarded bundle");
+            let path = guard.path().to_path_buf();
+            assert!(path.is_file());
+            assert_eq!(
+                path.file_name().unwrap(),
+                "secrets-launch-a.json",
+                "the bundle name must carry the launch id the sweep reads ownership from"
+            );
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(hosted_secret_directory(&paths))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            path
+        };
+        assert!(!path.exists(), "the guard must unlink the bundle on drop");
+    }
+
+    fn test_secrets() -> BTreeMap<String, String> {
+        BTreeMap::from([("NPM_TOKEN".to_owned(), "allowlisted-npm".to_owned())])
+    }
+
+    /// Give `launch_id` the hosted record a live launch writes before its
+    /// bundle, in `workspace`'s own state directory.
+    fn record_launch(paths: &RepoboxPaths, workspace: Uuid, environment: &str, launch_id: &str) {
+        let record = HostedRecord::reservation(format!("rbx-{launch_id}"), workspace, environment);
+        write_hosted_record(
+            &record_path(paths, workspace, environment, launch_id),
+            &record,
+        )
+        .expect("write hosted record");
+    }
+
+    fn backdate(path: &Path, age: Duration) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - age)
+            .unwrap();
+    }
+
+    /// The regression: a second checkout's `stack up` must not reap a live
+    /// launch's plaintext just because that launch has been slow.
+    ///
+    /// Two checkouts share one hosted cache directory but hold different
+    /// checkout locks, so the sweeping process has no lock-based way to see the
+    /// other launch. Its record is the signal, and it holds however long the
+    /// bake or the `uv` resolve takes.
+    #[test]
+    fn a_recorded_launchs_bundle_survives_a_sweep_from_another_checkout() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = test_paths(directory.path());
+        let secrets = test_secrets();
+        let neighbour = Uuid::new_v4();
+
+        // A concurrent launch whose sidecar is still spawning.
+        let starting = write_hosted_secret_file(&paths, "launch-starting", &secrets).unwrap();
+        record_launch(&paths, neighbour, "wt-7", "launch-starting");
+        // A concurrent launch far past the age threshold and still alive.
+        let baking = write_hosted_secret_file(&paths, "launch-baking", &secrets).unwrap();
+        record_launch(&paths, neighbour, "wt-7", "launch-baking");
+        backdate(&baking, ORPHAN_SECRET_FILE_AGE * 6);
+        // Record already deleted on a failure path, guard about to unlink: the
+        // age threshold is what keeps this one out of the sweep's hands.
+        let unwinding = write_hosted_secret_file(&paths, "launch-unwinding", &secrets).unwrap();
+        // A `SIGKILL`ed launch: no record, well past the threshold.
+        let orphan = write_hosted_secret_file(&paths, "launch-orphan", &secrets).unwrap();
+        backdate(&orphan, ORPHAN_SECRET_FILE_AGE * 6);
+        // Not a bundle at all.
+        let unrelated = hosted_secret_directory(&paths).join("keep-me.json");
+        fs::write(&unrelated, "{}").unwrap();
+        backdate(&unrelated, ORPHAN_SECRET_FILE_AGE * 6);
+
+        assert_eq!(sweep_orphaned_hosted_secret_files(&paths), 1);
+        assert!(
+            starting.is_file(),
+            "a recorded launch inside the window must survive"
+        );
+        assert!(
+            baking.is_file(),
+            "a recorded launch must survive at any age; ownership outranks the clock"
+        );
+        assert!(
+            unwinding.is_file(),
+            "a record-less bundle inside the window must survive"
+        );
+        assert!(!orphan.exists(), "a record-less orphan must be swept");
+        assert!(unrelated.is_file(), "only secrets-*.json is swept");
+    }
+
+    /// The record lives under the *launching* workspace, which is not the
+    /// sweeping process's own; a per-environment listing would miss it.
+    #[test]
+    fn ownership_is_read_across_every_workspace_and_environment() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = test_paths(directory.path());
+        let secrets = test_secrets();
+        let mine = write_hosted_secret_file(&paths, "launch-mine", &secrets).unwrap();
+        let theirs = write_hosted_secret_file(&paths, "launch-theirs", &secrets).unwrap();
+        for path in [&mine, &theirs] {
+            backdate(path, ORPHAN_SECRET_FILE_AGE * 2);
+        }
+        record_launch(&paths, Uuid::new_v4(), "feature/wt-8", "launch-theirs");
+
+        assert_eq!(sweep_orphaned_hosted_secret_files(&paths), 1);
+        assert!(!mine.exists());
+        assert!(
+            theirs.is_file(),
+            "a record in another workspace environment still proves ownership"
+        );
+    }
+
+    /// An unreadable record tree is not an empty one. If ownership cannot be
+    /// established, nothing is deleted.
+    #[test]
+    fn an_unreadable_record_tree_sweeps_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = test_paths(directory.path());
+        let orphan =
+            write_hosted_secret_file(&paths, "launch-orphan", &test_secrets()).expect("bundle");
+        backdate(&orphan, ORPHAN_SECRET_FILE_AGE * 6);
+        // A plain file where the workspace tree belongs: reading it fails with
+        // something other than "absent", which must poison the whole pass.
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        fs::write(paths.state_dir.join("workspaces"), "not a directory").unwrap();
+
+        assert_eq!(sweep_orphaned_hosted_secret_files(&paths), 0);
+        assert!(orphan.is_file(), "ownership unknown means keep the bundle");
+    }
+
+    #[test]
+    fn sweeping_a_missing_directory_is_not_an_error() {
+        let directory = tempfile::tempdir().unwrap();
+        assert_eq!(
+            sweep_orphaned_hosted_secret_files(&test_paths(directory.path())),
+            0
+        );
+    }
+
+    #[test]
+    fn a_launch_id_that_is_not_one_path_component_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = test_paths(directory.path());
+        for launch_id in ["", "../escape", "with/slash", "with space"] {
+            let error = write_hosted_secret_file(&paths, launch_id, &test_secrets())
+                .expect_err("the launch id must name exactly one file in the hosted directory");
+            assert_eq!(error.code, "hosted_secret_launch_id_invalid");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn secret_file_is_mode_0600_and_names_only_on_disk_keys() {
@@ -655,7 +1095,8 @@ mod tests {
             ("GITHUB_TOKEN".to_owned(), "allowlisted-github".to_owned()),
             ("MODAL_TOKEN_ID".to_owned(), "denied-modal-id".to_owned()),
         ]));
-        let path = write_hosted_secret_file(&paths, &overlay).expect("write secret file");
+        let path =
+            write_hosted_secret_file(&paths, "launch-a", &overlay).expect("write secret file");
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
