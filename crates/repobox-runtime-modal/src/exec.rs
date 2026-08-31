@@ -114,7 +114,10 @@ mod tests {
             // The suggestion is the field an agent acts on, and the catalog's
             // launch text would have it tear down the sandbox that is still up.
             let suggestion = error.suggestion.as_deref().expect("a suggestion");
-            assert!(!suggestion.contains("repobox stack down"), "{suggestion}");
+            assert!(
+                suggestion.contains("do not run `repobox stack down`"),
+                "{suggestion}"
+            );
             assert!(suggestion.contains("repobox stack exec"), "{suggestion}");
         }
     }

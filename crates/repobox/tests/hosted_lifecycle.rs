@@ -1067,6 +1067,33 @@ fn hosted_exec_redacts_streamed_output() {
             "p4ssw0rd-canary",
             "[redacted: line named a secret]",
         ),
+        // `WORKOS_API_KEY` is the first entry of the hosted allowlist, so its
+        // live `sk_` value is in every sandbox and `printenv` prints it bare.
+        (
+            "\"sk_test_canary_workos_value_12345\"",
+            "canary_workos_value",
+            "[redacted: token]",
+        ),
+        // `NPM_TOKEN` is allowlisted too, and prints an `npm_` value.
+        (
+            "\"publishing with npm_canaryregistrytoken0123 now\"",
+            "canaryregistrytoken",
+            "[redacted: token]",
+        ),
+        // The shape any command that prints JSON produces. The `NAME=value`
+        // rule cannot see it: the separator ends the token.
+        (
+            "\"{\\\"db\\\": {\\\"password\\\": \\\"p4ssw0rd-json-canary\\\"}}\"",
+            "p4ssw0rd-json-canary",
+            "[redacted]",
+        ),
+        // `curl -v` echoes the request header; a JWT has no provider prefix,
+        // so the header name is the only signal there is.
+        (
+            "\"> Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.canarypayload.sig\"",
+            "canarypayload",
+            "[redacted: line named a secret]",
+        ),
     ] {
         let output = fixture.exec(
             &[("STUB_EXEC_RETURNCODE", "0"), ("STUB_EXEC_STDOUT", emitted)],
