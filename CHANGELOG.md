@@ -95,12 +95,16 @@ All notable changes to Repobox will be documented here.
   before the write (the scan is walked exactly once, and a preflight token the
   launch consumes keeps it ahead of every secret-store read), an RAII guard
   unlinks the file on every failure path, and it is removed as soon as the
-  sidecar invocation returns. `stack up` **and** `stack down` sweep
-  `secrets-*.json` older than five minutes from the hosted cache directory, so
-  a bundle stranded by a `SIGKILL` is reaped rather than left for an hour; five
-  minutes is two orders of magnitude past the sidecar's read-and-unlink window
-  and still leaves a concurrent launch's live bundle alone. The directory is
-  now created 0700.
+  sidecar invocation returns. `stack up` **and** `stack down` back that up with
+  an orphan sweep of the hosted cache directory, so a bundle stranded by a
+  `SIGKILL` is reaped rather than left behind. The sweep classifies by
+  **ownership, not age**: the bundle is named `secrets-<launch id>.json` after
+  the launch whose hosted record is already on disk, and it is deleted only
+  when no record anywhere on the machine claims that launch id — a concurrent
+  checkout's live bundle survives however long its bake or `uv` resolve takes,
+  and an unreadable record tree sweeps nothing rather than guessing. A
+  five-minute age threshold is the secondary guard, covering only debris no
+  record can speak for. The directory is now created 0700.
 - `off.tier_override.storage` rewrites `infrastructure.storage.tier` (the key
   the Neura app reads) instead of a root-level `storage.tier` the config
   loader discards. Sibling keys under `infrastructure` stay intact.
