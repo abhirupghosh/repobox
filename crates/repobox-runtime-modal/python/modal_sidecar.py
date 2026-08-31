@@ -12,8 +12,12 @@ def emit(payload: dict) -> None:
     print(json.dumps(payload, separators=(",", ":")), flush=True)
 
 
-def fail(message: str) -> None:
-    emit({"ok": False, "error": message})
+def fail(message: str, kind: str = "sidecar_failed") -> None:
+    # `kind` is the launcher's discriminator between "the toolchain is missing"
+    # and "the SDK ran and the operation failed". Absence of any JSON line at
+    # all is what the launcher reads as a missing toolchain, so every in-script
+    # failure must go through here.
+    emit({"ok": False, "error": message, "kind": kind})
     raise SystemExit(1)
 
 
@@ -177,7 +181,7 @@ def main() -> None:
     try:
         import modal
     except ImportError as exc:
-        fail(f"modal sdk unavailable: {exc}")
+        fail(f"modal sdk unavailable: {exc}", kind="sdk_unavailable")
     if verb == "create":
         repo_root = Path(str(request.get("repo_root") or ""))
         frontend_root = Path(str(request.get("frontend_root") or ""))
@@ -225,4 +229,16 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    # Every uncaught exception becomes a structured failure line plus a full
+    # traceback on stderr. Without this, a real Modal failure (image bake abort,
+    # expired token, tunnel timeout) reached the launcher as "no JSON on stdout"
+    # and was reported as a missing toolchain with an "install uv" remedy.
+    try:
+        main()
+    except SystemExit:
+        raise
+    except BaseException as exc:  # noqa: BLE001 - report, then re-raise the trace
+        import traceback
+
+        traceback.print_exc()
+        fail(f"{sys.argv[1] if len(sys.argv) > 1 else 'sidecar'} failed: {type(exc).__name__}: {exc}")

@@ -93,7 +93,17 @@ After clap parse and **before** `validate_explicit_mode_flags` (`stack.rs` ~763)
 | `… --hosted modal --share tailscale` | Fail closed `hosted_share_unsupported`. Modal already publishes encrypted tunnels. |
 | `… --hosted modal --shared postgres` | Fail closed `hosted_shared_postgres_refused` (explicit). |
 | `… --hosted modal` with manifest `postgres.default_mode: shared` | Same refusal. Implicit shared is not a back door (A1). |
-| `--local` / `--branch` / `--off` / `--image` | Still parse. Under Modal: local/image **source** means in-sandbox source; `--branch postgres` means host Xata; `--off` still excludes. |
+| `--local` / `--branch` / `--off` / `--image` | Still parse. Under Modal: local/image **source** means in-sandbox source; ~~`--branch postgres` means host Xata~~ (**superseded, see A4**: refused as `hosted_branch_unsupported`); `--off` still excludes. |
+
+**A4 — `--branch postgres` under `--hosted modal` is refused until Xata provisioning exists (amended 2026-08-30).**
+The argv table above accepted `--branch postgres` as "host Xata", but §9's provisioning half was never written: `hosted_db_mode`
+maps Branch to `db_mode=xata`, the image bake then skips the entire PostgreSQL install for that mode, nothing forks a Xata branch,
+and nothing injects `DATABASE_URL`. The accepted argv therefore baked a **database-less sandbox**. Until §9 lands, the resolved
+binding table is checked at plan time and `--branch postgres` under `--hosted modal` fails closed with `hosted_branch_unsupported`
+(usage, exit 2) from any source — flag, manifest `default_mode: branch`, or `REPOBOX_*` env selection. `--dry-run` is refused on
+the same terms rather than printing a preview of a plan the product will not execute; `stack exec --dry-run` is likewise refused
+while a hosted record exists (§5's "`--hosted modal --dry-run` is Supported" is narrowed to plans that can actually run). The
+refusal is reversible: `insert_database_url` and its tests are retained for the increment that wires host Xata forking.
 
 `--hosted modal` short-circuits native/compose supervisors. No host-local child is spawned for code bindings.
 
@@ -102,7 +112,7 @@ After clap parse and **before** `validate_explicit_mode_flags` (`stack.rs` ~763)
 **A1 — bare `--hosted modal` forces the compute/data plane.** Manifest defaults are mostly `shared`. Without a guard, a plan can say `api: shared` (preprod) while nginx in the sandbox serves the snapshotted checkout. `stack up --hosted modal` therefore fires a named guard `hosted_modal_forces_local_code` (`GuardCode` additive; `mode_source: guard`):
 
 - Every **code** binding the certified supervisor runs (`web`, `api`, and any other in-sandbox process) is forced to `BindingMode::Local` regardless of manifest default or omitted `--local`. Status: `pid` JSON `null`, `detail` = `in-sandbox process`.
-- **postgres** cannot be shared, flag or default: in-sandbox Postgres unless `--branch postgres` (host Xata). Both `--shared postgres` and an implicit manifest `default_mode: shared` fail `hosted_shared_postgres_refused`.
+- **postgres** cannot be shared, flag or default: in-sandbox Postgres. Both `--shared postgres` and an implicit manifest `default_mode: shared` fail `hosted_shared_postgres_refused`; `--branch postgres` (host Xata) is **superseded by A4** and fails `hosted_branch_unsupported` until §9 provisioning lands.
 - Redis/temporal/minio follow existing guards and run in-sandbox (the certified supervisor already boots them).
 - Plan `warnings` includes one row: compute is the Modal sandbox, not this laptop and not live preprod processes.
 
@@ -423,7 +433,7 @@ Each rejected with a reason; union of judge `must_drop` is binding.
 **Neutral**
 
 - `neura-admin sandbox` / modal-sandbox skill wrap is **docs-only** in the last increment (brief already says docs, not code). Harness and agent-skills are not modified.
-- Default DB is in-sandbox postgres (harness default); `--branch postgres` selects Xata fork.
+- Default DB is in-sandbox postgres (harness default). ~~`--branch postgres` selects Xata fork~~ — **superseded by A4** until §9 host Xata provisioning is written.
 - Timeouts default to certified 6h max / 2h idle.
 
 ## 15. PR increment map
@@ -460,7 +470,7 @@ None remaining. User accepted 2026-08-28 including orchestrator amendments A1–
 - Modal app name is `repobox-hosted` (not the harness smoke app).
 - Timeouts are 6h max / 2h idle.
 - Frontend root cascade is env → workspace member → sibling `neura-frontend`.
-- Default DB is in-sandbox postgres; `--branch postgres` is host Xata.
+- Default DB is in-sandbox postgres; ~~`--branch postgres` is host Xata~~ — **superseded by A4** until §9 host Xata provisioning is written.
 - `--share` refused; restart unsupported until a later increment.
 - Bake/boot, 000/502, allowlist, record location, CLI token meaning, and per-machine registry honesty are hard constraints, not product taste.
 - `neura-admin` / modal-sandbox skill wrap is docs-only last (brief forbids modifying harness/agent-skills).
