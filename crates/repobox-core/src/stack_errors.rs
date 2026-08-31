@@ -57,6 +57,7 @@ pub enum StackErrorCode {
     HostedNpmrcLiteralCredential,
     HostedStartScriptMissing,
     HostedNotReadyTimeout,
+    HostedSandboxExited,
     HostedOperationUnsupported,
     HostedSecretSourceUnsupported,
     HostedSidecarFailed,
@@ -124,6 +125,7 @@ impl StackErrorCode {
         Self::HostedNpmrcLiteralCredential,
         Self::HostedStartScriptMissing,
         Self::HostedNotReadyTimeout,
+        Self::HostedSandboxExited,
         Self::HostedOperationUnsupported,
         Self::HostedSecretSourceUnsupported,
         Self::HostedSidecarFailed,
@@ -193,6 +195,7 @@ impl StackErrorCode {
             Self::HostedNpmrcLiteralCredential => "hosted_npmrc_literal_credential",
             Self::HostedStartScriptMissing => "hosted_start_script_missing",
             Self::HostedNotReadyTimeout => "hosted_not_ready_timeout",
+            Self::HostedSandboxExited => "hosted_sandbox_exited",
             Self::HostedOperationUnsupported => "hosted_operation_unsupported",
             Self::HostedSecretSourceUnsupported => "hosted_secret_source_unsupported",
             Self::HostedSidecarFailed => "hosted_sidecar_failed",
@@ -268,6 +271,7 @@ impl StackErrorCode {
             | Self::HostedSidecarFailed
             | Self::HostedSidecarTimeout
             | Self::HostedNotReadyTimeout
+            | Self::HostedSandboxExited
             | Self::LocalStateNotReady => ErrorKind::Runtime,
             Self::SecretSourceUnauthorized | Self::ImageRegistryUnauthenticated => {
                 ErrorKind::Authentication
@@ -454,7 +458,10 @@ impl StackErrorCode {
                 "Run `repobox stack down` to stop the local stack for this environment before launching a hosted Modal sandbox for it."
             }
             Self::HostedNotReadyTimeout => {
-                "Re-probe with `repobox stack status --json`; the sandbox is still recorded, so run `repobox stack down` to terminate it. Hosted `repobox stack logs` streaming lands in Wave 2."
+                "Re-probe with `repobox stack status --json`, whose `liveness` says whether the sandbox is still running; the sandbox is still recorded, so run `repobox stack down` to terminate it. Hosted `repobox stack logs` streaming lands in Wave 2."
+            }
+            Self::HostedSandboxExited => {
+                "Confirm with `repobox stack status --json`, then run `repobox stack down` to clear the record the exited sandbox left behind, adding `--force` if the teardown cannot prove the sandbox is gone."
             }
             Self::HostedOperationUnsupported => {
                 "Use `repobox stack status --json` or `repobox stack url --json` to observe the hosted sandbox, and `repobox stack down` to terminate it; hosted log streaming lands in Wave 2 (ADR 0001 PR5)."

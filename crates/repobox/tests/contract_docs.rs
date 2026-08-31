@@ -607,6 +607,65 @@ fn hosted_readiness_events_are_documented_with_the_000_502_200_rule() {
     );
 }
 
+/// Readiness is not liveness. The Wave-1 gate proved the two are different
+/// facts by probing a corpse for four minutes and then reporting it as running,
+/// so the contract has to name the poll, its four states, the fail-fast, and —
+/// most importantly — that the timeout no longer asserts liveness.
+#[test]
+fn hosted_liveness_is_documented_as_distinct_from_readiness() {
+    let contract = agent_contract();
+    let flowed = contract.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        contract.contains("`hosted_liveness`"),
+        "agent contract must name the hosted_liveness event"
+    );
+    assert!(
+        contract.contains("{sandbox_id, state, exit_code}"),
+        "the liveness payload must be documented field by field"
+    );
+    assert!(
+        flowed.contains("Readiness is not liveness"),
+        "the contract must say the two are different observations"
+    );
+    for state in ["`running`", "`exited`", "`unknown`", "`not_checked`"] {
+        assert!(
+            contract.contains(state),
+            "the liveness enum must document {state}"
+        );
+    }
+    // The exact overclaim the audit caught, denied in so many words.
+    assert!(
+        flowed
+            .contains("never asserts that a sandbox is running on the strength of a gateway probe"),
+        "the contract must deny that a readiness timeout can claim liveness"
+    );
+    assert!(
+        flowed.contains(
+            "a death the provider reported without a code stays `null` rather than becoming `0`"
+        ),
+        "an unreported exit code must be documented as null, not zero"
+    );
+    assert!(
+        contract.contains("`REPOBOX_HOSTED_LIVENESS_INTERVAL_MILLIS`"),
+        "the liveness poll cadence control must be named"
+    );
+    assert!(
+        contract.contains("`hosted_sandbox_exited`"),
+        "the fail-fast refusal must be named in the prose, not only the table"
+    );
+    // The read-surface half.
+    assert!(
+        flowed.contains("additive `liveness` object"),
+        "stack status must document its liveness key"
+    );
+    assert!(
+        flowed.contains(
+            "A sandbox whose `liveness.state` is `exited` reports `health_state: unhealthy`"
+        ),
+        "status must document that an exited sandbox is unhealthy, not starting"
+    );
+}
+
 #[test]
 fn the_contract_denies_that_detach_skips_the_hosted_readiness_gate() {
     let contract = agent_contract();
