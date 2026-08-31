@@ -17,3 +17,4 @@
 - [Live smoke](/docs/live-smoke.md): release-gating PlanetScale validation and cleanup procedure.
 - [CLI audit](/docs/cli-audit.md): tier-3 agent-native CLI rubric and executed evidence.
 - [Adoption standard](/docs/adoption-standard.md): the contract a consuming repo's `TESTING-WITH-REPOBOX.md` must satisfy — placement, eight required sections, truthfulness rules, and the conformance smoke.
+- [Golden dogfood gate](/docs/golden-dogfood.md): the acceptance gate for cold-checkout-to-ready — the eight items and their contracted citations, the cold-agent protocol, the three metrics, and how to read a run's results directory.
