@@ -673,6 +673,16 @@ fn hosted_exec_is_documented_with_exit_code_propagation_and_redaction() {
         flowed.contains("`{command, environment, runtime, argv_head, workdir, executed: false}`"),
         "the hosted exec preview's receipt shape must be documented"
     );
+    // Two facts an agent will otherwise discover by having a command hang or a
+    // sandbox keep billing.
+    assert!(
+        flowed.contains("Stdin is **not** forwarded"),
+        "the contract must say the remote command reads no input"
+    );
+    assert!(
+        flowed.contains("does not stop the remote command immediately"),
+        "the contract must not overclaim what killing the sidecar cancels"
+    );
 }
 
 /// The restart refusal survives, so its pin must be the *reason* — a pin on the
