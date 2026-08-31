@@ -57,12 +57,14 @@ pub enum StackErrorCode {
     HostedNpmrcLiteralCredential,
     HostedStartScriptMissing,
     HostedNotReadyTimeout,
+    HostedSandboxExited,
+    HostedLogSourceUnknown,
+    HostedLogUnavailable,
     HostedOperationUnsupported,
     HostedSecretSourceUnsupported,
     HostedSidecarFailed,
     HostedSidecarTimeout,
     HostedTerminateUnproven,
-    HostedExecUnsupported,
     HostedRestartUnsupported,
     HostedBranchUnsupported,
     HostedStackActive,
@@ -124,12 +126,14 @@ impl StackErrorCode {
         Self::HostedNpmrcLiteralCredential,
         Self::HostedStartScriptMissing,
         Self::HostedNotReadyTimeout,
+        Self::HostedSandboxExited,
+        Self::HostedLogSourceUnknown,
+        Self::HostedLogUnavailable,
         Self::HostedOperationUnsupported,
         Self::HostedSecretSourceUnsupported,
         Self::HostedSidecarFailed,
         Self::HostedSidecarTimeout,
         Self::HostedTerminateUnproven,
-        Self::HostedExecUnsupported,
         Self::HostedRestartUnsupported,
         Self::HostedBranchUnsupported,
         Self::HostedStackActive,
@@ -193,12 +197,14 @@ impl StackErrorCode {
             Self::HostedNpmrcLiteralCredential => "hosted_npmrc_literal_credential",
             Self::HostedStartScriptMissing => "hosted_start_script_missing",
             Self::HostedNotReadyTimeout => "hosted_not_ready_timeout",
+            Self::HostedSandboxExited => "hosted_sandbox_exited",
+            Self::HostedLogSourceUnknown => "hosted_log_source_unknown",
+            Self::HostedLogUnavailable => "hosted_log_unavailable",
             Self::HostedOperationUnsupported => "hosted_operation_unsupported",
             Self::HostedSecretSourceUnsupported => "hosted_secret_source_unsupported",
             Self::HostedSidecarFailed => "hosted_sidecar_failed",
             Self::HostedSidecarTimeout => "hosted_sidecar_timeout",
             Self::HostedTerminateUnproven => "hosted_terminate_unproven",
-            Self::HostedExecUnsupported => "hosted_exec_unsupported",
             Self::HostedRestartUnsupported => "hosted_restart_unsupported",
             Self::HostedBranchUnsupported => "hosted_branch_unsupported",
             Self::HostedStackActive => "hosted_stack_active",
@@ -241,10 +247,10 @@ impl StackErrorCode {
             | Self::HostedNpmrcLiteralCredential
             | Self::HostedStartScriptMissing
             | Self::HostedTerminateUnproven
-            | Self::HostedExecUnsupported
             | Self::HostedRestartUnsupported
             | Self::HostedBranchUnsupported
             | Self::HostedStackActive
+            | Self::HostedLogSourceUnknown
             | Self::LocalStackActive
             | Self::HostedOperationUnsupported
             | Self::HostedSecretSourceUnsupported => ErrorKind::Usage,
@@ -268,6 +274,8 @@ impl StackErrorCode {
             | Self::HostedSidecarFailed
             | Self::HostedSidecarTimeout
             | Self::HostedNotReadyTimeout
+            | Self::HostedSandboxExited
+            | Self::HostedLogUnavailable
             | Self::LocalStateNotReady => ErrorKind::Runtime,
             Self::SecretSourceUnauthorized | Self::ImageRegistryUnauthenticated => {
                 ErrorKind::Authentication
@@ -438,11 +446,8 @@ impl StackErrorCode {
             Self::HostedTerminateUnproven => {
                 "Re-run `repobox stack down --force` to delete the hosted record named in this message and release the checkout lock; the Modal sandbox may still be running until its TTL, so terminate it in the Modal dashboard too."
             }
-            Self::HostedExecUnsupported => {
-                "Run `repobox stack down` to release the hosted Modal sandbox before using `repobox stack exec` on this host, adding `--force` if the teardown cannot prove the sandbox is gone; in-sandbox exec ships with ADR 0001 PR7."
-            }
             Self::HostedRestartUnsupported => {
-                "Run `repobox stack down` (add `--force` if the teardown cannot prove the sandbox is gone) and then `repobox stack up --hosted modal` to replace the sandbox; in-sandbox restart ships with ADR 0001 PR7."
+                "Run `repobox stack down` (add `--force` if the teardown cannot prove the sandbox is gone) and then `repobox stack up --hosted modal` to replace the sandbox; to run a command inside the sandbox you already have, use `repobox stack exec` instead."
             }
             Self::HostedBranchUnsupported => {
                 "Re-run with `--local postgres` for in-sandbox Postgres; `--branch postgres` under `--hosted modal` needs host Xata provisioning that is not wired yet."
@@ -454,10 +459,19 @@ impl StackErrorCode {
                 "Run `repobox stack down` to stop the local stack for this environment before launching a hosted Modal sandbox for it."
             }
             Self::HostedNotReadyTimeout => {
-                "Re-probe with `repobox stack status --json`; the sandbox is still recorded, so run `repobox stack down` to terminate it. Hosted `repobox stack logs` streaming lands in Wave 2."
+                "Read `repobox stack logs --json` for the sandbox supervisor log, re-probe with `repobox stack status --json`, whose `liveness` says whether the sandbox is still running, then run `repobox stack down` to terminate the sandbox this launch left recorded."
+            }
+            Self::HostedSandboxExited => {
+                "Read `repobox stack logs --json` for the supervisor output that ends at this exit, then run `repobox stack down` to clear the record the exited sandbox left behind, adding `--force` if the teardown cannot prove the sandbox is gone."
+            }
+            Self::HostedLogSourceUnknown => {
+                "Re-run `repobox stack logs SOURCE --json` with one of the hosted log sources listed in this message, or omit the argument to read the sandbox supervisor log."
+            }
+            Self::HostedLogUnavailable => {
+                "Read `repobox stack logs --json` for the supervisor log, which exists from the first second of boot, and check `repobox stack status --json` for whether the sandbox is still running before retrying this source."
             }
             Self::HostedOperationUnsupported => {
-                "Use `repobox stack status --json` or `repobox stack url --json` to observe the hosted sandbox, and `repobox stack down` to terminate it; hosted log streaming lands in Wave 2 (ADR 0001 PR5)."
+                "Use `repobox stack status --json`, `repobox stack url --json`, or `repobox stack logs --json` to observe the hosted sandbox, and `repobox stack down` to terminate it."
             }
             Self::HostedSecretSourceUnsupported => {
                 "Set `secrets.source: infisical` in the workspace manifest, or drop `--hosted modal` until the Modal runtime can compose your secret source."
@@ -465,9 +479,51 @@ impl StackErrorCode {
         }
     }
 
+    /// The catalog entry carrying this stable code, when there is one.
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|entry| entry.code() == code)
+    }
+
+    /// Recovery guidance for a failure raised while running a caller's own
+    /// command inside a sandbox that is already up.
+    ///
+    /// The catalog suggestions for the sidecar codes were written for
+    /// `stack up`: they tell an agent to clear the record a failed launch left
+    /// behind and then retry the launch. On the `exec` path both halves are
+    /// wrong. Nothing was left behind — the sandbox is live, healthy, and still
+    /// recorded — so `stack down --force` destroys a working stack, and
+    /// `stack up --hosted modal` then answers `hosted_stack_active` or
+    /// `hosted_checkout_lock_held`. That guaranteed-failure loop is exactly the
+    /// class the hosted audit raised, so `exec` answers with its own text and
+    /// says out loud that the sandbox survives its command's failure.
+    pub const fn exec_suggestion(self) -> Option<&'static str> {
+        match self {
+            Self::HostedSidecarTimeout => Some(
+                "The sandbox is still running and still recorded, so do not run `repobox stack down`: raise `REPOBOX_MODAL_EXEC_TIMEOUT_SECONDS` for a command that legitimately needs longer, then re-run `repobox stack exec`.",
+            ),
+            Self::HostedSidecarFailed => Some(
+                "Read the redacted sidecar stderr in the message and fix the reported Modal failure, then re-run `repobox stack exec`; the sandbox is still running and still recorded, so do not run `repobox stack down` to clear it.",
+            ),
+            Self::HostedSdkUnavailable => Some(
+                "Install uv with Python 3.12 so `uv run --with modal --python 3.12` can start the Modal sidecar, then re-run `repobox stack exec`; the sandbox is still running and still recorded, so do not run `repobox stack down` to clear it.",
+            ),
+            _ => None,
+        }
+    }
+
     /// Build the standard Repobox error envelope payload for this code.
     pub fn error(self, message: impl Into<String>) -> RepoboxError {
         RepoboxError::new(self.kind(), self.code(), message).with_suggestion(self.suggestion())
+    }
+
+    /// [`Self::error`] for a failure raised on the hosted `exec` path, carrying
+    /// [`Self::exec_suggestion`] when this code has one.
+    pub fn exec_error(self, message: impl Into<String>) -> RepoboxError {
+        let error = self.error(message);
+        match self.exec_suggestion() {
+            Some(suggestion) => error.with_suggestion(suggestion),
+            None => error,
+        }
     }
 }
 
@@ -680,14 +736,40 @@ mod tests {
                 .contains("`repobox stack down`"),
             "the timeout leaves the sandbox up, so down must be named"
         );
-        assert!(
-            StackErrorCode::HostedNotReadyTimeout
-                .suggestion()
-                .contains("Wave 2"),
-            "hosted logs are not shipped yet and the suggestion must say so"
-        );
+        // ADR 0001 PR5 shipped hosted logs, so the remedy these suggestions
+        // name is a command that now exists. Pin the live command rather than
+        // the absence of the old "lands in Wave 2" prose: a pin satisfiable by
+        // deleting a sentence proves nothing.
         for code in [
             StackErrorCode::HostedNotReadyTimeout,
+            StackErrorCode::HostedSandboxExited,
+            StackErrorCode::HostedOperationUnsupported,
+            StackErrorCode::HostedLogUnavailable,
+        ] {
+            assert!(
+                code.suggestion().contains("`repobox stack logs"),
+                "{} must name the hosted log surface that diagnoses it",
+                code.code()
+            );
+            assert!(
+                !code.suggestion().contains("Wave 2"),
+                "{} still defers a shipped feature to a future wave",
+                code.code()
+            );
+        }
+        // A dead sandbox is a failed operation, not a malformed command.
+        assert_eq!(
+            StackErrorCode::HostedSandboxExited.kind().exit_code(),
+            1,
+            "an exited sandbox is retryable-by-relaunch, not a usage error"
+        );
+        // A source that does not exist *is* a malformed command: the same argv
+        // can never succeed.
+        assert_eq!(StackErrorCode::HostedLogSourceUnknown.kind().exit_code(), 2);
+        assert_eq!(StackErrorCode::HostedLogUnavailable.kind().exit_code(), 1);
+        for code in [
+            StackErrorCode::HostedNotReadyTimeout,
+            StackErrorCode::HostedSandboxExited,
             StackErrorCode::HostedOperationUnsupported,
         ] {
             assert!(
@@ -696,6 +778,83 @@ mod tests {
                 code.code()
             );
         }
+    }
+
+    /// The three sidecar codes `exec` shares with `stack up` must not send an
+    /// agent to tear down the sandbox its command just failed in. The launch
+    /// suggestions say "clear the record and retry the launch", which on this
+    /// path destroys a live stack and then loops into `hosted_stack_active`.
+    #[test]
+    fn exec_failures_never_suggest_tearing_down_the_sandbox_they_ran_in() {
+        for code in [
+            StackErrorCode::HostedSidecarTimeout,
+            StackErrorCode::HostedSidecarFailed,
+            StackErrorCode::HostedSdkUnavailable,
+        ] {
+            let suggestion = code
+                .exec_suggestion()
+                .unwrap_or_else(|| panic!("{} needs an exec suggestion", code.code()));
+            assert_eq!(
+                code.exec_error("boom").suggestion.as_deref(),
+                Some(suggestion),
+                "{} must carry its exec suggestion",
+                code.code()
+            );
+            assert!(
+                suggestion.contains("do not run `repobox stack down`"),
+                "{} must tell an agent not to destroy the live sandbox: {suggestion}",
+                code.code()
+            );
+            assert!(
+                !suggestion.contains("stack down --force"),
+                "{} sends an agent to destroy a live sandbox: {suggestion}",
+                code.code()
+            );
+            assert!(
+                !suggestion.contains("repobox stack up"),
+                "{} loops an agent into hosted_stack_active: {suggestion}",
+                code.code()
+            );
+            assert!(
+                suggestion.contains("repobox stack exec"),
+                "{} must name the command to re-run: {suggestion}",
+                code.code()
+            );
+            assert!(
+                suggestion.contains("still running and still recorded"),
+                "{} must say the sandbox survived: {suggestion}",
+                code.code()
+            );
+            // The launch text is the thing being replaced, so they must differ.
+            assert_ne!(
+                suggestion,
+                code.suggestion(),
+                "{} exec suggestion is the launch suggestion",
+                code.code()
+            );
+        }
+        // Codes that cannot be raised by `exec` keep exactly one suggestion.
+        assert!(
+            StackErrorCode::HostedRestartUnsupported
+                .exec_suggestion()
+                .is_none()
+        );
+        assert!(StackErrorCode::StackNotRunning.exec_suggestion().is_none());
+        assert_eq!(
+            StackErrorCode::StackNotRunning
+                .exec_error("nothing")
+                .suggestion
+                .as_deref(),
+            Some(StackErrorCode::StackNotRunning.suggestion())
+        );
+    }
+
+    #[test]
+    fn every_stable_code_round_trips_through_from_code() {
+        for code in StackErrorCode::ALL {
+            assert_eq!(StackErrorCode::from_code(code.code()), Some(*code));
+        }
+        assert_eq!(StackErrorCode::from_code("hosted_exec_unsupported"), None);
     }
 
     #[test]
