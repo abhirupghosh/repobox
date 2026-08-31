@@ -26,6 +26,13 @@ const DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 10;
 
 const BUDGET_ENV: &str = "REPOBOX_HOSTED_READY_TIMEOUT_SECONDS";
 const INTERVAL_ENV: &str = "REPOBOX_HOSTED_READY_INTERVAL_MILLIS";
+/// Opt out of the launch-time gate entirely. Deliberately an environment
+/// variable and not a flag: `--detach` is the flag every CI invocation already
+/// passes by habit, and overloading it into "skip the readiness proof" is how
+/// the audit's P0 (`exit 0` for a sandbox that never served) comes back.
+const SKIP_GATE_ENV: &str = "REPOBOX_HOSTED_SKIP_READY";
+/// Opt out of the single read-surface probe on `stack status`.
+const STATUS_PROBE_ENV: &str = "REPOBOX_HOSTED_STATUS_PROBE";
 
 /// Transport failure or timeout, reported the way `curl -w '%{http_code}'`
 /// reports it so host probes and product events agree.
@@ -59,15 +66,22 @@ impl ReadyLeg {
 /// How long the gate may wait and how often it may probe.
 #[derive(Clone, Copy, Debug)]
 pub struct ReadyBudget {
+    /// How long *this leg* may wait. One gate can have two legs, so this is
+    /// the whole budget for the first leg and the remainder for the second.
     pub budget: Duration,
+    /// The whole gate's budget, kept for honest reporting: a MinIO leg that
+    /// inherits four seconds of a 2700s gate must not claim the gate was 4s.
+    pub total: Duration,
     pub interval: Duration,
     pub request_timeout: Duration,
 }
 
 impl Default for ReadyBudget {
     fn default() -> Self {
+        let budget = Duration::from_secs(DEFAULT_READY_BUDGET_SECONDS);
         Self {
-            budget: Duration::from_secs(DEFAULT_READY_BUDGET_SECONDS),
+            budget,
+            total: budget,
             interval: Duration::from_millis(DEFAULT_POLL_INTERVAL_MILLIS),
             request_timeout: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECONDS),
         }
@@ -82,6 +96,7 @@ impl ReadyBudget {
         let mut budget = Self::default();
         if let Some(seconds) = read_u64(BUDGET_ENV) {
             budget.budget = Duration::from_secs(seconds);
+            budget.total = budget.budget;
         }
         if let Some(millis) = read_u64(INTERVAL_ENV) {
             budget.interval = Duration::from_millis(millis);
@@ -93,12 +108,46 @@ impl ReadyBudget {
         }
         budget
     }
+
+    /// This leg's share of the gate: whatever is left of `total`.
+    ///
+    /// `total` is untouched, so an exhausted second leg still reports the
+    /// budget the operator actually configured.
+    #[must_use]
+    pub fn remaining_after(mut self, elapsed: Duration) -> Self {
+        self.budget = self.total.saturating_sub(elapsed);
+        self
+    }
+}
+
+/// Whether the operator opted out of the launch-time readiness gate.
+///
+/// `--detach` deliberately does **not** do this: ADR 0001 §11 says a hosted
+/// sandbox "is already detached", so the flag has nothing to change, and the
+/// audit's live P0 repro passed `--detach`. Opting out reports
+/// `readiness: not_checked` — never `ready`.
+pub fn gate_skipped_by_environment() -> bool {
+    read_flag(SKIP_GATE_ENV) == Some(true)
+}
+
+/// Whether `stack status` may spend one host-side probe (default: yes).
+pub fn status_probe_enabled() -> bool {
+    read_flag(STATUS_PROBE_ENV) != Some(false)
 }
 
 fn read_u64(name: &str) -> Option<u64> {
     std::env::var(name)
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
+}
+
+fn read_flag(name: &str) -> Option<bool> {
+    let raw = std::env::var(name).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 /// A host-side HTTP prober. One client is reused for every attempt so the
@@ -159,7 +208,14 @@ pub fn readiness_from_class(class: &str) -> HostedReadiness {
 /// No gateway URL, or a probe client that cannot be built, is `unknown` —
 /// never `ready`, and never `not_ready` (which would assert a live
 /// observation this host did not make).
+///
+/// This is a blocking network call bounded by the per-request timeout (10s by
+/// default), so an unreachable gateway costs one timeout per `stack status`.
+/// `REPOBOX_HOSTED_STATUS_PROBE=0` skips it and reports `not_checked`.
 pub async fn observe_readiness(origin: Option<&str>, leg: ReadyLeg) -> HostedReadiness {
+    if !status_probe_enabled() {
+        return HostedReadiness::NotChecked;
+    }
     let Some(origin) = origin.map(str::trim).filter(|value| !value.is_empty()) else {
         return HostedReadiness::Unknown;
     };
@@ -206,7 +262,8 @@ where
     F: FnMut(u32, &str) -> Result<()>,
 {
     let url = health_url(origin, leg.path());
-    let deadline = tokio::time::Instant::now() + budget.budget;
+    let started = tokio::time::Instant::now();
+    let deadline = started + budget.budget;
     let mut attempt = 0_u32;
     let last_class = loop {
         attempt = attempt.saturating_add(1);
@@ -225,7 +282,11 @@ where
             break class;
         }
     };
-    Err(not_ready_timeout(leg, budget, attempt, &last_class))
+    // The whole gate's elapsed time, not just this leg's: `budget.budget` is
+    // the remainder handed to a second leg, and reporting that would describe
+    // a 45-minute gate as a few seconds.
+    let waited = budget.total.saturating_sub(budget.budget) + started.elapsed();
+    Err(not_ready_timeout(leg, budget, attempt, &last_class, waited))
 }
 
 fn not_ready_timeout(
@@ -233,17 +294,21 @@ fn not_ready_timeout(
     budget: ReadyBudget,
     attempts: u32,
     last_class: &str,
+    waited: Duration,
 ) -> repobox_core::RepoboxError {
     StackErrorCode::HostedNotReadyTimeout.error(format!(
-        "hosted Modal {} never answered HTTP 200 on {} after {attempts} host-side probe(s) over {}s (last class {last_class}); the sandbox is still running and still recorded",
+        "hosted Modal {} never answered HTTP 200 on {} after {attempts} host-side probe(s) over {}s of the {}s readiness budget (last class {last_class}); the sandbox is still running and still recorded",
         leg.label(),
         leg.path(),
-        budget.budget.as_secs(),
+        waited.as_secs(),
+        budget.total.as_secs(),
     ))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::{
         DEFAULT_READY_BUDGET_SECONDS, GATEWAY_HEALTH_PATH, MINIO_HEALTH_PATH, ReadyBudget,
         ReadyLeg, binding_health, class_is_ready, health_url, readiness_from_class,
@@ -310,6 +375,25 @@ mod tests {
         for class in ["000", "502", "503", "404"] {
             assert_eq!(readiness_from_class(class), HostedReadiness::NotReady);
         }
+    }
+
+    #[test]
+    fn a_second_leg_inherits_the_remainder_but_keeps_the_total() {
+        let budget = ReadyBudget::default().remaining_after(Duration::from_secs(600));
+        assert_eq!(budget.budget.as_secs(), 2_100, "the leg gets what is left");
+        assert_eq!(
+            budget.total.as_secs(),
+            2_700,
+            "the gate's own budget is what a timeout must report"
+        );
+
+        let spent = ReadyBudget::default().remaining_after(Duration::from_secs(9_999));
+        assert_eq!(
+            spent.budget,
+            Duration::ZERO,
+            "an exhausted gate must not hand a second leg a fresh budget"
+        );
+        assert_eq!(spent.total.as_secs(), 2_700);
     }
 
     #[test]

@@ -173,9 +173,30 @@ esac
         command
     }
 
-    /// Launch through the stub sidecar. `detach` chooses whether the readiness
-    /// gate runs at all.
-    fn launch(&self, gateway: &str, minio: &str, detach: bool) -> std::process::Output {
+    /// Launch through the stub sidecar with the shipped readiness gate armed.
+    fn launch(&self, gateway: &str, minio: &str) -> std::process::Output {
+        self.launch_with(gateway, minio, &[], false)
+    }
+
+    /// The audit's own live repro argv, which passes `--detach`. Under
+    /// `--hosted modal` that flag is a no-op: the gate still runs.
+    fn launch_detached(&self, gateway: &str, minio: &str) -> std::process::Output {
+        self.launch_with(gateway, minio, &["--detach"], false)
+    }
+
+    /// Opt out of the gate the only way the product allows: an environment
+    /// variable nobody passes by habit. There is no flag for this.
+    fn launch_without_gate(&self, gateway: &str, minio: &str) -> std::process::Output {
+        self.launch_with(gateway, minio, &[], true)
+    }
+
+    fn launch_with(
+        &self,
+        gateway: &str,
+        minio: &str,
+        extra: &[&str],
+        skip_gate: bool,
+    ) -> std::process::Output {
         let sidecar = self.sidecar(gateway, minio);
         let mut command = self.command();
         command
@@ -184,9 +205,10 @@ esac
             // 45-minute cold-boot budget.
             .env("REPOBOX_HOSTED_READY_TIMEOUT_SECONDS", "1")
             .env("REPOBOX_HOSTED_READY_INTERVAL_MILLIS", "50")
-            .args(["stack", "up", "--hosted", "modal", "--local", "postgres"]);
-        if detach {
-            command.arg("--detach");
+            .args(["stack", "up", "--hosted", "modal", "--local", "postgres"])
+            .args(extra);
+        if skip_gate {
+            command.env("REPOBOX_HOSTED_SKIP_READY", "1");
         }
         command
             .args(["--yes", "--json", "--no-input"])
@@ -196,6 +218,10 @@ esac
 
     /// Write a hosted record straight to XDG state, standing in for a launch
     /// this process did not perform.
+    ///
+    /// Deliberately leaves `db_mode` and `ready_at` unset: that is the shape
+    /// every record written by 0.2.0 has, and the shape the read surfaces have
+    /// to stay honest about.
     fn seed_record(&self, gateway: Option<&str>, minio: Option<&str>) -> HostedRecord {
         let workspace_id = Uuid::parse_str(WORKSPACE_ID).unwrap();
         let mut record = HostedRecord::reservation("rbx-seeded", workspace_id, ENVIRONMENT);
@@ -209,6 +235,30 @@ esac
         let path = record_path(&self.paths(), workspace_id, ENVIRONMENT, "seeded-launch");
         write_hosted_record(&path, &record).expect("seed hosted record");
         record
+    }
+
+    /// A record that never became a sandbox: `create` failed after the
+    /// reservation was written, so `sandbox_id` is null and no tunnel exists.
+    /// Nothing reaps these yet, so one can sit in XDG state indefinitely.
+    fn seed_reservation_record(&self) {
+        let workspace_id = Uuid::parse_str(WORKSPACE_ID).unwrap();
+        let record = HostedRecord::reservation("rbx-never-created", workspace_id, ENVIRONMENT);
+        assert!(record.sandbox_id.is_none(), "a reservation has no sandbox");
+        let path = record_path(&self.paths(), workspace_id, ENVIRONMENT, "stranded-launch");
+        write_hosted_record(&path, &record).expect("seed reservation record");
+    }
+
+    /// Rewrite the manifest so Postgres defaults to shared preprod — the real
+    /// Neura shape, and the one mode `--hosted modal` refuses outright.
+    fn use_shared_postgres_manifest(&self) {
+        fs::write(
+            self.path().join("repobox.workspace.yml"),
+            MANIFEST.replace(
+                "  postgres:\n    default_mode: local",
+                "  postgres:\n    default_mode: shared\n    shared: { provider: xata, database: platform, branch: preprod, role: readonly }",
+            ),
+        )
+        .unwrap();
     }
 
     fn hosted_record_count(&self) -> usize {
@@ -256,7 +306,7 @@ fn json_data(output: &std::process::Output) -> Value {
 #[test]
 fn a_hosted_launch_whose_gateway_never_answers_fails_closed_and_keeps_the_record() {
     let fixture = Fixture::new();
-    let output = fixture.launch(DEAD_GATEWAY, DEAD_MINIO, false);
+    let output = fixture.launch(DEAD_GATEWAY, DEAD_MINIO);
 
     assert!(
         !output.status.success(),
@@ -321,13 +371,44 @@ fn a_hosted_launch_whose_gateway_never_answers_fails_closed_and_keeps_the_record
     assert_eq!(fixture.hosted_record_count(), 0);
 }
 
+/// The audit's live P0 repro passed `--detach`, and every CI invocation passes
+/// it by habit. Under `--hosted modal` the sandbox is already detached (ADR
+/// 0001 §11), so the flag must not buy an exit-0 for a sandbox that never
+/// served.
 #[test]
-fn detach_skips_the_gate_and_reports_readiness_not_checked_with_a_real_gateway() {
+fn detach_under_hosted_modal_still_waits_for_readiness_and_fails_closed() {
     let fixture = Fixture::new();
-    let output = fixture.launch(
+    let output = fixture.launch_detached(DEAD_GATEWAY, DEAD_MINIO);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "--detach must not turn a dead sandbox into a successful launch: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        error_envelope(&output)["error"]["code"],
+        "hosted_not_ready_timeout"
+    );
+    let stream = stream(&output);
+    assert!(
+        !events(&stream, "hosted_not_ready").is_empty(),
+        "--detach must still probe from the host"
+    );
+    assert!(
+        stream.iter().all(|envelope| envelope["event"] != "result"),
+        "a failed readiness gate must not emit a success result, detached or not"
+    );
+    // The sandbox is real and billable, so the record stays for `stack down`.
+    assert_eq!(fixture.hosted_record_count(), 1);
+}
+
+#[test]
+fn skipping_the_gate_reports_readiness_not_checked_and_never_ready() {
+    let fixture = Fixture::new();
+    let output = fixture.launch_without_gate(
         "https://gateway.example.modal.host",
         "https://minio.example.modal.host",
-        true,
     );
     assert!(
         output.status.success(),
@@ -338,7 +419,7 @@ fn detach_skips_the_gate_and_reports_readiness_not_checked_with_a_real_gateway()
     let stream = stream(&output);
     assert!(
         events(&stream, "hosted_not_ready").is_empty(),
-        "--detach must not probe"
+        "an opted-out gate must not probe"
     );
     assert!(events(&stream, "hosted_ready").is_empty());
 
@@ -349,7 +430,7 @@ fn detach_skips_the_gate_and_reports_readiness_not_checked_with_a_real_gateway()
     let runtime = &result[0]["runtime"];
     assert_eq!(
         runtime["readiness"], "not_checked",
-        "a detached launch proved nothing and must say so"
+        "a launch that skipped the gate proved nothing and must say so"
     );
     assert_eq!(runtime["driver"], "modal");
     assert_eq!(runtime["location"], "sandbox");
@@ -385,10 +466,9 @@ fn detach_skips_the_gate_and_reports_readiness_not_checked_with_a_real_gateway()
 #[test]
 fn down_terminates_the_stub_sandbox_and_clears_the_record() {
     let fixture = Fixture::new();
-    let up = fixture.launch(
+    let up = fixture.launch_without_gate(
         "https://gateway.example.modal.host",
         "https://minio.example.modal.host",
-        true,
     );
     assert!(up.status.success());
     assert_eq!(fixture.hosted_record_count(), 1);
@@ -462,18 +542,10 @@ fn status_names_the_database_the_launch_baked_not_the_manifest_default() {
     let fixture = Fixture::new();
     // A manifest whose postgres defaults to shared preprod, which
     // `--hosted modal` refuses outright — so status must never report it.
-    fs::write(
-        fixture.path().join("repobox.workspace.yml"),
-        MANIFEST.replace(
-            "  postgres:\n    default_mode: local",
-            "  postgres:\n    default_mode: shared\n    shared: { provider: xata, database: platform, branch: preprod, role: readonly }",
-        ),
-    )
-    .unwrap();
-    let up = fixture.launch(
+    fixture.use_shared_postgres_manifest();
+    let up = fixture.launch_without_gate(
         "https://gateway.example.modal.host",
         "https://minio.example.modal.host",
-        true,
     );
     assert!(
         up.status.success(),
@@ -611,14 +683,153 @@ fn bare_list_reports_a_hosted_sandbox_as_running_without_probing() {
     );
 }
 
+/// Every record 0.2.0 wrote has no `db_mode`, so "absent" must not mean "leave
+/// the manifest default alone" — the real Neura manifest defaults Postgres
+/// to shared preprod, and `--hosted modal` refuses shared Postgres outright.
 #[test]
-fn logs_and_restart_refuse_honestly_instead_of_denying_the_sandbox_exists() {
+fn status_never_reports_shared_postgres_for_a_record_written_before_db_mode_shipped() {
+    let fixture = Fixture::new();
+    fixture.use_shared_postgres_manifest();
+    let record = fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+    assert!(
+        record.db_mode.is_none(),
+        "this test only means anything for a record with no db_mode"
+    );
+
+    let output = fixture
+        .command()
+        .env("REPOBOX_HOSTED_STATUS_PROBE", "0")
+        .args(["stack", "status", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let data = json_data(&output);
+    let postgres = data["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "postgres")
+        .expect("postgres row");
+    assert_eq!(
+        postgres["mode"], "local",
+        "a hosted record can never mean shared postgres; reporting it names preprod"
+    );
+    assert_eq!(postgres["mode_source"], "guard");
+    assert!(
+        data["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["mode"] != "shared"),
+        "no hosted row may resolve `shared`; that is the preprod data plane"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("staging.example.com"),
+        "a hosted status envelope must never advertise live preprod"
+    );
+}
+
+/// A record written before `create` succeeded proves no sandbox. Treating the
+/// file's existence as a live stack reports `running: true` for something that
+/// never existed and, worse, shadows a live *local* stack in this workspace
+/// for as long as the stranded record sits there (nothing reaps it yet).
+#[test]
+fn a_reservation_that_never_became_a_sandbox_does_not_shadow_the_local_stack() {
+    let fixture = Fixture::new();
+    fixture.seed_reservation_record();
+
+    let list = fixture
+        .command()
+        .args(["stack", "list", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(list.status.success());
+    let data = json_data(&list);
+    assert_eq!(
+        data["running"], false,
+        "a reservation is not a running sandbox"
+    );
+    assert!(
+        data["runtime"].is_null(),
+        "there is no hosted runtime to report: {}",
+        data["runtime"]
+    );
+
+    // logs/restart/exec must fall through to the local path rather than claim
+    // a hosted sandbox exists.
+    for argv in [
+        vec!["stack", "logs", "--json", "--no-input"],
+        vec!["stack", "restart", "api", "--json", "--no-input"],
+        vec!["stack", "exec", "--json", "--no-input", "--", "true"],
+    ] {
+        let output = fixture.command().args(&argv).output().unwrap();
+        assert!(!output.status.success(), "{argv:?} has no stack to act on");
+        let error = error_envelope(&output);
+        assert_ne!(
+            error["error"]["code"], "hosted_operation_unsupported",
+            "{argv:?} must not name a sandbox that was never created"
+        );
+    }
+
+    let status = fixture
+        .command()
+        .args(["stack", "status", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        error_envelope(&status)["error"]["code"],
+        "stack_not_running",
+        "with no sandbox and no local stack, status is the ordinary cold answer"
+    );
+}
+
+/// `stack status` spends one host-side probe, which costs a full request
+/// timeout against an unreachable gateway. Agents that poll can turn it off.
+#[test]
+fn the_status_probe_can_be_disabled_and_then_claims_nothing() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    let output = fixture
+        .command()
+        .env("REPOBOX_HOSTED_STATUS_PROBE", "0")
+        .args(["stack", "status", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let data = json_data(&output);
+    assert_eq!(
+        data["runtime"]["readiness"], "not_checked",
+        "an unprobed status must not claim an observation"
+    );
+    let api = data["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "api")
+        .expect("api row");
+    assert_eq!(api["health_state"], "unknown");
+}
+
+#[test]
+fn logs_restart_and_exec_refuse_honestly_instead_of_denying_the_sandbox_exists() {
     let fixture = Fixture::new();
     fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
 
     for argv in [
         vec!["stack", "logs", "--json", "--no-input"],
         vec!["stack", "restart", "api", "--json", "--no-input"],
+        // `exec` matters most: without the guard it runs the command on the
+        // host against this workspace's shared preprod environment.
+        vec!["stack", "exec", "--json", "--no-input", "--", "true"],
     ] {
         let output = fixture.command().args(&argv).output().unwrap();
         assert_eq!(

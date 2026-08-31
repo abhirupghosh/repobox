@@ -840,11 +840,13 @@ fn hosted_modal_runtime(context: &WorkspaceContext, environment: &str) -> ModalR
 const HOSTED_SECRET_BUNDLE_FILE_ENV: &str = "REPOBOX_MODAL_SECRET_BUNDLE_FILE";
 const HOSTED_FRONTEND_ROOT_ENV: &str = "NEURA_MODAL_FRONTEND_ROOT";
 
+/// `--detach` is not a parameter here: a Modal sandbox is detached by
+/// construction (ADR 0001 §11), so the flag has nothing to change and must not
+/// become a readiness opt-out.
 async fn launch_hosted_modal_stub(
     output: &Output,
     context: &WorkspaceContext,
     table: &BindingTable,
-    detach: bool,
     cancellation: &OperationCancellation,
 ) -> Result<()> {
     ensure_hosted_start_script(&context.workspace_root)?;
@@ -935,7 +937,7 @@ async fn launch_hosted_modal_stub(
             )?;
         }
     }
-    let readiness = gate_hosted_readiness(output, &mut launch, detach, cancellation).await?;
+    let readiness = gate_hosted_readiness(output, &mut launch, cancellation).await?;
     let mut result = table;
     result.hosted_runtime_observed =
         Some(hosted_runtime_info_from_record(&launch.record, readiness));
@@ -963,15 +965,18 @@ async fn launch_hosted_modal_stub(
 /// `hosted_not_ready_timeout` with the record left on disk so `stack down`
 /// can still clean up.
 ///
-/// `--detach` opts out of the wait, and then says so: the result carries
-/// `readiness: "not_checked"`, never anything that implies the stack is up.
+/// `--detach` does **not** opt out. ADR 0001 §11 makes the flag a no-op for a
+/// hosted stack ("`start()` always results in a detached Modal sandbox …
+/// `--detach` does not change the sandbox"), and the audit's live P0 repro
+/// passed `--detach` — so honouring it here would hand every CI invocation the
+/// exit-0-for-a-dead-sandbox bug back. The only opt-out is
+/// `REPOBOX_HOSTED_SKIP_READY=1`, which reports `not_checked`, never `ready`.
 async fn gate_hosted_readiness(
     output: &Output,
     launch: &mut repobox_runtime_modal::HostedLaunch,
-    detach: bool,
     cancellation: &OperationCancellation,
 ) -> Result<HostedReadiness> {
-    if detach {
+    if repobox_runtime_modal::gate_skipped_by_environment() {
         return Ok(HostedReadiness::NotChecked);
     }
     let Some(gateway) = launch.record.gateway_url().map(str::to_owned) else {
@@ -987,8 +992,7 @@ async fn gate_hosted_readiness(
     // full cold-boot budgets back to back.
     let started = std::time::Instant::now();
     for (leg, origin) in legs {
-        let mut budget = budget;
-        budget.budget = budget.budget.saturating_sub(started.elapsed());
+        let budget = budget.remaining_after(started.elapsed());
         let attempts = wait_until_ready(&probe, leg, &origin, budget, |attempt, class| {
             cancellation.check()?;
             output.stream(
@@ -1009,25 +1013,57 @@ async fn gate_hosted_readiness(
                 "attempt": attempts,
             }),
         )?;
+        // Remember that this launch served at least once, so a later non-200
+        // on `stack status` reads as unhealthy rather than still-starting.
+        // Stamped as soon as the gateway serves: a launch whose MinIO leg then
+        // times out has still been observed serving, and reporting `starting`
+        // for it would understate a stack that regressed.
+        if leg == ReadyLeg::Gateway {
+            mark_hosted_record_ready(&launch.record_path, &mut launch.record)?;
+        }
     }
-    // Remember that this launch served at least once, so a later non-200 on
-    // `stack status` reads as unhealthy rather than still-starting.
-    mark_hosted_record_ready(&launch.record_path, &mut launch.record)?;
     Ok(HostedReadiness::Ready)
 }
 
-/// The newest hosted launch record for this workspace and environment.
+/// The newest hosted launch record for this workspace and environment that
+/// proves a sandbox was actually created.
 ///
 /// This is the seam the audit found broken: Phase C writes hosted records,
 /// Phase A's read surfaces only ever opened `stack/state.json`, so a live,
 /// billed sandbox was invisible to `status`, `url`, `list`, `logs`, and
 /// `restart` — each answering `stack_not_running` with a suggestion that
 /// loops an agent into `hosted_checkout_lock_held`.
+///
+/// The discriminator is `sandbox_id`, the same proof
+/// `terminate_response_proves_identity` demands before deleting a record. A
+/// reservation-only record — written before `create`, stranded when `create`
+/// fails — proves no sandbox, so answering `running: true` from it would be
+/// the same class of lie as the launch that exited 0 for a dead sandbox, and
+/// it would shadow a live *local* stack in this workspace forever. Those
+/// records fall through to the local path. Teardown is unaffected:
+/// `terminate_stub` walks every record on disk, proven or not.
 fn hosted_record_for(
     context: &WorkspaceContext,
     environment: &str,
 ) -> Result<Option<HostedRecord>> {
-    hosted_modal_runtime(context, environment).latest_record()
+    Ok(hosted_modal_runtime(context, environment)
+        .records()?
+        .into_iter()
+        .find(hosted_record_proves_a_sandbox))
+}
+
+/// Whether a hosted record is evidence of a sandbox that was really created.
+///
+/// Expiry is deliberately *not* part of this test: nothing reaps hosted
+/// sandboxes yet, so an expired record can still describe a live, billed
+/// sandbox. Dropping it would hide that sandbox from every read surface while
+/// its checkout lock stayed held. `stack status` reports what a probe proves
+/// instead.
+fn hosted_record_proves_a_sandbox(record: &HostedRecord) -> bool {
+    record
+        .sandbox_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
 }
 
 /// The URL map ADR 0001 §5 promises for a hosted stack.
@@ -1061,18 +1097,19 @@ fn hosted_operation_unsupported(verb: &str) -> RepoboxError {
 
 /// Report the database this hosted launch really baked, not the manifest default.
 ///
-/// `--hosted modal` refuses shared Postgres, so a status rebuilt from manifest
-/// defaults would name preprod for a stack whose database is either in the
-/// sandbox (`postgres`) or a host Xata branch (`xata`).
+/// `--hosted modal` refuses shared Postgres outright
+/// (`hosted_shared_postgres_refused`), so a hosted record can never
+/// legitimately mean shared: the database is either in the sandbox
+/// (`postgres`) or a host Xata branch (`xata`). A status rebuilt from manifest
+/// defaults would otherwise name preprod.
+///
+/// A record with no `db_mode` — every record written before the field shipped —
+/// therefore resolves to the in-sandbox server rather than leaving the manifest
+/// default in place. Absent evidence must not be able to name production.
 fn apply_hosted_postgres_mode(table: &mut BindingTable, db_mode: Option<&str>) {
-    let Some(mode) = db_mode.map(|mode| {
-        if mode == "xata" {
-            BindingMode::Branch
-        } else {
-            BindingMode::Local
-        }
-    }) else {
-        return;
+    let mode = match db_mode {
+        Some("xata") => BindingMode::Branch,
+        _ => BindingMode::Local,
     };
     for binding in &mut table.bindings {
         if binding.wire.name == "postgres" && binding.wire.mode != BindingMode::Off {
@@ -1256,8 +1293,11 @@ async fn terminate_hosted_modal_stub(
         } else {
             "hosted Modal sandbox terminated"
         },
+        // No `--detach`: it buys nothing under `--hosted modal` (the sandbox is
+        // detached either way) and suggesting it implies a fire-and-forget
+        // launch that no longer exists.
         Some(format!(
-            "repobox stack up --hosted modal --environment {environment} --detach --yes"
+            "repobox stack up --hosted modal --environment {environment} --yes"
         )),
         Some("relaunch the hosted Modal stub".to_owned()),
     )
@@ -8383,14 +8423,9 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 );
             }
             if hosted_runtime == Some(HostedRuntimeSelector::Modal) {
-                return launch_hosted_modal_stub(
-                    output,
-                    &context,
-                    &table,
-                    args.detach,
-                    cancellation,
-                )
-                .await;
+                // `args.detach` is deliberately not forwarded: the sandbox is
+                // already detached, and the readiness gate runs either way.
+                return launch_hosted_modal_stub(output, &context, &table, cancellation).await;
             }
             let state_path = stack_state_path(&context, &table.environment);
             ensure_process_lifecycle_supported()?;
@@ -8897,6 +8932,13 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 cli.dry_run,
             )
             .await?;
+            // Same refusal as `logs` and `restart`, for the same reason and
+            // with more at stake: without it, `stack exec` silently runs the
+            // command on the *host*, against this workspace's shared preprod
+            // environment, while the stack the agent means lives in a sandbox.
+            if hosted_record_for(&context, &environment)?.is_some() {
+                return Err(hosted_operation_unsupported("exec"));
+            }
             let table = resolve_modes(
                 &context.config,
                 &environment,

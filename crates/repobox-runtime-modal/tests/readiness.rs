@@ -82,8 +82,10 @@ impl Gateway {
 }
 
 fn fast_budget(budget_millis: u64) -> ReadyBudget {
+    let budget = Duration::from_millis(budget_millis);
     ReadyBudget {
-        budget: Duration::from_millis(budget_millis),
+        budget,
+        total: budget,
         interval: Duration::from_millis(10),
         request_timeout: Duration::from_secs(5),
     }
@@ -192,6 +194,33 @@ async fn a_dead_gateway_reports_000_and_never_ready() {
 
     assert_eq!(error.code, StackErrorCode::HostedNotReadyTimeout.code());
     assert!(observed.iter().all(|class| class == "000"), "{observed:?}");
+}
+
+/// A second leg inherits whatever is left of the gate, so reporting *its*
+/// remainder as the budget describes a 45-minute wait as a few milliseconds.
+#[tokio::test]
+async fn a_second_leg_reports_the_whole_gate_budget_not_its_remainder() {
+    let minio = Gateway::script(vec![Answer::Status(502)]).await;
+    let budget = ReadyBudget {
+        total: Duration::from_secs(2_700),
+        ..fast_budget(120)
+    };
+    let error = wait_until_ready(&probe(), ReadyLeg::Minio, &minio.origin, budget, |_, _| {
+        Ok(())
+    })
+    .await
+    .expect_err("a leg that never serves must not report success");
+
+    assert!(
+        error.message.contains("of the 2700s readiness budget"),
+        "the whole gate's budget must be reported: {}",
+        error.message
+    );
+    assert!(
+        !error.message.contains("over 0s"),
+        "the elapsed wait must count the legs that ran before this one: {}",
+        error.message
+    );
 }
 
 #[tokio::test]
