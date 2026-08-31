@@ -10,6 +10,7 @@ mod supervisor;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use repobox_core::Result;
@@ -21,7 +22,10 @@ use uuid::Uuid;
 use allowlist::HostedSecretFile;
 use lock::{CheckoutLock, CheckoutLockRelease};
 use record::{delete_hosted_record, list_hosted_records};
-use sidecar::{IDLE_TIMEOUT_SECONDS, TTL_SECONDS, invoke, invoke_with_secret_file};
+use sidecar::{
+    IDLE_TIMEOUT_SECONDS, TTL_SECONDS, invoke, invoke_with_secret_file, invoke_within,
+    sidecar_deadline, status_liveness_deadline,
+};
 
 // `write_hosted_secret_file` is deliberately **not** re-exported: it accepts
 // the launcher-owned control names, so "a vault name can never be a control
@@ -291,7 +295,27 @@ impl ModalRuntime {
     /// a worse lie than the one it exists to prevent. A record with no
     /// `sandbox_id` describes a reservation rather than a sandbox and is
     /// [`Liveness::NotChecked`] — there is nothing to poll.
+    ///
+    /// This is the **launch-path** poll and runs under the ordinary
+    /// control-plane deadline: `stack up` is already waiting on a readiness
+    /// budget measured in minutes. A read surface must use
+    /// [`Self::observe_sandbox_liveness_for_status`] instead.
     pub async fn observe_sandbox_liveness(&self, record: &HostedRecord) -> Liveness {
+        self.poll_liveness(record, sidecar_deadline("poll")).await
+    }
+
+    /// The same poll under a read surface's short ceiling.
+    ///
+    /// `stack status` was a bounded read before liveness existed — one HTTP
+    /// probe, one 10s request timeout — and it stays one. A poll that does not
+    /// answer inside [`status_liveness_deadline`] is [`Liveness::Unknown`],
+    /// which is exactly what an unmade observation means, rather than a status
+    /// call that blocks for the launch-path budget.
+    pub async fn observe_sandbox_liveness_for_status(&self, record: &HostedRecord) -> Liveness {
+        self.poll_liveness(record, status_liveness_deadline()).await
+    }
+
+    async fn poll_liveness(&self, record: &HostedRecord, deadline: Duration) -> Liveness {
         let Some(sandbox_id) = record
             .sandbox_id
             .as_deref()
@@ -300,7 +324,13 @@ impl ModalRuntime {
         else {
             return Liveness::NotChecked;
         };
-        match invoke("poll", &serde_json::json!({ "sandbox_id": sandbox_id })).await {
+        match invoke_within(
+            "poll",
+            &serde_json::json!({ "sandbox_id": sandbox_id }),
+            deadline,
+        )
+        .await
+        {
             Ok(response) => liveness_from_poll(&response),
             Err(error) => Liveness::Unknown {
                 reason: bounded_reason(&error.message),

@@ -664,6 +664,18 @@ fn hosted_liveness_is_documented_as_distinct_from_readiness() {
         ),
         "status must document that an exited sandbox is unhealthy, not starting"
     );
+    // The cost of the poll, quantified. "dearer than the HTTP probe" is not a
+    // budget; a read surface has to name its ceiling.
+    assert!(
+        flowed.contains("the poll runs under a 15s ceiling of its own"),
+        "the status liveness poll's ceiling must be documented next to the 10s HTTP figure"
+    );
+    assert!(
+        flowed.contains(
+            "the worst case for a hosted `stack status` is one 10s HTTP request timeout plus one 15s poll"
+        ),
+        "the worst case for a hosted stack status must be stated"
+    );
 }
 
 /// ADR 0001 PR5. The pins here assert the **live** behaviour — the source
@@ -688,23 +700,10 @@ fn hosted_log_streaming_is_documented_end_to_end() {
         "the rejected alternative must be documented, not implied"
     );
     // Every source an agent may pass, and the alias table.
-    for source in [
-        "`alembic`",
-        "`api`",
-        "`frontend`",
-        "`frontend-build`",
-        "`minio`",
-        "`nginx`",
-        "`nginx-access`",
-        "`postgres`",
-        "`seed`",
-        "`supervisor`",
-        "`temporal`",
-        "`temporal-worker`",
-    ] {
+    for (source, _) in repobox_runtime_modal::HOSTED_LOG_SOURCES {
         assert!(
-            contract.contains(source),
-            "the hosted log source {source} must be documented"
+            contract.contains(&format!("`{source}`")),
+            "the hosted log source `{source}` must be documented"
         );
     }
     assert!(
@@ -724,17 +723,36 @@ fn hosted_log_streaming_is_documented_end_to_end() {
     );
     assert!(contract.contains("`hosted_log_eof`"));
     assert!(
-        contract.contains("{binding, source, lines, exit_code, reason}"),
+        contract.contains("{binding, source, lines, stream_errors, exit_code, reason}"),
         "the hosted_log_eof payload must be documented field by field"
+    );
+    assert!(
+        flowed.contains("`hosted_log` also carries an additive `source`"),
+        "the joinable key between the two log events must be documented"
     );
     // The redaction guarantee, stated as a guarantee.
     assert!(
-        flowed.contains("**Every line is redacted** by the same two-layer redactor"),
-        "the redaction claim must be explicit and name the shared redactor"
+        flowed.contains("**Every line is redacted**, by name-adjacency and by shape"),
+        "the redaction claim must be explicit and say how it works"
     );
     assert!(
         flowed.contains("[redacted: line named a secret]"),
         "the whole-line replacement must be documented verbatim"
+    );
+    // …and the limit of it, in the same place. A guarantee stated without its
+    // boundary is the failure this pin exists to stop: the shape redactor
+    // cannot see a credential it was never handed the value of.
+    assert!(
+        flowed.contains("This is a *shape* redactor, not a literal-value one"),
+        "the redaction guarantee must state what it does not cover"
+    );
+    assert!(
+        flowed.contains("any bare 32+ character alphanumeric value"),
+        "the rule that catches the launcher's own generated credentials must be documented"
+    );
+    assert!(
+        flowed.contains("Merely *naming* a secret does not delete a line"),
+        "the contract must say the supervisor's own diagnostics survive"
     );
     // Honest EOF.
     assert!(
