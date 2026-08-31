@@ -1,0 +1,55 @@
+name: Golden dogfood gate
+
+# The offline half of docs/golden-dogfood.md. Items 1-6 are live: they need the
+# Modal control plane, a declared Infisical secret source, three checked-out
+# platform worktrees on one machine, and they bill for five sandboxes per run.
+# None of that belongs on a schedule, so this workflow runs only what needs no
+# credential: shellcheck, `bash -n`, and the gate's own --self-test (verdict
+# grammar, leak scanner, and the --dry-run path against a synthetic worktree).
+
+on:
+  schedule:
+    - cron: '41 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  REPOBOX_NO_UPDATE_CHECK: "1"
+
+jobs:
+  offline:
+    name: Lint and self-test the gate
+    runs-on: ubuntu-latest
+    # One repository variable gates the cron, matching the pattern
+    # abhirupghosh/platform's sandbox-reaper.yml uses:
+    #   REPOBOX_GOLDEN_DOGFOOD_ENABLED == 'true' -> the weekly run may happen.
+    # It is not set, so the schedule is inert; `workflow_dispatch` always runs.
+    # Setting the variable is a human action through the organisation's secret
+    # pipeline, not something an agent does from a session.
+    if: ${{ github.event_name != 'schedule' || vars.REPOBOX_GOLDEN_DOGFOOD_ENABLED == 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master (toolchain 1.97.1)
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - name: Install shell tooling
+        run: sudo apt-get update && sudo apt-get install --yes jq shellcheck
+      - name: Lint the gate
+        run: |
+          bash -n scripts/golden-dogfood.sh
+          shellcheck scripts/golden-dogfood.sh
+      - name: Build a stack-capable binary
+        # Without one the self-test honestly skips its --dry-run leg, which is
+        # the half that exercises argument and preflight handling end to end.
+        run: cargo build --locked --package repobox
+      - name: Self-test the gate
+        # Exit 3 is "nothing failed, but a leg did not run". That is a red build
+        # here on purpose: this job exists to run every leg, so a skip means the
+        # build step above did not produce what the self-test needed.
+        run: scripts/golden-dogfood.sh --self-test

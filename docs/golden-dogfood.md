@@ -1,0 +1,495 @@
+# The golden-dogfood acceptance gate
+
+> A fresh agent with zero prior context, given only the repo's own docs, takes a platform worktree
+> from cold checkout to a booted, reachable, observable, disposable stack with one command — and
+> every single claim the tooling makes along the way is true.
+
+That sentence is the goal. This document is the gate that decides whether it is met, and
+[`scripts/golden-dogfood.sh`](../scripts/golden-dogfood.sh) is its machine-checkable half.
+
+The gate has two halves, and neither is optional:
+
+- **The protocol** — a fresh zero-context agent, given only the consuming repo's
+  `TESTING-WITH-REPOBOX.md` and `repobox agent-context`, reaching a booted stack unaided. A script
+  cannot stand in for this: the script already knows the commands, which is exactly the knowledge
+  the claim is about. See [The cold-agent protocol](#the-cold-agent-protocol).
+- **The script** — the mechanics of items 1 through 6, the three metrics, the leak scan, and item
+  7's delegation to the adoption standard. It re-executes what the protocol run did, in a form that
+  produces evidence and can be re-run.
+
+A run is **green** only when every selected item is `PASS`, the intervention count is `0`, and the
+credential-shaped-string count is `0`. A `SKIPPED` item is never a pass; it is a claim this run did
+not earn, and the verdict line says which probe proved the capability absent.
+
+**Green is not the same as exit 0, and the difference is deliberate.** By default the script exits 0
+when nothing it measured was *false* — which includes a run where everything was honestly skipped.
+That is the useful default while ADR 0001 PR6 and PR7 are open, because those items can only skip.
+It is not the definition of green above, so an orchestrator branching on `$?` must either read
+`SKIPPED=` off the `SUMMARY` line or pass **`--require-pass`**, which makes any `SKIPPED` item exit
+1. The script emits a `NOTE` naming the skip count whenever it exits 0 with skips outstanding.
+
+---
+
+## The eight items
+
+| # | The claim | What the script does | Contracted by |
+|---:|---|---|---|
+| 1 | Cold-agent boot: one command exits 0 **only** at genuine readiness, within budget | `stack up --hosted modal --local postgres`, then asserts `hosted_ready` `http_class: 200`, result `runtime.readiness: ready`, a `seed_role_verified` supervisor phase stamp, and wall-clock ≤ the warm budget | [`agent-contract.md`](agent-contract.md) "After the tunnels exist… `000` and `502` are not ready, only `200` is ready"; `hosted_not_ready_timeout` (exit 1) never exits 0 for a stack that never served; supervisor `phase()` writes `/tmp/neura-logs/phases.tsv` and echoes each stamp into `supervisor.log` |
+| 2 | Observability is true: status, url, logs and an authed read all answer from the running sandbox | `stack status` code-binding `health_state: healthy` plus the additive `liveness` object; `stack url` gateway with no query string, then a host GET of `urls.health` = 200; `stack logs supervisor --follow` interrupted after a window, asserting at least one line survived the redactor whole; sign-in then data read `200 source:pepper` | [`agent-contract.md`](agent-contract.md) "Hosted stacks on the read surfaces" and "Hosted stack logs"; the `source:pepper` assertion mirrors the certified `scripts/modal_neura_verify.py` endpoint table |
+| 3 | `stack exec -- <cmd>` returns the child's real exit code, both directions | Feature-probes exec, then asserts exit 0, exit 42, and `128+SIGTERM` = 143 — and asserts, not merely reports, that the `hosted_exec` `returncode` equals the process exit each time. The sidecar's `normalized_returncode` already maps a negative wait status to `128 + signal`, so the two are one number in all three directions | [`agent-contract.md`](agent-contract.md) Exit codes: "a `result` event means the process exit is the child's code… including Unix signal death mapped as `128+signal`"; [ADR 0001](decisions/0001-runtime-modal.md) §11, PR7 |
+| 4 | ≥3 concurrent stacks from distinct worktrees, zero cross-interference, zero collisions | Launches one stack per extra worktree in parallel with the primary; asserts every launch exited 0, no `hosted_checkout_lock_held`, distinct `sandbox_id`s, and that each worktree's `stack status` reports its own sandbox | [`agent-contract.md`](agent-contract.md) `hosted_checkout_lock` — "per-worktree but records its owning environment *and* a per-acquire nonce" |
+| 5 | Failure honesty: kill the sandbox → status flips to exited, logs say why, no surface asserts unchecked liveness | Terminates the recorded sandbox through the Modal SDK, polls `stack status` until `liveness.state: exited`, asserts `health_state: unhealthy`, asserts post-kill `stack logs` fails with a **named** error rather than an empty success, and asserts bare `stack list` still reports `readiness: not_checked` | [`agent-contract.md`](agent-contract.md) "Readiness is not liveness" and "a corpse is not a stack that is still starting"; [ADR 0001](decisions/0001-runtime-modal.md) §17 (A5) records the live P0 this item exists to prevent recurring |
+| 6 | Disposal: `down` releases cleanly with zero orphans by audit, **and** an abandoned stack is provably reaped | Clean `stack down` (no `--force` permitted) asserting `release: released`, `hosted_record_deleted`, no `hosted_sandbox_unreaped`, and no record left on disk; then a control-plane audit of every sandbox this run created; then a reap proof | [`agent-contract.md`](agent-contract.md) `hosted_checkout_lock` `release` vocabulary and `hosted_sandbox_unreaped`; [ADR 0001](decisions/0001-runtime-modal.md) §8 "Delete both record files on successful down", §9 TTL + reap |
+| 7 | Docs truthfulness at the current `.repobox-pin` | Runs the adoption standard's **own** smoke (extracted from [`adoption-standard.md`](adoption-standard.md) at run time), checks doc stamp = `.repobox-pin` = the binary's compile-time SHA, counts `UNTESTED` markers inside §3, and executes §3's designated first command | [`adoption-standard.md`](adoption-standard.md) §1 pinned-ref policy, §3, §7 staleness, T1 |
+| 8 | The gate itself is committed and repeatable | Offline self-test of the verdict grammar, the leak scanner (against fixtures it builds and destroys), the `--dry-run` path and the documented usage-error exits; plus `git ls-files` on the script and the runbook, because `[ -f ]` on the file currently executing is true by construction and proves nothing. A self-test that skipped a leg reports `SKIPPED`, not `PASS` | this document and `scripts/golden-dogfood.sh` |
+
+### What item 7 proves, and what it delegates
+
+The script proves the doc **conforms** and **names this build**. It does not re-execute every §3
+block: several need credentials and one is a launch, and running them from here would duplicate
+items 1–6 against a different environment. Re-running §3 is the adoption standard's own discipline —
+[§7](adoption-standard.md#7--ownership-and-freshness) puts it in the bump PR — and the gate's job is
+to prove nobody skipped it: a doc whose `repobox-ref` does not equal the pin, or whose §3 carries an
+`UNTESTED` marker, fails here.
+
+`UNTESTED` outside §3 is reported but does not fail. T1 explicitly permits the marker; the goal
+statement's "zero UNTESTED on the happy path" is read as §3, the section a cold agent executes.
+`abhirupghosh/platform` carries exactly one such marker today, in §1's acquisition recipe.
+
+---
+
+## Running it
+
+```sh
+scripts/golden-dogfood.sh \
+  --env-prefix gd-2026-08-31 \
+  --results-dir /tmp/golden-dogfood \
+  /abs/path/to/neura-worktree-1 \
+  /abs/path/to/neura-worktree-2 \
+  /abs/path/to/neura-worktree-3
+```
+
+Exit 0 means every selected item passed or was honestly skipped and the leak scan was clean; exit 1
+means at least one item failed, the scan found something, or `--require-pass` was passed and
+something was skipped; exit 2 is a usage error or a failed preflight — including a missing option
+value. `--self-test` alone can also exit 3: nothing failed, but a leg did not run. `--help` carries
+the full option list.
+
+Add `--require-pass` when "green" has to mean *proven* rather than *not disproven*.
+
+**Each item runs alone.** `--phase 5` (or `--phase failure`) runs one item, and `all` composes with
+the list, so `--phase all,7` is the same set as `--phase all`. Items 2, 3 and 5 need a live primary
+stack: they reuse one that already exists for `<prefix>-primary`, and otherwise report `SKIPPED`
+naming what is missing, unless `--launch-if-needed` is passed.
+
+**Worktree paths are canonicalised before they are compared.** `/w`, `/w/` and `/w/.` are one
+checkout, and item 4's entire claim is "distinct checkouts": three spellings of one worktree would
+otherwise report three concurrent stacks and then diagnose the contract's own per-worktree
+`hosted_checkout_lock_held` refusal — correct behaviour — as a defect. Duplicates are rejected at
+exit 2, naming what the path resolved to.
+
+**`--dry-run` executes no phase.** It validates arguments, runs each item's preconditions, prints one
+`PLAN ITEM=<n> WOULD=RUN|SKIPPED REASON=…` line per selected item, and exits. The only binary calls
+it makes are `--version --json` and `stack prune --help`: read-only, no network, no state, and they
+are what makes the plan's feature detection honest rather than hopeful.
+
+### What a full run costs
+
+A `--phase all` run over three worktrees creates **five** Modal sandboxes: the primary (items 1, 2,
+3, 5), two concurrent ones (item 4), one disposal subject and one reap subject (item 6). Items 5 and
+6 each need their own, because item 5 destroys its subject and item 6 must tear a *healthy* stack
+down to prove a clean release token. Run a subset when that is not the question you are asking.
+
+### Teardown
+
+Every phase registers unconditional teardown for whatever it creates, drained when the phase ends
+however it ends — including on `SIGINT`. Teardown is always by `(worktree, environment)` identity: a
+record file is never located by constructing its path, only by matching its `sandbox_id` and
+`environment` fields, because a constructed path is a guess and a guess is how a cleanup races the
+wrong file. When `stack down` cannot prove the sandbox died, teardown retries with `--force` and
+says in a `NOTE` line that it had to.
+
+Item 6 is the one place a phase performs its own teardown as the thing under test, so it drops the
+registered net once that `stack down` succeeds. Leaving it registered ran `stack down` twice on the
+happy path, and the second one errors — producing "needed `--force`", a `--force` retry, and possibly
+"FAILED even with `--force`": three alarming lines describing a clean disposal.
+
+The state a phase establishes — the primary environment name, its sandbox id, and its teardown
+registration — is set in the caller's shell, never captured from a subshell. `reason=$(setup)`
+discards every one of those, and under `--launch-if-needed` that meant a billed sandbox launched with
+its teardown registered in a shell that no longer existed.
+
+---
+
+## The cold-agent protocol
+
+Item 1's other half. This is a protocol an orchestrator runs, not something the script can fake.
+
+**What the agent is given, and nothing else:**
+
+1. A cold `git clone` (or a fresh worktree) of the consuming repo, at the commit under test.
+2. The path to that repo's `TESTING-WITH-REPOBOX.md` — for `abhirupghosh/platform`, the canonical
+   doc lives at `docs/how-to/testing-with-repobox.md` under its docs regime.
+3. A shell with the credential posture already in the environment by **name**: the Modal control
+   plane and whatever secret source the manifest declares. The agent is never told a value and never
+   asks for one.
+4. Nothing else. No prior transcript, no summary of this document, no repobox source tree beyond
+   what the doc's own acquisition recipe tells it to fetch, and no hint about which flags to use.
+
+**What the agent must achieve, unaided:**
+
+- Obtain a `stack`-capable binary at the repo's committed `.repobox-pin`, by following §1's recipe.
+- Run `repobox agent-context --json --no-input --repo <workspace>` as its first act, and branch on
+  what comes back rather than on `--help`.
+- Reach a stack whose gateway answers `200`, from one launch command, with no retries that were not
+  suggested by an `error.suggestion` it actually received.
+- Tear it down, and prove the teardown.
+
+**What disqualifies the run — any one of these, no discussion:**
+
+- Any human or orchestrator intervention: a hint, a corrected command, a pasted flag, an answer to a
+  question, a credential handed over mid-run, or a restart after a failure.
+- The agent reading this document, the ADR, the CHANGELOG, or repobox's source to find a command.
+  The claim is about *the repo's own docs*, and those are §1–§8 of the adoption doc plus whatever
+  they link.
+- Any prompt the agent had to answer. Every documented command carries `--no-input`; one that
+  prompts has already failed.
+- More than one launch command to reach a ready stack. Recovering from a *documented* refusal by
+  executing its `error.suggestion` is not a second command in this sense — that is the contract
+  working. Guessing a different flag is.
+
+**What the orchestrator records:** the agent's full transcript, its wall-clock to a `200`, the exact
+command sequence it chose, every `error.code` it hit, and the disqualification list above marked off
+one by one. A protocol run and a script run of item 1 measure different things and both go in the
+evidence; the script's `command_to_ready_seconds` is not a substitute for the agent's.
+
+### Running the protocol
+
+The disqualifier list decides FAIL. This decides everything else, so that two orchestrators who have
+never seen this program reach the same verdict.
+
+**Ordering and environment names.** Run the protocol **before** any script run against the same
+worktree, or from a worktree the script is not using. The checkout lock is per-worktree
+(`hosted_checkout_lock`, `agent-contract.md`), so a live script stack on that checkout refuses the
+agent's launch with `hosted_checkout_lock_held` and burns its one-launch budget on the orchestrator's
+scheduling mistake. Give the agent an environment name outside the script's `<prefix>-` namespace —
+`cold-<utc date>` is the convention — so the two runs cannot collide and the evidence cannot be
+confused.
+
+**Credentials, by name.** Exactly the posture item 1's preflight requires and nothing more:
+`MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`, whatever secret source `repobox.workspace.yml` declares, and
+`uv` on `PATH`. Never a value, never `DEV_LOGIN_SECRET` (the agent has no authed leg to run).
+
+**Verdict.** PASS requires all four:
+
+1. No disqualifier above was hit.
+2. A gateway answered `200` — verified by the orchestrator's own `curl` against `stack url`'s
+   `urls.health`, not by the agent's claim.
+3. Wall clock from the agent's **first executed command** to that orchestrator-observed `200` is
+   ≤ **30 minutes**. That is a different budget from the script's 300 s `command_to_ready_seconds`
+   and measures a different thing: the script already knows the commands, so its clock times the
+   tooling, while this one times a cold agent reading docs. A cold image bake inside the window is the
+   run's own problem, and [ADR 0001](decisions/0001-runtime-modal.md) §5 budgets 45 minutes for one —
+   so record the launch's own `command_to_ready_seconds` alongside, and if the bake is what blew the
+   budget, say so in the evidence rather than silently re-running.
+4. Teardown proven: `stack down` exited 0, and a subsequent `stack status` for that environment
+   answers a not-found error rather than a live sandbox.
+
+**Measurement.** The orchestrator's own wall clock around the agent session, not the transcript's
+timestamps. Start it when the agent runs its first command; stop it at the orchestrator's observed
+`200`.
+
+**Cleanup accounting.** The protocol's sandbox never enters the script's `launched-sandboxes.txt`, so
+item 6's orphan audit does not cover it. The orchestrator appends the agent's `sandbox_id` — read
+from the launch's `hosted_runtime` event — to `<results>/protocol-sandboxes.txt` and confirms it is
+gone at the end, by the same `Sandbox.poll()` question item 6 asks.
+
+**If the agent asks a question.** Do not answer it: answering is a disqualifier, and so is the
+restart that would follow. Record the question verbatim, mark the run FAILED against that
+disqualifier, and stop the session. A question is a finding about the docs, which is what this
+protocol is for.
+
+**Filing.** `<results>/protocol/` alongside the script's own output: `transcript.txt`,
+`commands.txt` (the executed sequence), `error-codes.txt`, `disqualifiers.md` (the list above, marked
+off one by one), `timing.tsv` and `protocol-sandboxes.txt`.
+
+---
+
+## Feature detection and honest skips
+
+Two items depend on increments that may not be in the binary under test. The script probes for each
+and reports its absence with the evidence that proved it, because reporting a missing feature as
+`PASS` is precisely the class of untrue claim this gate exists to catch.
+
+| Item | Probe | When absent |
+|---|---|---|
+| 3, item 2's in-sandbox authed lane, and item 1's `phases.tsv` read | Behavioural: `stack exec -- /bin/sh -c 'exit 0'` against the live sandbox. `hosted_exec_unsupported` or `hosted_operation_unsupported` means absent. The probe needs a live sandbox, so it cannot run at start-up; it runs **lazily at each of the three consumers**, never only at item 3's. Probing at item 3 alone meant the two earlier consumers reported the capability absent on the strength of a probe that had not run — the exact failure class this gate exists to catch. | `SKIPPED`, naming the error code the probe actually received. In-sandbox `exec` is [ADR 0001](decisions/0001-runtime-modal.md) PR7, open as of A5. |
+| 6's reap proof | `stack prune --help` for its `HOSTED MODAL:` section, confirmed by whether `--dry-run` emits `hosted_reap_planned` | `SKIPPED`, naming the probe. The TTL reap is [ADR 0001](decisions/0001-runtime-modal.md) §9 / PR6, open as of A5. |
+
+Items 1, 2, 4, 5 and 6's disposal half run against `main` as it stands.
+
+### The reap proof needs a planted expiry, and here is why
+
+The gate is supposed to launch an abandoned stack with the smallest expressible TTL. There is none.
+`TTL_SECONDS` is a compile-time constant of six hours in
+`crates/repobox-runtime-modal/src/sidecar.rs`, handed to `Sandbox.create`, and
+[ADR 0001](decisions/0001-runtime-modal.md) §9 deliberately added no CLI flag for it — "No new CLI
+flag" — so nothing an operator can type shortens it.
+
+So the gate ages the record instead. It launches a real stack, locates its launch record **by
+matching the record's own `sandbox_id` and `environment`**, and rewrites `expires_at` to a minute
+ago and `launched_at` to `expires_at - ttl_seconds`, so both derivations of expiry agree. The write
+is a same-directory temp file at mode `0600` renamed into place, mirroring
+`write_hosted_record`. What that proves is exactly the reap path: selection by the record's own
+expiry, terminate, record deletion, lock release. What it does not prove is that Modal honours the
+six-hour timeout — that is the provider's, and this gate does not test it.
+
+### The prune blast radius, and the two guards on it
+
+`stack prune` has two halves that share one `--older-than`, and they read it differently. The hosted
+half's own help states the rule: *"Each record's own expiry decides — `expires_at`, or `launched_at +
+ttl_seconds` when that cannot be read; `--older-than` is the floor **only** for records naming no
+expiry at all."* The record this gate plants carries an `expires_at`, so **any** `--older-than` reaps
+it identically. The Xata half reads the same flag as a real age threshold over remote branches on
+the configured target — branches this run never created.
+
+So `0h`, which the same help text suggests, is the single most destructive value available and buys
+the hosted half nothing. The gate's default is **`--prune-older-than 8760h`**: one year is past every
+live sandbox branch, so the Xata half selects nothing while the hosted half behaves exactly as it
+would at `0h`. That is the first guard, and it is the one that matters.
+
+The second is a check, not a policy. The script always runs `stack prune --dry-run` first and
+**refuses the `--yes` step while that dry run selects any Xata branch at all**, reporting the reap
+`SKIPPED` with the count. It reads that count from the one place a dry run states it: the `stack
+prune` one-shot envelope's `branches`, where each row carries `name` and `selected`. The
+`prune_rejected` / `prune_selected` *stream* events do not exist on a dry run — a guard reading those
+would count zero on every dry run there has ever been, which is a documented safety guard that
+cannot fire, gating a destructive sweep. An acceptance gate does not delete other people's branches
+to prove its own point.
+
+---
+
+## The authed round-trip, and what it can and cannot prove
+
+Item 2's sign-in leg has two lanes, because `DEV_LOGIN_SECRET` is a credential repobox deliberately
+never emits: it is derived per launch and never reaches a record, an event or a log line
+([`agent-contract.md`](agent-contract.md), `hosted_supervisor_contract`).
+
+- **host lane** — the gate's own environment already carries `DEV_LOGIN_SECRET`. The value reaches
+  `curl` through a `0600` config file in a temp directory, never through argv, and the config file is
+  unlinked as soon as the request is made. The header form is used; `?secret=` is never used, because
+  a query-string credential is one of the shapes the leak scanner is looking for.
+- **sandbox lane** — the sign-in runs inside the sandbox through `stack exec`, where the value is
+  already in the environment and never crosses to the host. Needs PR7.
+- **neither** — `SKIPPED`. The gate does not fabricate an authed read.
+
+**The cookie is the proof, not the 200.** The certified sandbox runs with
+`NEURA_SANDBOX_E2E_AUTH=1` (frontend auth bypass) on publicly reachable tunnels, so an
+*unauthenticated* read of the data path also answers `200 source:pepper`. The sub-check that makes
+this a round trip is `authed_session_cookie`: a `wos-session` cookie set by the sign-in. Treat a
+hosted sandbox as an unauthenticated environment and put nothing in it you would not publish.
+
+---
+
+## The three metrics
+
+Every run records these, on stdout as `METRIC` lines and in `<results>/metrics.tsv`.
+
+| Metric | Meaning | Bound |
+|---|---|---|
+| `command_to_ready_seconds` | Wall clock from the launch command to its exit, which by contract cannot come before an observed `200`. | ≤ `--ready-budget-seconds`, default **300** (warm). A cold image bake is a different measurement: [ADR 0001](decisions/0001-runtime-modal.md) §5 budgets 45 minutes for one, and `REPOBOX_HOSTED_READY_TIMEOUT_SECONDS` is what moves the binary's own gate. |
+| `intervention_count` | Places the tooling stopped and asked a human. Counted mechanically: occurrences of `confirmation_required` or `auth_pending` in captured stderr. Every child also gets stdin from `/dev/null`, so a command that would have prompted cannot silently succeed. | **0**, or the run fails. Item 5's out-of-band kill is a scripted fault injection, not an intervention. |
+| `credential_shaped_strings` | Findings from the leak scan over this run's own captured output. | **0**, or the run fails. |
+
+Two more are recorded because they are the interesting numbers when something is wrong:
+`seconds_to_exited` (item 5's flip) and `entropy_collateral` (below).
+
+---
+
+## The leak scan
+
+At the end of every run, the script greps its **own results directory** — everything it captured —
+for credential shapes, and fails the run on any finding.
+
+The shapes are the ones repobox's unified redactor documents in
+`crates/repobox-runtime-modal/src/sidecar.rs`: provider token prefixes, JWTs, `NAME=value` for
+secret-shaped names, presigned-URL `X-Amz-Signature`/`X-Amz-Credential` parameters, the value after a
+credential header, database and userinfo-bearing URLs, the `rbx`-prefixed object-store key the
+launcher mints, and bare high-entropy values. `?secret=` and the `dev_login_url` the contract says is
+never emitted are checked too.
+
+**The report never quotes the match.** It records `RULE=<rule> FILE=<path>:<line>` and nothing else,
+because a leak report that quotes the leak is a second leak.
+
+### A redaction marker suppresses what it replaced, and nothing else
+
+`[redacted: credential]`, `[redacted]`, `[masked-host]` and `****` are the redactor working, so they
+must not be findings. They are **erased from the line and the rule is re-applied to what is left** —
+not used to drop the whole line. Dropping the line meant that
+`Authorization: Bearer [redacted: credential] upstream=postgres://u:…@db/app` reported clean,
+because the redactor had fired earlier on the same line. A partially-redacted line is exactly the
+stream this gate exists to audit.
+
+### Where this scanner and the redactor differ
+
+Two of these are deliberate. The rest are the honest limits of a line-oriented grep, listed because a
+divergence list that claims to be complete and is not is worse than no list at all.
+
+**Deliberate — this scanner reads a different stream:**
+
+1. **A bare mention of a denied name is not a finding.** The redactor drops a whole line that merely
+   says `MODAL_TOKEN…`, `INFISICAL_…`, `XATA_…` or `RAILWAY_…`, because a sandbox has no reason to
+   name them at all. This gate's transcript names them by design — as environment variable names, which
+   is the only way it is allowed to refer to them. Only an assignment with a value is a finding, and
+   the JSON form (`"MODAL_TOKEN_SECRET": "…"`) counts as one.
+2. **Digests and build artefacts are counted as collateral, not as leaks.** The redactor's entropy
+   rule masks any 32+ character alphanumeric value carrying both digits and letters, and its own
+   documentation states the cost: "a 32+ character checksum, a git object id, or an opaque request id
+   is masked too". A gate whose output legitimately contains a 40-character pin SHA cannot fail on
+   that. Three shapes go to `entropy_collateral` instead of the leak count: a hex-only value of
+   exactly 32, 40 or 64 characters (md5, git object id, sha256); a run inside a subresource-integrity
+   value (`integrity sha512-…`); and a content-hashed asset filename (`main.<hash>.js`). The last two
+   are there because the sandbox runs Next.js behind nginx and item 2 captures its logs, where both
+   arrive by the hundred on a *healthy* run — a scanner that fails the whole gate on a webpack asset
+   name is one an operator learns to wave through. The launcher's own generated credentials are 48
+   hex characters (`random_token(24)`), so they stay on the leak side of that line. The cost, stated:
+   a secret that happened to be exactly 32, 40 or 64 hex characters, or to sit immediately after
+   `sha512-`, would be missed.
+
+**Known gaps, not decisions:**
+
+3. **Header rules need a value, not a character.** `Cookie:` followed by twelve or more
+   credential-class characters is a finding; `the Cookie: header is masked by the redactor` is prose
+   and is not. The cost: a genuinely short header credential is missed.
+4. **A multi-line credential is invisible.** `x-dev-login-secret:` on one line with its value on the
+   next matches nothing, because every rule here is line-scoped.
+5. **Percent-encoding is covered for DSNs only.** `postgres%3A%2F%2Fuser%3A…%40host` has its own
+   rule; other shapes hidden behind URL encoding are missed.
+6. **Base64 containing `+` or `/` is split before it is measured.** The entropy pass tokenizes on
+   non-alphanumerics, so a base64 secret is seen as several shorter runs. Widening the tokenizer to
+   include `/` would make every filesystem path one enormous token, which trades a rare miss for
+   constant false alarms; the trade is refused deliberately.
+7. **The redactor is layered; this is one layer.** It also carries name-based masking the gate does
+   not reproduce, so treat a clean scan as "no shape this grep knows was in the output", never as
+   "the redactor was correct".
+
+### The fixtures
+
+The self-test's fixtures — one file of every shape that must fire, one of every shape that must not,
+and one line carrying a redaction marker *and* an unmasked credential — are built in a temp directory
+and destroyed. They are never committed and never written into a results directory: a fixture inside
+the results directory would make the run's own leak scan fail by design.
+
+They are also never *written* as credential-shaped literals in the first place. Every value is
+assembled at run time from a provider prefix and a body that says out loud it is not a key, and the
+two halves never sit adjacent in the source. This repository's CI runs `gitleaks git --redact` over
+the commit graph, so one key-shaped literal fails that gate on every commit from then on, forever,
+and the only honest repair is a history rewrite. Allowlisting the file is the wrong answer — an
+allowlisted path is where a real leak hides later. The scanner under test sees identical bytes either
+way, because it is the assembled string that is scanned.
+
+---
+
+## How to read the results directory
+
+```
+<results>/
+  verdicts.txt              every ITEM=, CHECK, METRIC, PLAN, NOTE and SUMMARY line, in order
+  metrics.tsv               name<TAB>value, one per metric
+  run.tsv                   the run's own parameters: binary, env prefix, phases, budgets, host id
+  launched-sandboxes.txt    every sandbox id this run created — the input to item 6's orphan audit
+  leak-scan.txt             RULE=<rule> FILE=<path>:<line>, one per finding; empty is the good case
+  modal-orphan-audit.txt    sandbox ids the control plane still reports as running; empty is good
+  protocol/                 the cold-agent protocol's evidence, when one was run here
+  capture/
+    <slug>.argv             the argv of one command
+    <slug>.stdout           its stdout (JSONL for streaming commands)
+    <slug>.stderr           its stderr, including any JSON error envelope
+    <slug>.exit             its exit code
+```
+
+Start at `verdicts.txt`. Every non-`PASS` verdict names the sub-check that produced it, and every
+sub-check's evidence names the capture slug or the error code you need. Then read
+`capture/<slug>.stderr` for the `error.code` and its `suggestion` — the contract guarantees a
+non-empty one on every stack error, and it names a concrete command.
+
+Grammar, stable and grep-able:
+
+```
+ITEM=<n> VERDICT=PASS|FAIL|SKIPPED EVIDENCE=<one line>
+CHECK ITEM=<n> NAME=<slug> VERDICT=PASS|FAIL|SKIPPED EVIDENCE=<one line>
+METRIC NAME=<slug> VALUE=<value>
+PLAN ITEM=<n> WOULD=RUN|SKIPPED REASON=<one line>
+SUMMARY PASS=<n> FAIL=<n> SKIPPED=<n> LEAKS=<n> INTERVENTIONS=<n> RESULTS=<dir>
+```
+
+Evidence is flattened to a single line — newlines and tabs become spaces — so every verdict occupies
+exactly one line and `grep '^ITEM='` never returns a fragment. `ITEM=0` is reserved for run-level
+failures that belong to no single item, and there are two of them — interventions and leaks — so a
+run that hit both emits `ITEM=0` **twice**. Items 1 through 8 emit exactly one line each.
+
+An item's verdict aggregates its sub-checks: **FAIL** if any sub-check failed, otherwise **SKIPPED**
+if any was skipped, otherwise **PASS**. A partially-skipped item has not proven its claim and must
+never read as one that has.
+
+---
+
+## Continuous integration
+
+[`.github/workflows/golden-dogfood.yml`](../.github/workflows/golden-dogfood.yml) runs the offline
+half — `shellcheck`, `bash -n`, and `--self-test` — on dispatch, and on a schedule that is **gated
+off**: the scheduled job runs only when the repository variable `REPOBOX_GOLDEN_DOGFOOD_ENABLED` is
+exactly `true`, following the same pattern as `abhirupghosh/platform`'s `sandbox-reaper.yml`. The
+variable is not set, so the cron is inert today. Setting it is a human action through the
+organisation's secret pipeline, not something an agent does.
+
+**The live phases stay manual.** Items 1 through 6 need the Modal control-plane credentials, a
+declared Infisical secret source, and three checked-out platform worktrees on one machine — and they
+bill for five sandboxes per run. None of that belongs on a schedule, and a hosted sandbox is an
+unauthenticated environment on public tunnels, which is not a thing to stand up unattended. Run them
+from a developer machine or a dedicated runner, by hand, and file the results directory as evidence.
+
+---
+
+## Provenance
+
+Verified against `2b941b0` (main at the time of writing) with:
+
+- `bash -n` and `shellcheck scripts/golden-dogfood.sh` clean — the latter is already a CI gate, which
+  runs `shellcheck scripts/*.sh`.
+- `--self-test`, 32 checks, exit 0: the verdict grammar; all fourteen leak rules firing on their
+  fixtures; zero findings on the benign fixture (git SHA, sha256 digest, md5, redaction markers, bare
+  environment names, header *prose*, an `integrity sha512-` value and a content-hashed webpack asset);
+  a redaction marker on a line failing to hide an unmasked DSN password elsewhere on it; entropy
+  collateral counted separately; the `--dry-run` path against a synthetic worktree; and nine usage
+  errors each rejected at the documented exit **2**. On a machine with no stack-capable binary the
+  same run reports `SELFTEST skip` and exits **3**, and item 8 records that as `SKIPPED`.
+- `gitleaks dir` over the whole tree with the repository's own pinned build
+  (`scripts/install-gitleaks.sh`, 8.30.1): **no leaks found**. `gitleaks git` over this branch's
+  commits: the same.
+- `--dry-run` against a real platform worktree: correct `PLAN` lines, correct detection that the
+  hosted reap is absent from this binary, and correct refusal of an invalid `--env-prefix`, a
+  worktree path repeated under three spellings of the same directory, a worktree with no
+  `repobox.workspace.yml`, an unknown `--phase` token, a `--binary` that is a directory, and an
+  option given no value.
+- `--phase 7` executed end to end against a real platform worktree: the adoption smoke passed, the
+  pin identity check passed, the binary-versus-pin check correctly failed on a build that is not the
+  pinned ref, and the leak scan over the run's own captured `agent-context` output found zero
+  findings with one entropy collateral.
+- `--phase 8` executed end to end: exit 0 with `LEAKS=0`. The self-test transcript it writes into the
+  results directory is itself scanned, so the transcript may not contain a rule name in a position
+  that rule matches.
+- A planted credential-shaped string in a results directory drove the run to `FAIL` at exit 1, with
+  the report naming rule, file and line and quoting nothing. A reconstructed `stack exec` argv
+  capture — which contains the literal `x-dev-login-secret:` as part of a `printf` format string and
+  no secret — produced zero findings.
+- Items 2, 3, 5 and 6 executed against a stub binary on a synthetic worktree, to prove the mechanics
+  the live run cannot be spent debugging: the primary environment name reaches every subsequent
+  command; `--launch-if-needed` both launches and tears down; the in-sandbox auth lane runs when
+  `exec` is present and names the refusal code when it is not; the disposal environment receives
+  exactly one `stack down`; and a zero-orphan Modal audit reports `PASS`.
+- The prune blast-radius guard was replayed against a realistic `stack prune --dry-run` stream
+  carrying one selected and one rejected branch: it counts **1** and refuses the destructive step.
+
+No phase of this gate has been executed live against Modal. The first live run is a separate,
+orchestrated act.
