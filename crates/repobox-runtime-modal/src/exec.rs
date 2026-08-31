@@ -69,11 +69,51 @@ impl ModalRuntime {
             "exec_timeout_seconds": exec_remote_timeout_seconds(),
         });
         let response = invoke_streaming("exec", &request, sink).await?;
+        exec_ran_in_the_requested_workdir(&response, HOSTED_EXEC_WORKDIR)?;
+        exec_output_was_complete(&response)?;
         Ok(HostedExec {
             argv_head: argv_head.clone(),
             returncode: exec_returncode(&response)?,
         })
     }
+}
+
+/// Refuse a response whose command did not run where it was asked to.
+///
+/// The `--dry-run` receipt prints `workdir` and the agent contract pins
+/// `/workspace/platform`, and an argv an agent writes is relative to the
+/// checkout: `rm -rf build` means something different one directory up. The
+/// sidecar therefore echoes the directory it used, and a mismatch — or a
+/// sidecar that will not say — is a failure rather than a silent relocation.
+fn exec_ran_in_the_requested_workdir(response: &serde_json::Value, requested: &str) -> Result<()> {
+    match response.get("workdir").and_then(serde_json::Value::as_str) {
+        Some(workdir) if workdir == requested => Ok(()),
+        Some(workdir) => Err(StackErrorCode::HostedSidecarFailed.exec_error(format!(
+            "the Modal sidecar ran the command in `{workdir}` instead of `{requested}`"
+        ))),
+        None => Err(StackErrorCode::HostedSidecarFailed.exec_error(format!(
+            "the Modal sidecar did not report the directory it ran the command in, so `{requested}` is unproven"
+        ))),
+    }
+}
+
+/// Refuse a response that lost part of the command's output.
+///
+/// The sidecar sets `output_truncated` when a remote stream ended in an error
+/// rather than at end of file, which at the caller is indistinguishable from a
+/// command that printed nothing. Output is half of what `exec` returns, so an
+/// unknown there fails closed on the same terms an unknown `returncode` does.
+fn exec_output_was_complete(response: &serde_json::Value) -> Result<()> {
+    if response
+        .get("output_truncated")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return Err(StackErrorCode::HostedSidecarFailed.exec_error(
+            "the Modal sidecar lost part of the command's output: a remote stream ended in an error rather than at end of file, so what the command printed is unknown",
+        ));
+    }
+    Ok(())
 }
 
 /// Read the remote exit status, or fail.
@@ -99,8 +139,51 @@ fn exec_returncode(response: &serde_json::Value) -> Result<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::exec_returncode;
+    use super::{
+        HOSTED_EXEC_WORKDIR, exec_output_was_complete, exec_ran_in_the_requested_workdir,
+        exec_returncode,
+    };
     use repobox_core::stack_errors::StackErrorCode;
+
+    /// A command that ran somewhere other than the checkout did not do what
+    /// the caller asked, and the receipt would still have said it did.
+    #[test]
+    fn a_command_that_ran_elsewhere_is_a_failure_not_a_relocation() {
+        for response in [
+            serde_json::json!({"ok": true, "returncode": 0}),
+            serde_json::json!({"ok": true, "returncode": 0, "workdir": null}),
+            serde_json::json!({"ok": true, "returncode": 0, "workdir": "/"}),
+            serde_json::json!({"ok": true, "returncode": 0, "workdir": "/workspace"}),
+        ] {
+            let error = exec_ran_in_the_requested_workdir(&response, HOSTED_EXEC_WORKDIR)
+                .expect_err("an unproven workdir must fail");
+            assert_eq!(error.code, StackErrorCode::HostedSidecarFailed.code());
+        }
+        assert!(
+            exec_ran_in_the_requested_workdir(
+                &serde_json::json!({"ok": true, "workdir": HOSTED_EXEC_WORKDIR}),
+                HOSTED_EXEC_WORKDIR,
+            )
+            .is_ok()
+        );
+    }
+
+    /// Losing every line of a command's output looks exactly like a command
+    /// that printed nothing, so the sidecar says which it was.
+    #[test]
+    fn lost_output_is_a_failure_not_a_silent_zero() {
+        let error = exec_output_was_complete(
+            &serde_json::json!({"ok": true, "returncode": 0, "output_truncated": true}),
+        )
+        .expect_err("lost output must fail");
+        assert_eq!(error.code, StackErrorCode::HostedSidecarFailed.code());
+        for response in [
+            serde_json::json!({"ok": true, "returncode": 0}),
+            serde_json::json!({"ok": true, "returncode": 0, "output_truncated": false}),
+        ] {
+            assert!(exec_output_was_complete(&response).is_ok());
+        }
+    }
 
     #[test]
     fn a_response_without_a_returncode_is_a_failure_not_a_zero() {
