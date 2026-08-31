@@ -62,7 +62,6 @@ pub enum StackErrorCode {
     HostedSidecarFailed,
     HostedSidecarTimeout,
     HostedTerminateUnproven,
-    HostedExecUnsupported,
     HostedRestartUnsupported,
     HostedBranchUnsupported,
     HostedStackActive,
@@ -129,7 +128,6 @@ impl StackErrorCode {
         Self::HostedSidecarFailed,
         Self::HostedSidecarTimeout,
         Self::HostedTerminateUnproven,
-        Self::HostedExecUnsupported,
         Self::HostedRestartUnsupported,
         Self::HostedBranchUnsupported,
         Self::HostedStackActive,
@@ -198,7 +196,6 @@ impl StackErrorCode {
             Self::HostedSidecarFailed => "hosted_sidecar_failed",
             Self::HostedSidecarTimeout => "hosted_sidecar_timeout",
             Self::HostedTerminateUnproven => "hosted_terminate_unproven",
-            Self::HostedExecUnsupported => "hosted_exec_unsupported",
             Self::HostedRestartUnsupported => "hosted_restart_unsupported",
             Self::HostedBranchUnsupported => "hosted_branch_unsupported",
             Self::HostedStackActive => "hosted_stack_active",
@@ -241,7 +238,6 @@ impl StackErrorCode {
             | Self::HostedNpmrcLiteralCredential
             | Self::HostedStartScriptMissing
             | Self::HostedTerminateUnproven
-            | Self::HostedExecUnsupported
             | Self::HostedRestartUnsupported
             | Self::HostedBranchUnsupported
             | Self::HostedStackActive
@@ -438,11 +434,8 @@ impl StackErrorCode {
             Self::HostedTerminateUnproven => {
                 "Re-run `repobox stack down --force` to delete the hosted record named in this message and release the checkout lock; the Modal sandbox may still be running until its TTL, so terminate it in the Modal dashboard too."
             }
-            Self::HostedExecUnsupported => {
-                "Run `repobox stack down` to release the hosted Modal sandbox before using `repobox stack exec` on this host, adding `--force` if the teardown cannot prove the sandbox is gone; in-sandbox exec ships with ADR 0001 PR7."
-            }
             Self::HostedRestartUnsupported => {
-                "Run `repobox stack down` (add `--force` if the teardown cannot prove the sandbox is gone) and then `repobox stack up --hosted modal` to replace the sandbox; in-sandbox restart ships with ADR 0001 PR7."
+                "Run `repobox stack down` (add `--force` if the teardown cannot prove the sandbox is gone) and then `repobox stack up --hosted modal` to replace the sandbox; to run a command inside the sandbox you already have, use `repobox stack exec` instead."
             }
             Self::HostedBranchUnsupported => {
                 "Re-run with `--local postgres` for in-sandbox Postgres; `--branch postgres` under `--hosted modal` needs host Xata provisioning that is not wired yet."

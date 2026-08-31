@@ -1119,10 +1119,10 @@ fn hosted_url_map(record: &HostedRecord) -> BTreeMap<String, String> {
 /// `stack_not_running` — which both denies a billed sandbox exists and sends
 /// the agent back to `repobox stack up`, straight into the checkout lock.
 ///
-/// Only `logs` still answers this generic code; `exec` and `restart` carry
-/// their own `hosted_exec_unsupported` / `hosted_restart_unsupported`, whose
-/// suggestions can name the concrete recovery. Hosted log streaming is the one
-/// of the three still waiting on ADR 0001 PR5.
+/// `logs` is the only verb left answering this generic code. `exec` now runs
+/// in the sandbox, and `restart` carries `hosted_restart_unsupported`, whose
+/// suggestion names the concrete recovery. Hosted log streaming is still
+/// waiting on ADR 0001 PR5.
 fn hosted_operation_unsupported(verb: &str) -> RepoboxError {
     StackErrorCode::HostedOperationUnsupported.error(format!(
         "`repobox stack {verb}` has no hosted Modal implementation yet; a hosted sandbox is recorded for this workspace and environment, so falling back to the host would target a different stack"
@@ -1261,6 +1261,123 @@ async fn hosted_stack_status(
     output.data("stack status", &data)
 }
 
+/// `stack exec` for a workspace whose stack lives in a Modal sandbox.
+///
+/// ADR 0001 §11: the argv goes through the sidecar's `exec` verb —
+/// `sandbox.exec(*argv)` then `proc.wait()` — and never through `app.rs`
+/// `run_stack_process`. The vector stays a vector the whole way down, so an
+/// argument holding `;` or `$(…)` is an argument, not syntax.
+///
+/// Three deliberate differences from the local path, all of them consequences
+/// of the command running somewhere else:
+///
+/// * **No secret bundle is composed on the host.** The sandbox already holds
+///   the environment its launch injected. Materializing the host's bundle here
+///   — even only to build a value-based redactor — would re-create the audit's
+///   finding, a `stack exec` carrying the full preprod bundle.
+/// * **Output is redacted by shape**, inside `repobox-runtime-modal`, before it
+///   can reach stdout. That is the redactor available without holding values.
+/// * **`reject_shared_migration` is not consulted**, because it cannot fire:
+///   `--hosted modal` refuses shared Postgres at parse time, so a hosted
+///   record's data plane is in-sandbox or a host Xata branch, never shared.
+///
+/// Exit-code parity with Wave 1's local fix is the point: a completed remote
+/// child emits `result` carrying `exit_code` and this process terminates with
+/// that same code.
+async fn hosted_stack_exec(
+    output: &Output,
+    context: &WorkspaceContext,
+    environment: &str,
+    record: &HostedRecord,
+    argv: &[String],
+    dry_run: bool,
+) -> Result<()> {
+    // `hosted_record_for` only yields proven records, so this is the guarantee
+    // restated where it is used rather than assumed across a function boundary.
+    let Some(sandbox_id) = record
+        .sandbox_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return Err(StackErrorCode::StackNotRunning.error(format!(
+            "the hosted Modal record for `{environment}` proves no sandbox, so there is nothing to exec in"
+        )));
+    };
+    let runtime_info = hosted_runtime_info_from_record(record, HostedReadiness::NotChecked);
+    if dry_run {
+        // Nothing is contacted: no sidecar, no Modal, no secret store. ADR 0001
+        // A4 refused this preview while hosted exec did not exist; now that it
+        // does, the preview describes a command that can actually run.
+        return output.stream_mutation(
+            &serde_json::json!({
+                "command": "stack exec",
+                "environment": environment,
+                "runtime": runtime_info,
+                "argv_head": argv.first(),
+                "workdir": repobox_runtime_modal::HOSTED_EXEC_WORKDIR,
+                "executed": false,
+            }),
+            Some("repobox stack down".to_owned()),
+            Some("terminate the hosted Modal sandbox this command would run in".to_owned()),
+        );
+    }
+    let runtime = hosted_modal_runtime(context, environment);
+    // The sink is infallible so a failed write cannot abandon the sidecar — and
+    // the remote command behind it — mid-verb. The first error is kept and
+    // raised once the stream has drained.
+    let mut stream_error: Option<RepoboxError> = None;
+    let json = output.json();
+    let completed = runtime
+        .exec_in_sandbox(record, sandbox_id, argv, &mut |stream, line| {
+            if stream_error.is_some() {
+                return;
+            }
+            if json {
+                if let Err(error) = output.stream(
+                    "log",
+                    &serde_json::json!({
+                        "service": "sandbox",
+                        "stream": stream,
+                        "line": line,
+                    }),
+                ) {
+                    stream_error = Some(error);
+                }
+            } else if stream == "stderr" {
+                eprintln!("{line}");
+            } else {
+                println!("{line}");
+            }
+        })
+        .await?;
+    if let Some(error) = stream_error {
+        return Err(error);
+    }
+    output.stream(
+        "hosted_exec",
+        &serde_json::json!({
+            "argv_head": completed.argv_head,
+            "returncode": completed.returncode,
+        }),
+    )?;
+    output.stream_mutation(
+        &serde_json::json!({
+            "command": "stack exec",
+            "environment": environment,
+            "runtime": runtime_info,
+            "argv_head": completed.argv_head,
+            "exit_code": completed.returncode,
+        }),
+        Some("repobox stack down".to_owned()),
+        Some("terminate the hosted Modal sandbox the command ran in".to_owned()),
+    )?;
+    if completed.returncode != 0 {
+        std::process::exit(i32::from(completed.returncode));
+    }
+    Ok(())
+}
+
 fn resolve_hosted_frontend_root(context: &WorkspaceContext) -> PathBuf {
     let env_override = env::var_os(HOSTED_FRONTEND_ROOT_ENV).map(PathBuf::from);
     let member_path = context
@@ -1329,27 +1446,28 @@ fn read_injected_secret_bundle(path: &Path) -> Result<HostedSecretBundle> {
     })
 }
 
-/// Refuse a host-side verb while a hosted Modal sandbox really exists.
+/// Refuse `stack restart` for a hosted sandbox, and say *why* it is a refusal
+/// rather than a missing increment.
 ///
-/// Without this the verb resolves the *workspace's* bindings — shared preprod —
-/// and executes against them with the full preprod secret bundle, which is a
-/// different universe from the sandbox the agent believes it is addressing. In-
-/// sandbox exec/restart ship with ADR 0001 PR7; until then these fail closed.
+/// ADR 0001 §11 scheduled in-sandbox restart for PR7. Modal's model has no
+/// in-place restart primitive: `modal.Sandbox` exposes create, exec,
+/// terminate, and wait, so the entrypoint *is* the sandbox and "restart" could
+/// only be terminate + create — a **different** sandbox with a new id and new
+/// tunnels. §13 already rejected that as v1 restart ("Extra surface; can
+/// strand"). The refusal is therefore the shipped answer, not a placeholder,
+/// and it names both the two-command replacement and `stack exec`, which is
+/// what an agent reaching for "restart" usually actually wants: run something
+/// inside the sandbox it already has. Recorded as ADR 0001 deviation A5.
 ///
 /// The test is `hosted_record_for`, not "a record file exists": a reservation
 /// stranded by a failed `create` proves no sandbox, and refusing on one would
-/// brick host-side `exec` and `restart` in a workspace that has no sandbox and
-/// no reaper to clear the record. That is the same proof the read surfaces and
-/// teardown already demand.
-fn refuse_hosted_host_verb(
-    context: &WorkspaceContext,
-    environment: &str,
-    code: StackErrorCode,
-    verb: &str,
-) -> Result<()> {
+/// brick host-side `restart` in a workspace that has no sandbox and no reaper
+/// to clear the record. That is the same proof the read surfaces, hosted
+/// `exec`, and teardown already demand.
+fn refuse_hosted_restart(context: &WorkspaceContext, environment: &str) -> Result<()> {
     if hosted_record_for(context, environment)?.is_some() {
-        return Err(code.error(format!(
-            "a hosted Modal sandbox is recorded for `{environment}`, so `repobox stack {verb}` would act on this host against the workspace's own bindings, not on the sandbox"
+        return Err(StackErrorCode::HostedRestartUnsupported.error(format!(
+            "a hosted Modal sandbox is recorded for `{environment}` and Modal has no in-place restart: a sandbox's entrypoint is the sandbox, so replacing it means terminating this one and creating a new one with a new id and new tunnels"
         )));
     }
     Ok(())
@@ -9375,16 +9493,23 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 cli.dry_run,
             )
             .await?;
-            // Same refusal as `logs` and `restart`, for the same reason and
-            // with more at stake: without it, `stack exec` silently runs the
-            // command on the *host*, against this workspace's shared preprod
-            // environment, while the stack the agent means lives in a sandbox.
-            refuse_hosted_host_verb(
-                &context,
-                &environment,
-                StackErrorCode::HostedExecUnsupported,
-                "exec",
-            )?;
+            // The audit's finding was `stack exec` silently running on the
+            // *host* against this workspace's shared preprod environment while
+            // the stack the agent addressed lived in a sandbox. Wave 1 refused
+            // that; this runs it where the caller meant. Only a record that
+            // proves a sandbox routes here — a stranded reservation falls
+            // through to the local path exactly as it did before.
+            if let Some(record) = hosted_record_for(&context, &environment)? {
+                return hosted_stack_exec(
+                    output,
+                    &context,
+                    &environment,
+                    &record,
+                    &args.command,
+                    cli.dry_run,
+                )
+                .await;
+            }
             let table = resolve_modes(
                 &context.config,
                 &environment,
@@ -9911,12 +10036,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
             let environment =
                 selected_environment(repository, args.environment.environment.as_deref(), false)
                     .await?;
-            refuse_hosted_host_verb(
-                &context,
-                &environment,
-                StackErrorCode::HostedRestartUnsupported,
-                "restart",
-            )?;
+            refuse_hosted_restart(&context, &environment)?;
             let state_path = stack_state_path(&context, &environment);
             let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
             if state
