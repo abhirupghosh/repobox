@@ -34,8 +34,9 @@ use repobox_runtime_modal::{
     HostedRuntimeSelector, Liveness, ModalRuntime, ReadinessProbe, ReadyBudget, ReadyLeg,
     SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES,
     SUPERVISOR_DB_XATA, SupervisorContract, compose_sandbox_env, extract_hosted_runtime,
-    hosted_frontend_root, is_supervisor_control, is_supervisor_generated, mark_hosted_record_ready,
-    observe_readiness, supervisor_control_env, sweep_orphaned_hosted_secret_files,
+    hosted_frontend_root, hosted_log_path, hosted_log_unavailable, is_supervisor_control,
+    is_supervisor_generated, mark_hosted_record_ready, observe_readiness,
+    resolve_hosted_log_source, supervisor_control_env, sweep_orphaned_hosted_secret_files,
     wait_until_ready,
 };
 use serde::{Deserialize, Serialize};
@@ -1168,14 +1169,122 @@ fn hosted_url_map(record: &HostedRecord) -> BTreeMap<String, String> {
 /// `stack_not_running` — which both denies a billed sandbox exists and sends
 /// the agent back to `repobox stack up`, straight into the checkout lock.
 ///
-/// Only `logs` still answers this generic code; `exec` and `restart` carry
-/// their own `hosted_exec_unsupported` / `hosted_restart_unsupported`, whose
-/// suggestions can name the concrete recovery. Hosted log streaming is the one
-/// of the three still waiting on ADR 0001 PR5.
+/// No stack verb reaches this today: `logs` is implemented (ADR 0001 PR5) and
+/// `exec` / `restart` carry their own `hosted_exec_unsupported` /
+/// `hosted_restart_unsupported`, whose suggestions name a concrete recovery.
+/// The code stays in the catalog as the shape a future hosted verb refuses in,
+/// and because removing a stable error code is a contract break.
+#[allow(dead_code)]
 fn hosted_operation_unsupported(verb: &str) -> RepoboxError {
     StackErrorCode::HostedOperationUnsupported.error(format!(
         "`repobox stack {verb}` has no hosted Modal implementation yet; a hosted sandbox is recorded for this workspace and environment, so falling back to the host would target a different stack"
     ))
+}
+
+/// Resolves when the operator asks a hosted follow to stop.
+///
+/// `stack logs --follow` is the one stack verb with no natural end, and
+/// `stack logs` is not on `main.rs`'s graceful-interruption list, so nothing
+/// else in this process turns a Ctrl-C into an exit. Something in the process
+/// *does* catch SIGINT — an interrupted follow was observed hanging until
+/// SIGKILL — so this listens explicitly rather than relying on the default
+/// disposition.
+///
+/// A bounded tail never waits on this: it has its own deadline, and a future
+/// that can never resolve is cheaper than a signal registration.
+async fn follow_interrupted(cancellation: &OperationCancellation, follow: bool) {
+    if !follow {
+        return std::future::pending().await;
+    }
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        if let Some(terminate) = terminate.as_mut() {
+            tokio::select! {
+                () = cancellation.cancelled() => {}
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    tokio::select! {
+        () = cancellation.cancelled() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+}
+
+/// `stack logs` for a workspace whose stack lives in a Modal sandbox.
+///
+/// The certified supervisor writes every service's output to a file under
+/// `/tmp/neura-logs`, so this reads that surface through the sidecar's
+/// `logs` verb (`sandbox.exec tail`) rather than the sandbox's entrypoint
+/// stdout — see the module docs on `repobox_runtime_modal::logs` for why.
+///
+/// Every line is redacted inside the runtime crate before it gets here: the
+/// supervisor log is the entrypoint's own stdout, which prints composition
+/// axes, `psql` invocations and `MinIO` startup banners.
+async fn hosted_stack_logs(
+    output: &Output,
+    context: &WorkspaceContext,
+    environment: &str,
+    record: &HostedRecord,
+    args: &crate::cli::StackLogsArgs,
+    cancellation: &OperationCancellation,
+) -> Result<()> {
+    let source = resolve_hosted_log_source(args.binding.as_deref())?;
+    // One event names the mapping, so `hosted_log` can stay the ADR's
+    // `{binding, stream, line}` instead of repeating the path on every line.
+    output.stream(
+        "hosted_log_source",
+        &serde_json::json!({
+            "binding": args.binding,
+            "source": source,
+            "path": hosted_log_path(source),
+            "tail": args.tail,
+            "follow": args.follow,
+            "sandbox_id": record.sandbox_id,
+        }),
+    )?;
+    let runtime = hosted_modal_runtime(context, environment);
+    let outcome = runtime
+        .stream_hosted_logs(
+            record,
+            source,
+            args.tail,
+            args.follow,
+            follow_interrupted(cancellation, args.follow),
+            |stream, line| {
+                cancellation.check()?;
+                output.stream(
+                    "hosted_log",
+                    &serde_json::json!({
+                        "binding": source,
+                        "stream": stream,
+                        "line": line,
+                    }),
+                )
+            },
+        )
+        .await?;
+    // Honest EOF: `exit_code` is the remote `tail`'s, and it is `null` — not
+    // `0` — when the stream ended without the sidecar reporting one, because a
+    // finish nobody observed is not a clean finish.
+    output.stream(
+        "hosted_log_eof",
+        &serde_json::json!({
+            "binding": source,
+            "source": source,
+            "lines": outcome.lines,
+            "exit_code": outcome.exit_code,
+            "reason": outcome.reason(),
+        }),
+    )?;
+    match outcome.failing_exit_code() {
+        Some(code) => Err(hosted_log_unavailable(source, code)),
+        None => Ok(()),
+    }
 }
 
 /// Report the database this hosted launch really baked, not the manifest default.
@@ -9889,8 +9998,16 @@ pub(crate) async fn dispatch_with_workspace_branch(
             let environment =
                 selected_environment(repository, args.environment.environment.as_deref(), false)
                     .await?;
-            if hosted_record_for(&context, &environment)?.is_some() {
-                return Err(hosted_operation_unsupported("logs"));
+            if let Some(record) = hosted_record_for(&context, &environment)? {
+                return hosted_stack_logs(
+                    output,
+                    &context,
+                    &environment,
+                    &record,
+                    &args,
+                    cancellation,
+                )
+                .await;
             }
             let state_path = stack_state_path(&context, &environment);
             let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;

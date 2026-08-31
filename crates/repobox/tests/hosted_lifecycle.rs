@@ -119,14 +119,51 @@ impl Fixture {
     /// A stub `REPOBOX_MODAL_SIDECAR` that answers the shipped verbs with the
     /// exact JSON the real Python sidecar emits.
     ///
-    /// `poll` is scripted from the environment so one stub can stand in for a
-    /// live sandbox and for the audit's corpse without a second script.
+    /// `poll` and `logs` are scripted from the environment so one stub can
+    /// stand in for a live sandbox, for the audit's corpse, and for each shape
+    /// a log read can take, without a second script.
+    ///
+    /// `logs` reads exactly **one line** of stdin, like the real sidecar: the
+    /// rest of the pipe is the follow-cancel channel, so a `cat >/dev/null`
+    /// here would deadlock every follow.
     fn sidecar(&self, gateway: &str, minio: &str) -> PathBuf {
         let path = self.sidecar_path();
         fs::write(
             &path,
             format!(
                 r#"#!/bin/sh
+if [ "$1" = "logs" ]; then
+  IFS= read -r STUB_REQUEST
+  case "${{STUB_LOG_MODE:-tail}}" in
+    missing)
+      printf '{{"ok":true,"verb":"logs","event":"line","stream":"stderr","line":"tail: cannot open /tmp/neura-logs/api.log for reading: No such file or directory"}}\n'
+      printf '{{"ok":true,"verb":"logs","event":"eof","source":"api","returncode":1}}\n'
+      ;;
+    slow)
+      printf '{{"ok":true,"verb":"logs","event":"line","stream":"stdout","line":"[supervisor] booting"}}\n'
+      sleep 3
+      printf '{{"ok":true,"verb":"logs","event":"line","stream":"stdout","line":"[supervisor] a line written three seconds later"}}\n'
+      printf '{{"ok":true,"verb":"logs","event":"eof","source":"supervisor","returncode":0}}\n'
+      ;;
+    cancel)
+      printf '{{"ok":true,"verb":"logs","event":"line","stream":"stdout","line":"[supervisor] following"}}\n'
+      cat >/dev/null
+      printf 'cancelled' > "$STUB_CANCEL_MARKER"
+      ;;
+    truncated)
+      printf '{{"ok":true,"verb":"logs","event":"line","stream":"stdout","line":"[supervisor] booting"}}\n'
+      ;;
+    *)
+      printf '%s' "$STUB_REQUEST" > "${{STUB_REQUEST_FILE:-/dev/null}}"
+      printf '{{"ok":true,"verb":"logs","event":"line","stream":"stdout","line":"[supervisor] booting"}}\n'
+      printf '{{"ok":true,"verb":"logs","event":"line","stream":"stdout","line":"GITHUB_TOKEN=ghp-canaryvaluemustnotship"}}\n'
+      printf '{{"ok":true,"verb":"logs","event":"line","stream":"stdout","line":"AuthError: token ak-canaryliveaccesstoken rejected"}}\n'
+      printf '{{"ok":true,"verb":"logs","event":"line","stream":"stdout","line":"psql postgresql://app:hunter2canary@127.0.0.1:5432/platform"}}\n'
+      printf '{{"ok":true,"verb":"logs","event":"eof","source":"supervisor","returncode":0}}\n'
+      ;;
+  esac
+  exit 0
+fi
 cat >/dev/null
 case "$1" in
   reserve) printf '{{"ok":true,"verb":"reserve"}}\n' ;;
@@ -430,8 +467,8 @@ fn a_launch_whose_sandbox_has_already_exited_fails_fast_with_its_own_code() {
     );
     let suggestion = error["error"]["suggestion"].as_str().unwrap();
     assert!(
-        suggestion.contains("repobox stack status"),
-        "the agent needs a read surface that confirms the death: {suggestion}"
+        suggestion.contains("repobox stack logs"),
+        "an exited sandbox is diagnosed from the supervisor log: {suggestion}"
     );
     assert!(
         suggestion.contains("repobox stack down"),
@@ -1003,19 +1040,415 @@ fn the_status_probe_can_be_disabled_and_then_claims_nothing() {
     assert_eq!(api["health_state"], "unknown");
 }
 
+/// ADR 0001 PR5: a hosted stack's logs come from the sandbox, and every line
+/// goes through the same redactor as the sidecar's stderr tail. The supervisor
+/// log is the certified entrypoint's own stdout — it prints composition axes,
+/// `psql` invocations and startup banners — so this is exactly the surface a
+/// weaker second redactor would leak from.
 #[test]
-fn logs_restart_and_exec_refuse_honestly_instead_of_denying_the_sandbox_exists() {
+fn hosted_logs_tail_streams_the_supervisor_log_with_every_line_redacted() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    let output = fixture
+        .command()
+        .env("STUB_REQUEST_FILE", fixture.path().join("logs-request"))
+        .args(["stack", "logs", "--tail", "50", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stream = stream(&output);
+
+    let source = events(&stream, "hosted_log_source");
+    assert_eq!(source.len(), 1, "one mapping event per read");
+    assert!(source[0]["binding"].is_null(), "no binding was requested");
+    assert_eq!(source[0]["source"], "supervisor");
+    assert_eq!(source[0]["path"], "/tmp/neura-logs/supervisor.log");
+    assert_eq!(source[0]["tail"], 50);
+    assert_eq!(source[0]["follow"], false);
+    assert_eq!(source[0]["sandbox_id"], "sb-seeded");
+
+    let lines = events(&stream, "hosted_log");
+    assert_eq!(lines.len(), 4);
+    assert!(lines.iter().all(|line| line["binding"] == "supervisor"));
+    assert!(lines.iter().all(|line| line["stream"] == "stdout"));
+    assert_eq!(lines[0]["line"], "[supervisor] booting");
+    // The request the sidecar really received: resolved source, bounded tail,
+    // no follow, and the sandbox id from the record.
+    let request: Value =
+        serde_json::from_str(&fs::read_to_string(fixture.path().join("logs-request")).unwrap())
+            .expect("the stub captured a JSON request line");
+    assert_eq!(request["source"], "supervisor");
+    assert_eq!(request["tail"], 50);
+    assert_eq!(request["follow"], false);
+    assert_eq!(request["sandbox_id"], "sb-seeded");
+
+    // Layer one: a line that *names* an allowlisted secret is dropped whole.
+    assert_eq!(lines[1]["line"], "[redacted: line named a secret]");
+    // Layer two: a credential-shaped *value* a name list cannot see is masked,
+    // and the diagnostic around it survives.
+    assert_eq!(
+        lines[2]["line"],
+        "AuthError: token [redacted: token] rejected"
+    );
+    // A database URL is a whole-line drop, because the name list sees the scheme.
+    assert_eq!(lines[3]["line"], "[redacted: line named a secret]");
+
+    let serialized = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !serialized.contains("canary"),
+        "a planted credential reached the stream"
+    );
+    assert!(!serialized.contains("ghp-"), "{serialized}");
+    assert!(!serialized.contains("postgresql://"), "{serialized}");
+
+    let eof = events(&stream, "hosted_log_eof");
+    assert_eq!(eof.len(), 1);
+    assert_eq!(eof[0]["lines"], 4);
+    assert_eq!(eof[0]["exit_code"], 0);
+    assert_eq!(eof[0]["reason"], "remote_exit");
+    assert_eq!(eof[0]["source"], "supervisor");
+}
+
+/// Manifest binding names are what an agent reads off `stack status`; the
+/// certified supervisor calls the same service something else.
+#[test]
+fn a_manifest_binding_name_resolves_onto_the_certified_log_file() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    let output = fixture
+        .command()
+        .args(["stack", "logs", "web", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stream = stream(&output);
+    let source = events(&stream, "hosted_log_source");
+    assert_eq!(source[0]["binding"], "web");
+    assert_eq!(source[0]["source"], "frontend");
+    assert_eq!(source[0]["path"], "/tmp/neura-logs/frontend.log");
+}
+
+/// A binding with no in-sandbox log is refused with the whole table rather
+/// than answered with an empty, successful stream.
+#[test]
+fn a_binding_with_no_hosted_log_surface_is_refused_with_the_source_list() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    let output = fixture
+        .command()
+        .args(["stack", "logs", "redis", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let error = error_envelope(&output);
+    assert_eq!(error["error"]["code"], "hosted_log_source_unknown");
+    let message = error["error"]["message"].as_str().unwrap();
+    for source in ["supervisor", "api", "frontend", "nginx", "frontend-build"] {
+        assert!(message.contains(source), "{source} missing from {message}");
+    }
+    assert!(
+        error["error"]["suggestion"]
+            .as_str()
+            .unwrap()
+            .contains("repobox stack logs"),
+        "the refusal must name the verb it is refusing"
+    );
+}
+
+/// Honest EOF: the remote `tail`'s exit code is reported, and a non-zero one
+/// is a failure rather than an empty success. The certified supervisor creates
+/// each log only when it starts that service, so this is the ordinary answer
+/// for a sandbox that never got that far.
+#[test]
+fn a_log_the_sandbox_never_created_reports_the_remote_exit_and_fails() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    let output = fixture
+        .command()
+        .env("STUB_LOG_MODE", "missing")
+        .args(["stack", "logs", "api", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a log that could not be read is a runtime failure"
+    );
+    let error = error_envelope(&output);
+    assert_eq!(error["error"]["code"], "hosted_log_unavailable");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("/tmp/neura-logs/api.log"),
+        "{}",
+        error["error"]["message"]
+    );
+
+    let stream = stream(&output);
+    let lines = events(&stream, "hosted_log");
+    assert_eq!(lines.len(), 1, "the remote stderr is still surfaced");
+    assert_eq!(lines[0]["stream"], "stderr");
+    assert!(
+        lines[0]["line"]
+            .as_str()
+            .unwrap()
+            .contains("cannot open /tmp/neura-logs/api.log")
+    );
+    let eof = events(&stream, "hosted_log_eof");
+    assert_eq!(eof[0]["exit_code"], 1);
+    assert_eq!(eof[0]["reason"], "remote_exit");
+}
+
+/// A stream that ends without the sidecar reporting an exit must not be
+/// reported as a clean finish: an exit nobody observed is `null`, not `0`.
+#[test]
+fn a_stream_that_ends_without_an_eof_reports_an_unknown_exit_code() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    let output = fixture
+        .command()
+        .env("STUB_LOG_MODE", "truncated")
+        .args(["stack", "logs", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "the sidecar itself exited 0, so this is not a failure"
+    );
+    let stream = stream(&output);
+    let eof = events(&stream, "hosted_log_eof");
+    assert_eq!(eof.len(), 1);
+    assert!(
+        eof[0]["exit_code"].is_null(),
+        "an unobserved exit must not be reported as 0"
+    );
+    assert_eq!(eof[0]["reason"], "stream_ended");
+    assert_eq!(eof[0]["lines"], 1);
+}
+
+/// A bounded tail keeps the ordinary control-plane deadline; a follow drops it,
+/// because a follow is unbounded by construction. Same stub, same three-second
+/// gap, one-second deadline: the tail must time out and the follow must not.
+#[test]
+fn a_follow_has_no_call_deadline_while_a_bounded_tail_still_does() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    let tail = fixture
+        .command()
+        .env("STUB_LOG_MODE", "slow")
+        .env("REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS", "1")
+        .args(["stack", "logs", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        error_envelope(&tail)["error"]["code"],
+        "hosted_sidecar_timeout",
+        "a bounded tail must not hang forever"
+    );
+
+    let follow = fixture
+        .command()
+        .env("STUB_LOG_MODE", "slow")
+        .env("REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS", "1")
+        .args(["stack", "logs", "--follow", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(
+        follow.status.success(),
+        "a follow must outlive the control-plane deadline: {}",
+        String::from_utf8_lossy(&follow.stderr)
+    );
+    let stream = stream(&follow);
+    assert_eq!(events(&stream, "hosted_log_source")[0]["follow"], true);
+    let lines = events(&stream, "hosted_log");
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines[1]["line"]
+            .as_str()
+            .unwrap()
+            .contains("three seconds later"),
+        "a line written after the deadline must still arrive"
+    );
+}
+
+/// ADR 0001 §11: an interrupt cancels the **remote** exec, not the sandbox, and
+/// not by killing the sidecar's process group. The mechanism is that a follow
+/// keeps the sidecar's stdin open and closing it is the cancel; this proves the
+/// pipe really is held open, because the stub blocks on it and only writes its
+/// marker once the host lets go.
+#[test]
+fn a_follow_that_the_host_lets_go_of_cancels_the_remote_exec_not_the_sandbox() {
+    use std::io::{BufRead as _, BufReader};
+    use std::sync::mpsc;
+
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+    let marker = fixture.path().join("cancel-marker");
+
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("repobox"))
+        .current_dir(fixture.path())
+        .env("HOME", fixture.path().join(".test-home"))
+        .env("XDG_CONFIG_HOME", fixture.path().join(".test-xdg/config"))
+        .env("XDG_STATE_HOME", fixture.path().join(".test-xdg/state"))
+        .env("XDG_CACHE_HOME", fixture.path().join(".test-xdg/cache"))
+        .env("REPOBOX_NO_UPDATE_CHECK", "1")
+        .env("REPOBOX_MODAL_SIDECAR", fixture.sidecar_path())
+        .env("STUB_LOG_MODE", "cancel")
+        .env("STUB_CANCEL_MARKER", &marker)
+        .env_remove("REPOBOX_ENV")
+        .args(["stack", "logs", "--follow", "--json", "--no-input"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn a hosted follow");
+
+    // Read on a worker so a follow that never streams fails the test instead of
+    // hanging it.
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let mut streamed = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        match receiver.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(line) => {
+                let carries_a_log_line = line.contains(r#""event":"hosted_log","data""#);
+                streamed.push(line);
+                if carries_a_log_line {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(
+        streamed
+            .iter()
+            .any(|line| line.contains(r#""event":"hosted_log","data""#)),
+        "the follow must stream before it is abandoned, saw {streamed:?}"
+    );
+    assert!(!marker.exists(), "the follow must still be holding stdin");
+
+    // Let go of the host end. The sidecar is its own process group, so this
+    // signal never reaches it: what reaches it is the closed pipe, which is the
+    // cancel channel ADR 0001 §11 asks for in place of a process-group kill.
+    child.kill().expect("stop the follow");
+    let _ = child.wait();
+
+    let mut cancelled = false;
+    for _ in 0..200 {
+        if marker.exists() {
+            cancelled = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        cancelled,
+        "closing the host's stdin must reach the sidecar as the follow cancel"
+    );
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "cancelled");
+}
+
+/// A follow is the one hosted verb an operator ends by hand, so an interrupt
+/// has to actually end it — and end it *cleanly*. Something in this process
+/// already catches SIGINT, so before this test an interrupted hosted follow
+/// hung until SIGKILL, which is the state an agent has no way back from.
+#[test]
+fn an_interrupted_follow_exits_cleanly_and_says_it_was_interrupted() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+    let marker = fixture.path().join("interrupt-marker");
+    let transcript = fixture.path().join("interrupt-stdout");
+
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("repobox"))
+        .current_dir(fixture.path())
+        .env("HOME", fixture.path().join(".test-home"))
+        .env("XDG_CONFIG_HOME", fixture.path().join(".test-xdg/config"))
+        .env("XDG_STATE_HOME", fixture.path().join(".test-xdg/state"))
+        .env("XDG_CACHE_HOME", fixture.path().join(".test-xdg/cache"))
+        .env("REPOBOX_NO_UPDATE_CHECK", "1")
+        .env("REPOBOX_MODAL_SIDECAR", fixture.sidecar_path())
+        .env("STUB_LOG_MODE", "cancel")
+        .env("STUB_CANCEL_MARKER", &marker)
+        .env_remove("REPOBOX_ENV")
+        .args(["stack", "logs", "--follow", "--json", "--no-input"])
+        .stdout(std::fs::File::create(&transcript).unwrap())
+        .spawn()
+        .expect("spawn a hosted follow");
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .expect("send SIGINT")
+            .success()
+    );
+
+    let mut exited = None;
+    for _ in 0..100 {
+        match child.try_wait().expect("poll the follow") {
+            Some(status) => {
+                exited = Some(status);
+                break;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
+    }
+    if exited.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let status = exited.expect("SIGINT must end a hosted follow; it did not exit within 10s");
+    assert!(
+        status.success(),
+        "a follow the operator ended is not a failure: {status:?}"
+    );
+
+    // The sidecar saw the closed pipe and cancelled the remote exec, and the
+    // envelope says the stream ended because it was interrupted rather than
+    // because the sandbox went away.
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "cancelled");
+    let streamed = fs::read_to_string(&transcript).unwrap();
+    let values = serde_json::Deserializer::from_str(&streamed)
+        .into_iter::<Value>()
+        .map(|value| value.expect("JSON stdout value"))
+        .collect::<Vec<_>>();
+    let eof = events(&values, "hosted_log_eof");
+    assert_eq!(eof.len(), 1);
+    assert_eq!(eof[0]["reason"], "interrupted");
+    assert!(
+        eof[0]["exit_code"].is_null(),
+        "an interrupted follow stopped reading before any remote exit"
+    );
+    assert_eq!(eof[0]["lines"], 1);
+}
+
+#[test]
+fn restart_and_exec_refuse_honestly_instead_of_denying_the_sandbox_exists() {
     let fixture = Fixture::new();
     fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
 
     // `exec` and `restart` carry their own codes so their suggestions can name
-    // a concrete recovery; `logs` keeps the generic one until ADR 0001 PR5
-    // implements hosted log streaming.
+    // a concrete recovery. `logs` no longer appears here at all: ADR 0001 PR5
+    // implemented it, so refusing it would be the vacuous half of this test.
     for (argv, code) in [
-        (
-            vec!["stack", "logs", "--json", "--no-input"],
-            "hosted_operation_unsupported",
-        ),
         (
             vec!["stack", "restart", "api", "--json", "--no-input"],
             "hosted_restart_unsupported",

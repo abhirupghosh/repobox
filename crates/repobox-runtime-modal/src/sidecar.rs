@@ -28,6 +28,17 @@ const CONTROL_TIMEOUT_SECONDS: u64 = 300;
 const STDERR_TAIL_LINES: usize = 12;
 const STDERR_TAIL_LINE_CHARS: usize = 200;
 const STDERR_TAIL_CHARS: usize = 1_200;
+/// What a whole line becomes when it names a secret. One constant so the tail
+/// and the log stream cannot disagree about it.
+const REDACTED_LINE: &str = "[redacted: line named a secret]";
+/// Cap on one streamed sandbox log line. Long enough for a real traceback
+/// frame or a JSON access-log record, short enough that a runaway line cannot
+/// blow up an agent's stream buffer.
+const LOG_LINE_MAX_CHARS: usize = 4_096;
+/// How much of a streaming verb's stderr is retained for an error envelope.
+/// The tail is bounded again by [`redact_sidecar_stderr`]; this only stops an
+/// unbounded read.
+const STREAMED_STDERR_CAPTURE_BYTES: u64 = 64 * 1024;
 /// Provider token prefixes that identify a credential by shape, not by name.
 /// Modal (`ak-`/`as-`), GitHub, OpenAI-style, Slack, `DigitalOcean`.
 const TOKEN_PREFIXES: [&str; 11] = [
@@ -77,7 +88,7 @@ pub async fn invoke_with_secret_file(
 }
 
 /// How long the sidecar may run before the child is killed and the call fails.
-fn sidecar_deadline(verb: &str) -> Duration {
+pub(crate) fn sidecar_deadline(verb: &str) -> Duration {
     let default = if verb == "create" {
         CREATE_TIMEOUT_SECONDS
     } else {
@@ -112,10 +123,13 @@ pub(crate) fn redact_sidecar_stderr(raw: &str) -> String {
         if trimmed.is_empty() {
             continue;
         }
+        // The name check runs on the *whole* line before truncation, so a
+        // secret name past the per-line cap still drops the line; the truncated
+        // remainder then goes through the same redactor everything else does.
         let line = if line_names_a_secret(trimmed) {
-            "[redacted: line named a secret]".to_owned()
+            REDACTED_LINE.to_owned()
         } else {
-            redact_secret_values(&truncate_chars(trimmed, STDERR_TAIL_LINE_CHARS))
+            redact_log_line(&truncate_chars(trimmed, STDERR_TAIL_LINE_CHARS))
         };
         let separator = if kept.is_empty() { 0 } else { SEPARATOR.len() };
         let cost = line.chars().count() + separator;
@@ -135,6 +149,39 @@ pub(crate) fn redact_sidecar_stderr(raw: &str) -> String {
     }
     kept.reverse();
     kept.join(SEPARATOR)
+}
+
+/// The one redactor every line that leaves a sandbox or a sidecar goes through.
+///
+/// Two layers, the same two [`redact_sidecar_stderr`] has always applied:
+/// a line that *names* an allowlisted secret, the secret-file env var, a
+/// database/Xata URL, or a userinfo-bearing URL is dropped whole; every
+/// surviving line is masked by *shape*, which is what catches the values a
+/// name list cannot see (`AuthError: token ak-…` names nothing).
+///
+/// Hosted `stack logs` sends every streamed line through this rather than
+/// growing a second redactor: the sandbox's `supervisor.log` is the certified
+/// entrypoint's own stdout, which prints environment composition, `psql`
+/// invocations and `MinIO` startup banners, so it is exactly the surface a
+/// second, weaker implementation would leak from.
+///
+/// One deliberate cost: [`redact_secret_values`] normalizes runs of whitespace,
+/// so indentation in a streamed line is not preserved. Splitting on whitespace
+/// is how shape-masking finds token boundaries at all, and a second
+/// whitespace-preserving variant would be a second redactor.
+pub(crate) fn redact_log_line(line: &str) -> String {
+    if line_names_a_secret(line) {
+        return REDACTED_LINE.to_owned();
+    }
+    redact_secret_values(line)
+}
+
+/// One sandbox log line, capped and redacted, ready to put on the wire.
+pub(crate) fn redact_streamed_log_line(line: &str) -> String {
+    if line_names_a_secret(line) {
+        return REDACTED_LINE.to_owned();
+    }
+    redact_log_line(&truncate_chars(line, LOG_LINE_MAX_CHARS))
 }
 
 /// Mask credential-shaped values inside a single diagnostic string.
@@ -422,6 +469,254 @@ async fn run_sidecar(
     )))
 }
 
+/// Run a sidecar verb that answers with a JSONL **stream** instead of one line.
+///
+/// `run_sidecar` buffers everything and reads the last line, which cannot
+/// serve `stack logs --follow`: the point there is that lines reach the agent
+/// while the sandbox is still writing them. This reads stdout incrementally and
+/// hands each parsed object to `on_event` as it arrives.
+///
+/// `keep_stdin_open` is the follow-cancel channel ADR 0001 §11 asks for. The
+/// sidecar reads its request as one line and then treats the rest of stdin as a
+/// cancel signal: closing this pipe makes it `terminate()` the **remote** exec
+/// rather than the sandbox, and without killing this process group (which
+/// would not stop the remote exec and could signal a recycled pid). The group
+/// kill stays as the backstop for a sidecar that ignores the EOF.
+///
+/// `deadline` is `None` for a follow, which is unbounded by construction; the
+/// operator's `interrupt` is what ends it. That interrupt is handled here
+/// rather than by dropping this future, because dropping it would take the
+/// process-group kill path — the one thing the ADR rules out as a follow
+/// cancel. Instead the pipe is closed, the sidecar is given a bounded grace to
+/// cancel the remote exec and exit on its own, and only a sidecar that ignores
+/// that is signalled.
+pub(crate) async fn invoke_streaming<F, C>(
+    verb: &str,
+    request: &serde_json::Value,
+    keep_stdin_open: bool,
+    deadline: Option<Duration>,
+    interrupt: C,
+    on_event: F,
+) -> Result<StreamOutcome>
+where
+    F: FnMut(&serde_json::Value) -> Result<()>,
+    C: std::future::Future<Output = ()>,
+{
+    let payload = serde_json::to_vec(request).map_err(|error| {
+        RepoboxError::new(
+            ErrorKind::Runtime,
+            "hosted_sidecar_encode_failed",
+            error.to_string(),
+        )
+    })?;
+    let mut command = sidecar_command(verb)?;
+    command
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+    command.kill_on_drop(true);
+    let mut child = command.spawn().map_err(|error| {
+        StackErrorCode::HostedSdkUnavailable.error(
+            if error.kind() == std::io::ErrorKind::NotFound {
+                "uv is not installed on PATH".to_owned()
+            } else {
+                format!("could not start the Modal sidecar: {error}")
+            },
+        )
+    })?;
+    // Declared after `child` so it drops before it: an interrupt that drops
+    // this whole future still signals the group while the leader is unreaped.
+    #[cfg(unix)]
+    let mut group = SidecarProcessGroup::new(child.id());
+    let mut stdin = child.stdin.take();
+    if let Some(pipe) = stdin.as_mut() {
+        pipe.write_all(&payload).await?;
+        // The streaming protocol is one request *line*: the sidecar reads a
+        // line rather than to EOF precisely so the pipe can stay open.
+        pipe.write_all(b"\n").await?;
+        pipe.flush().await?;
+    }
+    if !keep_stdin_open && let Some(mut pipe) = stdin.take() {
+        pipe.shutdown().await?;
+    }
+    let stderr = child.stderr.take();
+    let capture = tokio::spawn(async move {
+        let mut buffer = Vec::new();
+        if let Some(pipe) = stderr {
+            let _ = tokio::io::AsyncReadExt::take(pipe, STREAMED_STDERR_CAPTURE_BYTES)
+                .read_to_end(&mut buffer)
+                .await;
+        }
+        buffer
+    });
+    let progress = StreamProgress::default();
+    let stdout = child.stdout.take();
+    let ending = {
+        let stream = stream_sidecar(verb, stdout, &progress, on_event);
+        tokio::pin!(stream);
+        tokio::pin!(interrupt);
+        if let Some(deadline) = deadline {
+            tokio::select! {
+                streamed = tokio::time::timeout(deadline, &mut stream) => match streamed {
+                    Ok(streamed) => { streamed?; StreamEnd::Finished }
+                    Err(_) => StreamEnd::TimedOut,
+                },
+                () = &mut interrupt => StreamEnd::Interrupted,
+            }
+        } else {
+            tokio::select! {
+                streamed = &mut stream => { streamed?; StreamEnd::Finished }
+                () = &mut interrupt => StreamEnd::Interrupted,
+            }
+        }
+    };
+    if matches!(ending, StreamEnd::TimedOut) {
+        #[cfg(unix)]
+        {
+            group.kill();
+            group.disarm();
+        }
+        let _ = child.kill().await;
+        capture.abort();
+        return Err(StackErrorCode::HostedSidecarTimeout.error(format!(
+            "the Modal sidecar did not finish `{verb}` within {}s and its process group was killed; set `{SIDECAR_TIMEOUT_ENV}` to allow longer",
+            deadline.map_or(0, |deadline| deadline.as_secs())
+        )));
+    }
+    let interrupted = matches!(ending, StreamEnd::Interrupted);
+    // Closing stdin is the cancel: the sidecar reads the rest of the pipe and
+    // turns EOF into `terminate()` on the remote exec.
+    drop(stdin);
+    let status = if let Ok(status) = tokio::time::timeout(FOLLOW_CANCEL_GRACE, child.wait()).await {
+        status.ok()
+    } else {
+        // The sidecar ignored the closed pipe. Only now is the group kill
+        // warranted, and it is a backstop against a leaked `uv` on this host,
+        // not a way to cancel the remote exec.
+        #[cfg(unix)]
+        {
+            group.kill();
+            group.disarm();
+        }
+        let _ = child.kill().await;
+        None
+    };
+    #[cfg(unix)]
+    group.disarm();
+    let stderr = capture.await.unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&stderr);
+    let StreamProgress { events, failure } = progress;
+    if let Some(failure) = failure.into_inner() {
+        return Err(sidecar_failure(verb, &failure, &stderr));
+    }
+    // A cancelled follow ends however the operator ended it: neither a missing
+    // toolchain nor a non-zero sidecar exit can be concluded from it.
+    if interrupted {
+        return Ok(StreamOutcome { interrupted: true });
+    }
+    if events.get() == 0 {
+        return Err(StackErrorCode::HostedSdkUnavailable.error(with_stderr_tail(
+            format!("uv, Python 3.12, or the Modal SDK could not run `{verb}`"),
+            &stderr,
+        )));
+    }
+    if !status.is_some_and(|status| status.success()) {
+        return Err(StackErrorCode::HostedSidecarFailed.error(with_stderr_tail(
+            format!("the Modal sidecar exited non-zero after streaming `{verb}`"),
+            &stderr,
+        )));
+    }
+    Ok(StreamOutcome { interrupted: false })
+}
+
+/// How long a cancelled follow waits for the sidecar to act on the closed pipe
+/// before the process-group backstop fires.
+const FOLLOW_CANCEL_GRACE: Duration = Duration::from_secs(5);
+
+/// How the streaming loop stopped, before any cleanup.
+enum StreamEnd {
+    Finished,
+    Interrupted,
+    TimedOut,
+}
+
+/// How a streamed sidecar run ended.
+pub(crate) struct StreamOutcome {
+    /// The operator ended it, rather than the sidecar finishing.
+    pub(crate) interrupted: bool,
+}
+
+/// What a streamed run has produced so far.
+///
+/// Interior mutability because the streaming future is raced against the
+/// interrupt: on cancel that future is dropped mid-flight, and the counts it
+/// had accumulated still have to be readable.
+#[derive(Default)]
+struct StreamProgress {
+    events: std::cell::Cell<usize>,
+    /// The sidecar's own structured failure line, if it emitted one.
+    failure: std::cell::RefCell<Option<serde_json::Value>>,
+}
+
+async fn stream_sidecar<F>(
+    verb: &str,
+    stdout: Option<tokio::process::ChildStdout>,
+    progress: &StreamProgress,
+    mut on_event: F,
+) -> Result<()>
+where
+    F: FnMut(&serde_json::Value) -> Result<()>,
+{
+    use tokio::io::AsyncBufReadExt as _;
+
+    let Some(stdout) = stdout else {
+        return Err(StackErrorCode::HostedSdkUnavailable
+            .error(format!("the Modal sidecar produced no stdout for `{verb}`")));
+    };
+    let mut lines = tokio::io::BufReader::new(stdout).lines();
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        // Non-JSON noise on stdout is ignored rather than fatal: it proves the
+        // script ran, and a warning printed by `uv` must not end a follow.
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        progress.events.set(progress.events.get().saturating_add(1));
+        if value.get("ok") != Some(&serde_json::Value::Bool(true)) {
+            *progress.failure.borrow_mut() = Some(value);
+            return Ok(());
+        }
+        on_event(&value)?;
+    }
+    Ok(())
+}
+
+/// Turn the sidecar's structured failure line into a catalog error.
+///
+/// Shared with the buffered path's policy: `str(exc)` is provider-controlled
+/// text, so it is masked on the same terms as stderr before it can reach an
+/// error envelope.
+fn sidecar_failure(verb: &str, failure: &serde_json::Value, stderr: &str) -> RepoboxError {
+    let detail = redact_secret_values(
+        failure
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("the Modal sidecar reported a failure without a message"),
+    );
+    if failure.get("kind").and_then(serde_json::Value::as_str) == Some("sdk_unavailable") {
+        return StackErrorCode::HostedSdkUnavailable.error(with_stderr_tail(detail, stderr));
+    }
+    StackErrorCode::HostedSidecarFailed.error(with_stderr_tail(
+        format!("the Modal sidecar failed `{verb}`: {detail}"),
+        stderr,
+    ))
+}
+
 fn sidecar_command(verb: &str) -> Result<Command> {
     if let Some(path) = std::env::var_os(SIDECAR_PATH_ENV) {
         let path = PathBuf::from(path);
@@ -553,9 +848,10 @@ fn sidecar_cache_error(error: std::io::Error) -> repobox_core::RepoboxError {
 mod tests {
     use super::{
         CONTROL_TIMEOUT_SECONDS, CREATE_TIMEOUT_SECONDS, EMBEDDED_IMAGE, EMBEDDED_SIDECAR,
-        STDERR_TAIL_CHARS, STDERR_TAIL_LINE_CHARS, STDERR_TAIL_LINES, materialize_embedded_sidecar,
-        redact_secret_values, redact_sidecar_stderr, resolve_sidecar_script,
-        resolve_sidecar_script_from, sidecar_deadline,
+        LOG_LINE_MAX_CHARS, STDERR_TAIL_CHARS, STDERR_TAIL_LINE_CHARS, STDERR_TAIL_LINES,
+        materialize_embedded_sidecar, redact_secret_values, redact_sidecar_stderr,
+        redact_streamed_log_line, resolve_sidecar_script, resolve_sidecar_script_from,
+        sidecar_deadline,
     };
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -713,6 +1009,55 @@ mod tests {
         let tail = redact_sidecar_stderr("AuthError: Token ak-liveliveliveliveliv is invalid\n");
         assert!(!tail.contains("ak-liveliveliveliveliv"), "{tail}");
         assert!(tail.contains("AuthError: Token [redacted: token] is invalid"));
+    }
+
+    /// Streamed sandbox log lines go through the *same* redactor as the stderr
+    /// tail — both layers, same constants — rather than a second, weaker one
+    /// written for logs. The supervisor log is the certified entrypoint's own
+    /// stdout, so it is exactly where a weaker second implementation would leak.
+    #[test]
+    fn streamed_log_lines_use_the_same_two_layer_redactor_as_the_stderr_tail() {
+        for (raw, expected) in [
+            (
+                "secrets={'GITHUB_TOKEN': 'ghp-canary'}",
+                "[redacted: line named a secret]",
+            ),
+            (
+                "psql postgresql://app:hunter2-canary@db/x",
+                "[redacted: line named a secret]",
+            ),
+            (
+                "AuthError: Token ak-liveliveliveliveliv is invalid",
+                "AuthError: Token [redacted: token] is invalid",
+            ),
+            (
+                "[supervisor] nginx bound :8080",
+                "[supervisor] nginx bound :8080",
+            ),
+        ] {
+            assert_eq!(redact_streamed_log_line(raw), expected);
+            // The stderr tail reaches the same verdict for the same input, so
+            // there is one policy rather than two that can drift.
+            assert_eq!(redact_sidecar_stderr(raw), expected);
+        }
+    }
+
+    /// A runaway line is capped rather than passed through, and the cap is far
+    /// wider than the stderr tail's: a real traceback frame must survive.
+    #[test]
+    fn a_runaway_log_line_is_capped_at_the_log_limit_not_the_stderr_limit() {
+        let long = "x".repeat(LOG_LINE_MAX_CHARS * 2);
+        let capped = redact_streamed_log_line(&long);
+        assert_eq!(capped.chars().count(), LOG_LINE_MAX_CHARS + 1);
+        assert!(capped.ends_with('…'));
+        let frame = format!(
+            "  File \"/workspace/app.py\", line 41, in {}",
+            "n".repeat(300)
+        );
+        assert!(
+            redact_streamed_log_line(&frame).contains(&"n".repeat(300)),
+            "a 300-char frame must not be truncated the way a stderr tail line is"
+        );
     }
 
     /// The env-var override is covered end-to-end by the CLI hung-sidecar test;
