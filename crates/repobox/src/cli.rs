@@ -255,6 +255,17 @@ pub struct EnvironmentSelector {
     pub environment: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Args)]
+pub struct StackDownArgs {
+    #[command(flatten)]
+    pub environment: EnvironmentSelector,
+
+    /// Clear a hosted launch record and its checkout lock even when the sandbox
+    /// cannot be proven terminated. The sandbox may keep running until its TTL.
+    #[arg(long)]
+    pub force: bool,
+}
+
 #[derive(Clone, Debug, Args)]
 pub struct LogsArgs {
     /// Service name. Omit to show all services.
@@ -281,9 +292,9 @@ pub enum StackCommand {
     Up(StackUpArgs),
     /// Stop the sandbox stack and release its bindings.
     #[command(
-        after_long_help = "EXAMPLES:\n  repobox stack down\n  repobox stack down --environment feature/demo --yes --json"
+        after_long_help = "EXAMPLES:\n  repobox stack down\n  repobox stack down --environment feature/demo --yes --json\n  repobox stack down --force --json --no-input"
     )]
-    Down(EnvironmentSelector),
+    Down(StackDownArgs),
     /// Show the resolved binding table and sandbox state.
     #[command(
         after_long_help = "EXAMPLES:\n  repobox stack status\n  repobox stack status --environment feature/demo --json"

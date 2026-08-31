@@ -13,6 +13,12 @@ use uuid::Uuid;
 
 use crate::sidecar::{IDLE_TIMEOUT_SECONDS, TTL_SECONDS};
 
+/// `expires_at` and `ttl_seconds` must describe the same TTL as the one handed
+/// to `Sandbox.create`, so both derive from `TTL_SECONDS` rather than restating
+/// "6 hours". The bound keeps the conversion to `chrono`'s signed unit exact.
+const _: () = assert!(TTL_SECONDS <= i64::MAX.cast_unsigned());
+const TTL_SECONDS_SIGNED: i64 = TTL_SECONDS.cast_signed();
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct HostedRecord {
     pub schema_version: u32,
@@ -56,7 +62,7 @@ impl HostedRecord {
             environment: environment.to_owned(),
             host_id: host_id(),
             launched_at,
-            expires_at: launched_at + Duration::hours(6),
+            expires_at: launched_at + Duration::seconds(TTL_SECONDS_SIGNED),
             ttl_seconds: TTL_SECONDS,
             idle_timeout_seconds: IDLE_TIMEOUT_SECONDS,
             provider: "modal".to_owned(),

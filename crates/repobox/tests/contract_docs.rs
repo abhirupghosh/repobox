@@ -410,9 +410,10 @@ fn hosted_supervisor_contract_event_is_documented_names_only() {
 #[test]
 fn hosted_supervisor_plan_warnings_are_documented() {
     let contract = agent_contract();
+    // The two warnings that survive, and they have different origins: one is
+    // read off the supervisor contract, the other off the secret bundle.
     for code in [
         "hosted_seed_mode_superuser_role",
-        "hosted_xata_database_url_missing",
         "hosted_bundle_divergence_collapsed",
     ] {
         assert!(
@@ -425,6 +426,51 @@ fn hosted_supervisor_plan_warnings_are_documented() {
     assert!(
         contract.contains("`--dry-run` preview plan and the launch plan"),
         "the contract must say which plans carry the hosted warnings"
+    );
+    // `--branch postgres` is a refusal now, not a warning. Pinning the code
+    // alone would pass on a stale paragraph that still called it a warning
+    // (this test did exactly that once), so pin the word that decides it.
+    assert!(
+        contract.contains("`--branch postgres` no longer warns"),
+        "the contract must say that branch postgres is refused rather than warned about"
+    );
+    assert!(
+        contract.contains("hosted_branch_unsupported"),
+        "the contract must name the refusal that replaced the xata plan warning"
+    );
+}
+
+/// The exclusion is only trustworthy if an agent can read which side loses and
+/// what clears it, so the contract has to name both codes and both escapes.
+#[test]
+fn launch_time_mutual_exclusion_is_documented_with_both_directions() {
+    let contract = agent_contract();
+    for code in ["hosted_stack_active", "local_stack_active"] {
+        assert!(
+            contract.contains(code),
+            "the contract must document the {code} launch refusal"
+        );
+    }
+    // The prose is hard-wrapped, so phrase pins compare against a
+    // whitespace-normalized copy rather than depending on where a line broke.
+    let flowed = contract.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flowed.contains("mutually exclusive"),
+        "the contract must state the exclusion in so many words"
+    );
+    // The two carve-outs an agent will otherwise hit and misread as a bug.
+    assert!(
+        flowed.contains("Neither fires on `--dry-run`"),
+        "the contract must say the exclusion does not refuse a preview"
+    );
+    assert!(
+        flowed.contains("does not block a local launch"),
+        "the contract must say a phantom reservation does not block a local launch"
+    );
+    // The pre-existing-conflict shape.
+    assert!(
+        contract.contains("hosted_and_local_stack_both_live"),
+        "the contract must document the status conflict payload"
     );
 }
 
@@ -470,6 +516,66 @@ fn hosted_image_and_tunnel_events_are_documented_secret_free() {
         contract.contains("https URLs and no query strings"),
         "hosted_tunnel URLs must be documented as https without query strings"
     );
+}
+
+/// `hosted_sandbox_unreaped` is the one hosted event whose payload carries text
+/// the sidecar produced — `reason` is built from a provider error string. Pin
+/// both the shape and the redaction claim so neither can drift silently.
+#[test]
+fn hosted_sandbox_unreaped_event_is_documented_and_claims_redaction() {
+    let contract = agent_contract();
+    assert!(
+        contract.contains("`hosted_sandbox_unreaped`"),
+        "agent contract must name the hosted_sandbox_unreaped event"
+    );
+    assert!(
+        contract.contains("{launch_id, sandbox_id, sandbox_name, reason, forced}"),
+        "hosted_sandbox_unreaped data must be documented field by field"
+    );
+    assert!(
+        contract.contains("passed through the same redactor as the sidecar's stderr"),
+        "the reason field's redaction guarantee must be stated"
+    );
+    assert!(
+        contract.contains("provider token prefixes"),
+        "the redactor's value-shaped masking must be documented, not just name filtering"
+    );
+}
+
+/// The checkout lock is per-worktree while records are per-environment; the
+/// contract must say a foreign-environment `down` cannot release it, because
+/// that is what stops one checkout billing two concurrent sandboxes.
+#[test]
+fn checkout_lock_environment_scoping_is_documented() {
+    let contract = agent_contract();
+    assert!(
+        contract.contains("records its owning environment"),
+        "the contract must state that the checkout lock records its owner"
+    );
+    assert!(
+        contract.contains("never releases it"),
+        "the contract must state that a foreign-environment down does not release the lock"
+    );
+    // Ownership alone does not identify a lock: a replacement taken out by the
+    // same environment is indistinguishable without the nonce, which is what
+    // stops a stalled teardown unlinking a live launch's lock.
+    assert!(
+        contract.contains("per-acquire nonce"),
+        "the contract must state that the lock also records a per-acquire identity"
+    );
+    // Every outcome an agent can read off the event.
+    for outcome in [
+        "`released`",
+        "`absent`",
+        "`foreign_owner`",
+        "`owner_unknown`",
+        "`superseded`",
+    ] {
+        assert!(
+            contract.contains(outcome),
+            "the contract must document the {outcome} checkout-lock release outcome"
+        );
+    }
 }
 
 #[test]
