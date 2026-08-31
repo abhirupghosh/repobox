@@ -232,6 +232,20 @@ All notable changes to Repobox will be documented here.
   collapsing into `hosted_sdk_unavailable`'s "install uv" remedy. The tail keeps
   the *newest* lines: the character budget is spent from the end backwards, so a
   Python traceback's exception type and message survive.
+- The hosted Modal checkout lock is published atomically and removed by
+  identity, closing a family of races that all ended in two concurrent billed
+  sandboxes. The owner JSON is staged and linked into place, so the lock path is
+  never observable without an owner (a body-less lock used to read as
+  *ownerless*, and therefore clearable by any environment). A lock whose body
+  cannot be read is now `held-by-unknown`, cleared only by
+  `stack down --force`. Removal happens inside an advisory guard on a
+  never-unlinked `<lock>.guard` sibling and unlinks only a lock still carrying
+  the remover's per-acquire nonce, so a teardown or an RAII drop that stalled
+  while a newer launch re-acquired the checkout leaves the replacement alone —
+  ownership alone could not tell the two apart when both name the same
+  environment. `hosted_checkout_lock` gained `release`
+  (`released` / `absent` / `foreign_owner` / `owner_unknown` / `superseded`) so
+  a teardown that was superseded says so instead of reporting a termination.
 - The hosted Modal checkout lock records the environment that took it out, and
   `stack down` releases it only for that environment. The lock is per-checkout
   while hosted records are per-environment, so `stack down` on any other

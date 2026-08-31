@@ -18,7 +18,7 @@ use repobox_core::stack_errors::StackErrorCode;
 use uuid::Uuid;
 
 use allowlist::HostedSecretFile;
-use lock::CheckoutLock;
+use lock::{CheckoutLock, CheckoutLockRelease};
 use record::{delete_hosted_record, list_hosted_records};
 use sidecar::{IDLE_TIMEOUT_SECONDS, TTL_SECONDS, invoke, invoke_with_secret_file};
 
@@ -34,7 +34,7 @@ pub use allowlist::{
 };
 pub use lock::{
     CheckoutLock as HostedCheckoutLock, CheckoutLockOwner as HostedCheckoutLockOwner,
-    CheckoutLockState as HostedCheckoutLockState,
+    CheckoutLockRelease as HostedCheckoutLockRelease, CheckoutLockState as HostedCheckoutLockState,
 };
 pub use ready::{
     DEFAULT_READY_BUDGET_SECONDS, GATEWAY_HEALTH_PATH, MINIO_HEALTH_PATH, ReadinessProbe,
@@ -123,6 +123,10 @@ pub struct HostedTermination {
     pub deleted: Vec<String>,
     pub unreaped: Vec<UnreapedSandbox>,
     pub lock_released: bool,
+    /// Why the checkout lock was or was not removed. `lock_released` is the
+    /// boolean shorthand; this says which of the four not-removed cases it was,
+    /// which is what an agent's next move depends on.
+    pub lock_release: CheckoutLockRelease,
 }
 
 impl ModalRuntime {
@@ -316,7 +320,7 @@ impl ModalRuntime {
         // environment that took the lock out may release it, or a teardown of
         // an unrelated environment would free a live launch's checkout and let
         // a second `stack up` bill a second sandbox (ADR 0001:413).
-        let lock_released = CheckoutLock::release_checkout_owned_by(
+        let lock_release = CheckoutLock::release_checkout_owned_by(
             &self.paths,
             &self.checkout,
             &self.environment,
@@ -325,7 +329,8 @@ impl ModalRuntime {
         Ok(HostedTermination {
             deleted,
             unreaped,
-            lock_released,
+            lock_released: lock_release.removed(),
+            lock_release,
         })
     }
 

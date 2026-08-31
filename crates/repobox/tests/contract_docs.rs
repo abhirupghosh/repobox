@@ -556,6 +556,26 @@ fn checkout_lock_environment_scoping_is_documented() {
         contract.contains("never releases it"),
         "the contract must state that a foreign-environment down does not release the lock"
     );
+    // Ownership alone does not identify a lock: a replacement taken out by the
+    // same environment is indistinguishable without the nonce, which is what
+    // stops a stalled teardown unlinking a live launch's lock.
+    assert!(
+        contract.contains("per-acquire nonce"),
+        "the contract must state that the lock also records a per-acquire identity"
+    );
+    // Every outcome an agent can read off the event.
+    for outcome in [
+        "`released`",
+        "`absent`",
+        "`foreign_owner`",
+        "`owner_unknown`",
+        "`superseded`",
+    ] {
+        assert!(
+            contract.contains(outcome),
+            "the contract must document the {outcome} checkout-lock release outcome"
+        );
+    }
 }
 
 #[test]

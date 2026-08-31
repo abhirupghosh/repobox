@@ -685,6 +685,9 @@ print(json.dumps({{"ok": True, "verb": verb, "sandbox_id": "sb-stub", "sandbox_n
     path
 }
 
+/// The checkout *locks* only. The removal guard lives beside them as a
+/// never-unlinked `<lock>.guard` sibling, and counting it as a held lock would
+/// make every "the lock was released" assertion below silently false.
 fn hosted_lock_files(repository: &Path) -> Vec<PathBuf> {
     let locks = isolated_paths(repository)
         .state_dir
@@ -692,7 +695,15 @@ fn hosted_lock_files(repository: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(&locks) else {
         return Vec::new();
     };
-    entries.flatten().map(|entry| entry.path()).collect()
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            // A lock is the bare checkout digest; its siblings carry an
+            // extension (`.guard`, `.staging-<uuid>`) and are not locks.
+            path.extension().is_none()
+        })
+        .collect()
 }
 
 fn hosted_down_args(force: bool) -> Vec<&'static str> {
