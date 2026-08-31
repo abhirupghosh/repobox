@@ -583,7 +583,16 @@ fn isolated_hosted_command(repository: &Path) -> Command {
     let bundle = plant_hosted_secret_bundle(repository, serde_json::json!({}));
     let mut command = isolated_command(repository);
     command.env("REPOBOX_MODAL_SECRET_BUNDLE_FILE", bundle);
+    skip_hosted_readiness_gate(&mut command);
     command
+}
+
+/// These tests assert the launch's secret, record, and lock behaviour against a
+/// fake sidecar whose tunnels point at a host that never answers, so the
+/// host-side readiness gate would spend its whole budget on every one of them.
+/// The gate itself is covered end to end in `tests/hosted_lifecycle.rs`.
+fn skip_hosted_readiness_gate(command: &mut Command) {
+    command.env("REPOBOX_HOSTED_SKIP_READY", "1");
 }
 
 fn hosted_workspace() -> tempfile::TempDir {
@@ -599,7 +608,9 @@ fn hosted_workspace() -> tempfile::TempDir {
     directory
 }
 
-fn hosted_modal_up_args() -> [&'static str; 12] {
+/// No `--detach`: under `--hosted modal` it is a no-op (the sandbox is
+/// detached by construction) and must never read as a readiness opt-out.
+fn hosted_modal_up_args() -> [&'static str; 11] {
     [
         "stack",
         "up",
@@ -609,7 +620,6 @@ fn hosted_modal_up_args() -> [&'static str; 12] {
         "postgres",
         "--environment",
         "feature/modal",
-        "--detach",
         "--yes",
         "--json",
         "--no-input",
@@ -1008,7 +1018,6 @@ fn live_hosted_modal_branch_postgres_fails_closed_before_xata() {
             "postgres",
             "--environment",
             "feature/modal",
-            "--detach",
             "--json",
             "--no-input",
         ])
@@ -1035,6 +1044,7 @@ fn live_hosted_modal_branch_postgres_launches_stub_without_xata() {
             plant_hosted_secret_bundle(directory.path(), serde_json::json!({})),
         )
         .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .env("REPOBOX_HOSTED_SKIP_READY", "1")
         .args([
             "stack",
             "up",
@@ -1044,7 +1054,6 @@ fn live_hosted_modal_branch_postgres_launches_stub_without_xata() {
             "postgres",
             "--environment",
             "feature/modal",
-            "--detach",
             "--yes",
             "--json",
             "--no-input",
@@ -1108,6 +1117,7 @@ fn live_hosted_modal_secret_plan_filters_deny_list_and_unlinks_file() {
             plant_hosted_secret_bundle(directory.path(), bundle),
         )
         .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .env("REPOBOX_HOSTED_SKIP_READY", "1")
         .args(hosted_modal_up_args())
         .output()
         .unwrap();
@@ -1222,6 +1232,7 @@ fn live_hosted_modal_accepts_npmrc_env_ref() {
             ),
         )
         .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .env("REPOBOX_HOSTED_SKIP_READY", "1")
         .args(hosted_modal_up_args())
         .output()
         .unwrap();
