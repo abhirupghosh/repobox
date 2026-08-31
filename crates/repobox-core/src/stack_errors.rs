@@ -56,12 +56,17 @@ pub enum StackErrorCode {
     HostedSecretNotAllowlisted,
     HostedNpmrcLiteralCredential,
     HostedStartScriptMissing,
+    HostedNotReadyTimeout,
+    HostedOperationUnsupported,
+    HostedSecretSourceUnsupported,
     HostedSidecarFailed,
     HostedSidecarTimeout,
     HostedTerminateUnproven,
     HostedExecUnsupported,
     HostedRestartUnsupported,
     HostedBranchUnsupported,
+    HostedStackActive,
+    LocalStackActive,
 }
 
 impl StackErrorCode {
@@ -118,12 +123,17 @@ impl StackErrorCode {
         Self::HostedSecretNotAllowlisted,
         Self::HostedNpmrcLiteralCredential,
         Self::HostedStartScriptMissing,
+        Self::HostedNotReadyTimeout,
+        Self::HostedOperationUnsupported,
+        Self::HostedSecretSourceUnsupported,
         Self::HostedSidecarFailed,
         Self::HostedSidecarTimeout,
         Self::HostedTerminateUnproven,
         Self::HostedExecUnsupported,
         Self::HostedRestartUnsupported,
         Self::HostedBranchUnsupported,
+        Self::HostedStackActive,
+        Self::LocalStackActive,
     ];
 
     /// The stable `snake_case` value carried in a JSON error envelope.
@@ -182,12 +192,17 @@ impl StackErrorCode {
             Self::HostedSecretNotAllowlisted => "hosted_secret_not_allowlisted",
             Self::HostedNpmrcLiteralCredential => "hosted_npmrc_literal_credential",
             Self::HostedStartScriptMissing => "hosted_start_script_missing",
+            Self::HostedNotReadyTimeout => "hosted_not_ready_timeout",
+            Self::HostedOperationUnsupported => "hosted_operation_unsupported",
+            Self::HostedSecretSourceUnsupported => "hosted_secret_source_unsupported",
             Self::HostedSidecarFailed => "hosted_sidecar_failed",
             Self::HostedSidecarTimeout => "hosted_sidecar_timeout",
             Self::HostedTerminateUnproven => "hosted_terminate_unproven",
             Self::HostedExecUnsupported => "hosted_exec_unsupported",
             Self::HostedRestartUnsupported => "hosted_restart_unsupported",
             Self::HostedBranchUnsupported => "hosted_branch_unsupported",
+            Self::HostedStackActive => "hosted_stack_active",
+            Self::LocalStackActive => "local_stack_active",
         }
     }
 
@@ -228,7 +243,11 @@ impl StackErrorCode {
             | Self::HostedTerminateUnproven
             | Self::HostedExecUnsupported
             | Self::HostedRestartUnsupported
-            | Self::HostedBranchUnsupported => ErrorKind::Usage,
+            | Self::HostedBranchUnsupported
+            | Self::HostedStackActive
+            | Self::LocalStackActive
+            | Self::HostedOperationUnsupported
+            | Self::HostedSecretSourceUnsupported => ErrorKind::Usage,
             Self::SharedTemporalRefused
             | Self::MigrationAgainstSharedDataRefused
             | Self::RedisNeverShared
@@ -248,6 +267,7 @@ impl StackErrorCode {
             | Self::RuntimeSupervisorStopFailed
             | Self::HostedSidecarFailed
             | Self::HostedSidecarTimeout
+            | Self::HostedNotReadyTimeout
             | Self::LocalStateNotReady => ErrorKind::Runtime,
             Self::SecretSourceUnauthorized | Self::ImageRegistryUnauthenticated => {
                 ErrorKind::Authentication
@@ -426,6 +446,21 @@ impl StackErrorCode {
             }
             Self::HostedBranchUnsupported => {
                 "Re-run with `--local postgres` for in-sandbox Postgres; `--branch postgres` under `--hosted modal` needs host Xata provisioning that is not wired yet."
+            }
+            Self::HostedStackActive => {
+                "Run `repobox stack down` to terminate the hosted Modal sandbox recorded for this environment before starting a local stack for it, adding `--force` if the teardown cannot prove the sandbox is gone."
+            }
+            Self::LocalStackActive => {
+                "Run `repobox stack down` to stop the local stack for this environment before launching a hosted Modal sandbox for it."
+            }
+            Self::HostedNotReadyTimeout => {
+                "Re-probe with `repobox stack status --json`; the sandbox is still recorded, so run `repobox stack down` to terminate it. Hosted `repobox stack logs` streaming lands in Wave 2."
+            }
+            Self::HostedOperationUnsupported => {
+                "Use `repobox stack status --json` or `repobox stack url --json` to observe the hosted sandbox, and `repobox stack down` to terminate it; hosted log streaming lands in Wave 2 (ADR 0001 PR5)."
+            }
+            Self::HostedSecretSourceUnsupported => {
+                "Set `secrets.source: infisical` in the workspace manifest, or drop `--hosted modal` until the Modal runtime can compose your secret source."
             }
         }
     }
@@ -621,6 +656,45 @@ mod tests {
             assert_eq!(entry.kind(), kind);
             assert_eq!(entry.code(), code);
             assert_eq!(entry.suggestion(), suggestion);
+        }
+    }
+
+    #[test]
+    fn hosted_observability_codes_are_not_usage_errors_when_the_argv_was_right() {
+        // A gateway that never answered is a runtime failure, not a malformed
+        // command: exit 1 is retryable, exit 2 (per the adoption standard) is
+        // not. An operation the product has not shipped yet stays exit 2,
+        // because retrying the same argv can never succeed.
+        assert_eq!(
+            StackErrorCode::HostedNotReadyTimeout.kind(),
+            ErrorKind::Runtime
+        );
+        assert_eq!(StackErrorCode::HostedNotReadyTimeout.kind().exit_code(), 1);
+        assert_eq!(
+            StackErrorCode::HostedOperationUnsupported.kind(),
+            ErrorKind::Usage
+        );
+        assert!(
+            StackErrorCode::HostedNotReadyTimeout
+                .suggestion()
+                .contains("`repobox stack down`"),
+            "the timeout leaves the sandbox up, so down must be named"
+        );
+        assert!(
+            StackErrorCode::HostedNotReadyTimeout
+                .suggestion()
+                .contains("Wave 2"),
+            "hosted logs are not shipped yet and the suggestion must say so"
+        );
+        for code in [
+            StackErrorCode::HostedNotReadyTimeout,
+            StackErrorCode::HostedOperationUnsupported,
+        ] {
+            assert!(
+                !code.suggestion().contains("repobox stack up"),
+                "{} must not loop an agent back into a duplicate launch",
+                code.code()
+            );
         }
     }
 
