@@ -1026,6 +1026,12 @@ async fn run_sidecar(
     if response.get("kind").and_then(serde_json::Value::as_str) == Some("sdk_unavailable") {
         return Err(StackErrorCode::HostedSdkUnavailable.error(with_stderr_tail(detail, &stderr)));
     }
+    // "The control plane answered, and there is no such sandbox" is a different
+    // fact from "the control plane could not be asked", and the TTL reap
+    // deletes a record on the first and keeps it on the second.
+    if response.get("kind").and_then(serde_json::Value::as_str) == Some("sandbox_absent") {
+        return Err(StackErrorCode::HostedSandboxAbsent.error(with_stderr_tail(detail, &stderr)));
+    }
     Err(StackErrorCode::HostedSidecarFailed.error(with_stderr_tail(
         format!("the Modal sidecar failed `{verb}`: {detail}"),
         &stderr,
@@ -1318,6 +1324,9 @@ fn sidecar_failure(verb: &str, failure: &serde_json::Value, stderr: &str) -> Rep
             .and_then(serde_json::Value::as_str)
             .unwrap_or("the Modal sidecar reported a failure without a message"),
     );
+    if failure.get("kind").and_then(serde_json::Value::as_str) == Some("sandbox_absent") {
+        return StackErrorCode::HostedSandboxAbsent.error(with_stderr_tail(detail, stderr));
+    }
     if failure.get("kind").and_then(serde_json::Value::as_str) == Some("sdk_unavailable") {
         return StackErrorCode::HostedSdkUnavailable.error(with_stderr_tail(detail, stderr));
     }
@@ -1870,6 +1879,188 @@ mod tests {
         assert_eq!(leftovers, 0);
     }
 
+    /// A stand-in `modal` module whose behaviour is chosen by environment, so
+    /// the real `terminate` verb can be driven without a Modal account.
+    const FAKE_MODAL: &str = r#"import os
+
+
+class _Sandbox:
+    def __init__(self, object_id, name=None):
+        self.object_id = object_id
+        self.name = name
+
+    def terminate(self):
+        raised = os.environ.get("STUB_TERMINATE_RAISES", "")
+        if raised:
+            raise RuntimeError(raised)
+
+
+class Sandbox:
+    @staticmethod
+    def from_id(object_id):
+        return _Sandbox(object_id)
+
+    @staticmethod
+    def list():
+        listed = os.environ.get("STUB_LIST", "")
+        if listed == "!raise":
+            raise RuntimeError("list is unavailable")
+        return [_Sandbox(row.split("=")[1], row.split("=")[0]) for row in listed.split(",") if row]
+
+    @staticmethod
+    def from_name(app, name):
+        resolved = os.environ.get("STUB_FROM_NAME", "")
+        if resolved == "!raise-auth":
+            # An error that is not absence: the question could not be asked.
+            raise RuntimeError("AuthError: token expired")
+        if not resolved:
+            raise RuntimeError("sandbox not found")
+        return _Sandbox(resolved, name)
+"#;
+
+    /// The real `python/modal_sidecar.py` `terminate` verb, against a fake SDK.
+    ///
+    /// Everything else that exercises this verb uses a shell stub that
+    /// hand-writes the response, so nothing else proves the script the launcher
+    /// actually ships answers the same way. The reap's `already_gone`, its
+    /// recovery ladder, and its "the sidecar ran and Modal answered" failure
+    /// shape are all read straight off these lines.
+    #[test]
+    fn the_python_terminate_verb_reports_already_gone_and_the_recovery_ladder() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("modal.py"), FAKE_MODAL).unwrap();
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/modal_sidecar.py");
+
+        for (label, request, environment, expected) in [
+            (
+                "a proven id that terminated",
+                r#"{"sandbox_id":"sb-1"}"#,
+                vec![],
+                serde_json::json!({"ok": true, "verb": "terminate", "sandbox_id": "sb-1", "already_gone": false}),
+            ),
+            (
+                "a proven id with nothing behind it",
+                r#"{"sandbox_id":"sb-2"}"#,
+                vec![("STUB_TERMINATE_RAISES", "Sandbox sb-2 not found")],
+                serde_json::json!({"ok": true, "verb": "terminate", "sandbox_id": "sb-2", "already_gone": true}),
+            ),
+            (
+                "a reservation the listing ladder resolves by name",
+                r#"{"sandbox_name":"rbx-x"}"#,
+                vec![("STUB_LIST", "rbx-x=sb-listed")],
+                serde_json::json!({"ok": true, "verb": "terminate", "sandbox_id": "sb-listed", "already_gone": false}),
+            ),
+            (
+                "a reservation only from_name resolves",
+                r#"{"sandbox_name":"rbx-y"}"#,
+                vec![("STUB_LIST", "!raise"), ("STUB_FROM_NAME", "sb-by-name")],
+                serde_json::json!({"ok": true, "verb": "terminate", "sandbox_id": "sb-by-name", "already_gone": false}),
+            ),
+        ] {
+            let mut command = python3();
+            command.arg(&script).arg("terminate");
+            command.env("PYTHONPATH", directory.path());
+            for (name, value) in environment {
+                command.env(name, value);
+            }
+            let response = run_python_terminate(command, request);
+            assert_eq!(response, expected, "{label}");
+        }
+
+        // The failure `kind` is what the TTL reap classifies on, and getting it
+        // wrong in either direction is a real defect: reading an unreadable
+        // inventory as `sandbox_absent` deletes the only handle to a sandbox
+        // that may still be billing, while reading a genuine absence as
+        // `sidecar_failed` wedges a checkout lock forever. So each shape pins
+        // its kind, not just its message.
+        for (label, request, environment, kind, needle) in [
+            (
+                "a terminate Modal refused",
+                r#"{"sandbox_id":"sb-3"}"#,
+                vec![("STUB_TERMINATE_RAISES", "AuthError: expired")],
+                "sidecar_failed",
+                "terminate failed",
+            ),
+            (
+                // Both rungs ran: the listing was readable and did not hold the
+                // name, and `from_name` agreed it is not there.
+                "a ladder that proved the name absent",
+                r#"{"sandbox_name":"rbx-z"}"#,
+                vec![],
+                "sandbox_absent",
+                "in neither this account's sandbox list nor its name index",
+            ),
+            (
+                // The inventory could not be read at all, so nothing about the
+                // sandbox was observed.
+                "a ladder whose listing was unreadable",
+                r#"{"sandbox_name":"rbx-z"}"#,
+                vec![("STUB_LIST", "!raise")],
+                "sidecar_failed",
+                "could not recover sandbox_id",
+            ),
+            (
+                // The listing was readable, but the second rung errored for a
+                // reason that is not absence.
+                "a ladder whose name lookup errored",
+                r#"{"sandbox_name":"rbx-z"}"#,
+                vec![("STUB_FROM_NAME", "!raise-auth")],
+                "sidecar_failed",
+                "could not recover sandbox_id",
+            ),
+        ] {
+            let mut command = python3();
+            command.arg(&script).arg("terminate");
+            command.env("PYTHONPATH", directory.path());
+            for (name, value) in environment {
+                command.env(name, value);
+            }
+            let response = run_python_terminate(command, request);
+            assert_eq!(response["ok"], serde_json::Value::Bool(false), "{label}");
+            assert_eq!(
+                response["kind"], kind,
+                "the reap classifies on this kind: {label}"
+            );
+            let message = response["error"].as_str().unwrap_or_default();
+            assert!(message.contains(needle), "{label}: {message}");
+        }
+    }
+
+    fn python3() -> std::process::Command {
+        let mut command = std::process::Command::new("python3");
+        command.env("PYTHONDONTWRITEBYTECODE", "1");
+        command
+    }
+
+    /// Feed one request to the sidecar on stdin and read its last JSON line.
+    fn run_python_terminate(
+        mut command: std::process::Command,
+        request: &str,
+    ) -> serde_json::Value {
+        use std::io::Write as _;
+        use std::process::Stdio;
+
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("python3 can run the sidecar");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(request.as_bytes())
+            .expect("write request");
+        let output = child.wait_with_output().expect("sidecar exits");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let line = stdout
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or_else(|| panic!("no JSON on stdout for {request}"));
+        serde_json::from_str(line).expect("sidecar response is JSON")
+    }
     /// Remote output is what the caller asked for, so the stream redactor keeps
     /// the line's own whitespace — unlike the stderr tail, which is a one-line
     /// diagnostic embedded in an envelope.
