@@ -321,6 +321,51 @@ All notable changes to Repobox will be documented here.
   but now runs the machine-wide hosted reap first and raises the refusal after
   it. Refusing at the credential gate left an hourly-billed sandbox with no
   reaper anywhere and made `--dry-run` unable even to list one.
+- `scripts/golden-dogfood.sh` and `docs/golden-dogfood.md`: the committed,
+  repeatable acceptance gate for "cold checkout to a booted, reachable,
+  observable, disposable stack with one command — and every claim the tooling
+  makes along the way is true". Eight items, each runnable alone via `--phase`,
+  each emitting one grep-able `ITEM=<n> VERDICT=PASS|FAIL|SKIPPED EVIDENCE=…`
+  line over sub-checks that aggregate FAIL > SKIPPED > PASS, so a
+  partially-skipped item never reads as a proven one. Three metrics per run:
+  `command_to_ready_seconds` against a configurable warm budget (300s default),
+  `intervention_count` (counted mechanically from `confirmation_required` /
+  `auth_pending`, with every child's stdin on `/dev/null`), and
+  `credential_shaped_strings` from a leak scan over the run's own captured
+  output — a non-zero count of either fails the run. The scan reuses the shapes
+  the unified redactor documents and reports `RULE FILE:LINE` only, never the
+  match. A redaction marker erases the substring it replaced and the rule is
+  re-applied to the rest of the line, so a partially-redacted line still reports
+  what survived; header rules require a credential-shaped value rather than any
+  non-space character, so log prose about a `Cookie:` header is not a finding;
+  and integrity digests and content-hashed asset names join hex digests in
+  `entropy_collateral`, because a Next.js sandbox emits both by the hundred on a
+  healthy run. Every divergence from the redactor — the two deliberate ones and
+  the five known gaps — is enumerated in the runbook. Increments not yet in the
+  binary are feature-detected and reported `SKIPPED` with the probe that proved
+  them absent — in-sandbox `exec` (ADR 0001 PR7) behaviourally at each of its
+  three consumers, the TTL reap (§9, PR6) from `stack prune --help` — because a
+  skip is never a pass, and reporting a capability absent on the strength of a
+  probe that never ran is the failure class this gate exists to catch. Exit 0
+  therefore means "nothing measured was false", not "everything was proven":
+  `--require-pass` makes any `SKIPPED` item exit 1, and the run says so in a
+  `NOTE` when it does not. `--dry-run` validates arguments, preflights and
+  per-item preconditions and executes no phase; `--self-test` runs the whole
+  thing offline against fixtures it builds and destroys, exits 3 rather than 0
+  when a leg is skipped, and assembles every credential-shaped fixture value at
+  run time so no scanner-shaped literal enters the tree or its history. Item 6's
+  reap proof ages a launch record rather than asking for a tiny TTL, because
+  `TTL_SECONDS` is a compile-time six hours with no flag; it defaults to
+  `--older-than 8760h`, since the hosted half honours each record's own expiry
+  while the Xata half reads the same flag as a real age threshold over branches
+  this run never created; and it still refuses `stack prune --yes` while the dry
+  run selects any Xata branch, so an acceptance gate cannot delete branches it
+  did not create.
+- `.github/workflows/golden-dogfood.yml` runs the gate's offline half —
+  `shellcheck`, `bash -n`, `--self-test` — on dispatch, and on a weekly cron
+  that is gated off behind the `REPOBOX_GOLDEN_DOGFOOD_ENABLED` repository
+  variable. The live items stay manual: they need the Modal credential posture,
+  three platform worktrees on one machine, and five billed sandboxes per run.
 
 ### Fixed
 
