@@ -473,6 +473,87 @@ fn hosted_image_and_tunnel_events_are_documented_secret_free() {
 }
 
 #[test]
+fn hosted_readiness_events_are_documented_with_the_000_502_200_rule() {
+    let contract = agent_contract();
+    for event in ["`hosted_not_ready`", "`hosted_ready`"] {
+        assert!(
+            contract.contains(event),
+            "agent contract must name the {event} event"
+        );
+    }
+    assert!(
+        contract.contains("{path, http_class, attempt}"),
+        "hosted readiness event data must be documented as path, http_class, and attempt"
+    );
+    assert!(
+        contract.contains("`000`\nand `502` are not ready, only `200` is ready")
+            || contract.contains("`000` and `502` are not ready, only `200` is ready"),
+        "the contract must state that only 200 is ready"
+    );
+    assert!(
+        contract.contains("/minio/health/ready"),
+        "the browser MinIO leg's health path must be documented"
+    );
+    assert!(
+        contract.contains("never exits 0 for\na stack that never served")
+            || contract.contains("never exits 0 for a stack that never served"),
+        "the contract must promise a hosted launch cannot report success for a dead stack"
+    );
+}
+
+#[test]
+fn the_contract_denies_that_detach_skips_the_hosted_readiness_gate() {
+    let contract = agent_contract();
+    assert!(
+        contract.contains("`--detach` does **not** skip the gate"),
+        "the contract must state that --detach cannot opt out of the readiness gate"
+    );
+    assert!(
+        contract.contains("`REPOBOX_HOSTED_SKIP_READY=1`"),
+        "the one readiness opt-out must be named"
+    );
+    assert!(
+        contract.contains("`REPOBOX_HOSTED_STATUS_PROBE=0`"),
+        "the status probe's cost and its opt-out must be documented"
+    );
+    assert!(
+        contract.contains("`stack exec`"),
+        "hosted `stack exec` must be documented as refused, not silently host-run"
+    );
+}
+
+#[test]
+fn hosted_read_surfaces_are_documented_including_the_readiness_opt_out() {
+    let contract = agent_contract();
+    assert!(
+        contract.contains("`runtime.readiness: \"not_checked\"`"),
+        "an opted-out gate must be documented as reporting not_checked readiness"
+    );
+    assert!(
+        contract.contains(
+            "{driver, location, sandbox_id, sandbox_name, gateway_url, minio_url, readiness}"
+        ),
+        "the runtime block's key set must be documented"
+    );
+    assert!(
+        contract.contains("`not_checked`, `unknown`, `not_ready`, or `ready`"),
+        "the readiness enum must be documented"
+    );
+    assert!(
+        contract.contains("data is `{workspace, environment, running, runtime}`"),
+        "stack list must document its hosted runtime key"
+    );
+    assert!(
+        contract.contains("`urls.api` = `{gateway}/api-backend/`"),
+        "stack url must document the hosted gateway mapping"
+    );
+    assert!(
+        contract.contains("`detail: in-sandbox process`"),
+        "hosted status rows must be documented as in-sandbox"
+    );
+}
+
+#[test]
 fn stack_error_table_rejects_wrong_exit_code() {
     let contract = replace_table_cell(&agent_contract(), "workspace_manifest_not_found", 2, " 2 ");
     let error = validate_stack_error_table(&contract).unwrap_err();

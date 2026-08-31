@@ -214,6 +214,13 @@ else:
             .env("XDG_STATE_HOME", self.path().join(".test-xdg/state"))
             .env("XDG_CACHE_HOME", self.path().join(".test-xdg/cache"))
             .env("REPOBOX_NO_UPDATE_CHECK", "1")
+            // This suite asserts the boot contract the launcher *composes* —
+            // the sandbox environment, the record, the sweep — against a stub
+            // sidecar whose tunnels name a host that never answers. The
+            // host-side readiness gate would therefore spend its whole
+            // cold-boot budget on every launch here. The gate itself is proven
+            // end to end in `tests/hosted_lifecycle.rs`.
+            .env("REPOBOX_HOSTED_SKIP_READY", "1")
             .env("REPOBOX_MODAL_SIDECAR", sidecar)
             .env_remove("REPOBOX_MODAL_SECRET_BUNDLE_FILE")
             .env_remove("NEURA_MODAL_FRONTEND_ROOT")

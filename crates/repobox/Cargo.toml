@@ -57,6 +57,7 @@ assert_cmd = "2"
 async-trait.workspace = true
 predicates = "3"
 tempfile.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true
