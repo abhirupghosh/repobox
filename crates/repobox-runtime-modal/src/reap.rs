@@ -315,9 +315,12 @@ async fn terminate_selected(plan: &HostedReapPlan) -> Termination {
         };
     }
     match terminate_recorded(&terminate_request(plan)).await {
-        Ok(already_gone) => Termination {
-            sandbox_id: plan.sandbox_id.clone(),
-            already_gone,
+        // The proven id, not the recorded one: for a reservation the record
+        // never held an id, and the one its name resolved to is the only
+        // evidence this reap will ever have that the sandbox existed.
+        Ok(proof) => Termination {
+            sandbox_id: Some(proof.sandbox_id),
+            already_gone: proof.already_gone,
             unproven: None,
         },
         Err(reason) => Termination {
