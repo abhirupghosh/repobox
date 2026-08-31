@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -169,6 +169,70 @@ pub fn list_hosted_records(
         records.push((launch_id, path, record));
     }
     Ok(records)
+}
+
+/// Every launch id that still holds a hosted record anywhere on this machine.
+///
+/// `list_hosted_records` answers for one workspace environment, which is the
+/// wrong scope for a cleanup pass: the hosted cache directory is shared by
+/// every workspace and every checkout, so a pass that only knows its own
+/// environment's records cannot tell another launch's live artifact from
+/// debris. This walks `workspaces/<id>/<environment>/hosted/modal` instead,
+/// and reads launch ids off the record filenames without decoding a record —
+/// a record this repobox cannot parse still proves its launch existed.
+///
+/// `None` means the tree could not be enumerated, and a caller deciding what
+/// to delete must then delete nothing: an unreadable directory is not an empty
+/// one, and reaping a live launch's plaintext bundle breaks that launch, while
+/// keeping an orphan only defers it to the next pass.
+pub fn recorded_launch_ids(paths: &RepoboxPaths) -> Option<HashSet<String>> {
+    let mut recorded = HashSet::new();
+    for workspace in subdirectories(&paths.state_dir.join("workspaces"))? {
+        for environment in subdirectories(&workspace)? {
+            collect_launch_ids(&environment.join("hosted/modal"), &mut recorded)?;
+        }
+    }
+    Some(recorded)
+}
+
+fn collect_launch_ids(directory: &Path, recorded: &mut HashSet<String>) -> Option<()> {
+    for entry in entries_or_absent(directory)? {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+            continue;
+        }
+        if let Some(launch_id) = path.file_stem().and_then(|stem| stem.to_str()) {
+            recorded.insert(launch_id.to_owned());
+        }
+    }
+    Some(())
+}
+
+fn subdirectories(directory: &Path) -> Option<Vec<PathBuf>> {
+    let mut directories = Vec::new();
+    for entry in entries_or_absent(directory)? {
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => directories.push(entry.path()),
+            Ok(_) => {}
+            // Vanished between the listing and the stat: it holds no record.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(directories)
+}
+
+/// Entries of `directory`; an absent directory has none.
+///
+/// `None` for every other failure — a pass that decides what to delete must
+/// never read an unreadable directory as an empty one.
+fn entries_or_absent(directory: &Path) -> Option<Vec<fs::DirEntry>> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    entries.map(io::Result::ok).collect()
 }
 
 pub fn host_id() -> String {

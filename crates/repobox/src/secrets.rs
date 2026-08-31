@@ -29,7 +29,6 @@ pub(crate) const INFISICAL_WRAPPER_PASSPHRASE: &str = "INFISICAL_VAULT_FILE_PASS
 pub const API_BUNDLE_PATH: &str = "/api";
 pub const FRONTEND_BUNDLE_PATH: &str = "/frontend";
 pub const TOOLING_BUNDLE_PATH: &str = "/repobox";
-pub const HOSTED_SECRET_ENVIRONMENT: &str = "preprod";
 
 pub trait SecretBundleSource {
     async fn fetch(&self, environment: &str, path: &str) -> Result<BTreeMap<String, String>>;
@@ -195,30 +194,75 @@ pub async fn materialize_bundle_cancellable<S: SecretBundleSource>(
     Ok((variables, redactor))
 }
 
-/// Materialize Infisical `/api` then `/frontend` for hosted Modal injection.
+/// The Infisical bundle assembled for a hosted sandbox, with its provenance.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HostedSecretBundle {
+    /// Every fetched name and value, before the injection allowlist narrows it.
+    pub variables: BTreeMap<String, String>,
+    /// Name to `infisical:<path>`, so the plan can report a real source.
+    pub provenance: BTreeMap<String, String>,
+    /// The paths that were read, in the order the manifest declares them.
+    pub sources: Vec<String>,
+    /// Divergent names whose frontend copy won (see below).
+    pub divergence_routed_names: Vec<String>,
+}
+
+/// Materialize the manifest's declared secret paths for hosted Modal injection.
 ///
-/// Empty bundles are allowed: the allowlist overlay may yield `from_dict({})`.
+/// This is the same composition the local stack performs — the ordered backend
+/// descriptors with their `required_keys` and `allow_overrides`, then the
+/// frontend path — so a hosted sandbox and a local stack disagree about a
+/// secret only when the manifest says they may.
+///
+/// `bundle_divergence` needs one adjustment for a hosted sandbox. Locally the
+/// declaration routes the frontend copy to a single member's processes; a
+/// Modal sandbox runs every member's process in **one** environment and cannot
+/// split them, so a declared divergence resolves to the frontend copy — the
+/// same value the certified `modal_neura_sandbox.py` injects, since it
+/// merges `/api` then `/frontend` and lets the later path win. An *undeclared*
+/// disagreement still fails closed exactly as it does locally.
 pub async fn materialize_hosted_infisical_bundles<S: SecretBundleSource>(
     source: &S,
+    environment: &str,
+    descriptors: &[BackendSecretPath],
+    frontend_path: &str,
+    divergence: &BTreeMap<String, String>,
     cancellation: &OperationCancellation,
-) -> Result<BTreeMap<String, String>> {
-    let mut merged = BTreeMap::new();
-    for path in [API_BUNDLE_PATH, FRONTEND_BUNDLE_PATH] {
-        let variables =
-            fetch_with_cancellation(source, HOSTED_SECRET_ENVIRONMENT, path, cancellation).await?;
-        for (name, value) in variables {
-            if let Some(existing) = merged.get(&name) {
-                if existing != &value {
-                    return Err(StackErrorCode::SecretBundleFailed.error(format!(
-                        "Infisical paths `{API_BUNDLE_PATH}` and `{path}` conflict on variable `{name}`"
-                    )));
-                }
-                continue;
+) -> Result<HostedSecretBundle> {
+    let (mut variables, mut provenance, _) =
+        materialize_ordered_infisical(source, environment, descriptors, cancellation).await?;
+    let mut sources = descriptors
+        .iter()
+        .map(|descriptor| format!("infisical:{}", descriptor.path))
+        .collect::<Vec<_>>();
+
+    cancellation.check()?;
+    let frontend =
+        fetch_with_cancellation(source, environment, frontend_path, cancellation).await?;
+    sources.push(format!("infisical:{frontend_path}"));
+
+    let mut divergence_routed_names = Vec::new();
+    for (name, value) in frontend {
+        match variables.get(&name) {
+            Some(existing) if *existing == value => continue,
+            Some(_) if !divergence.contains_key(&name) => {
+                return Err(StackErrorCode::SecretBundleFailed.error(format!(
+                    "backend and frontend secret bundles disagree on `{name}`"
+                )));
             }
-            merged.insert(name, value);
+            Some(_) => divergence_routed_names.push(name.clone()),
+            None => {}
         }
+        provenance.insert(name.clone(), format!("infisical:{frontend_path}"));
+        variables.insert(name, value);
     }
-    Ok(merged)
+
+    Ok(HostedSecretBundle {
+        variables,
+        provenance,
+        sources,
+        divergence_routed_names,
+    })
 }
 
 async fn fetch_with_cancellation<S: SecretBundleSource>(
@@ -897,107 +941,247 @@ mod tests {
         }
     }
 
+    struct HostedFakeSource {
+        bundles: BTreeMap<String, BTreeMap<String, String>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl HostedFakeSource {
+        fn new(bundles: &[(&str, &[(&str, &str)])]) -> Self {
+            Self {
+                bundles: bundles
+                    .iter()
+                    .map(|(path, entries)| {
+                        (
+                            (*path).to_owned(),
+                            entries
+                                .iter()
+                                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl SecretBundleSource for HostedFakeSource {
+        async fn fetch(&self, environment: &str, path: &str) -> Result<BTreeMap<String, String>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("{environment}:{path}"));
+            Ok(self.bundles.get(path).cloned().unwrap_or_default())
+        }
+    }
+
+    fn neura_hosted_descriptors() -> Vec<BackendSecretPath> {
+        vec![
+            descriptor(
+                "/shared",
+                &[
+                    "SESSION_COOKIE_PASSWORD",
+                    "WORKOS_API_KEY",
+                    "WORKOS_CLIENT_ID",
+                ],
+                &[],
+            ),
+            descriptor("/api", &[], &[]),
+        ]
+    }
+
     #[tokio::test]
-    async fn hosted_infisical_paths_merge_api_and_frontend_and_allow_empty() {
-        let source = OrderedFakeSource {
-            bundles: BTreeMap::from([
-                (
-                    "/api".to_owned(),
-                    BTreeMap::from([
-                        ("WORKOS_API_KEY".to_owned(), "allowlisted-api".to_owned()),
-                        ("MODAL_TOKEN_SECRET".to_owned(), "denied-modal".to_owned()),
-                    ]),
-                ),
-                (
-                    "/frontend".to_owned(),
-                    BTreeMap::from([("NPM_TOKEN".to_owned(), "allowlisted-npm".to_owned())]),
-                ),
-            ]),
-            calls: Mutex::new(Vec::new()),
-            cancel_after_first: None,
-        };
-        let bundle =
-            materialize_hosted_infisical_bundles(&source, &OperationCancellation::default())
-                .await
-                .unwrap();
-        assert_eq!(
-            source.calls.lock().unwrap().as_slice(),
-            ["/api", "/frontend"]
-        );
-        assert_eq!(
-            bundle.keys().cloned().collect::<Vec<_>>(),
-            ["MODAL_TOKEN_SECRET", "NPM_TOKEN", "WORKOS_API_KEY"]
-        );
-        let empty = materialize_hosted_infisical_bundles(
-            &FakeSource {
-                variables: BTreeMap::new(),
-            },
+    async fn hosted_bundle_follows_manifest_order_environment_and_frontend_path() {
+        let source = HostedFakeSource::new(&[
+            (
+                "/shared",
+                &[
+                    ("SESSION_COOKIE_PASSWORD", "shared-session"),
+                    ("WORKOS_API_KEY", "shared-workos"),
+                    ("WORKOS_CLIENT_ID", "shared-client"),
+                ],
+            ),
+            ("/api", &[("NPM_TOKEN", "api-npm")]),
+            ("/frontend", &[("WORKOS_COOKIE_NAME", "frontend-cookie")]),
+        ]);
+        let bundle = materialize_hosted_infisical_bundles(
+            &source,
+            "staging",
+            &neura_hosted_descriptors(),
+            "/frontend",
+            &BTreeMap::new(),
             &OperationCancellation::default(),
         )
         .await
         .unwrap();
-        assert!(empty.is_empty());
+        assert_eq!(
+            source.calls.lock().unwrap().as_slice(),
+            [
+                "staging:/shared".to_owned(),
+                "staging:/api".to_owned(),
+                "staging:/frontend".to_owned()
+            ]
+        );
+        assert_eq!(
+            bundle.variables.keys().cloned().collect::<Vec<_>>(),
+            [
+                "NPM_TOKEN",
+                "SESSION_COOKIE_PASSWORD",
+                "WORKOS_API_KEY",
+                "WORKOS_CLIENT_ID",
+                "WORKOS_COOKIE_NAME"
+            ]
+        );
+        assert_eq!(
+            bundle.provenance["SESSION_COOKIE_PASSWORD"],
+            "infisical:/shared"
+        );
+        assert_eq!(bundle.provenance["NPM_TOKEN"], "infisical:/api");
+        assert_eq!(
+            bundle.provenance["WORKOS_COOKIE_NAME"],
+            "infisical:/frontend"
+        );
+        assert_eq!(
+            bundle.sources,
+            ["infisical:/shared", "infisical:/api", "infisical:/frontend"]
+        );
+        assert!(bundle.divergence_routed_names.is_empty());
     }
 
     #[tokio::test]
-    async fn hosted_infisical_refuses_divergent_overlapping_values() {
-        let source = OrderedFakeSource {
-            bundles: BTreeMap::from([
-                (
-                    "/api".to_owned(),
-                    BTreeMap::from([("NPM_TOKEN".to_owned(), "api-npm-fixture".to_owned())]),
-                ),
-                (
-                    "/frontend".to_owned(),
-                    BTreeMap::from([("NPM_TOKEN".to_owned(), "frontend-npm-fixture".to_owned())]),
-                ),
-            ]),
-            calls: Mutex::new(Vec::new()),
-            cancel_after_first: None,
-        };
-        let error =
-            materialize_hosted_infisical_bundles(&source, &OperationCancellation::default())
-                .await
-                .unwrap_err();
+    async fn hosted_bundle_enforces_declared_required_keys_fail_closed() {
+        let source = HostedFakeSource::new(&[
+            (
+                "/shared",
+                &[
+                    ("WORKOS_API_KEY", "shared-workos"),
+                    ("WORKOS_CLIENT_ID", "shared-client"),
+                ],
+            ),
+            ("/api", &[("NPM_TOKEN", "api-npm")]),
+            ("/frontend", &[("WORKOS_COOKIE_NAME", "frontend-cookie")]),
+        ]);
+        let error = materialize_hosted_infisical_bundles(
+            &source,
+            "preprod",
+            &neura_hosted_descriptors(),
+            "/frontend",
+            &BTreeMap::new(),
+            &OperationCancellation::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "secret_bundle_failed");
+        assert!(error.message.contains("SESSION_COOKIE_PASSWORD"));
+        assert!(error.message.contains("/shared"));
+        // The frontend path is never reached once a required key is missing.
+        assert_eq!(
+            source.calls.lock().unwrap().as_slice(),
+            ["preprod:/shared".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn hosted_bundle_refuses_undeclared_frontend_divergence() {
+        let source = HostedFakeSource::new(&[
+            (
+                "/shared",
+                &[
+                    ("SESSION_COOKIE_PASSWORD", "shared-session"),
+                    ("WORKOS_API_KEY", "shared-workos"),
+                    ("WORKOS_CLIENT_ID", "shared-client"),
+                ],
+            ),
+            ("/api", &[("NPM_TOKEN", "backend-npm-fixture")]),
+            ("/frontend", &[("NPM_TOKEN", "frontend-npm-fixture")]),
+        ]);
+        let error = materialize_hosted_infisical_bundles(
+            &source,
+            "preprod",
+            &neura_hosted_descriptors(),
+            "/frontend",
+            &BTreeMap::new(),
+            &OperationCancellation::default(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.code, "secret_bundle_failed");
         assert!(error.message.contains("NPM_TOKEN"));
-        assert!(error.message.contains("/api"));
-        assert!(error.message.contains("/frontend"));
-        assert!(!error.message.contains("api-npm-fixture"));
+        assert!(!error.message.contains("backend-npm-fixture"));
         assert!(!error.message.contains("frontend-npm-fixture"));
     }
 
     #[tokio::test]
-    async fn hosted_infisical_keeps_identical_overlapping_values() {
-        let source = OrderedFakeSource {
-            bundles: BTreeMap::from([
-                (
-                    "/api".to_owned(),
-                    BTreeMap::from([("NPM_TOKEN".to_owned(), "shared-npm-fixture".to_owned())]),
-                ),
-                (
-                    "/frontend".to_owned(),
-                    BTreeMap::from([
-                        ("NPM_TOKEN".to_owned(), "shared-npm-fixture".to_owned()),
-                        (
-                            "WORKOS_COOKIE_NAME".to_owned(),
-                            "allowlisted-cookie".to_owned(),
-                        ),
-                    ]),
-                ),
-            ]),
-            calls: Mutex::new(Vec::new()),
-            cancel_after_first: None,
-        };
-        let bundle =
-            materialize_hosted_infisical_bundles(&source, &OperationCancellation::default())
-                .await
-                .unwrap();
+    async fn hosted_bundle_routes_declared_divergence_to_the_frontend_copy() {
+        let source = HostedFakeSource::new(&[
+            (
+                "/shared",
+                &[
+                    ("SESSION_COOKIE_PASSWORD", "shared-session"),
+                    ("WORKOS_API_KEY", "backend-workos-fixture"),
+                    ("WORKOS_CLIENT_ID", "shared-client"),
+                ],
+            ),
+            ("/api", &[]),
+            (
+                "/frontend",
+                &[
+                    ("WORKOS_API_KEY", "frontend-workos-fixture"),
+                    ("SESSION_COOKIE_PASSWORD", "shared-session"),
+                ],
+            ),
+        ]);
+        let bundle = materialize_hosted_infisical_bundles(
+            &source,
+            "preprod",
+            &neura_hosted_descriptors(),
+            "/frontend",
+            &BTreeMap::from([("WORKOS_API_KEY".to_owned(), "frontend".to_owned())]),
+            &OperationCancellation::default(),
+        )
+        .await
+        .unwrap();
+        // One environment cannot hold both copies; the sandbox gets the
+        // frontend one, exactly as the certified launcher's merge does.
         assert_eq!(
-            bundle.keys().cloned().collect::<Vec<_>>(),
-            ["NPM_TOKEN", "WORKOS_COOKIE_NAME"]
+            bundle.variables["WORKOS_API_KEY"],
+            "frontend-workos-fixture"
         );
-        assert_eq!(bundle["NPM_TOKEN"], "shared-npm-fixture");
+        assert_eq!(bundle.provenance["WORKOS_API_KEY"], "infisical:/frontend");
+        assert_eq!(bundle.divergence_routed_names, ["WORKOS_API_KEY"]);
+        // An identical value on both sides is not a divergence.
+        assert_eq!(
+            bundle.variables["SESSION_COOKIE_PASSWORD"],
+            "shared-session"
+        );
+    }
+
+    #[tokio::test]
+    async fn hosted_bundle_tolerates_an_empty_frontend_path() {
+        let source = HostedFakeSource::new(&[
+            (
+                "/shared",
+                &[
+                    ("SESSION_COOKIE_PASSWORD", "shared-session"),
+                    ("WORKOS_API_KEY", "shared-workos"),
+                    ("WORKOS_CLIENT_ID", "shared-client"),
+                ],
+            ),
+            ("/api", &[]),
+        ]);
+        let bundle = materialize_hosted_infisical_bundles(
+            &source,
+            "preprod",
+            &neura_hosted_descriptors(),
+            "/frontend",
+            &BTreeMap::new(),
+            &OperationCancellation::default(),
+        )
+        .await
+        .unwrap();
+        assert!(bundle.variables.contains_key("SESSION_COOKIE_PASSWORD"));
+        assert_eq!(bundle.sources.len(), 3);
     }
 
     #[test]
