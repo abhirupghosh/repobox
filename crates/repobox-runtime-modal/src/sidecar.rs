@@ -20,6 +20,9 @@ pub const IDLE_TIMEOUT_SECONDS: u64 = 7_200;
 /// Operator override for the sidecar deadline, in whole seconds. A non-numeric
 /// or zero value falls back to the per-verb default rather than disabling it.
 const SIDECAR_TIMEOUT_ENV: &str = "REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS";
+/// Operator override for the *remote* command's budget, in whole seconds.
+/// Falls back to [`SIDECAR_TIMEOUT_ENV`] so an existing setting keeps working.
+const EXEC_TIMEOUT_ENV: &str = "REPOBOX_MODAL_EXEC_TIMEOUT_SECONDS";
 /// ADR 0001 §5 budgets 45 minutes for a cold image bake plus tunnel allocation.
 const CREATE_TIMEOUT_SECONDS: u64 = 2_700;
 /// `reserve` and `terminate` are control-plane calls; they never bake an image.
@@ -197,18 +200,30 @@ fn retarget_suggestion(error: RepoboxError, verb: &str) -> RepoboxError {
     }
 }
 
-/// The operator override, or `default` when it is absent, non-numeric, or zero.
-fn configured_deadline_seconds(default: u64) -> u64 {
-    std::env::var(SIDECAR_TIMEOUT_ENV)
+/// A positive whole-second override read from `name`, if there is one.
+fn configured_seconds(name: &str) -> Option<u64> {
+    std::env::var(name)
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .filter(|seconds| *seconds > 0)
-        .unwrap_or(default)
+}
+
+/// The operator override, or `default` when it is absent, non-numeric, or zero.
+fn configured_deadline_seconds(default: u64) -> u64 {
+    configured_seconds(SIDECAR_TIMEOUT_ENV).unwrap_or(default)
 }
 
 /// The budget handed to the *remote* process for `exec`.
+///
+/// A caller's own command has nothing to do with a cold image bake, so it gets
+/// its own override. On the shared variable alone, an operator who lowered it
+/// to fail a hung launch fast silently capped every hosted test suite, and one
+/// who raised it for a bake raised every caller's command with it. The shared
+/// variable stays the fallback so an existing setting keeps working.
 pub(crate) fn exec_remote_timeout_seconds() -> u64 {
-    configured_deadline_seconds(EXEC_TIMEOUT_SECONDS)
+    configured_seconds(EXEC_TIMEOUT_ENV)
+        .or_else(|| configured_seconds(SIDECAR_TIMEOUT_ENV))
+        .unwrap_or(EXEC_TIMEOUT_SECONDS)
 }
 
 /// How long the sidecar may run before the child is killed and the call fails.
