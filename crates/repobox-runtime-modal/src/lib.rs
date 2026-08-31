@@ -2,6 +2,7 @@
 
 mod allowlist;
 mod lock;
+mod ready;
 mod record;
 mod sidecar;
 mod supervisor;
@@ -32,7 +33,12 @@ pub use allowlist::{
     refuse_npmrc_tree, sweep_orphaned_hosted_secret_files,
 };
 pub use lock::CheckoutLock as HostedCheckoutLock;
-pub use record::{HostedRecord, record_path, write_hosted_record};
+pub use ready::{
+    DEFAULT_READY_BUDGET_SECONDS, GATEWAY_HEALTH_PATH, MINIO_HEALTH_PATH, ReadinessProbe,
+    ReadyBudget, ReadyLeg, binding_health, class_is_ready, gate_skipped_by_environment, health_url,
+    observe_readiness, readiness_from_class, status_probe_enabled, wait_until_ready,
+};
+pub use record::{HostedRecord, mark_hosted_record_ready, record_path, write_hosted_record};
 pub use supervisor::{
     DevLoginSecretSource, SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED,
     SUPERVISOR_DB_POSTGRES, SUPERVISOR_DB_XATA, SUPERVISOR_GENERATED_NAMES, SUPERVISOR_STACK_FULL,
@@ -134,6 +140,24 @@ impl ModalRuntime {
 
     pub fn has_records(&self) -> Result<bool> {
         Ok(!list_hosted_records(&self.paths, self.workspace_id, &self.environment)?.is_empty())
+    }
+
+    /// Every hosted launch record for this workspace and environment, newest
+    /// launch first. This is the durable fact the read surfaces answer from:
+    /// the hosted path never writes `stack/state.json`, so `status`, `url`,
+    /// and `list` would otherwise deny a live sandbox exists.
+    pub fn records(&self) -> Result<Vec<HostedRecord>> {
+        let mut records = list_hosted_records(&self.paths, self.workspace_id, &self.environment)?
+            .into_iter()
+            .map(|(_, _, record)| record)
+            .collect::<Vec<_>>();
+        records.sort_by_key(|record| std::cmp::Reverse(record.launched_at));
+        Ok(records)
+    }
+
+    /// The newest hosted launch record, if this checkout has one.
+    pub fn latest_record(&self) -> Result<Option<HostedRecord>> {
+        Ok(self.records()?.into_iter().next())
     }
 
     /// Every refusal that must precede materializing secrets.
@@ -272,6 +296,13 @@ impl ModalRuntime {
                 {
                     record.sandbox_name = name.to_owned();
                 }
+                record.db_mode = Some(
+                    created
+                        .get("db_mode")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(&self.db_mode)
+                        .to_owned(),
+                );
                 if let Err(error) = persist_create_tunnels(&mut record, &created) {
                     let _ = terminate_and_delete_if_proven(
                         self,
