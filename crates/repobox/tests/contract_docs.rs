@@ -685,6 +685,92 @@ fn hosted_exec_is_documented_with_exit_code_propagation_and_redaction() {
     );
 }
 
+/// The corrections a verification pass found by executing this path. Each of
+/// these is a promise the contract used to make that the code did not keep, or
+/// a limit an agent would otherwise discover by leaking a secret, losing a
+/// command's output, or waiting out a command it thought it had cancelled.
+#[test]
+fn hosted_exec_documents_the_limits_that_bite_an_agent() {
+    let contract = agent_contract();
+    let flowed = contract.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Redaction is by shape, so it is best-effort — saying so is the only
+    // thing that stops an agent trusting it with `printenv`.
+    assert!(
+        flowed.contains("best-effort"),
+        "the contract must not present shape-based redaction as complete"
+    );
+    assert!(
+        flowed.contains("Do not `exec` a command whose job is to print a secret value"),
+        "the contract must tell an agent what the redactor cannot cover"
+    );
+    for shape in [
+        r#"`"name": "value"`"#,
+        "`Authorization:`",
+        "credential-bearing header",
+    ] {
+        assert!(
+            flowed.contains(shape),
+            "the redactor's {shape} coverage must be documented"
+        );
+    }
+    // An interrupt now answers; it used to be swallowed while the contract
+    // claimed a mechanism no code implemented.
+    assert!(
+        flowed.contains("fails the command with `operation_interrupted`"),
+        "the contract must say what an interrupt actually does"
+    );
+    // Output is bounded at both ends, and a lost line says so.
+    assert!(
+        flowed.contains("reported as dropped rather than silently discarded"),
+        "the contract must say a dropped output line is reported"
+    );
+    assert!(
+        flowed.contains("lost part of the command's output"),
+        "losing a command's output must be documented as a failure, not a zero"
+    );
+    // The command runs where the receipt says it runs.
+    assert!(
+        flowed.contains("a command that ran anywhere else fails"),
+        "the contract must say the working directory is verified, not assumed"
+    );
+    // The exec budget is not the launch budget.
+    assert!(
+        contract.contains("`REPOBOX_MODAL_EXEC_TIMEOUT_SECONDS`"),
+        "the exec-specific deadline override must be named"
+    );
+    // And a failed exec must never send an agent to tear the sandbox down.
+    assert!(
+        flowed.contains("**not** to run `repobox stack down`"),
+        "the contract must say an exec failure leaves the sandbox up"
+    );
+}
+
+/// `hosted_exec_unsupported` was removed from the catalog, so the row that
+/// said `exec` carries its own code became false. `documented == catalog`
+/// compares code *sets*, not narrative, so this drift is invisible to it —
+/// the same "the doc says something the code cannot do" class the vacuous-pin
+/// fix was aimed at.
+#[test]
+fn the_generic_hosted_refusal_row_names_only_the_verb_that_still_raises_it() {
+    let contract = agent_contract();
+    let row = contract
+        .lines()
+        .find(|line| line.starts_with("| `hosted_operation_unsupported` |"))
+        .expect("the contract documents hosted_operation_unsupported");
+    assert!(
+        row.contains("`stack logs` is the only verb that answers this code"),
+        "the row must name the one verb that can still raise it: {row}"
+    );
+    assert!(
+        !row.contains("`exec` and `restart` carry"),
+        "the row must not claim exec carries a code that no longer exists: {row}"
+    );
+    assert!(
+        StackErrorCode::from_code("hosted_exec_unsupported").is_none(),
+        "the removed code must stay removed"
+    );
+}
+
 /// The restart refusal survives, so its pin must be the *reason* — a pin on the
 /// code alone would still pass if the row degraded back to "not implemented
 /// yet", which is the claim this increment proved wrong.

@@ -148,14 +148,53 @@ All notable changes to Repobox will be documented here.
   death arrives as `128+signal`, and a response without a usable `returncode`
   fails `hosted_sidecar_failed` rather than reporting success. The remote
   command carries its own deadline (1 hour default,
+  `REPOBOX_MODAL_EXEC_TIMEOUT_SECONDS`, falling back to
   `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS`), which bounds how long it can keep
-  billing after a killed or interrupted sidecar; stdin is not forwarded. `exec --dry-run` now previews — `{command, environment, runtime,
+  billing after a killed or interrupted sidecar; stdin is not forwarded, and
+  Ctrl-C or SIGTERM fails the command with `operation_interrupted` (exit 1)
+  rather than waiting it out. `exec --dry-run` now previews — `{command, environment, runtime,
   argv_head, workdir, executed: false}` — instead of refusing, and contacts no
   sidecar, no Modal, and no secret store. The host composes **no** secret bundle
   for this path: the sandbox already holds the environment its launch injected.
   This replaces the Wave-1 refusal, which fixed the audit's finding — `exec`
   silently running on the host against shared preprod with the full preprod
   bundle — by failing closed.
+
+  Failure envelopes on this path are verb-aware: `exec` shares
+  `hosted_sidecar_timeout`, `hosted_sidecar_failed`, and
+  `hosted_sdk_unavailable` with `stack up`, whose suggestions tell an agent to
+  clear the record a failed launch left behind and retry the launch. A failed
+  `exec` leaves nothing behind, so those suggestions would have destroyed a live
+  sandbox and then looped into `hosted_stack_active`. The exec envelopes say the
+  sandbox is still running, name `repobox stack exec`, and say not to run
+  `repobox stack down`.
+
+  Redaction of streamed output covers the shapes a hosted sandbox actually
+  holds: `sk_` (WorkOS, Stripe), `npm_`, `rk_`, `glpat-`, and AWS
+  `AKIA`/`ASIA` prefixes; `"name": "value"` as well as `NAME=value`, so a
+  command printing JSON does not leak; and `Authorization:`-style
+  credential-bearing headers, which drop the whole line because a JWT has no
+  shape to match. Classification runs on the whole line before the 8000-character
+  display bound truncates it. It remains best-effort by shape, which the agent
+  contract now states outright: a bare value with no recognizable shape survives
+  it, so do not `exec` a command whose job is to print a secret value.
+
+  Output is bounded at both ends. The host caps the bytes it buffers for one
+  line, so `stack exec -- cat dist/bundle.js` on a minified artifact costs the
+  cap rather than the line, and a line past the cap is reported as dropped
+  instead of being silently discarded or mistaken for the sidecar's structured
+  response. The sidecar caps the characters it emits, so the sandbox does not
+  materialize it either.
+
+  The sidecar no longer guesses: an unreadable remote wait status omits
+  `returncode` (which is what makes the launcher's fail-closed guard reachable)
+  instead of fabricating exit 1, a remote output stream that dies mid-command
+  sets `output_truncated` and fails closed instead of reporting an empty
+  success, and `workdir` support is probed rather than discovered by catching
+  `TypeError` — an SDK without it gets an `sh -c 'cd … && exec "$@"'` wrapper
+  that still passes argv as a vector, and the verb echoes the directory it used
+  so a command that ran anywhere else is a failure rather than a silent
+  relocation under a receipt that still claims `/workspace/platform`.
 
 ### Fixed
 
