@@ -106,18 +106,37 @@ impl Fixture {
         self.directory.path()
     }
 
-    /// A stub `REPOBOX_MODAL_SIDECAR` that answers the three shipped verbs
-    /// with the exact JSON the real Python sidecar emits.
+    /// A stub `REPOBOX_MODAL_SIDECAR` that answers the shipped verbs with the
+    /// exact JSON the real Python sidecar emits.
+    ///
+    /// `exec` is scripted from the environment so one stub covers the whole
+    /// matrix: `STUB_EXEC_RETURNCODE` is the remote wait status,
+    /// `STUB_EXEC_STDOUT` a literal line to emit before it, and
+    /// `STUB_EXEC_SLEEP` a delay for the deadline case. The request body is
+    /// written to `exec-request.json` so a test can prove what argv arrived.
     fn sidecar(&self, gateway: &str, minio: &str) -> PathBuf {
         let path = self.path().join("stub-sidecar");
+        let request_log = self.path().join("exec-request.json");
+        let request_log = request_log.display();
         fs::write(
             &path,
             format!(
                 r#"#!/bin/sh
-cat >/dev/null
+if [ "$1" = "exec" ]; then
+  cat >"{request_log}"
+else
+  cat >/dev/null
+fi
 case "$1" in
   reserve) printf '{{"ok":true,"verb":"reserve"}}\n' ;;
   create) printf '{{"ok":true,"verb":"create","sandbox_id":"sb-stub-obs","sandbox_name":"rbx-stub-obs","cache_hit":false,"db_mode":"postgres","stack":"full","tunnels":{{"8080":"{gateway}","9000":"{minio}"}}}}\n' ;;
+  exec)
+    [ -n "$STUB_EXEC_SLEEP" ] && sleep "$STUB_EXEC_SLEEP"
+    if [ -n "$STUB_EXEC_STDOUT" ]; then
+      printf '{{"stream":"stdout","line":%s}}\n' "$STUB_EXEC_STDOUT"
+    fi
+    printf '{{"ok":true,"verb":"exec","sandbox_id":"sb-stub-obs","returncode":%s}}\n' "${{STUB_EXEC_RETURNCODE:-0}}"
+    ;;
   terminate) printf '{{"ok":true,"verb":"terminate","sandbox_id":"sb-stub-obs"}}\n' ;;
   *) printf '{{"ok":false,"error":"unsupported stub verb"}}\n'; exit 1 ;;
 esac
@@ -127,6 +146,28 @@ esac
         .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         path
+    }
+
+    /// The request body the stub's `exec` verb last received.
+    fn exec_request(&self) -> Value {
+        let raw = fs::read_to_string(self.path().join("exec-request.json"))
+            .expect("the stub sidecar recorded an exec request");
+        serde_json::from_str(&raw).expect("the exec request is JSON")
+    }
+
+    /// A `stack exec` against a seeded hosted record, through the stub.
+    fn exec(&self, environment: &[(&str, &str)], argv: &[&str]) -> std::process::Output {
+        let sidecar = self.sidecar(DEAD_GATEWAY, DEAD_MINIO);
+        let mut command = self.command();
+        command.env("REPOBOX_MODAL_SIDECAR", sidecar);
+        for (name, value) in environment {
+            command.env(name, value);
+        }
+        command
+            .args(["stack", "exec", "--json", "--no-input", "--"])
+            .args(argv)
+            .output()
+            .expect("run hosted stack exec")
     }
 
     fn paths(&self) -> RepoboxPaths {
@@ -763,20 +804,39 @@ fn a_reservation_that_never_became_a_sandbox_does_not_shadow_the_local_stack() {
     // answer for a sandbox that never existed. `url` in particular used to
     // return a success envelope holding `{gateway: null, tunnels: {}, urls:
     // {}}`.
+    //
+    // `exec` is the one with teeth now that it is implemented: the stub is
+    // wired in and scripted to succeed, so if a phantom reservation were ever
+    // treated as a sandbox this would exit 0 and emit `hosted_exec`.
+    let sidecar = fixture.sidecar(DEAD_GATEWAY, DEAD_MINIO);
     for argv in [
         vec!["stack", "url", "--json", "--no-input"],
         vec!["stack", "logs", "--json", "--no-input"],
         vec!["stack", "restart", "api", "--json", "--no-input"],
         vec!["stack", "exec", "--json", "--no-input", "--", "true"],
     ] {
-        let output = fixture.command().args(&argv).output().unwrap();
+        let output = fixture
+            .command()
+            .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+            .env("STUB_EXEC_RETURNCODE", "0")
+            .args(&argv)
+            .output()
+            .unwrap();
         assert!(!output.status.success(), "{argv:?} has no stack to act on");
         let error = error_envelope(&output);
         assert_ne!(
             error["error"]["code"], "hosted_operation_unsupported",
             "{argv:?} must not name a sandbox that was never created"
         );
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("hosted_exec"),
+            "{argv:?} must not run in a sandbox that was never created"
+        );
     }
+    assert!(
+        !fixture.path().join("exec-request.json").exists(),
+        "a stranded reservation must never reach the sidecar's exec verb"
+    );
 
     let status = fixture
         .command()
@@ -823,13 +883,14 @@ fn the_status_probe_can_be_disabled_and_then_claims_nothing() {
 }
 
 #[test]
-fn logs_restart_and_exec_refuse_honestly_instead_of_denying_the_sandbox_exists() {
+fn logs_and_restart_refuse_honestly_instead_of_denying_the_sandbox_exists() {
     let fixture = Fixture::new();
     fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
 
-    // `exec` and `restart` carry their own codes so their suggestions can name
-    // a concrete recovery; `logs` keeps the generic one until ADR 0001 PR5
-    // implements hosted log streaming.
+    // `restart` carries its own code so its suggestion can name the concrete
+    // recovery; `logs` keeps the generic one until ADR 0001 PR5 implements
+    // hosted log streaming. `exec` is no longer in this list — it runs in the
+    // sandbox now, which the tests below pin.
     for (argv, code) in [
         (
             vec!["stack", "logs", "--json", "--no-input"],
@@ -838,12 +899,6 @@ fn logs_restart_and_exec_refuse_honestly_instead_of_denying_the_sandbox_exists()
         (
             vec!["stack", "restart", "api", "--json", "--no-input"],
             "hosted_restart_unsupported",
-        ),
-        // `exec` matters most: without the guard it runs the command on the
-        // host against this workspace's shared preprod environment.
-        (
-            vec!["stack", "exec", "--json", "--no-input", "--", "true"],
-            "hosted_exec_unsupported",
         ),
     ] {
         let output = fixture.command().args(&argv).output().unwrap();
@@ -874,4 +929,229 @@ fn logs_restart_and_exec_refuse_honestly_instead_of_denying_the_sandbox_exists()
             );
         }
     }
+}
+
+/// Wave 1 fixed the local `stack exec` so a child's exit code is the process's
+/// exit code. This is the hosted half of that contract: the audit's `exit 7`
+/// came back from the wrong universe (the host, with the preprod bundle), and
+/// it must now come back from the sandbox and still be 7.
+#[test]
+fn hosted_exec_propagates_the_remote_exit_code() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    let output = fixture.exec(
+        &[("STUB_EXEC_RETURNCODE", "7")],
+        &["sh", "-c", "exit 7; echo ${HOME}"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "the remote returncode must be the process exit code; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stream = stream(&output);
+    let exec = events(&stream, "hosted_exec");
+    assert_eq!(exec.len(), 1, "one hosted_exec per completed command");
+    assert_eq!(exec[0]["argv_head"], "sh");
+    assert_eq!(exec[0]["returncode"], 7);
+    // ADR 0001 §10: `{argv_head, returncode}` and no env. `argv[0]` alone, so
+    // an argument holding a credential cannot ride out on the event.
+    let keys = exec[0]
+        .as_object()
+        .expect("hosted_exec data is an object")
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(keys, ["argv_head", "returncode"]);
+
+    let result = events(&stream, "result");
+    assert_eq!(result.len(), 1, "a completed command emits one result");
+    assert_eq!(result[0]["exit_code"], 7);
+
+    // The command reached the sidecar as a vector. Nothing joined it into a
+    // shell string, so the `;` in argv[2] is still inside argv[2].
+    let request = fixture.exec_request();
+    assert_eq!(
+        request["argv"],
+        serde_json::json!(["sh", "-c", "exit 7; echo ${HOME}"])
+    );
+    assert_eq!(request["sandbox_id"], "sb-seeded");
+    assert_eq!(request["workdir"], "/workspace/platform");
+    assert!(
+        request["exec_timeout_seconds"].as_u64().unwrap() > 0,
+        "the remote process must carry its own deadline"
+    );
+}
+
+/// A zero returncode is the one answer this path must never invent: a caller
+/// reads exit 0 as "the command succeeded in the sandbox".
+#[test]
+fn hosted_exec_without_a_returncode_fails_instead_of_reporting_success() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+    let path = fixture.path().join("returncode-less-sidecar");
+    fs::write(
+        &path,
+        "#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":true,\"verb\":\"exec\"}\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = fixture
+        .command()
+        .env("REPOBOX_MODAL_SIDECAR", &path)
+        .args(["stack", "exec", "--json", "--no-input", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        error_envelope(&output)["error"]["code"],
+        "hosted_sidecar_failed"
+    );
+}
+
+/// Remote output is redacted in `repobox-runtime-modal` before it can reach
+/// stdout. The host holds no secret bundle on this path, so the redactor works
+/// by shape — and a line that merely *names* an allowlisted secret is dropped
+/// whole rather than gambled on.
+#[test]
+fn hosted_exec_redacts_streamed_output() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    for (emitted, absent, expected) in [
+        (
+            "\"AuthError: token ghp_averyrealgithubtokenvalue rejected\"",
+            "averyrealgithubtokenvalue",
+            "[redacted: token]",
+        ),
+        (
+            "\"GITHUB_TOKEN=ghp-canary-value\"",
+            "ghp-canary-value",
+            "[redacted: line named a secret]",
+        ),
+        (
+            "\"psql postgres://user:p4ssw0rd-canary@db.example/app\"",
+            "p4ssw0rd-canary",
+            "[redacted: line named a secret]",
+        ),
+    ] {
+        let output = fixture.exec(
+            &[("STUB_EXEC_RETURNCODE", "0"), ("STUB_EXEC_STDOUT", emitted)],
+            &["true"],
+        );
+        assert!(output.status.success(), "stub exec must succeed");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!stdout.contains(absent), "{absent} survived: {stdout}");
+        assert!(
+            stdout.contains(expected),
+            "expected {expected} in the redacted stream: {stdout}"
+        );
+        let logs = stream(&output);
+        let logs = events(&logs, "log");
+        assert_eq!(logs.len(), 1, "one streamed line reaches one log event");
+        assert_eq!(logs[0]["service"], "sandbox");
+        assert_eq!(logs[0]["stream"], "stdout");
+    }
+}
+
+/// Layout is part of what a caller reads back from a command, so the stream
+/// redactor must not collapse whitespace the way the one-line stderr redactor
+/// does — while still masking the value on the same line.
+#[test]
+fn hosted_exec_keeps_output_layout_while_masking_values() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    let output = fixture.exec(
+        &[
+            ("STUB_EXEC_RETURNCODE", "0"),
+            ("STUB_EXEC_STDOUT", "\"    indented   columns   here\""),
+        ],
+        &["true"],
+    );
+    assert!(output.status.success());
+    let logs = stream(&output);
+    let logs = events(&logs, "log");
+    assert_eq!(logs[0]["line"], "    indented   columns   here");
+}
+
+/// A hosted exec that never returns must not hang the caller forever, and the
+/// sidecar's process group is killed rather than orphaned.
+#[test]
+fn hosted_exec_honours_the_sidecar_deadline() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    let output = fixture.exec(
+        &[
+            ("STUB_EXEC_RETURNCODE", "0"),
+            ("STUB_EXEC_SLEEP", "30"),
+            // The grace window never exceeds the budget, so a one-second budget
+            // is a two-second deadline rather than a 31-second one.
+            ("REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS", "1"),
+        ],
+        &["sleep", "30"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a timed-out sidecar is a runtime failure"
+    );
+    let error = error_envelope(&output);
+    assert_eq!(error["error"]["code"], "hosted_sidecar_timeout");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("`exec`"),
+        "the timeout must name the verb that hung: {error}"
+    );
+}
+
+/// `--dry-run` on a hosted stack previews and touches nothing: no sidecar, no
+/// Modal, no secret store. ADR 0001 A4 refused this preview while hosted exec
+/// did not exist; now it describes a command that can actually run.
+#[test]
+fn hosted_exec_dry_run_contacts_nothing() {
+    let fixture = Fixture::new();
+    let record = fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    let output = fixture
+        .command()
+        .env("REPOBOX_MODAL_SIDECAR", "/nonexistent/sidecar-must-not-run")
+        .args([
+            "stack",
+            "exec",
+            "--dry-run",
+            "--json",
+            "--no-input",
+            "--",
+            "pytest",
+            "-q",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "a preview succeeds; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stream = stream(&output);
+    let result = events(&stream, "result");
+    assert_eq!(result.len(), 1);
+    let resource = &result[0];
+    assert_eq!(resource["executed"], false);
+    assert_eq!(resource["argv_head"], "pytest");
+    assert_eq!(resource["workdir"], "/workspace/platform");
+    assert_eq!(
+        resource["runtime"]["sandbox_id"],
+        record.sandbox_id.unwrap()
+    );
+    assert_eq!(resource["runtime"]["readiness"], "not_checked");
+    assert!(
+        !fixture.path().join("exec-request.json").exists(),
+        "a preview must not invoke the sidecar"
+    );
 }
