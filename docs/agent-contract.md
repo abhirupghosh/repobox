@@ -192,6 +192,22 @@ detached launch still fails closed. The only opt-out is
 `REPOBOX_HOSTED_SKIP_READY=1`, which reports `runtime.readiness: "not_checked"`
 — never `ready`.
 
+**Readiness is not liveness.** The gate also polls the control plane for
+whether the sandbox's task is still running, and reports each poll as
+`hosted_liveness` `{sandbox_id, state, exit_code}`. `state` is `running`,
+`exited`, `unknown` (the poll itself failed — never read as either verdict), or
+`not_checked`; `exit_code` is non-null only for `exited`, and a death the
+provider reported without a code stays `null` rather than becoming `0`. A
+sandbox observed as `exited` ends the gate immediately with
+`hosted_sandbox_exited` (exit 1) naming that exit code, instead of spending the
+readiness budget probing a gateway that can never answer. The first not-ready
+attempt always polls; later attempts poll no more often than
+`REPOBOX_HOSTED_LIVENESS_INTERVAL_MILLIS` (default 30000), because a poll is a
+control-plane round trip rather than an HTTP probe. `hosted_not_ready_timeout`
+now reports the liveness it actually observed — including "the sandbox's
+liveness was not checked" — and never asserts that a sandbox is running on the
+strength of a gateway probe.
+
 A hosted sandbox and a local stack are **mutually exclusive** for one workspace
 and environment, enforced when either is created. A local `stack up` over a
 recorded sandbox is refused with `hosted_stack_active`; a `stack up --hosted
@@ -255,6 +271,14 @@ rather than report a sandbox that never existed.
   timeout (10s) per call, so a polling agent should set
   `REPOBOX_HOSTED_STATUS_PROBE=0`, which skips it and reports
   `readiness: not_checked` with `health_state: unknown`.
+- A hosted `stack status --json` carries an additive `liveness` object with the
+  same `{sandbox_id, state, exit_code}` shape as the `hosted_liveness` event.
+  It is polled only when the HTTP probe did **not** prove the gateway is
+  serving: a `200` needs no second opinion, and `REPOBOX_HOSTED_STATUS_PROBE=0`
+  skips the liveness poll too, reporting `state: not_checked`. A sandbox whose
+  `liveness.state` is `exited` reports `health_state: unhealthy` whatever the
+  HTTP class said and whether or not it ever served — a corpse is not a stack
+  that is still starting.
 - A hosted stack never reports `shared` Postgres. `--hosted modal` refuses
   shared Postgres outright, so `stack status` reports the data plane the launch
   baked — `local` for the in-sandbox server, `branch` for a host Xata fork —
@@ -617,7 +641,8 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 | `hosted_branch_unsupported` | 2 | `--hosted modal` resolved Postgres to `branch` mode, which would bake a sandbox with no database because host Xata provisioning is not wired. | Re-run with `--local postgres` for in-sandbox Postgres; `--branch postgres` under `--hosted modal` needs host Xata provisioning that is not wired yet. |
 | `hosted_stack_active` | 2 | A hosted Modal sandbox is recorded for this environment, so a local `stack up` for the same environment is refused: the two stacks do not see each other and the sandbox keeps billing behind the local one. | Run `repobox stack down` to terminate the hosted Modal sandbox recorded for this environment before starting a local stack for it, adding `--force` if the teardown cannot prove the sandbox is gone. |
 | `local_stack_active` | 2 | A live local stack owns this environment, so launching a hosted Modal sandbox for the same environment is refused. | Run `repobox stack down` to stop the local stack for this environment before launching a hosted Modal sandbox for it. |
-| `hosted_not_ready_timeout` | 1 | The host-side readiness gate never observed HTTP 200 on the hosted gateway (or the MinIO browser leg) before the budget expired. The sandbox is still running and still recorded. | Re-probe with `repobox stack status --json`; the sandbox is still recorded, so run `repobox stack down` to terminate it. Hosted `repobox stack logs` streaming lands in Wave 2. |
+| `hosted_not_ready_timeout` | 1 | The host-side readiness gate never observed HTTP 200 on the hosted gateway (or the MinIO browser leg) before the budget expired. The message reports the liveness the gate actually observed, and the launch record is kept. | Re-probe with `repobox stack status --json`, whose `liveness` says whether the sandbox is still running; the sandbox is still recorded, so run `repobox stack down` to terminate it. Hosted `repobox stack logs` streaming lands in Wave 2. |
+| `hosted_sandbox_exited` | 1 | A control-plane liveness poll found the hosted Modal sandbox's task already finished while the readiness gate was waiting; the message reports its exit code. | Confirm with `repobox stack status --json`, then run `repobox stack down` to clear the record the exited sandbox left behind, adding `--force` if the teardown cannot prove the sandbox is gone. |
 | `hosted_operation_unsupported` | 2 | A hosted Modal sandbox is recorded for this workspace and environment, and the requested stack verb has no hosted implementation in this release. Only `stack logs` still answers this code; `exec` and `restart` carry their own. | Use `repobox stack status --json` or `repobox stack url --json` to observe the hosted sandbox, and `repobox stack down` to terminate it; hosted log streaming lands in Wave 2 (ADR 0001 PR5). |
 | `hosted_secret_source_unsupported` | 2 | `--hosted modal` was selected for a workspace whose `secrets.source` the Modal runtime cannot compose. | Set `secrets.source: infisical` in the workspace manifest, or drop `--hosted modal` until the Modal runtime can compose your secret source. |
 

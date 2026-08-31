@@ -31,7 +31,7 @@ use repobox_runtime_compose::{
 };
 use repobox_runtime_modal::{
     DevLoginSecretSource, GATEWAY_HEALTH_PATH, HostedCheckoutLockRelease, HostedRecord,
-    HostedRuntimeSelector, ModalRuntime, ReadinessProbe, ReadyBudget, ReadyLeg,
+    HostedRuntimeSelector, Liveness, ModalRuntime, ReadinessProbe, ReadyBudget, ReadyLeg,
     SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES,
     SUPERVISOR_DB_XATA, SupervisorContract, compose_sandbox_env, extract_hosted_runtime,
     hosted_frontend_root, is_supervisor_control, is_supervisor_generated, mark_hosted_record_ready,
@@ -965,7 +965,13 @@ async fn launch_hosted_modal_stub(
             )?;
         }
     }
-    let readiness = gate_hosted_readiness(output, &mut launch, cancellation).await?;
+    let readiness = gate_hosted_readiness(
+        output,
+        &hosted_modal_runtime(context, &table.environment),
+        &mut launch,
+        cancellation,
+    )
+    .await?;
     let mut result = table;
     result.hosted_runtime_observed =
         Some(hosted_runtime_info_from_record(&launch.record, readiness));
@@ -1000,8 +1006,15 @@ async fn launch_hosted_modal_stub(
 /// passed `--detach` — so honouring it here would hand every CI invocation the
 /// exit-0-for-a-dead-sandbox bug back. The only opt-out is
 /// `REPOBOX_HOSTED_SKIP_READY=1`, which reports `not_checked`, never `ready`.
+///
+/// The gate also interleaves control-plane **liveness** polls, because the
+/// audit's P0 was not only an exit-0: the Wave-1 gate that replaced it then
+/// probed a corpse's gateway for four minutes and timed out claiming "the
+/// sandbox is still running". An exited sandbox now ends the gate at the first
+/// liveness poll with `hosted_sandbox_exited`.
 async fn gate_hosted_readiness(
     output: &Output,
+    runtime: &ModalRuntime,
     launch: &mut repobox_runtime_modal::HostedLaunch,
     cancellation: &OperationCancellation,
 ) -> Result<HostedReadiness> {
@@ -1013,6 +1026,25 @@ async fn gate_hosted_readiness(
     };
     let budget = ReadyBudget::from_environment();
     let probe = ReadinessProbe::new(budget.request_timeout)?;
+    // A snapshot, because `mark_hosted_record_ready` below takes `&mut
+    // launch.record`. Only `sandbox_id` decides a poll, and that is fixed for
+    // the life of the launch.
+    let gated_record = launch.record.clone();
+    // Reporting every observation matters as much as the verdict: without it an
+    // agent watching a long `hosted_not_ready` run cannot tell "still booting"
+    // from "nobody ever asked", which is the confusion the old timeout message
+    // created by asserting liveness the gate had never checked. A failed emit
+    // must not read as a dead sandbox, so the write is not allowed to fail the
+    // poll; every other write on this path is checked and surfaces the same
+    // broken stdout.
+    let report = |liveness: &Liveness| {
+        let _ = output.stream(
+            "hosted_liveness",
+            &hosted_liveness_event(&gated_record, liveness),
+        );
+    };
+    let liveness =
+        repobox_runtime_modal::RecordedSandboxLiveness::new(runtime, &gated_record, &report);
     let mut legs = vec![(ReadyLeg::Gateway, gateway)];
     if let Some(minio) = launch.record.minio_url().map(str::to_owned) {
         legs.push((ReadyLeg::Minio, minio));
@@ -1022,17 +1054,24 @@ async fn gate_hosted_readiness(
     let started = std::time::Instant::now();
     for (leg, origin) in legs {
         let budget = budget.remaining_after(started.elapsed());
-        let attempts = wait_until_ready(&probe, leg, &origin, budget, |attempt, class| {
-            cancellation.check()?;
-            output.stream(
-                "hosted_not_ready",
-                &serde_json::json!({
-                    "path": leg.path(),
-                    "http_class": class,
-                    "attempt": attempt,
-                }),
-            )
-        })
+        let attempts = wait_until_ready(
+            &probe,
+            leg,
+            &origin,
+            budget,
+            Some(&liveness),
+            |attempt, class| {
+                cancellation.check()?;
+                output.stream(
+                    "hosted_not_ready",
+                    &serde_json::json!({
+                        "path": leg.path(),
+                        "http_class": class,
+                        "attempt": attempt,
+                    }),
+                )
+            },
+        )
         .await?;
         output.stream(
             "hosted_ready",
@@ -1052,6 +1091,16 @@ async fn gate_hosted_readiness(
         }
     }
     Ok(HostedReadiness::Ready)
+}
+
+/// The secret-free `hosted_liveness` payload, also used as the additive
+/// `liveness` object on `stack status`.
+fn hosted_liveness_event(record: &HostedRecord, liveness: &Liveness) -> serde_json::Value {
+    serde_json::json!({
+        "sandbox_id": record.sandbox_id,
+        "state": liveness.state(),
+        "exit_code": liveness.exit_code(),
+    })
 }
 
 /// The newest hosted launch record for this workspace and environment that
@@ -1182,8 +1231,22 @@ async fn hosted_stack_status(
     local_also_live: bool,
 ) -> Result<()> {
     let readiness = observe_readiness(record.gateway_url(), ReadyLeg::Gateway).await;
+    // Liveness only when the HTTP probe did not prove the gateway is serving.
+    // A `200` needs no second opinion, and a probe the operator turned off
+    // (`readiness: not_checked`) must not be quietly turned back on by spending
+    // a control-plane round trip instead.
+    let liveness = if matches!(
+        readiness,
+        HostedReadiness::NotReady | HostedReadiness::Unknown
+    ) {
+        hosted_modal_runtime(context, environment)
+            .observe_sandbox_liveness(record)
+            .await
+    } else {
+        Liveness::NotChecked
+    };
     let gateway_health =
-        repobox_runtime_modal::binding_health(readiness, record.ready_at.is_some());
+        repobox_runtime_modal::binding_health(readiness, record.ready_at.is_some(), &liveness);
     let mut table = resolve_modes_with_hosted_runtime(
         &context.config,
         environment,
@@ -1240,6 +1303,17 @@ async fn hosted_stack_status(
                     "instance": record.sandbox_id,
                 }],
             }]),
+        );
+    // Additive, always present on a hosted status: `readiness` is what the
+    // gateway answered, `liveness` is whether the sandbox behind it is still
+    // running at all. A `not_ready` reading means something entirely different
+    // depending on which of the two it is, and the audit's live P0 is exactly
+    // the case where they disagreed.
+    data.as_object_mut()
+        .expect("StackStatus serializes as an object")
+        .insert(
+            "liveness".to_owned(),
+            hosted_liveness_event(record, &liveness),
         );
     if local_also_live {
         // Additive, and only present when the conflict is real. The bindings

@@ -68,6 +68,19 @@ All notable changes to Repobox will be documented here.
 - `REPOBOX_HOSTED_STATUS_PROBE=0` skips hosted `stack status`'s single
   host-side probe (a blocking call that costs one 10s request timeout against
   an unreachable gateway) and reports `readiness: not_checked`.
+- The hosted readiness gate now checks **liveness** as well as readiness. A new
+  sidecar `poll` verb (`Sandbox.poll()`) is interleaved into the gate's poll
+  loop: the first not-ready attempt always polls and later attempts poll no
+  more often than `REPOBOX_HOSTED_LIVENESS_INTERVAL_MILLIS` (default 30000).
+  A sandbox the control plane reports as finished ends the gate immediately
+  with `hosted_sandbox_exited` (exit 1) naming its exit code, instead of
+  probing a dead gateway for the rest of the 45-minute budget. Every poll emits
+  JSONL `hosted_liveness` `{sandbox_id, state, exit_code}`, where `state` is
+  `running`, `exited`, `unknown` (the poll itself failed — never read as a
+  verdict either way), or `not_checked`. Hosted `stack status --json` carries
+  the same object as an additive `liveness` key, polled only when its HTTP
+  probe did not prove the gateway is serving, and reports
+  `health_state: unhealthy` for an exited sandbox rather than `starting`.
 - `stack status`, `stack url`, and bare `stack list` are hosted-record-aware.
   `status` reports the sandbox with a `health_state` derived from one live
   host-side probe, `pid: null`, and `detail: in-sandbox process`; `url` adds
@@ -158,6 +171,15 @@ All notable changes to Repobox will be documented here.
   answers `200` within the budget now fails with `hosted_not_ready_timeout`
   (exit 1) and deliberately leaves the sandbox and its 0600 record in place so
   `repobox stack down` can still terminate it.
+- The readiness gate no longer waits on a sandbox that has already died, and
+  its timeout no longer claims otherwise. The gate that replaced the exit-0 bug
+  still probed the audit's dead sandbox's gateway for four minutes and then
+  failed with a message ending "the sandbox is still running and still
+  recorded" — an assertion nothing had checked, and one the live run disproved:
+  the entrypoint had exited 80 seconds in. The gate now interleaves control-
+  plane liveness polls and fails fast with `hosted_sandbox_exited`, and
+  `hosted_not_ready_timeout` reports the liveness it actually observed,
+  including "the sandbox's liveness was not checked".
 - `HostedRuntimeInfo` is populated from the launch record instead of four
   hard-coded `null`s, so plan, status, list, and result envelopes carry the
   real `sandbox_id`, `sandbox_name`, and https `gateway_url`/`minio_url`.

@@ -99,17 +99,30 @@ impl Fixture {
             r#"{"WORKOS_API_KEY":"fixture-not-a-real-value"}"#,
         )
         .unwrap();
-        Self { directory }
+        let fixture = Self { directory };
+        // Every surface that can reach the control plane needs a sidecar, and
+        // `stack status` now polls liveness whenever its HTTP probe does not
+        // prove the gateway is serving. Without a stub on `PATH` that call
+        // would try to spawn the real `uv run --with modal`.
+        fixture.sidecar(DEAD_GATEWAY, DEAD_MINIO);
+        fixture
     }
 
     fn path(&self) -> &Path {
         self.directory.path()
     }
 
-    /// A stub `REPOBOX_MODAL_SIDECAR` that answers the three shipped verbs
-    /// with the exact JSON the real Python sidecar emits.
+    fn sidecar_path(&self) -> PathBuf {
+        self.path().join("stub-sidecar")
+    }
+
+    /// A stub `REPOBOX_MODAL_SIDECAR` that answers the shipped verbs with the
+    /// exact JSON the real Python sidecar emits.
+    ///
+    /// `poll` is scripted from the environment so one stub can stand in for a
+    /// live sandbox and for the audit's corpse without a second script.
     fn sidecar(&self, gateway: &str, minio: &str) -> PathBuf {
-        let path = self.path().join("stub-sidecar");
+        let path = self.sidecar_path();
         fs::write(
             &path,
             format!(
@@ -118,6 +131,7 @@ cat >/dev/null
 case "$1" in
   reserve) printf '{{"ok":true,"verb":"reserve"}}\n' ;;
   create) printf '{{"ok":true,"verb":"create","sandbox_id":"sb-stub-obs","sandbox_name":"rbx-stub-obs","cache_hit":false,"db_mode":"postgres","stack":"full","tunnels":{{"8080":"{gateway}","9000":"{minio}"}}}}\n' ;;
+  poll) printf '{{"ok":true,"verb":"poll","sandbox_id":"sb-stub-obs","running":%s,"returncode":%s}}\n' "${{STUB_SANDBOX_RUNNING:-true}}" "${{STUB_SANDBOX_RETURNCODE:-null}}" ;;
   terminate) printf '{{"ok":true,"verb":"terminate","sandbox_id":"sb-stub-obs"}}\n' ;;
   *) printf '{{"ok":false,"error":"unsupported stub verb"}}\n'; exit 1 ;;
 esac
@@ -160,6 +174,7 @@ esac
             .env("XDG_STATE_HOME", self.path().join(".test-xdg/state"))
             .env("XDG_CACHE_HOME", self.path().join(".test-xdg/cache"))
             .env("REPOBOX_NO_UPDATE_CHECK", "1")
+            .env("REPOBOX_MODAL_SIDECAR", self.sidecar_path())
             .env("NEURA_MODAL_FRONTEND_ROOT", self.path())
             .env(
                 "REPOBOX_MODAL_SECRET_BUNDLE_FILE",
@@ -175,19 +190,34 @@ esac
 
     /// Launch through the stub sidecar with the shipped readiness gate armed.
     fn launch(&self, gateway: &str, minio: &str) -> std::process::Output {
-        self.launch_with(gateway, minio, &[], false)
+        self.launch_with(gateway, minio, &[], false, &[])
     }
 
     /// The audit's own live repro argv, which passes `--detach`. Under
     /// `--hosted modal` that flag is a no-op: the gate still runs.
     fn launch_detached(&self, gateway: &str, minio: &str) -> std::process::Output {
-        self.launch_with(gateway, minio, &["--detach"], false)
+        self.launch_with(gateway, minio, &["--detach"], false, &[])
     }
 
     /// Opt out of the gate the only way the product allows: an environment
     /// variable nobody passes by habit. There is no flag for this.
     fn launch_without_gate(&self, gateway: &str, minio: &str) -> std::process::Output {
-        self.launch_with(gateway, minio, &[], true)
+        self.launch_with(gateway, minio, &[], true, &[])
+    }
+
+    /// The audit's live P0, reproduced exactly: the tunnels are allocated and
+    /// the entrypoint is already dead.
+    fn launch_dead_sandbox(&self) -> std::process::Output {
+        self.launch_with(
+            DEAD_GATEWAY,
+            DEAD_MINIO,
+            &[],
+            false,
+            &[
+                ("STUB_SANDBOX_RUNNING", "false"),
+                ("STUB_SANDBOX_RETURNCODE", "1"),
+            ],
+        )
     }
 
     fn launch_with(
@@ -196,6 +226,7 @@ esac
         minio: &str,
         extra: &[&str],
         skip_gate: bool,
+        envs: &[(&str, &str)],
     ) -> std::process::Output {
         let sidecar = self.sidecar(gateway, minio);
         let mut command = self.command();
@@ -207,6 +238,9 @@ esac
             .env("REPOBOX_HOSTED_READY_INTERVAL_MILLIS", "50")
             .args(["stack", "up", "--hosted", "modal", "--local", "postgres"])
             .args(extra);
+        for (name, value) in envs {
+            command.env(name, value);
+        }
         if skip_gate {
             command.env("REPOBOX_HOSTED_SKIP_READY", "1");
         }
@@ -369,6 +403,153 @@ fn a_hosted_launch_whose_gateway_never_answers_fails_closed_and_keeps_the_record
         String::from_utf8_lossy(&down.stderr)
     );
     assert_eq!(fixture.hosted_record_count(), 0);
+}
+
+/// The Wave-1 gate's own defect, reproduced through the dispatcher: the audit's
+/// sandbox exited 80s in and the gate probed its gateway for four more minutes
+/// before timing out with a message asserting the sandbox was "still running".
+#[test]
+fn a_launch_whose_sandbox_has_already_exited_fails_fast_with_its_own_code() {
+    let fixture = Fixture::new();
+    let started = std::time::Instant::now();
+    let output = fixture.launch_dead_sandbox();
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a dead sandbox is a runtime failure: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let error = error_envelope(&output);
+    assert_eq!(error["error"]["code"], "hosted_sandbox_exited");
+    assert_eq!(error["error"]["kind"], "runtime");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("exit code 1"),
+        "the exit code the sandbox died with must be reported: {message}"
+    );
+    let suggestion = error["error"]["suggestion"].as_str().unwrap();
+    assert!(
+        suggestion.contains("repobox stack status"),
+        "the agent needs a read surface that confirms the death: {suggestion}"
+    );
+    assert!(
+        suggestion.contains("repobox stack down"),
+        "the record is still on disk: {suggestion}"
+    );
+
+    let stream = stream(&output);
+    let liveness = events(&stream, "hosted_liveness");
+    assert_eq!(liveness.len(), 1, "one poll, then the gate stops");
+    assert_eq!(liveness[0]["state"], "exited");
+    assert_eq!(liveness[0]["exit_code"], 1);
+    assert_eq!(liveness[0]["sandbox_id"], "sb-stub-obs");
+    assert_eq!(
+        events(&stream, "hosted_not_ready").len(),
+        1,
+        "the gate must not keep probing a sandbox it knows is gone"
+    );
+    assert!(
+        stream.iter().all(|envelope| envelope["event"] != "result"),
+        "a dead sandbox must not produce a success result"
+    );
+    // The record survives so `stack down` can still terminate the sandbox.
+    assert_eq!(fixture.hosted_record_count(), 1);
+    // The whole point is that this does not spend the readiness budget.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "the gate must fail fast, took {:?}",
+        started.elapsed()
+    );
+}
+
+/// The timeout message may only assert what a probe observed.
+#[test]
+fn the_readiness_timeout_reports_the_liveness_it_actually_checked() {
+    let fixture = Fixture::new();
+    let output = fixture.launch(DEAD_GATEWAY, DEAD_MINIO);
+
+    assert_eq!(
+        error_envelope(&output)["error"]["code"],
+        "hosted_not_ready_timeout"
+    );
+    let message = error_envelope(&output)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        message.contains("still running at the last liveness check"),
+        "the stub reports a live sandbox, so the message may say so: {message}"
+    );
+    assert!(
+        !message.contains("the sandbox is still running and still recorded"),
+        "the pre-Wave-2 wording asserted liveness nothing had checked: {message}"
+    );
+    let stream = stream(&output);
+    let liveness = events(&stream, "hosted_liveness");
+    assert!(!liveness.is_empty(), "the gate must report what it polled");
+    assert!(liveness.iter().all(|event| event["state"] == "running"));
+    assert!(liveness.iter().all(|event| event["exit_code"].is_null()));
+}
+
+/// The read surface's twin of the launch-time fix: a corpse must not read as a
+/// stack that is still booting.
+#[test]
+fn status_reports_an_exited_sandbox_as_unhealthy_not_starting() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    let output = fixture
+        .command()
+        .env("STUB_SANDBOX_RUNNING", "false")
+        .env("STUB_SANDBOX_RETURNCODE", "3")
+        .args(["stack", "status", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let data = json_data(&output);
+    assert_eq!(data["liveness"]["state"], "exited");
+    assert_eq!(data["liveness"]["exit_code"], 3);
+    assert_eq!(
+        data["runtime"]["readiness"], "not_ready",
+        "readiness still reports what the gateway answered"
+    );
+    let api = data["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "api")
+        .expect("api row");
+    assert_eq!(
+        api["health_state"], "unhealthy",
+        "a sandbox that has exited is not still starting"
+    );
+}
+
+/// A status whose HTTP probe is switched off must not silently substitute a
+/// control-plane round trip for it.
+#[test]
+fn a_disabled_status_probe_also_skips_the_liveness_poll() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    let output = fixture
+        .command()
+        .env("REPOBOX_HOSTED_STATUS_PROBE", "0")
+        .env("STUB_SANDBOX_RUNNING", "false")
+        .env("STUB_SANDBOX_RETURNCODE", "1")
+        .args(["stack", "status", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let data = json_data(&output);
+    assert_eq!(data["liveness"]["state"], "not_checked");
+    assert!(data["liveness"]["exit_code"].is_null());
+    assert_eq!(data["runtime"]["readiness"], "not_checked");
 }
 
 /// The audit's live P0 repro passed `--detach`, and every CI invocation passes
