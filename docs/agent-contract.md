@@ -203,7 +203,13 @@ sandbox observed as `exited` ends the gate immediately with
 readiness budget probing a gateway that can never answer. The first not-ready
 attempt always polls; later attempts poll no more often than
 `REPOBOX_HOSTED_LIVENESS_INTERVAL_MILLIS` (default 30000), because a poll is a
-control-plane round trip rather than an HTTP probe. `hosted_not_ready_timeout`
+control-plane round trip rather than an HTTP probe. **A poll can never outlive
+the readiness budget that started it**: each one runs under the smaller of a
+60s ceiling and the budget still left, so a poll begun near the deadline cannot
+push `stack up` past the budget it promised, and a remainder too short to hand a
+probe at all buys no poll. A poll cut short that way is `unknown`, an unstarted
+one is `not_checked`; neither is ever read as a verdict.
+`hosted_not_ready_timeout`
 now reports the liveness it actually observed — including "the sandbox's
 liveness was not checked" — and never asserts that a sandbox is running on the
 strength of a gateway probe.
@@ -279,7 +285,7 @@ rather than report a sandbox that never existed.
   a liveness poll is a control-plane round trip through the sidecar, dearer
   than the HTTP probe, so a polling agent should set that variable. `stack
   status` stays a **bounded** read: the poll runs under a 15s ceiling of its
-  own, not the 300s control-plane deadline a launch gets, so the worst case for
+  own, tighter still than the launch gate's, so the worst case for
   a hosted `stack status` is one 10s HTTP request timeout plus one 15s poll. A
   poll that does not answer in time is `state: unknown`, which is what an
   unmade observation means; it is never read as either verdict.
