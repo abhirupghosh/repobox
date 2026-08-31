@@ -462,7 +462,7 @@ fn line_names_a_secret(line: &str) -> bool {
     let lowered = line.to_ascii_lowercase();
     if SECRET_HEADER_MARKERS
         .iter()
-        .any(|marker| lowered.contains(marker))
+        .any(|marker| names_a_header(&lowered, marker))
     {
         return true;
     }
@@ -480,6 +480,24 @@ fn line_names_a_secret(line: &str) -> bool {
         .iter()
         .any(|marker| line.contains(marker))
         || userinfo_url(line)
+}
+
+/// True when an already-lowercased line names `marker` as a header rather than
+/// as the tail of some longer word.
+///
+/// Dropping a whole line is the strongest thing this redactor does, so it must
+/// not fire on `test_authorization: PASSED` — silently eating a caller's test
+/// results is its own kind of dishonesty. `Proxy-Authorization:` still matches
+/// its own marker, which is why the list carries it separately.
+fn names_a_header(lowered: &str, marker: &str) -> bool {
+    lowered.match_indices(marker).any(|(index, _)| {
+        !lowered[..index]
+            .chars()
+            .next_back()
+            .is_some_and(|character| {
+                character.is_alphanumeric() || character == '_' || character == '-'
+            })
+    })
 }
 
 /// `scheme://user:password@host` — credentials embedded in a URL.
@@ -1322,12 +1340,15 @@ mod tests {
                 "{line} was not dropped"
             );
         }
-        // The word alone is not a header, and dropping ordinary prose would
-        // make the stream useless.
-        assert_eq!(
-            redact_stream_line("authorization failed for user"),
-            "authorization failed for user"
-        );
+        // The word alone is not a header, and dropping ordinary prose — or a
+        // caller's test results — would make the stream useless.
+        for line in [
+            "authorization failed for user",
+            "tests/test_auth.py::test_authorization: PASSED",
+            "  x-api-keyring: rotated",
+        ] {
+            assert_eq!(redact_stream_line(line), line, "{line} was dropped");
+        }
     }
 
     /// One remote line must cost this process the cap, not the line. The
