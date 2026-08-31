@@ -2,7 +2,11 @@
 set -euo pipefail
 
 repository_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-binary=${1:-"$repository_root/target/debug/repobox"}
+# Honour CARGO_TARGET_DIR: otherwise a run with a redirected target directory
+# silently audits a stale (or absent) `target/debug/repobox` instead of the
+# binary that was just built, and the gate proves nothing about this tree.
+target_dir=${CARGO_TARGET_DIR:-"$repository_root/target"}
+binary=${1:-"$target_dir/debug/repobox"}
 
 if [[ ! -x "$binary" ]]; then
   cargo build --manifest-path "$repository_root/Cargo.toml" --package repobox
