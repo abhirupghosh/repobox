@@ -2,7 +2,7 @@
 
 - **Status:** accepted
 - **Date:** 2026-08-28
-- **Deciders:** Phase C design panel (synthesized + revised against verifier); orchestrator review (A1–A3); user accepted 2026-08-28
+- **Deciders:** Phase C design panel (synthesized + revised against verifier); orchestrator review (A1–A3); user accepted 2026-08-28; Wave-2 fix train (A5, 2026-08-31)
 - **Path:** `docs/decisions/0001-runtime-modal.md`
 - **Build:** `CARGO_TARGET_DIR=/tmp/repobox-target-phase-c`
 - **Stance:** STANCE A retained and tightened. `--hosted modal` is a reserved runtime selector intercepted after clap parse, never a `BindingMode` value and never a workspace binding named `modal`.
@@ -356,7 +356,7 @@ uv run --with modal --python 3.12 {crate}/python/modal_sidecar.py <verb>
 
 JSON request on stdin (or `REPOBOX_MODAL_SECRET_FILE`); JSONL on stdout. Control-plane tokens inherited from host env, never stdin JSON, never argv. Fail `hosted_sdk_unavailable` if `uv` is missing.
 
-Verbs: `reserve`, `create`, `terminate`, `list`, `exec`, `logs`, `tunnels`, `status`.
+Verbs: `reserve`, `create`, `terminate`, `list`, `exec`, `logs`, `poll`, `tunnels`, `status`. (`poll` is A5; see §17.)
 
 PR2 `create` is the stub image in §6. PR4 `create` ports certified `Sandbox.create("bash", "/workspace/start.sh", image, secrets, encrypted_ports=[8080, 9000], timeout/idle, cpu=4, memory=8192, name, tags)`. Tags: `purpose=repobox-hosted`, `workspace_id`, `host_id`, `environment`.
 
@@ -478,3 +478,68 @@ None remaining. User accepted 2026-08-28 including orchestrator amendments A1–
 - Certified image bake is PR4, not PR2, so the lifecycle PR stays under 600 non-test lines and does not hang on `/tmp/public-url`.
 - `--help` names the reserved selector; EXAMPLES alone is not enough.
 - `Sandbox.list()` is not terminate authority without a local reservation.
+
+## 17. A5 — Wave-2 amendments (2026-08-31)
+
+Accepted as part of the Wave-2 fix train, after the 2026-08-30 main audit. Each
+item is either a delivery record for an increment this ADR planned, or a
+deviation from what it planned, stated as one.
+
+**PR5 (hosted logs) delivered, as §11 intended.** The sidecar `logs` verb runs
+`tail` on `/tmp/neura-logs/<file>` through `sandbox.exec`. Modal's SDK
+exposes the sandbox's entrypoint stdout, and it was reconsidered here and
+rejected on three grounds that are properties of the certified image rather
+than taste: it carries only the supervisor's stream (every service is
+redirected into a file before reaching fd 1, so `stack logs api` is
+unanswerable from it), it offers no bounded tail (`--tail N` would mean reading
+and buffering a whole cold-boot log on the host), and it has no per-stream
+separation or exit code (so a log the supervisor never created would be an
+empty success rather than `hosted_log_unavailable`). The cost, stated: the
+chosen design runs a process inside the sandbox and therefore needs the sandbox
+alive.
+
+Deviations from §11's sketch, all additive:
+
+- **Twelve sources, not five.** §11 listed
+  `supervisor|api|frontend|nginx|frontend-build`. The certified `start.sh` also
+  writes `minio.log`, `postgres.log`, `temporal.log`, `temporal-worker.log`,
+  `alembic.log`, `seed.log` and `nginx-access.log` under the same `LOG_DIR`;
+  refusing those would be an arbitrary gap. Manifest binding names are
+  translated onto sources (`web` -> `frontend`, `blob` -> `minio`, `worker` ->
+  `temporal-worker`, `workflows` -> `temporal`, `gateway` -> `nginx`) because
+  the binding name is what an agent reads off `stack status`.
+- **`--follow` does not require an exact binding.** §11 required one, matching
+  native/compose follow exclusivity. That rule exists because several local
+  runtime groups can be live at once; a hosted read resolves exactly one source
+  either way, so the restriction would only forbid the useful default of
+  following `supervisor`.
+- **The follow cancel is stdin EOF, and the process-group kill is a backstop.**
+  §11 rules out killpg as the cancel. The sidecar therefore reads its request
+  as one *line* and treats the rest of stdin as a cancel channel; closing the
+  pipe makes it `terminate()` the remote exec. The group kill fires only after
+  a five-second grace, against a sidecar that ignored the EOF, and exists to
+  stop a leaked `uv` on this host — not to cancel anything remote.
+- **`hosted_log` keeps §10's `{binding, stream, line}`.** The
+  binding-to-source-to-path mapping is emitted once as `hosted_log_source`
+  rather than repeated per line, and `hosted_log_eof` closes every read with
+  the in-sandbox exit code (`null` when none was observed).
+- New codes `hosted_log_source_unknown` (exit 2) and `hosted_log_unavailable`
+  (exit 1), each with an agent-contract row and a `contract_docs` pin.
+
+**Liveness is added to the §5 readiness gate.** §5 specified readiness only,
+and the audit's live P0 showed why that is not enough: the gate probed a
+sandbox whose entrypoint had died 80 seconds earlier for four more minutes, and
+then failed with a message asserting the sandbox was still running. A sidecar
+`poll` verb (`Sandbox.poll()`) is interleaved into the gate's loop — the first
+not-ready attempt always polls, later attempts at most every
+`REPOBOX_HOSTED_LIVENESS_INTERVAL_MILLIS` (default 30s) — and an observed exit
+ends the gate with `hosted_sandbox_exited` (exit 1, runtime). A poll that fails
+is `unknown` and never a verdict. New event `hosted_liveness`
+`{sandbox_id, state, exit_code}`; `hosted_not_ready_timeout` now reports the
+liveness it observed instead of asserting one. `stack status` carries the same
+object as an additive `liveness` key and reports an exited sandbox as
+`health_state: unhealthy` rather than `starting`.
+
+**Still open after A5:** PR6 (TTL/reap via `stack prune`) and PR7 (in-sandbox
+`exec`, `restart`, and the `hosted_exec` event). `hosted_exec_unsupported` and
+`hosted_restart_unsupported` remain the honest refusals until then.
