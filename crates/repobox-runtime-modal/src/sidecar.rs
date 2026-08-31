@@ -46,6 +46,26 @@ const STDERR_TAIL_LINE_CHARS: usize = 200;
 const STDERR_TAIL_CHARS: usize = 1_200;
 /// Bound on one line of remote output forwarded to the caller.
 const STREAM_LINE_CHARS: usize = 8_000;
+/// Bound on one raw stdout line read from the sidecar, in bytes.
+///
+/// The sidecar bounds each line it emits to `SIDECAR_STREAM_LINE_CHARS`
+/// characters; this is that line's JSON encoding with room for every character
+/// to have escaped, so the sandbox's own bound binds first and this one only
+/// catches a sidecar that ignored it. Both exist: a bound only on what is
+/// *emitted* leaves the host buffering whatever arrives.
+const SIDECAR_LINE_BYTES: usize = 256 * 1024;
+/// The sidecar's per-line character bound (`modal_sidecar.py`
+/// `STREAM_LINE_CHARS`). Wider than [`STREAM_LINE_CHARS`] on purpose: the host
+/// classifies a whole line for secrets before truncating it for display, so
+/// the window the classifier sees has to be wider than the display bound.
+const SIDECAR_STREAM_LINE_CHARS: usize = 20_000;
+/// The classifier's window must be wider than the display bound, or
+/// [`redact_stream_line`] never sees a secret name the display bound cut off.
+const _: () = assert!(SIDECAR_STREAM_LINE_CHARS > STREAM_LINE_CHARS);
+/// A conforming sidecar's longest line must fit inside the raw byte cap even
+/// when every one of its characters escapes to `\uXXXX`, or a legitimate line
+/// gets cut and stops parsing as JSON.
+const _: () = assert!(SIDECAR_LINE_BYTES > SIDECAR_STREAM_LINE_CHARS * 6 + 1_024);
 /// Provider token prefixes that identify a credential by shape, not by name.
 /// Modal (`ak-`/`as-`), GitHub, OpenAI-style (`sk-`), Stripe/WorkOS-style
 /// (`sk_`/`rk_`), npm, AWS access-key ids, `GitLab`, Slack, `DigitalOcean`.
@@ -541,8 +561,6 @@ async fn stream_with_piped_output(
     child: &mut tokio::process::Child,
     sink: StreamSink<'_>,
 ) -> std::io::Result<SidecarOutput> {
-    use tokio::io::AsyncBufReadExt as _;
-
     let stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
     let mut stderr = Vec::new();
@@ -551,12 +569,28 @@ async fn stream_with_piped_output(
         let Some(pipe) = stdout_pipe else {
             return Ok::<(), std::io::Error>(());
         };
-        let mut lines = tokio::io::BufReader::new(pipe).lines();
-        while let Some(line) = lines.next_line().await? {
+        let mut reader = tokio::io::BufReader::new(pipe);
+        let mut raw = Vec::new();
+        while let Some(truncated) =
+            read_capped_line(&mut reader, SIDECAR_LINE_BYTES, &mut raw).await?
+        {
+            if truncated {
+                // A cut line is not JSON any more. Saying so on the stream is
+                // the honest answer: silently keeping it would either drop the
+                // command's output or let it masquerade as the structured
+                // response, which is how a lost line becomes a reported success.
+                sink(
+                    "stderr",
+                    "[sidecar: one line exceeded the host's line bound and was dropped]",
+                );
+                continue;
+            }
+            let line = String::from_utf8_lossy(&raw);
+            let line = line.trim_end_matches('\r');
             if line.trim().is_empty() {
                 continue;
             }
-            let chunk = serde_json::from_str::<serde_json::Value>(&line)
+            let chunk = serde_json::from_str::<serde_json::Value>(line)
                 .ok()
                 .filter(|value| value.get("ok").is_none())
                 .and_then(|value| {
@@ -568,7 +602,7 @@ async fn stream_with_piped_output(
                 // Redacted in this crate, not at the call site: a caller that
                 // forgot would publish raw sandbox output.
                 Some((stream, text)) => sink(&stream, &redact_stream_line(&text)),
-                None => response = line,
+                None => line.clone_into(&mut response),
             }
         }
         Ok(())
@@ -584,6 +618,61 @@ async fn stream_with_piped_output(
     err?;
     status?;
     Ok(SidecarOutput { response, stderr })
+}
+
+/// Read one `\n`-terminated line into `line`, keeping at most `limit` bytes.
+///
+/// `tokio::io::Lines::next_line` grows a `String` with no cap, so one remote
+/// line — `stack exec -- cat dist/bundle.js` on a minified artifact — became
+/// one unbounded host allocation, and [`redact_stream_line`]'s character bound
+/// only applied once that line, its `serde_json::Value`, and an owned copy were
+/// already resident. Uniquely bad for `exec`: unlike every other verb the
+/// output is caller-controlled and the budget is an hour.
+///
+/// Bytes past the cap are consumed and dropped rather than buffered, so the
+/// line still ends where the sidecar ended it and the *next* line is read from
+/// the right place. Returns `None` at end of input, otherwise whether the line
+/// lost bytes to the cap — a caller must not parse a cut line, and must not
+/// mistake one for the structured response.
+async fn read_capped_line<R>(
+    reader: &mut R,
+    limit: usize,
+    line: &mut Vec<u8>,
+) -> std::io::Result<Option<bool>>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt as _;
+
+    line.clear();
+    let mut read_anything = false;
+    let mut truncated = false;
+    loop {
+        let (consumed, complete) = {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                // A last line with no trailing newline is still a line.
+                return Ok(read_anything.then_some(truncated));
+            }
+            read_anything = true;
+            let newline = available.iter().position(|byte| *byte == b'\n');
+            let end = newline.unwrap_or(available.len());
+            truncated |= append_capped(line, &available[..end], limit);
+            (newline.map_or(end, |index| index + 1), newline.is_some())
+        };
+        reader.consume(consumed);
+        if complete {
+            return Ok(Some(truncated));
+        }
+    }
+}
+
+/// Append what fits, report whether anything did not.
+fn append_capped(buffer: &mut Vec<u8>, chunk: &[u8], limit: usize) -> bool {
+    let room = limit.saturating_sub(buffer.len());
+    let kept = room.min(chunk.len());
+    buffer.extend_from_slice(&chunk[..kept]);
+    kept < chunk.len()
 }
 
 /// `Child::wait_with_output` by reference.
@@ -851,9 +940,10 @@ fn sidecar_cache_error(error: std::io::Error) -> repobox_core::RepoboxError {
 mod tests {
     use super::{
         CONTROL_TIMEOUT_SECONDS, CREATE_TIMEOUT_SECONDS, EMBEDDED_IMAGE, EMBEDDED_SIDECAR,
-        EXEC_DEADLINE_GRACE_SECONDS, EXEC_TIMEOUT_SECONDS, STDERR_TAIL_CHARS,
-        STDERR_TAIL_LINE_CHARS, STDERR_TAIL_LINES, STREAM_LINE_CHARS, materialize_embedded_sidecar,
-        redact_secret_values, redact_sidecar_stderr, redact_stream_line, resolve_sidecar_script,
+        EXEC_DEADLINE_GRACE_SECONDS, EXEC_TIMEOUT_SECONDS, SIDECAR_LINE_BYTES,
+        SIDECAR_STREAM_LINE_CHARS, STDERR_TAIL_CHARS, STDERR_TAIL_LINE_CHARS, STDERR_TAIL_LINES,
+        STREAM_LINE_CHARS, materialize_embedded_sidecar, read_capped_line, redact_secret_values,
+        redact_sidecar_stderr, redact_stream_line, resolve_sidecar_script,
         resolve_sidecar_script_from, sidecar_deadline,
     };
     use std::fs;
@@ -1215,6 +1305,87 @@ mod tests {
             redact_stream_line("authorization failed for user"),
             "authorization failed for user"
         );
+    }
+
+    /// One remote line must cost this process the cap, not the line. The
+    /// emitted bound alone did not do that: the whole line was resident before
+    /// anything truncated it, and `exec` is the one verb whose output is
+    /// caller-controlled on an hour-long budget.
+    #[tokio::test]
+    async fn one_enormous_line_costs_the_cap_and_not_the_line() {
+        let mut input = "x".repeat(4 * 1024 * 1024).into_bytes();
+        input.push(b'\n');
+        input.extend_from_slice(b"after\n");
+        let mut reader = tokio::io::BufReader::new(input.as_slice());
+        let mut line = Vec::new();
+
+        assert_eq!(
+            read_capped_line(&mut reader, 1_024, &mut line)
+                .await
+                .unwrap(),
+            Some(true),
+            "a cut line must report that it lost bytes"
+        );
+        assert_eq!(line.len(), 1_024, "the line was buffered past its cap");
+        assert!(line.capacity() < 4 * 1024 * 1024);
+
+        // The remainder was consumed, not left to corrupt the next line: the
+        // structured response is read off this same stream.
+        assert_eq!(
+            read_capped_line(&mut reader, 1_024, &mut line)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(line, b"after");
+        assert_eq!(
+            read_capped_line(&mut reader, 1_024, &mut line)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    /// Lines shorter than the cap survive whole, including a final line with no
+    /// trailing newline (which is what a killed sidecar leaves behind).
+    #[tokio::test]
+    async fn capped_reads_preserve_ordinary_lines() {
+        let mut reader = tokio::io::BufReader::new(&b"one\r\ntwo\n\nthree"[..]);
+        let mut line = Vec::new();
+        let mut seen = Vec::new();
+        while let Some(truncated) = read_capped_line(&mut reader, SIDECAR_LINE_BYTES, &mut line)
+            .await
+            .unwrap()
+        {
+            assert!(!truncated);
+            seen.push(
+                String::from_utf8_lossy(&line)
+                    .trim_end_matches('\r')
+                    .to_owned(),
+            );
+        }
+        assert_eq!(seen, ["one", "two", "", "three"]);
+    }
+
+    /// The sidecar's own per-line bound and this crate's must stay in step: the
+    /// byte cap has to hold the JSON encoding of a line the sidecar will emit,
+    /// even when every character escapes, or a legitimate line gets cut and
+    /// stops parsing as JSON.
+    #[test]
+    fn the_two_line_bounds_agree_with_the_python_sidecar() {
+        let declared = EMBEDDED_SIDECAR
+            .lines()
+            .find_map(|line| line.strip_prefix("STREAM_LINE_CHARS = "))
+            .expect("the sidecar declares its per-line bound")
+            .replace('_', "")
+            .parse::<usize>()
+            .expect("the sidecar's line bound is a number");
+        assert_eq!(
+            declared, SIDECAR_STREAM_LINE_CHARS,
+            "the sidecar's line bound and this crate's view of it drifted"
+        );
+        // The two ordering invariants are compile-time assertions beside the
+        // constants; this test is the cross-language half they cannot cover.
     }
 
     /// The deferral must not swallow a diagnostic: `AuthError:` names nothing.

@@ -112,6 +112,7 @@ impl Fixture {
     /// `exec` is scripted from the environment so one stub covers the whole
     /// matrix: `STUB_EXEC_RETURNCODE` is the remote wait status,
     /// `STUB_EXEC_STDOUT` a literal line to emit before it, and
+    /// `STUB_EXEC_STDOUT_CHARS` a line of that many characters, and
     /// `STUB_EXEC_SLEEP` a delay for the deadline case. The request body is
     /// written to `exec-request.json` so a test can prove what argv arrived.
     fn sidecar(&self, gateway: &str, minio: &str) -> PathBuf {
@@ -134,6 +135,10 @@ case "$1" in
     [ -n "$STUB_EXEC_SLEEP" ] && sleep "$STUB_EXEC_SLEEP"
     if [ -n "$STUB_EXEC_STDOUT" ]; then
       printf '{{"stream":"stdout","line":%s}}\n' "$STUB_EXEC_STDOUT"
+    fi
+    if [ -n "$STUB_EXEC_STDOUT_CHARS" ]; then
+      printf '{{"stream":"stdout","line":"%s"}}\n' \
+        "$(head -c "$STUB_EXEC_STDOUT_CHARS" /dev/zero | tr '\0' 'x')"
     fi
     printf '{{"ok":true,"verb":"exec","sandbox_id":"sb-stub-obs","returncode":%s}}\n' "${{STUB_EXEC_RETURNCODE:-0}}"
     ;;
@@ -1112,6 +1117,77 @@ fn hosted_exec_redacts_streamed_output() {
         assert_eq!(logs[0]["service"], "sandbox");
         assert_eq!(logs[0]["stream"], "stdout");
     }
+}
+
+/// A remote command's output is caller-controlled and its budget is an hour,
+/// so one line of it must cost this process a bound rather than the line.
+/// `stack exec -- cat dist/bundle.js` on a minified artifact is one line.
+///
+/// The line here is larger than the host's raw-line byte cap, which also
+/// proves the cap does not desynchronize the stream: the sidecar's structured
+/// response is read off the same pipe, right after it.
+#[test]
+fn hosted_exec_bounds_one_enormous_output_line() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    // Inside the host's raw-line bound but far past its display bound: the
+    // shipped sidecar bounds its own lines, so this is what an ordinary huge
+    // line looks like by the time it arrives.
+    let output = fixture.exec(
+        &[
+            ("STUB_EXEC_RETURNCODE", "3"),
+            ("STUB_EXEC_STDOUT_CHARS", "30000"),
+        ],
+        &["true"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "the response after a huge line must still be read; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bounded = stream(&output);
+    let logs = events(&bounded, "log");
+    assert_eq!(logs.len(), 1);
+    let line = logs[0]["line"].as_str().expect("a streamed line");
+    assert_eq!(
+        line.chars().count(),
+        8_001,
+        "the emitted line must be bounded at the display cap plus its marker"
+    );
+    assert!(line.ends_with('…'));
+    assert_eq!(events(&bounded, "hosted_exec")[0]["returncode"], 3);
+
+    // Past the raw-line bound too. The line is unparseable once cut, so it is
+    // reported as dropped rather than silently discarded — and, critically,
+    // rather than mistaken for the structured response line that follows it.
+    let over_cap = fixture.exec(
+        &[
+            ("STUB_EXEC_RETURNCODE", "3"),
+            ("STUB_EXEC_STDOUT_CHARS", "307200"),
+        ],
+        &["true"],
+    );
+    assert_eq!(
+        over_cap.status.code(),
+        Some(3),
+        "the response after an over-cap line must still be read; stderr: {}",
+        String::from_utf8_lossy(&over_cap.stderr)
+    );
+    let over_cap = stream(&over_cap);
+    let logs = events(&over_cap, "log");
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0]["stream"], "stderr");
+    assert!(
+        logs[0]["line"]
+            .as_str()
+            .expect("a streamed line")
+            .contains("exceeded the host's line bound"),
+        "a dropped line must say so: {:?}",
+        logs[0]
+    );
+    assert_eq!(events(&over_cap, "hosted_exec")[0]["returncode"], 3);
 }
 
 /// Layout is part of what a caller reads back from a command, so the stream
