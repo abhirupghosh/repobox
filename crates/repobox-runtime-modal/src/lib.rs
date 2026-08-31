@@ -1,6 +1,7 @@
 //! Hosted Modal runtime: reserved `--hosted modal` selector and stub lifecycle.
 
 mod allowlist;
+mod exec;
 mod lock;
 mod ready;
 mod record;
@@ -32,6 +33,7 @@ pub use allowlist::{
     hosted_secret_directory, insert_database_url, overlay_secret_allowlist, refuse_frontend_npmrc,
     refuse_npmrc_tree, sweep_orphaned_hosted_secret_files,
 };
+pub use exec::{HOSTED_EXEC_WORKDIR, HostedExec};
 pub use lock::{
     CheckoutLock as HostedCheckoutLock, CheckoutLockOwner as HostedCheckoutLockOwner,
     CheckoutLockRelease as HostedCheckoutLockRelease, CheckoutLockState as HostedCheckoutLockState,
@@ -42,7 +44,7 @@ pub use ready::{
     observe_readiness, readiness_from_class, status_probe_enabled, wait_until_ready,
 };
 pub use record::{HostedRecord, mark_hosted_record_ready, record_path, write_hosted_record};
-pub use sidecar::TTL_SECONDS as HOSTED_TTL_SECONDS;
+pub use sidecar::{StreamSink as HostedStreamSink, TTL_SECONDS as HOSTED_TTL_SECONDS};
 pub use supervisor::{
     DevLoginSecretSource, SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED,
     SUPERVISOR_DB_POSTGRES, SUPERVISOR_DB_XATA, SUPERVISOR_GENERATED_NAMES, SUPERVISOR_STACK_FULL,
@@ -618,9 +620,19 @@ impl RuntimeDriver for ModalRuntime {
         self.terminate_stub().await.map(|_| ())
     }
 
+    /// Modal has no in-place restart, so this refuses rather than defers.
+    ///
+    /// `modal.Sandbox` exposes create, exec, terminate, and wait: the
+    /// entrypoint *is* the sandbox, so "restart" could only be terminate +
+    /// create, which produces a **different** sandbox — new id, new tunnels,
+    /// possibly a re-baked image. ADR 0001 §13 already rejected that as v1
+    /// restart ("Extra surface; can strand"), so the refusal is the shipped
+    /// answer and its suggestion names the two commands that do the job
+    /// honestly. Recorded as ADR 0001 deviation A5.
     async fn restart(&self, _service: Option<&str>) -> Result<()> {
-        Err(StackErrorCode::HostedRestartUnsupported
-            .error("hosted Modal restart is not implemented in this increment"))
+        Err(StackErrorCode::HostedRestartUnsupported.error(
+            "Modal has no in-place restart: a sandbox's entrypoint is the sandbox, so replacing it means terminating this one and creating a new one with a new id and new tunnels",
+        ))
     }
 }
 

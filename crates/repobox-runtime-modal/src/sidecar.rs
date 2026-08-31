@@ -24,10 +24,27 @@ const SIDECAR_TIMEOUT_ENV: &str = "REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS";
 const CREATE_TIMEOUT_SECONDS: u64 = 2_700;
 /// `reserve` and `terminate` are control-plane calls; they never bake an image.
 const CONTROL_TIMEOUT_SECONDS: u64 = 300;
+/// A hosted `stack exec` runs a caller-supplied command — a test suite, a
+/// migration — so neither the control-plane budget nor the cold-bake budget
+/// describes it. Same `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS` override.
+const EXEC_TIMEOUT_SECONDS: u64 = 3_600;
+/// The *remote* process carries the exec budget itself
+/// (`Sandbox.exec(timeout=…)`), so a sidecar this host kills cannot leave the
+/// command running in a billed sandbox. The host's own deadline is that budget
+/// plus a grace window, so the remote side times out first and the sidecar
+/// still reports a structured failure instead of dying to a `SIGKILL` that
+/// says nothing. The grace never exceeds the budget, so a deliberately tiny
+/// budget stays tiny.
+const EXEC_DEADLINE_GRACE_SECONDS: u64 = 30;
+/// A caller's own command is not a control-plane call: if these ever converge,
+/// a hosted `stack exec` starts being killed on the control budget.
+const _: () = assert!(EXEC_TIMEOUT_SECONDS > CONTROL_TIMEOUT_SECONDS);
 /// Bounds on the sidecar stderr tail surfaced in an error envelope.
 const STDERR_TAIL_LINES: usize = 12;
 const STDERR_TAIL_LINE_CHARS: usize = 200;
 const STDERR_TAIL_CHARS: usize = 1_200;
+/// Bound on one line of remote output forwarded to the caller.
+const STREAM_LINE_CHARS: usize = 8_000;
 /// Provider token prefixes that identify a credential by shape, not by name.
 /// Modal (`ak-`/`as-`), GitHub, OpenAI-style, Slack, `DigitalOcean`.
 const TOKEN_PREFIXES: [&str; 11] = [
@@ -44,14 +61,43 @@ const TOKEN_PREFIXES: [&str; 11] = [
     "dop_v1_",
 ];
 
+/// Receives one already-redacted line of remote output as it arrives.
+///
+/// Deliberately infallible: a caller whose own write fails records that itself
+/// and keeps draining, because abandoning the pipe mid-verb would leave the
+/// sidecar — and the remote command behind it — running unattended.
+pub type StreamSink<'a> = &'a mut (dyn FnMut(&str, &str) + Send);
+
 pub async fn invoke(verb: &str, request: &serde_json::Value) -> Result<serde_json::Value> {
     invoke_with_secret_file(verb, request, None).await
+}
+
+/// Invoke a verb whose stdout is a stream of output lines followed by the
+/// usual structured response.
+///
+/// Every forwarded line is redacted **here**, in the crate that owns the
+/// redactor, so no caller can forget to (`redact_stream_line`).
+pub async fn invoke_streaming(
+    verb: &str,
+    request: &serde_json::Value,
+    sink: StreamSink<'_>,
+) -> Result<serde_json::Value> {
+    invoke_inner(verb, request, None, Some(sink)).await
 }
 
 pub async fn invoke_with_secret_file(
     verb: &str,
     request: &serde_json::Value,
     secret_file: Option<&Path>,
+) -> Result<serde_json::Value> {
+    invoke_inner(verb, request, secret_file, None).await
+}
+
+async fn invoke_inner(
+    verb: &str,
+    request: &serde_json::Value,
+    secret_file: Option<&Path>,
+    sink: Option<StreamSink<'_>>,
 ) -> Result<serde_json::Value> {
     let payload = serde_json::to_vec(request).map_err(|error| {
         RepoboxError::new(
@@ -69,25 +115,37 @@ pub async fn invoke_with_secret_file(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let result = run_sidecar(verb, command, &payload).await;
+    let result = run_sidecar(verb, command, &payload, sink).await;
     if let Some(path) = secret_file {
         let _ = std::fs::remove_file(path);
     }
     result
 }
 
-/// How long the sidecar may run before the child is killed and the call fails.
-fn sidecar_deadline(verb: &str) -> Duration {
-    let default = if verb == "create" {
-        CREATE_TIMEOUT_SECONDS
-    } else {
-        CONTROL_TIMEOUT_SECONDS
-    };
-    let seconds = std::env::var(SIDECAR_TIMEOUT_ENV)
+/// The operator override, or `default` when it is absent, non-numeric, or zero.
+fn configured_deadline_seconds(default: u64) -> u64 {
+    std::env::var(SIDECAR_TIMEOUT_ENV)
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .filter(|seconds| *seconds > 0)
-        .unwrap_or(default);
+        .unwrap_or(default)
+}
+
+/// The budget handed to the *remote* process for `exec`.
+pub(crate) fn exec_remote_timeout_seconds() -> u64 {
+    configured_deadline_seconds(EXEC_TIMEOUT_SECONDS)
+}
+
+/// How long the sidecar may run before the child is killed and the call fails.
+fn sidecar_deadline(verb: &str) -> Duration {
+    let seconds = match verb {
+        "create" => configured_deadline_seconds(CREATE_TIMEOUT_SECONDS),
+        "exec" => {
+            let budget = exec_remote_timeout_seconds();
+            budget.saturating_add(budget.min(EXEC_DEADLINE_GRACE_SECONDS))
+        }
+        _ => configured_deadline_seconds(CONTROL_TIMEOUT_SECONDS),
+    };
     Duration::from_secs(seconds)
 }
 
@@ -135,6 +193,49 @@ pub(crate) fn redact_sidecar_stderr(raw: &str) -> String {
     }
     kept.reverse();
     kept.join(SEPARATOR)
+}
+
+/// Redact one line of remote output on its way to the caller.
+///
+/// The same two-layer classifier as [`redact_sidecar_stderr`] — drop a line
+/// that *names* a secret, mask credential-shaped *values* on the rest — but it
+/// keeps the line's own whitespace. [`redact_secret_values`] joins on single
+/// spaces, which is right for a one-line diagnostic embedded in an envelope and
+/// wrong for a command's own stdout, where indentation and column alignment are
+/// part of what the caller asked for.
+///
+/// Shape, not a name list, is what is available here *by design*: the hosted
+/// exec path composes no secret bundle on the host — the sandbox already holds
+/// the environment its launch injected, and materializing the host's bundle to
+/// build a value-based redactor would re-create the exact defect the audit
+/// found (a `stack exec` carrying the full preprod bundle). So a line that
+/// merely *names* an allowlisted secret is dropped whole rather than gambled on.
+pub(crate) fn redact_stream_line(line: &str) -> String {
+    let line = truncate_chars(line, STREAM_LINE_CHARS);
+    if line_names_a_secret(&line) {
+        return "[redacted: line named a secret]".to_owned();
+    }
+    redact_values_preserving_layout(&line)
+}
+
+/// [`redact_secret_values`] without the whitespace collapse.
+fn redact_values_preserving_layout(line: &str) -> String {
+    let mut redacted = String::with_capacity(line.len());
+    let mut rest = line;
+    while !rest.is_empty() {
+        let boundary = rest
+            .find(|character: char| !character.is_whitespace())
+            .unwrap_or(rest.len());
+        redacted.push_str(&rest[..boundary]);
+        rest = &rest[boundary..];
+        if rest.is_empty() {
+            break;
+        }
+        let boundary = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        redacted.push_str(&redact_secret_token(&rest[..boundary]));
+        rest = &rest[boundary..];
+    }
+    redacted
 }
 
 /// Mask credential-shaped values inside a single diagnostic string.
@@ -300,6 +401,70 @@ impl Drop for SidecarProcessGroup {
     }
 }
 
+/// What a completed sidecar call leaves for [`run_sidecar`] to interpret: the
+/// structured response line, and stderr for the redacted tail.
+struct SidecarOutput {
+    /// The last non-empty stdout line — the sidecar wraps its whole body, so
+    /// this is its structured response whenever the toolchain ran at all.
+    response: String,
+    stderr: Vec<u8>,
+}
+
+/// Read a streaming verb's stdout line by line, forwarding output as it lands.
+///
+/// The sidecar emits one JSON object per line: output chunks carry
+/// `{stream, line}` and the final response carries `ok`. Anything else is kept
+/// as the would-be response so the "no structured line at all" fall-through
+/// still reports a missing toolchain rather than a silent success.
+async fn stream_with_piped_output(
+    child: &mut tokio::process::Child,
+    sink: StreamSink<'_>,
+) -> std::io::Result<SidecarOutput> {
+    use tokio::io::AsyncBufReadExt as _;
+
+    let stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let mut stderr = Vec::new();
+    let mut response = String::new();
+    let read_stdout = async {
+        let Some(pipe) = stdout_pipe else {
+            return Ok::<(), std::io::Error>(());
+        };
+        let mut lines = tokio::io::BufReader::new(pipe).lines();
+        while let Some(line) = lines.next_line().await? {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let chunk = serde_json::from_str::<serde_json::Value>(&line)
+                .ok()
+                .filter(|value| value.get("ok").is_none())
+                .and_then(|value| {
+                    let stream = value.get("stream")?.as_str()?.to_owned();
+                    let text = value.get("line")?.as_str()?.to_owned();
+                    Some((stream, text))
+                });
+            match chunk {
+                // Redacted in this crate, not at the call site: a caller that
+                // forgot would publish raw sandbox output.
+                Some((stream, text)) => sink(&stream, &redact_stream_line(&text)),
+                None => response = line,
+            }
+        }
+        Ok(())
+    };
+    let read_stderr = async {
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            tokio::io::AsyncReadExt::read_to_end(pipe, &mut stderr).await?;
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    let (status, out, err) = tokio::join!(child.wait(), read_stdout, read_stderr);
+    out?;
+    err?;
+    status?;
+    Ok(SidecarOutput { response, stderr })
+}
+
 /// `Child::wait_with_output` by reference.
 ///
 /// The owned version consumes the child, which would leave the timeout path
@@ -338,6 +503,7 @@ async fn run_sidecar(
     verb: &str,
     mut command: Command,
     payload: &[u8],
+    sink: Option<StreamSink<'_>>,
 ) -> Result<serde_json::Value> {
     #[cfg(unix)]
     command.process_group(0);
@@ -362,8 +528,25 @@ async fn run_sidecar(
         stdin.shutdown().await?;
     }
     let deadline = sidecar_deadline(verb);
-    let Ok(waited) = tokio::time::timeout(deadline, wait_with_piped_output(&mut child)).await
-    else {
+    let collect = async {
+        match sink {
+            Some(sink) => stream_with_piped_output(&mut child, sink).await,
+            None => wait_with_piped_output(&mut child).await.map(|output| {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let response = stdout
+                    .lines()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or("")
+                    .to_owned();
+                SidecarOutput {
+                    response,
+                    stderr: output.stderr,
+                }
+            }),
+        }
+    };
+    let Ok(waited) = tokio::time::timeout(deadline, collect).await else {
         // The child is still ours here — `wait_with_output` was avoided so the
         // timeout path can signal the group before anything reaps it.
         #[cfg(unix)]
@@ -381,14 +564,8 @@ async fn run_sidecar(
     // The sidecar exited on its own; nothing is left to signal.
     #[cfg(unix)]
     group.disarm();
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let line = stdout
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("");
-    let parsed = serde_json::from_str::<serde_json::Value>(line).ok();
+    let parsed = serde_json::from_str::<serde_json::Value>(&output.response).ok();
     if let Some(response) = &parsed
         && response.get("ok") == Some(&serde_json::Value::Bool(true))
     {
@@ -553,8 +730,9 @@ fn sidecar_cache_error(error: std::io::Error) -> repobox_core::RepoboxError {
 mod tests {
     use super::{
         CONTROL_TIMEOUT_SECONDS, CREATE_TIMEOUT_SECONDS, EMBEDDED_IMAGE, EMBEDDED_SIDECAR,
-        STDERR_TAIL_CHARS, STDERR_TAIL_LINE_CHARS, STDERR_TAIL_LINES, materialize_embedded_sidecar,
-        redact_secret_values, redact_sidecar_stderr, resolve_sidecar_script,
+        EXEC_DEADLINE_GRACE_SECONDS, EXEC_TIMEOUT_SECONDS, STDERR_TAIL_CHARS,
+        STDERR_TAIL_LINE_CHARS, STDERR_TAIL_LINES, STREAM_LINE_CHARS, materialize_embedded_sidecar,
+        redact_secret_values, redact_sidecar_stderr, redact_stream_line, resolve_sidecar_script,
         resolve_sidecar_script_from, sidecar_deadline,
     };
     use std::fs;
@@ -725,6 +903,12 @@ mod tests {
             "a cold image bake needs the ADR's generous budget"
         );
         assert_eq!(
+            sidecar_deadline("exec").as_secs(),
+            EXEC_TIMEOUT_SECONDS + EXEC_DEADLINE_GRACE_SECONDS,
+            "the host outlives the remote deadline by the grace window, so a hung \
+             command produces a structured failure instead of a bare SIGKILL"
+        );
+        assert_eq!(
             sidecar_deadline("terminate").as_secs(),
             CONTROL_TIMEOUT_SECONDS
         );
@@ -759,5 +943,50 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
             .count();
         assert_eq!(leftovers, 0);
+    }
+
+    /// Remote output is what the caller asked for, so the stream redactor keeps
+    /// the line's own whitespace — unlike the stderr tail, which is a one-line
+    /// diagnostic embedded in an envelope.
+    #[test]
+    fn stream_lines_keep_their_layout_while_values_are_masked() {
+        assert_eq!(
+            redact_stream_line("    FAILED  tests/test_api.py::test_login   - 1 error"),
+            "    FAILED  tests/test_api.py::test_login   - 1 error"
+        );
+        assert_eq!(
+            redact_stream_line("\tAuthError: token ghp_averyrealgithubtokenvalue rejected"),
+            "\tAuthError: token [redacted: token] rejected"
+        );
+        assert_eq!(redact_stream_line(""), "");
+        assert_eq!(redact_stream_line("   "), "   ");
+    }
+
+    /// A line that *names* a secret is dropped whole. `printenv NAME` prints a
+    /// bare value the name list cannot see, so the two layers are not
+    /// interchangeable and both have to be on this path.
+    #[test]
+    fn stream_lines_that_name_a_secret_are_dropped_whole() {
+        for line in [
+            "GITHUB_TOKEN=ghp-canary-value",
+            "connecting to postgresql://user:p4ssw0rd-canary@host:5432/db",
+            "DATABASE_URL is set",
+            "https://admin:hunter2@gateway.example/z",
+            "SESSION_COOKIE_PASSWORD loaded",
+        ] {
+            assert_eq!(
+                redact_stream_line(line),
+                "[redacted: line named a secret]",
+                "{line} was not dropped"
+            );
+        }
+    }
+
+    /// One pathological line must not become unbounded memory in the caller.
+    #[test]
+    fn stream_lines_are_bounded() {
+        let redacted = redact_stream_line(&"z".repeat(STREAM_LINE_CHARS * 3));
+        assert_eq!(redacted.chars().count(), STREAM_LINE_CHARS + 1);
+        assert!(redacted.ends_with('…'));
     }
 }
