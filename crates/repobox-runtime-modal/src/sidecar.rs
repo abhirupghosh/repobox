@@ -29,7 +29,7 @@ const CREATE_TIMEOUT_SECONDS: u64 = 2_700;
 const CONTROL_TIMEOUT_SECONDS: u64 = 300;
 /// A hosted `stack exec` runs a caller-supplied command — a test suite, a
 /// migration — so neither the control-plane budget nor the cold-bake budget
-/// describes it. Same `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS` override.
+/// describes it, and it gets its own [`EXEC_TIMEOUT_ENV`] override.
 const EXEC_TIMEOUT_SECONDS: u64 = 3_600;
 /// The *remote* process carries the exec budget itself
 /// (`Sandbox.exec(timeout=…)`), which bounds how long a command can keep
@@ -780,8 +780,16 @@ async fn run_sidecar(
             group.disarm();
         }
         let _ = child.kill().await;
+        // Name the variable that actually governs *this* verb: `exec` has its
+        // own budget, and pointing a caller at the shared one would have them
+        // raise the launch budget to make a test suite fit.
+        let override_env = if verb == "exec" {
+            EXEC_TIMEOUT_ENV
+        } else {
+            SIDECAR_TIMEOUT_ENV
+        };
         return Err(StackErrorCode::HostedSidecarTimeout.error(format!(
-            "the Modal sidecar did not finish `{verb}` within {}s and its process group was killed; set `{SIDECAR_TIMEOUT_ENV}` to allow longer",
+            "the Modal sidecar did not finish `{verb}` within {}s and its process group was killed; set `{override_env}` to allow longer",
             deadline.as_secs()
         )));
     };
