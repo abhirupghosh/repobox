@@ -138,10 +138,19 @@ All notable changes to Repobox will be documented here.
   this machine, alongside the Xata sandbox branches it already pruned (ADR 0001
   §9). It terminates each expired launch through the sidecar, deletes its
   record, releases the checkout lock that record named, and sweeps the secret
-  bundles the deletions orphaned. Selection is by the record's own `expires_at`
-  — the timeout its sandbox was created with — so prune never ends a launch
-  inside its TTL; `--older-than` is the floor only for records carrying no
-  readable expiry. `--dry-run` lists and writes nothing. New JSONL events
+  bundles the deletions orphaned. Selection is by the record's own expiry —
+  `expires_at`, or `launched_at + ttl_seconds` when that cannot be read, the
+  timeout its sandbox was created with — so prune never ends a launch inside a
+  TTL it can read; `--older-than` is the floor only for records naming no
+  readable expiry at all. `--older-than DURATION` is still required by
+  `stack prune` as a whole, so `--older-than 0h` is how you ask for "each hosted
+  record's own TTL and nothing more". `hosted_reaped` is streamed as each record
+  finishes and before the next is touched, and the loop honours cancellation
+  between records, so an interrupted prune still names every sandbox it
+  terminated. A terminate that never reached Modal — missing `uv` or sidecar,
+  `hosted_sdk_unavailable`, `hosted_sidecar_timeout` — keeps its record and its
+  checkout lock: no recovery ladder ran, so nothing was observed.
+  `--dry-run` lists and writes nothing. New JSONL events
   `hosted_reap_planned` `{sandbox_id, reason, owned_xata, launch_id,
   sandbox_name, environment, expires_at, proven}` and `hosted_reaped`
   `{sandbox_id, already_gone, launch_id, record_deleted, lock_release,
@@ -163,10 +172,17 @@ All notable changes to Repobox will be documented here.
   `state.postgres.branch` **when this machine holds hosted Modal records**: the
   hosted reap is machine-wide, and refusing there left a billed sandbox with no
   reaper anywhere. Such a run reports the Xata half as `null` with
-  `data.xata_unavailable` naming the refusal. Unchanged otherwise — a machine
-  with no hosted records still gets that refusal as the command's error, a
-  broken Xata credential still fails as itself, and `stack list --remote` still
-  refuses. The prune confirmation prompt now names both halves.
+  `data.xata_unavailable` naming the refusal. Only refusals that mean *no Xata
+  registry is configured here* divert (`config_not_found`,
+  `workspace_branch_xata_invalid`, `provider_operation_unsupported`) — a
+  malformed workspace manifest or an unparseable project config still fails with
+  its own code and exit status. Unchanged otherwise — a machine with no hosted
+  records still gets the refusal as the command's error, and `stack list
+  --remote` still refuses. The prune confirmation prompt now names both halves.
+- A `stack prune` whose Xata credential will not load still fails as itself,
+  but now runs the machine-wide hosted reap first and raises the refusal after
+  it. Refusing at the credential gate left an hourly-billed sandbox with no
+  reaper anywhere and made `--dry-run` unable even to list one.
 
 ### Fixed
 
