@@ -277,7 +277,14 @@ rather than report a sandbox that never existed.
   serving: a `200` needs no second opinion, and `REPOBOX_HOSTED_STATUS_PROBE=0`
   skips the liveness poll too, reporting `state: not_checked`. Budget for it —
   a liveness poll is a control-plane round trip through the sidecar, dearer
-  than the HTTP probe, so a polling agent should set that variable. A sandbox whose
+  than the HTTP probe, so a polling agent should set that variable. `stack
+  status` stays a **bounded** read: the poll runs under a 15s ceiling of its
+  own, not the 300s control-plane deadline a launch gets, so the worst case for
+  a hosted `stack status` is one 10s HTTP request timeout plus one 15s poll. A
+  poll that does not answer in time is `state: unknown`, which is what an
+  unmade observation means; it is never read as either verdict.
+  `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS` can lower that ceiling but not raise
+  it. A sandbox whose
   `liveness.state` is `exited` reports `health_state: unhealthy` whatever the
   HTTP class said and whether or not it ever served — a corpse is not a stack
   that is still starting.
@@ -309,8 +316,12 @@ sandbox's entrypoint stdout: that stream is only the supervisor's, cannot
 answer `stack logs api`, and has no bounded tail or exit code.
 
 - The optional argument is a **log source**, not a process: `alembic`, `api`,
-  `frontend`, `frontend-build`, `minio`, `nginx`, `nginx-access`, `postgres`,
-  `seed`, `supervisor`, `temporal`, `temporal-worker`. Manifest binding names
+  `branch-baseline`, `frontend`, `frontend-build`, `minio`, `nginx`,
+  `nginx-access`, `pg-restore`, `postgres`, `rls-gate-post`, `seed`,
+  `supervisor`, `temporal`, `temporal-worker`, `tenant-probe-baseline`,
+  `tenant-probe-post` — every file the certified supervisor writes under
+  `LOG_DIR`, including the one-shot RLS-gate, tenant-probe and restore
+  diagnostics. Manifest binding names
   are translated (`web` -> `frontend`, `blob` -> `minio`, `worker` ->
   `temporal-worker`, `workflows` -> `temporal`, `gateway` -> `nginx`). Omitting
   it reads `supervisor`, the only log that exists before any service starts.
@@ -319,15 +330,42 @@ answer `stack logs api`, and has no bounded tail or exit code.
 - `hosted_log_source` `{binding, source, path, tail, follow, sandbox_id}` is
   emitted once and names the mapping, so `hosted_log` stays `{binding, stream,
   line}` per line. `stream` is `stdout` or `stderr` from the in-sandbox reader.
-- **Every line is redacted** by the same two-layer redactor as the sidecar's
-  stderr tail: a line naming an allowlisted secret, a database/Xata URL, or a
-  credential-bearing URL is replaced whole with `[redacted: line named a
-  secret]`, and every surviving line has credential-shaped *values* masked
-  (provider token prefixes, `NAME=value` for secret-shaped names). Runs of
-  whitespace are normalized as a consequence, so indentation is not preserved.
-  Lines are capped at 4096 characters.
-- `hosted_log_eof` `{binding, source, lines, exit_code, reason}` ends every
-  read. `exit_code` is the **in-sandbox** reader's, and it is `null` — not
+  The two events' `binding` keys mean different things — `hosted_log_source`
+  reports what was *typed* (`blob`, or `null` when the argument was omitted),
+  `hosted_log` reports the resolved source (`minio`) — so `hosted_log` also
+  carries an additive `source`, which is identical in both and is the key to
+  join them on.
+- **Every line is redacted**, by name-adjacency and by shape. A line that
+  *assigns* a credential-bearing name a value, mentions a name the sandbox is
+  denied outright (`MODAL_TOKEN…`, `INFISICAL_…`, `XATA_…`, `RAILWAY_…`), or
+  carries a database or userinfo-bearing URL is replaced whole with `[redacted:
+  line named a secret]`. Every surviving line has credential-shaped *values*
+  masked: provider token prefixes and JWTs (`[redacted: token]`), `NAME=value`
+  for secret-shaped names (`NAME=[redacted]`), the `X-Amz-Signature` /
+  `X-Amz-Credential` parameters of a presigned URL, the value after a
+  credential header such as `Authorization:`, `Cookie:` or `RootPass:`
+  (`[redacted: credential]`), and any bare 32+ character alphanumeric value
+  (`[redacted: high-entropy value]`), which is the shape of every credential
+  the launcher generates. Lines are capped at 4096 characters. Whitespace is
+  preserved, so a traceback keeps its indentation.
+- **The limit of that guarantee, stated.** This is a *shape* redactor, not a
+  literal-value one: it never sees the launch's resolved secret bundle, so it
+  recognizes a credential by the name next to it or by how it looks, not by
+  comparing against what was injected. A short or word-shaped secret an
+  application echoes in prose can still reach the stream, and conversely a 32+
+  character checksum or git object id is masked as if it were one. A hosted
+  sandbox is an unauthenticated environment on public tunnels (see above);
+  treat its logs on the same terms.
+- Merely *naming* a secret does not delete a line. The certified supervisor's
+  own diagnostics are name-dense — `FATAL: NEURA_MODAL_DB=xata requires
+  DATABASE_URL from the launcher` — and those are exactly the lines
+  `hosted_sandbox_exited` and `hosted_not_ready_timeout` send you here to read.
+- `hosted_log_eof` `{binding, source, lines, stream_errors, exit_code, reason}`
+  ends every
+  read. `lines` counts what the log held; a broken remote stream contributes a
+  marker line to the output and increments `stream_errors` instead, so a
+  non-zero `stream_errors` means the read is incomplete whatever `exit_code`
+  says. `exit_code` is the **in-sandbox** reader's, and it is `null` — not
   `0` — when no exit was observed. `reason` is `remote_exit` (the sandbox
   reported one), `stream_ended` (the stream stopped without one), or
   `interrupted` (the operator ended a follow). A non-zero `exit_code` fails

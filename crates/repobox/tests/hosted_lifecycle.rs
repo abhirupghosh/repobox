@@ -153,6 +153,21 @@ if [ "$1" = "logs" ]; then
     truncated)
       printf '{{"ok":true,"verb":"logs","event":"line","stream":"stdout","line":"[supervisor] booting"}}\n'
       ;;
+    minio)
+      printf '{{"ok":true,"verb":"logs","event":"line","stream":"stdout","line":"RootUser: rbx0a6d2cb923ea4b7f"}}\n'
+      printf '{{"ok":true,"verb":"logs","event":"line","stream":"stdout","line":"RootPass: 9f2ac41be7d05a3388120e6b4fd7c19a55e3b8710d24canary"}}\n'
+      printf '{{"ok":true,"verb":"logs","event":"line","stream":"stdout","line":"api request Authorization: Bearer CANARYBEARERTOKENVALUE"}}\n'
+      printf '{{"ok":true,"verb":"logs","event":"line","stream":"stdout","line":"API: http://127.0.0.1:9000  Console: http://127.0.0.1:9001"}}\n'
+      printf '{{"ok":true,"verb":"logs","event":"eof","source":"minio","returncode":0}}\n'
+      ;;
+    supervisor_diagnostics)
+      printf '{{"ok":true,"verb":"logs","event":"line","stream":"stdout","line":"[supervisor] FATAL: NEURA_MODAL_DB=xata requires DATABASE_URL from the launcher"}}\n'
+      printf '{{"ok":true,"verb":"logs","event":"line","stream":"stdout","line":"[supervisor] WARNING no HARNESS_REPO_TOKEN/GITHUB_TOKEN - private git deps will fail"}}\n'
+      printf '{{"ok":true,"verb":"logs","event":"line","stream":"stdout","line":"[supervisor] npm registry auth: NPM_TOKEN present for /workspace/.npmrc"}}\n'
+      printf '{{"ok":true,"verb":"logs","event":"line","stream":"stderr","line":"    File \\"/workspace/app.py\\", line 3, in main"}}\n'
+      printf '{{"ok":true,"verb":"logs","event":"stream_error","stream":"stderr","line":"[stderr stream ended: ValueError]"}}\n'
+      printf '{{"ok":true,"verb":"logs","event":"eof","source":"supervisor","returncode":0}}\n'
+      ;;
     *)
       printf '%s' "$STUB_REQUEST" > "${{STUB_REQUEST_FILE:-/dev/null}}"
       printf '{{"ok":true,"verb":"logs","event":"line","stream":"stdout","line":"[supervisor] booting"}}\n'
@@ -168,7 +183,9 @@ cat >/dev/null
 case "$1" in
   reserve) printf '{{"ok":true,"verb":"reserve"}}\n' ;;
   create) printf '{{"ok":true,"verb":"create","sandbox_id":"sb-stub-obs","sandbox_name":"rbx-stub-obs","cache_hit":false,"db_mode":"postgres","stack":"full","tunnels":{{"8080":"{gateway}","9000":"{minio}"}}}}\n' ;;
-  poll) printf '{{"ok":true,"verb":"poll","sandbox_id":"sb-stub-obs","running":%s,"returncode":%s}}\n' "${{STUB_SANDBOX_RUNNING:-true}}" "${{STUB_SANDBOX_RETURNCODE:-null}}" ;;
+  poll)
+    [ -n "${{STUB_POLL_SLEEP:-}}" ] && sleep "$STUB_POLL_SLEEP"
+    printf '{{"ok":true,"verb":"poll","sandbox_id":"sb-stub-obs","running":%s,"returncode":%s}}\n' "${{STUB_SANDBOX_RUNNING:-true}}" "${{STUB_SANDBOX_RETURNCODE:-null}}" ;;
   terminate) printf '{{"ok":true,"verb":"terminate","sandbox_id":"sb-stub-obs"}}\n' ;;
   *) printf '{{"ok":false,"error":"unsupported stub verb"}}\n'; exit 1 ;;
 esac
@@ -1132,6 +1149,182 @@ fn a_manifest_binding_name_resolves_onto_the_certified_log_file() {
     assert_eq!(source[0]["binding"], "web");
     assert_eq!(source[0]["source"], "frontend");
     assert_eq!(source[0]["path"], "/tmp/neura-logs/frontend.log");
+}
+
+/// The `MinIO` banner is the loudest leak this surface has, and it is one
+/// repobox creates itself.
+///
+/// `MINIO_ROOT_USER` is `rbx` + `random_token(8)` and `MINIO_ROOT_PASSWORD` is
+/// `random_token(24)`, both minted per launch by
+/// `repobox_runtime_modal::supervisor_control_env`, for a `MinIO` the certified
+/// image publishes on its own public Modal tunnel. The certified `start.sh`
+/// substitutes those two values literally before it tails `minio.log` into
+/// `supervisor.log`, for exactly this reason — but `minio` is a first-class
+/// `stack logs` source read straight from the file, and no name stands next to
+/// either value in the banner. Nothing but a shape rule can catch them.
+#[test]
+fn a_minio_banner_never_ships_the_root_credentials_repobox_minted() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    let output = fixture
+        .command()
+        .env("STUB_LOG_MODE", "minio")
+        .args(["stack", "logs", "blob", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let serialized = String::from_utf8_lossy(&output.stdout);
+    for canary in [
+        "rbx0a6d2cb923ea4b7f",
+        "9f2ac41be7d05a3388120e6b4fd7c19a55e3b8710d24canary",
+        "CANARYBEARERTOKENVALUE",
+    ] {
+        assert!(
+            !serialized.contains(canary),
+            "`{canary}` reached the agent stream: {serialized}"
+        );
+    }
+    let stream = stream(&output);
+    let lines = events(&stream, "hosted_log");
+    assert_eq!(lines.len(), 4);
+    // The banner is still readable: only the values are gone.
+    assert_eq!(lines[0]["line"], "RootUser: [redacted: credential]");
+    assert_eq!(lines[1]["line"], "RootPass: [redacted: credential]");
+    assert_eq!(
+        lines[2]["line"],
+        "api request Authorization: Bearer [redacted: credential]"
+    );
+    // …and a line with nothing secret on it is untouched.
+    assert_eq!(
+        lines[3]["line"],
+        "API: http://127.0.0.1:9000  Console: http://127.0.0.1:9001"
+    );
+    // The two events name the same source under a key that joins.
+    let source = events(&stream, "hosted_log_source");
+    assert_eq!(source[0]["binding"], "blob");
+    assert_eq!(source[0]["source"], "minio");
+    assert!(lines.iter().all(|line| line["source"] == "minio"));
+    assert!(lines.iter().all(|line| line["binding"] == "minio"));
+}
+
+/// The supervisor's own diagnostics are the reason this verb exists, and they
+/// name secrets constantly without carrying one.
+///
+/// `hosted_sandbox_exited` and `hosted_not_ready_timeout` both send an agent to
+/// `repobox stack logs`; these are the lines it is being sent to read. Every
+/// one of them is a real `echo` from `scripts/modal_neura_start.sh`.
+#[test]
+fn the_supervisors_own_diagnostics_survive_the_redactor() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    let output = fixture
+        .command()
+        .env("STUB_LOG_MODE", "supervisor_diagnostics")
+        .args(["stack", "logs", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stream = stream(&output);
+    let lines = events(&stream, "hosted_log");
+    assert_eq!(
+        lines[0]["line"],
+        "[supervisor] FATAL: NEURA_MODAL_DB=xata requires DATABASE_URL from the launcher"
+    );
+    assert_eq!(
+        lines[1]["line"],
+        "[supervisor] WARNING no HARNESS_REPO_TOKEN/GITHUB_TOKEN - private git deps will fail"
+    );
+    assert_eq!(
+        lines[2]["line"],
+        "[supervisor] npm registry auth: NPM_TOKEN present for /workspace/.npmrc"
+    );
+    // Indentation is part of a traceback frame, not noise around it.
+    assert_eq!(
+        lines[3]["line"],
+        "    File \"/workspace/app.py\", line 3, in main"
+    );
+    // A broken remote stream is reported as a marker line, and counted apart
+    // from the log's own lines rather than inflating them.
+    assert_eq!(lines.len(), 5);
+    let eof = events(&stream, "hosted_log_eof");
+    assert_eq!(eof[0]["lines"], 4, "a stream failure is not a log line");
+    assert_eq!(eof[0]["stream_errors"], 1);
+}
+
+/// The certified `start.sh` writes five one-shot database diagnostics under
+/// `LOG_DIR` beyond the long-running services, and they are the surface that
+/// explains the seed-mode failure hosted mode currently dies on.
+#[test]
+fn the_rls_gate_diagnostics_are_readable_log_sources() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    for (source, file) in [
+        ("pg-restore", "pg-restore.log"),
+        ("rls-gate-post", "rls-gate-post.log"),
+        ("tenant-probe-baseline", "tenant-probe-baseline.log"),
+    ] {
+        let output = fixture
+            .command()
+            .args(["stack", "logs", source, "--json", "--no-input"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "`stack logs {source}` was refused");
+        let stream = stream(&output);
+        let event = events(&stream, "hosted_log_source");
+        assert_eq!(event[0]["source"], source);
+        assert_eq!(event[0]["path"], format!("/tmp/neura-logs/{file}"));
+    }
+}
+
+/// `stack status` is a bounded read, and the liveness poll must not have
+/// unbounded it.
+///
+/// Before liveness, a hosted status cost one HTTP probe with a 10s request
+/// timeout. The poll runs under a 15s ceiling of its own rather than the 300s
+/// control-plane deadline, and `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS` can
+/// lower it further — which is what makes this affordable to test. A poll that
+/// does not answer is `unknown`, never a verdict.
+#[test]
+fn a_hung_liveness_poll_bounds_stack_status_instead_of_holding_it() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    let started = std::time::Instant::now();
+    let output = fixture
+        .command()
+        .env("STUB_POLL_SLEEP", "30")
+        .env("REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS", "1")
+        .env("REPOBOX_HOSTED_READY_TIMEOUT_SECONDS", "1")
+        .args(["stack", "status", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(output.status.success(), "a hung poll must not fail status");
+    assert!(
+        elapsed < std::time::Duration::from_secs(25),
+        "stack status waited {elapsed:?} on a poll that never answered"
+    );
+    let data = json_data(&output);
+    assert_eq!(
+        data["liveness"]["state"], "unknown",
+        "an unmade observation is unknown, never a verdict"
+    );
+    assert!(data["liveness"]["exit_code"].is_null());
+    // …and an unknown liveness does not turn a starting stack into a corpse.
+    let api = data["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "api")
+        .expect("api row");
+    assert_eq!(api["health_state"], "starting");
 }
 
 /// A binding with no in-sandbox log is refused with the whole table rather

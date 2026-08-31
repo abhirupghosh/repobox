@@ -1251,6 +1251,13 @@ async fn hosted_stack_logs(
                     "hosted_log",
                     &serde_json::json!({
                         "binding": source,
+                        // Additive, and the key an agent can actually join on:
+                        // `hosted_log_source.binding` is what was *typed*
+                        // (`blob`, or null), while ADR 0001 §10 fixes this
+                        // event's `binding` as the resolved source (`minio`).
+                        // Two keys that disagree under one name join to
+                        // nothing; `source` is identical in both events.
+                        "source": source,
                         "stream": stream,
                         "line": line,
                     }),
@@ -1267,6 +1274,9 @@ async fn hosted_stack_logs(
             "binding": source,
             "source": source,
             "lines": outcome.lines,
+            // A broken remote stream contributes a marker line to the output
+            // but not to `lines`: the count is what the log held.
+            "stream_errors": outcome.stream_errors,
             "exit_code": outcome.exit_code,
             "reason": outcome.reason(),
         }),
@@ -1339,7 +1349,7 @@ async fn hosted_stack_status(
         HostedReadiness::NotReady | HostedReadiness::Unknown
     ) {
         hosted_modal_runtime(context, environment)
-            .observe_sandbox_liveness(record)
+            .observe_sandbox_liveness_for_status(record)
             .await
     } else {
         Liveness::NotChecked

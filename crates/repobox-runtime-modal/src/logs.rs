@@ -46,19 +46,31 @@ pub const DEFAULT_HOSTED_LOG_SOURCE: &str = "supervisor";
 
 /// Source name -> file under [`HOSTED_LOG_DIR`]. Sorted, and kept equal to
 /// `LOG_SOURCES` in `python/modal_sidecar.py`.
-pub const HOSTED_LOG_SOURCES: [(&str, &str); 12] = [
+///
+/// Every file the certified `scripts/modal_neura_start.sh` writes under
+/// `LOG_DIR`, not just the long-running services. The last five are the
+/// one-shot database diagnostics — the RLS gate's before/after transcripts, the
+/// per-tenant probes, and the restore log — and they are the surface that
+/// explains the `hosted_seed_mode_superuser_role` failure hosted mode currently
+/// dies on. Refusing them would send an agent to a log that cannot answer.
+pub const HOSTED_LOG_SOURCES: [(&str, &str); 17] = [
     ("alembic", "alembic.log"),
     ("api", "api.log"),
+    ("branch-baseline", "branch-baseline.log"),
     ("frontend", "frontend.log"),
     ("frontend-build", "frontend-build.log"),
     ("minio", "minio.log"),
     ("nginx", "nginx.log"),
     ("nginx-access", "nginx-access.log"),
+    ("pg-restore", "pg-restore.log"),
     ("postgres", "postgres.log"),
+    ("rls-gate-post", "rls-gate-post.log"),
     ("seed", "seed.log"),
     ("supervisor", "supervisor.log"),
     ("temporal", "temporal.log"),
     ("temporal-worker", "temporal-worker.log"),
+    ("tenant-probe-baseline", "tenant-probe-baseline.log"),
+    ("tenant-probe-post", "tenant-probe-post.log"),
 ];
 
 /// Workspace binding names that name a source under a different word.
@@ -127,7 +139,14 @@ fn hosted_log_source_list() -> String {
 /// which is how "that log does not exist yet" becomes a reportable fact.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostedLogOutcome {
+    /// Lines the sandbox produced. A stream that broke mid-read contributes a
+    /// marker to the output but **not** to this count: `lines` is what the log
+    /// held, and conflating it with a transport failure would report `N + 1`
+    /// for a read that lost the last line rather than gained one.
     pub lines: u64,
+    /// Markers the in-sandbox reader emitted because one of its streams broke.
+    /// Non-zero means the read is incomplete, whatever `exit_code` says.
+    pub stream_errors: u64,
     pub exit_code: Option<i64>,
     /// Whether the sidecar reported a terminal `eof` at all. `false` means the
     /// stream ended without one, and `exit_code` is then unknown rather than
@@ -214,6 +233,7 @@ impl crate::ModalRuntime {
             "follow": follow,
         });
         let mut lines = 0_u64;
+        let mut stream_errors = 0_u64;
         let mut exit_code = None;
         let mut eof_reported = false;
         let outcome = invoke_streaming(
@@ -223,8 +243,12 @@ impl crate::ModalRuntime {
             (!follow).then(|| sidecar_deadline("logs")),
             interrupt,
             |event| match event.get("event").and_then(serde_json::Value::as_str) {
-                Some("line" | "stream_error") => {
-                    lines = lines.saturating_add(1);
+                kind @ Some("line" | "stream_error") => {
+                    if kind == Some("stream_error") {
+                        stream_errors = stream_errors.saturating_add(1);
+                    } else {
+                        lines = lines.saturating_add(1);
+                    }
                     let stream = event
                         .get("stream")
                         .and_then(serde_json::Value::as_str)
@@ -246,6 +270,7 @@ impl crate::ModalRuntime {
         .await?;
         Ok(HostedLogOutcome {
             lines,
+            stream_errors,
             exit_code,
             eof_reported,
             interrupted: outcome.interrupted,
@@ -351,11 +376,54 @@ separators=(',', ':'), sort_keys=True), end='')",
         );
     }
 
+    /// The library guard for a record that names no sandbox.
+    ///
+    /// Unreachable from the CLI — `hosted_record_for` filters on
+    /// `hosted_record_proves_a_sandbox`, so `stack logs` on a reservation exits
+    /// 3 `stack_not_running` before this is called. It is kept and tested
+    /// because `stream_hosted_logs` is public API of this crate: the
+    /// alternative to the guard is an `unwrap` on somebody else's record, and a
+    /// refusal that nothing exercises is a refusal that rots.
+    #[tokio::test]
+    async fn a_record_that_names_no_sandbox_is_refused_before_any_sidecar_spawns() {
+        let directory = tempfile::tempdir().expect("temp workspace");
+        let workspace_id = uuid::Uuid::nil();
+        let runtime = crate::ModalRuntime::for_workspace(
+            directory.path().to_path_buf(),
+            workspace_id,
+            "feature/x",
+            repobox_core::paths::RepoboxPaths {
+                config_dir: directory.path().join("config"),
+                state_dir: directory.path().join("state"),
+                cache_dir: directory.path().join("cache"),
+            },
+        );
+        let record = crate::HostedRecord::reservation("rbx-never-created", workspace_id, "x");
+        assert!(record.sandbox_id.is_none());
+        // No `REPOBOX_MODAL_SIDECAR` is set and `uv` is never reached: the
+        // guard must return before anything is spawned.
+        let error = runtime
+            .stream_hosted_logs(
+                &record,
+                "supervisor",
+                10,
+                false,
+                std::future::pending(),
+                |_, _| Ok(()),
+            )
+            .await
+            .expect_err("a reservation has no log surface");
+        assert_eq!(error.code, StackErrorCode::HostedLogUnavailable.code());
+        assert_eq!(error.kind.exit_code(), 1);
+        assert!(error.message.contains("names no sandbox"), "{error:?}");
+    }
+
     /// Honest EOF, and its one carve-out.
     #[test]
     fn only_an_uninterrupted_read_turns_a_remote_exit_into_a_failure() {
         let clean = HostedLogOutcome {
             lines: 4,
+            stream_errors: 0,
             exit_code: Some(0),
             eof_reported: true,
             interrupted: false,
