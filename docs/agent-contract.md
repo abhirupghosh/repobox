@@ -270,26 +270,45 @@ rather than report a sandbox that never existed.
 - `stack exec -- COMMAND [ARGS...]` runs **inside the sandbox**. The argv is
   handed to `Sandbox.exec` as a vector, never joined into a shell string, so an
   argument containing `;` or `$(...)` is an argument. The working directory is
-  `/workspace/platform`, where the image mounts the checkout. Remote stdout and
+  `/workspace/platform`, where the image mounts the checkout; the sidecar
+  reports the directory it actually used and a command that ran anywhere else
+  fails with `hosted_sidecar_failed` rather than reporting success from the
+  wrong place. Remote stdout and
   stderr stream as `log` events `{service: "sandbox", stream, line}` while the
   command runs, and each line is redacted first: a line that *names* an
-  allowlisted secret, `DATABASE_URL`, a database/Xata URL, or URL userinfo is
+  allowlisted secret, `DATABASE_URL`, a database/Xata URL, URL userinfo, or a
+  credential-bearing header (`Authorization:`, `X-Api-Key:`) is
   replaced whole with `[redacted: line named a secret]`, and credential-shaped
-  values (provider token prefixes, `NAME=value` for secret-shaped names) are
+  values (provider token prefixes, `NAME=value` and `"name": "value"` for
+  secret-shaped names) are
   masked on the lines that survive. The host composes **no** secret bundle for
   this path — the sandbox already holds the environment its launch injected —
-  so the redaction is by shape, not by a list of live values. Completion emits
-  `hosted_exec` `{argv_head, returncode}`: `argv_head` is `argv[0]` alone, never
+  so the redaction is by shape, not by a list of live values, and it is
+  therefore **best-effort**: a bare value with no recognizable shape (an AWS
+  secret access key, a `SESSION_COOKIE_PASSWORD`, a PEM body) survives it. Do
+  not `exec` a command whose job is to print a secret value. Output is also
+  bounded: one line is truncated at 8000 characters, and a line that exceeds
+  the host's raw bound is reported as dropped rather than silently discarded.
+  Completion emits
+  `hosted_exec` `{argv_head, returncode}` in `--json` mode: `argv_head` is
+  `argv[0]` alone, never
   the command's arguments, and no environment is reported. The command's own
   exit status is then this process's exit status, exactly as for a local
   `stack exec` (see **Exit codes**); a remote signal death arrives as
   `128+signal`, and a sidecar that finishes without a usable `returncode` fails
-  with `hosted_sidecar_failed` rather than reporting success. Stdin is **not**
+  with `hosted_sidecar_failed` rather than reporting success. So does one that
+  lost part of the command's output, because "printed nothing" and "we lost all
+  of it" are otherwise the same answer. Stdin is **not**
   forwarded: the remote command reads no input, so use `--` argv rather than a
   pipe. The remote command carries its own deadline (default one hour,
+  `REPOBOX_MODAL_EXEC_TIMEOUT_SECONDS`, falling back to
   `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS`); a sidecar this host kills — by
   deadline or by interrupt — does not stop the remote command immediately, but
-  that deadline bounds how long it can keep running in a billed sandbox.
+  that deadline bounds how long it can keep running in a billed sandbox. An
+  interrupt (Ctrl-C or SIGTERM) fails the command with `operation_interrupted`
+  (exit 1) instead of waiting it out. Every hosted `exec` failure leaves the
+  sandbox running and recorded, so their suggestions say to re-run
+  `repobox stack exec` and **not** to run `repobox stack down`.
   `stack exec --dry-run` contacts nothing and returns a receipt whose resource is
   `{command, environment, runtime, argv_head, workdir, executed: false}`.
 - `stack restart` fails with `hosted_restart_unsupported` (exit 2), and that is
@@ -326,7 +345,7 @@ project.
 | 5 | conflict | Treat existing/in-progress/destructive-state conflict explicitly. |
 | 6 | permission | Fix provider token grants; blind retries will not help. |
 
-The 0–6 table is the frozen `ErrorKind` mapping. One exception: after a `stack exec` child that started and completed — including a non-zero wait status, including Unix signal death mapped as `128+signal` — Repobox emits a JSONL `result` event that carries `exit_code` and then terminates with that same code. There is no error envelope in that case. Distinguisher for agents: a `result` event means the process exit is the child's code; an error envelope on stderr means a Repobox kind (still 1–6). Spawn and setup failures still use `native_runtime_failed` at exit 1 with no `result`. Interrupts keep their existing interrupt codes. `stack up` local launches still map a non-zero child onto `native_runtime_failed`. A hosted `stack exec` is the same contract with the child in a Modal sandbox: the remote `returncode` (signal deaths normalized to `128+signal`) is carried on `hosted_exec` and on the `result` event's `exit_code`, and becomes the process exit; a response with no usable `returncode` is `hosted_sidecar_failed` at exit 1, never a success.
+The 0–6 table is the frozen `ErrorKind` mapping. One exception: after a `stack exec` child that started and completed — including a non-zero wait status, including Unix signal death mapped as `128+signal` — Repobox emits a JSONL `result` event that carries `exit_code` and then terminates with that same code. There is no error envelope in that case. Distinguisher for agents: a `result` event means the process exit is the child's code; an error envelope on stderr means a Repobox kind (still 1–6). Spawn and setup failures still use `native_runtime_failed` at exit 1 with no `result`. Interrupts keep their existing interrupt codes: a hosted `stack exec` interrupted by Ctrl-C or SIGTERM fails with `operation_interrupted` at exit 1 and emits no `result`, and the remote command keeps running until its own deadline. `stack up` local launches still map a non-zero child onto `native_runtime_failed`. A hosted `stack exec` is the same contract with the child in a Modal sandbox: the remote `returncode` (signal deaths normalized to `128+signal`) is carried on `hosted_exec` and on the `result` event's `exit_code`, and becomes the process exit; a response with no usable `returncode` is `hosted_sidecar_failed` at exit 1, never a success.
 
 ## Authentication
 
@@ -647,7 +666,7 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 | `hosted_stack_active` | 2 | A hosted Modal sandbox is recorded for this environment, so a local `stack up` for the same environment is refused: the two stacks do not see each other and the sandbox keeps billing behind the local one. | Run `repobox stack down` to terminate the hosted Modal sandbox recorded for this environment before starting a local stack for it, adding `--force` if the teardown cannot prove the sandbox is gone. |
 | `local_stack_active` | 2 | A live local stack owns this environment, so launching a hosted Modal sandbox for the same environment is refused. | Run `repobox stack down` to stop the local stack for this environment before launching a hosted Modal sandbox for it. |
 | `hosted_not_ready_timeout` | 1 | The host-side readiness gate never observed HTTP 200 on the hosted gateway (or the MinIO browser leg) before the budget expired. The sandbox is still running and still recorded. | Re-probe with `repobox stack status --json`; the sandbox is still recorded, so run `repobox stack down` to terminate it. Hosted `repobox stack logs` streaming lands in Wave 2. |
-| `hosted_operation_unsupported` | 2 | A hosted Modal sandbox is recorded for this workspace and environment, and the requested stack verb has no hosted implementation in this release. Only `stack logs` still answers this code; `exec` and `restart` carry their own. | Use `repobox stack status --json` or `repobox stack url --json` to observe the hosted sandbox, and `repobox stack down` to terminate it; hosted log streaming lands in Wave 2 (ADR 0001 PR5). |
+| `hosted_operation_unsupported` | 2 | A hosted Modal sandbox is recorded for this workspace and environment, and the requested stack verb has no hosted implementation in this release. `stack logs` is the only verb that answers this code: `restart` carries `hosted_restart_unsupported`, and `exec` runs in the sandbox. | Use `repobox stack status --json` or `repobox stack url --json` to observe the hosted sandbox, and `repobox stack down` to terminate it; hosted log streaming lands in Wave 2 (ADR 0001 PR5). |
 | `hosted_secret_source_unsupported` | 2 | `--hosted modal` was selected for a workspace whose `secrets.source` the Modal runtime cannot compose. | Set `secrets.source: infisical` in the workspace manifest, or drop `--hosted modal` until the Modal runtime can compose your secret source. |
 
 ## Compatibility
