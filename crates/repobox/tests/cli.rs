@@ -519,6 +519,11 @@ if verb == "reserve":
     print(json.dumps({{"ok": True, "verb": "reserve", "launch_id": request.get("launch_id"), "sandbox_name": request.get("sandbox_name")}}))
 elif verb == "create":
     print(json.dumps({{"ok": True, "verb": "create", "sandbox_id": "sb-stub", "sandbox_name": request.get("sandbox_name"), "cache_hit": False, "db_mode": request.get("db_mode") or "postgres", "stack": request.get("stack") or "full", "tunnels": {{"8080": "https://gateway.example.modal.host?drop=1", "9000": "https://minio.example.modal.host?drop=2"}}}}))
+elif verb == "exec":
+    argv = request.get("argv")
+    assert isinstance(argv, list) and all(isinstance(item, str) for item in argv), argv
+    print(json.dumps({{"ok": True, "verb": "exec", "event": "line", "stream": "stdout", "line": "argc=%d argv0=%s" % (len(argv), argv[0])}}))
+    print(json.dumps({{"ok": True, "verb": "exec", "event": "result", "sandbox_id": request.get("sandbox_id"), "argv_head": argv[0], "workdir": request.get("workdir"), "returncode": int(os.environ.get("REPOBOX_FAKE_EXEC_RETURNCODE") or 0)}}))
 elif verb == "terminate":
     print(json.dumps({{"ok": True, "verb": "terminate", "sandbox_id": request.get("sandbox_id")}}))
 else:
@@ -1520,10 +1525,11 @@ fn live_hosted_modal_down_clears_a_stale_lock_without_a_record() {
         .success();
 }
 
-/// With a hosted record present, host-side verbs must refuse rather than run
-/// against the workspace's own (shared preprod) bindings.
+/// With a hosted record present, `stack exec` runs **in the sandbox** and
+/// exits with the remote command's own status; `restart` still refuses,
+/// because Modal has no in-place restart to implement.
 #[test]
-fn live_hosted_modal_exec_and_restart_fail_closed() {
+fn live_hosted_modal_exec_propagates_the_remote_exit_code_and_restart_fails_closed() {
     let directory = hosted_workspace();
     let sidecar = fake_modal_sidecar(directory.path());
     isolated_hosted_command(directory.path())
@@ -1531,68 +1537,103 @@ fn live_hosted_modal_exec_and_restart_fail_closed() {
         .args(hosted_modal_up_args())
         .assert()
         .success();
-    for (args, code) in [
-        (
-            vec![
-                "stack",
-                "exec",
-                "--environment",
-                "feature/modal",
-                "--json",
-                "--no-input",
-                "--",
-                "sh",
-                "-c",
-                "exit 7",
-            ],
-            repobox_core::stack_errors::StackErrorCode::HostedExecUnsupported,
-        ),
-        (
-            vec![
-                "stack",
-                "exec",
-                "--environment",
-                "feature/modal",
-                "--dry-run",
-                "--json",
-                "--no-input",
-                "--",
-                "sh",
-                "-c",
-                "exit 7",
-            ],
-            repobox_core::stack_errors::StackErrorCode::HostedExecUnsupported,
-        ),
-        (
-            vec![
-                "stack",
-                "restart",
-                "api",
-                "--environment",
-                "feature/modal",
-                "--json",
-                "--no-input",
-            ],
-            repobox_core::stack_errors::StackErrorCode::HostedRestartUnsupported,
-        ),
-    ] {
-        let output = isolated_hosted_command(directory.path())
-            .env("REPOBOX_MODAL_SIDECAR", &sidecar)
-            .args(&args)
-            .output()
-            .unwrap();
-        assert!(
-            output.stdout.is_empty(),
-            "{args:?} must not stream a host plan"
-        );
-        let envelope: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
-        assert_stack_error(
-            output.status.code().expect("process exited normally"),
-            &envelope,
-            2,
-            code,
-        );
-    }
+
+    // Exit 7 came back from the *wrong universe* in the audit: the host, with
+    // the preprod bundle. It now comes back from the sandbox, and it is still 7.
+    let exec = isolated_hosted_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .env("REPOBOX_FAKE_EXEC_RETURNCODE", "7")
+        .args([
+            "stack",
+            "exec",
+            "--environment",
+            "feature/modal",
+            "--json",
+            "--no-input",
+            "--",
+            "sh",
+            "-c",
+            "exit 7",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exec.status.code(),
+        Some(7),
+        "the remote child's exit code is the process exit code; stderr: {}",
+        String::from_utf8_lossy(&exec.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&exec.stdout);
+    assert!(
+        stdout.contains("\"event\":\"hosted_exec\""),
+        "a hosted exec must emit hosted_exec: {stdout}"
+    );
+    assert!(
+        stdout.contains("argc=3"),
+        "argv must reach the sidecar as a three-element vector, not a shell string: {stdout}"
+    );
+
+    // `--dry-run` previews without contacting the sidecar and mutates nothing.
+    let preview = isolated_hosted_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", "/nonexistent/sidecar-must-not-run")
+        .args([
+            "stack",
+            "exec",
+            "--environment",
+            "feature/modal",
+            "--dry-run",
+            "--json",
+            "--no-input",
+            "--",
+            "sh",
+            "-c",
+            "exit 7",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        preview.status.code(),
+        Some(0),
+        "a hosted exec preview succeeds without running anything; stderr: {}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let preview_stdout = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        preview_stdout.contains("\"executed\":false"),
+        "the preview must say it ran nothing: {preview_stdout}"
+    );
+
+    let restart = isolated_hosted_command(directory.path())
+        .env("REPOBOX_MODAL_SIDECAR", &sidecar)
+        .args([
+            "stack",
+            "restart",
+            "api",
+            "--environment",
+            "feature/modal",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        restart.stdout.is_empty(),
+        "a refused restart must not stream a host plan"
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&restart.stderr).unwrap();
+    assert_stack_error(
+        restart.status.code().expect("process exited normally"),
+        &envelope,
+        2,
+        repobox_core::stack_errors::StackErrorCode::HostedRestartUnsupported,
+    );
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no in-place restart"),
+        "the refusal must say why, not just that: {envelope}"
+    );
 }
 
 #[test]
