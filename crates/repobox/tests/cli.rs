@@ -523,7 +523,7 @@ elif verb == "exec":
     argv = request.get("argv")
     assert isinstance(argv, list) and all(isinstance(item, str) for item in argv), argv
     print(json.dumps({{"stream": "stdout", "line": "argc=%d argv0=%s" % (len(argv), argv[0])}}))
-    print(json.dumps({{"ok": True, "verb": "exec", "sandbox_id": request.get("sandbox_id"), "argv_head": argv[0], "returncode": int(os.environ.get("REPOBOX_FAKE_EXEC_RETURNCODE") or 0)}}))
+    print(json.dumps({{"ok": True, "verb": "exec", "sandbox_id": request.get("sandbox_id"), "argv_head": argv[0], "workdir": request.get("workdir"), "returncode": int(os.environ.get("REPOBOX_FAKE_EXEC_RETURNCODE") or 0)}}))
 elif verb == "terminate":
     print(json.dumps({{"ok": True, "verb": "terminate", "sandbox_id": request.get("sandbox_id")}}))
 else:
