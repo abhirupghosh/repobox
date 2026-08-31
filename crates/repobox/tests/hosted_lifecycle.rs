@@ -112,9 +112,11 @@ impl Fixture {
     /// `exec` is scripted from the environment so one stub covers the whole
     /// matrix: `STUB_EXEC_RETURNCODE` is the remote wait status,
     /// `STUB_EXEC_STDOUT` a literal line to emit before it, and
-    /// `STUB_EXEC_STDOUT_CHARS` a line of that many characters, and
-    /// `STUB_EXEC_SLEEP` a delay for the deadline case. The request body is
-    /// written to `exec-request.json` so a test can prove what argv arrived.
+    /// `STUB_EXEC_STDOUT_CHARS` a line of that many characters,
+    /// `STUB_EXEC_WORKDIR` the directory the response claims the command ran
+    /// in, and `STUB_EXEC_SLEEP` a delay for the deadline case. The request
+    /// body is written to `exec-request.json` so a test can prove what argv
+    /// arrived.
     fn sidecar(&self, gateway: &str, minio: &str) -> PathBuf {
         let path = self.path().join("stub-sidecar");
         let request_log = self.path().join("exec-request.json");
@@ -140,7 +142,8 @@ case "$1" in
       printf '{{"stream":"stdout","line":"%s"}}\n' \
         "$(head -c "$STUB_EXEC_STDOUT_CHARS" /dev/zero | tr '\0' 'x')"
     fi
-    printf '{{"ok":true,"verb":"exec","sandbox_id":"sb-stub-obs","returncode":%s}}\n' "${{STUB_EXEC_RETURNCODE:-0}}"
+    printf '{{"ok":true,"verb":"exec","sandbox_id":"sb-stub-obs","workdir":"%s","returncode":%s}}\n' \
+      "${{STUB_EXEC_WORKDIR:-/workspace/platform}}" "${{STUB_EXEC_RETURNCODE:-0}}"
     ;;
   terminate) printf '{{"ok":true,"verb":"terminate","sandbox_id":"sb-stub-obs"}}\n' ;;
   *) printf '{{"ok":false,"error":"unsupported stub verb"}}\n'; exit 1 ;;
@@ -1045,6 +1048,36 @@ fn assert_exec_failure_spares_the_sandbox(error: &Value) {
         suggestion.contains("still running and still recorded"),
         "an exec failure must say the sandbox survived it: {suggestion}"
     );
+}
+
+/// The receipt promises `/workspace/platform` and an agent's argv is relative
+/// to the checkout, so `rm -rf build` one directory up is a different command.
+/// The sidecar echoes where it actually ran and a mismatch is a failure, not a
+/// silent relocation with a receipt that still claims the right directory.
+#[test]
+fn hosted_exec_refuses_a_command_that_ran_outside_the_checkout() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    let output = fixture.exec(
+        &[("STUB_EXEC_RETURNCODE", "0"), ("STUB_EXEC_WORKDIR", "/")],
+        &["true"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a relocated command must not report success"
+    );
+    let error = error_envelope(&output);
+    assert_eq!(error["error"]["code"], "hosted_sidecar_failed");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("instead of `/workspace/platform`"),
+        "the failure must name both directories: {error}"
+    );
+    assert_exec_failure_spares_the_sandbox(&error);
 }
 
 /// Remote output is redacted in `repobox-runtime-modal` before it can reach

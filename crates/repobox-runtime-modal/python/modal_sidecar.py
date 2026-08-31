@@ -206,21 +206,78 @@ def stream_exec_output(proc) -> bool:
     return not failures
 
 
-def normalized_returncode(returncode) -> int:
+def normalized_returncode(returncode):
     """A remote wait status the launcher can use as its own process exit code.
 
     A negative returncode is a signal death (`-SIGTERM`), reported as
     `128+signal` exactly the way the local `stack exec` path reports one, and
     anything still outside 0-255 collapses to 1 rather than wrapping into some
-    other exit code's meaning. Never returns 0 for an unknown status.
+    other exit code's meaning.
+
+    Returns None when the wait status is not a readable integer, and the caller
+    then omits the key. Inventing a 1 there would be worse than useless: the
+    launcher's fail-closed guard would never run, and the agent would read
+    `exit 1` plus a `result` receipt — which the contract defines as "the
+    process exit is the child's code" — and conclude its test suite failed
+    when the truth is that the status was unreadable. `bool` is an `int` in
+    Python and is not a wait status, so it is refused too.
     """
-    if not isinstance(returncode, int):
-        return 1
+    if isinstance(returncode, bool) or not isinstance(returncode, int):
+        return None
     if returncode < 0:
         returncode = 128 + (-returncode)
     if returncode < 0 or returncode > 255:
         return 1
     return returncode
+
+
+def exec_supports_workdir(sandbox) -> bool:
+    """Whether this SDK's `Sandbox.exec` takes an explicit `workdir=`.
+
+    Probed rather than discovered by catching `TypeError`: a bare `except
+    TypeError` also swallows a `TypeError` raised for an unrelated reason and
+    retries, and the retry it used to run silently dropped `workdir` — so the
+    command ran relative to the image's default directory while the `--dry-run`
+    receipt and the agent contract both still promised `/workspace/platform`.
+    `uv run --with modal` pins no version, so that branch is one upstream
+    signature change away from live.
+
+    A `**kwargs`-only signature does not count: it accepts the keyword and may
+    ignore it, which is the silent relocation this check exists to prevent.
+    """
+    import inspect
+
+    try:
+        parameters = inspect.signature(sandbox.exec).parameters
+    except (TypeError, ValueError):
+        return False
+    return "workdir" in parameters
+
+
+def start_exec(sandbox, argv: list[str], workdir: str, timeout_seconds: int):
+    """Start `argv` in `workdir` inside the sandbox.
+
+    argv is a vector the whole way down. Nothing here joins it into a shell
+    string, so an argument containing `;` or `$(...)` stays one argument to one
+    program instead of becoming syntax — including on the fallback path, where
+    `sh -c` receives the caller's argv as separate positional parameters and
+    `exec "$@"` replaces the shell with it.
+    """
+    if exec_supports_workdir(sandbox):
+        return sandbox.exec(*argv, workdir=workdir, timeout=timeout_seconds)
+    # An SDK without `workdir=` still has to run the command in the checkout:
+    # the argv an agent writes is relative to the repository, and the receipt
+    # promises that directory. Only the workdir is interpolated, and it is this
+    # launcher's own constant.
+    return sandbox.exec(
+        "sh",
+        "-c",
+        'cd "$1" || exit 1; shift; exec "$@"',
+        "sh",
+        workdir,
+        *argv,
+        timeout=timeout_seconds,
+    )
 
 
 def recover_sandbox_id(request: dict) -> str:
@@ -310,24 +367,26 @@ def main() -> None:
             fail(f"exec could not open the recorded sandbox: {exc}")
         workdir = str(request.get("workdir") or "/workspace/platform")
         timeout_seconds = int(request.get("exec_timeout_seconds") or 3600)
-        # argv is a vector the whole way down. Nothing here joins it into a
-        # shell string, so an argument containing `;` or `$(...)` stays one
-        # argument to one program instead of becoming syntax.
-        try:
-            proc = sandbox.exec(*argv, workdir=workdir, timeout=timeout_seconds)
-        except TypeError:
-            # An SDK without `workdir` still gets the remote deadline: dropping
-            # `timeout` would leave a killed sidecar's command running in a
-            # billed sandbox, which is the one keyword that must not be lost.
-            proc = sandbox.exec(*argv, timeout=timeout_seconds)
-        stream_exec_output(proc)
-        emit({
+        proc = start_exec(sandbox, argv, workdir, timeout_seconds)
+        complete = stream_exec_output(proc)
+        payload = {
             "ok": True,
             "verb": "exec",
             "sandbox_id": sandbox_id,
             "argv_head": argv[0],
-            "returncode": normalized_returncode(proc.wait()),
-        })
+            # Echoed so the launcher can verify the promise it printed in the
+            # preview rather than assume it across a process boundary.
+            "workdir": workdir,
+        }
+        returncode = normalized_returncode(proc.wait())
+        if returncode is not None:
+            payload["returncode"] = returncode
+        if not complete:
+            # Output is half of what `exec` returns. A caller cannot tell "the
+            # command printed nothing" from "we lost all of its output", so the
+            # verb says which one happened and the launcher fails closed.
+            payload["output_truncated"] = True
+        emit(payload)
         return
     if verb == "terminate":
         sandbox_id = request.get("sandbox_id")
