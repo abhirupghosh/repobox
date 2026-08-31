@@ -47,8 +47,14 @@ const STDERR_TAIL_CHARS: usize = 1_200;
 /// Bound on one line of remote output forwarded to the caller.
 const STREAM_LINE_CHARS: usize = 8_000;
 /// Provider token prefixes that identify a credential by shape, not by name.
-/// Modal (`ak-`/`as-`), GitHub, OpenAI-style, Slack, `DigitalOcean`.
-const TOKEN_PREFIXES: [&str; 11] = [
+/// Modal (`ak-`/`as-`), GitHub, OpenAI-style (`sk-`), Stripe/WorkOS-style
+/// (`sk_`/`rk_`), npm, AWS access-key ids, `GitLab`, Slack, `DigitalOcean`.
+///
+/// `sk_` earns its place separately from `sk-`: `WORKOS_API_KEY` is the first
+/// entry of [`SECRET_ALLOWLIST`], so its live value is injected into every
+/// hosted sandbox, and `stack exec -- printenv WORKOS_API_KEY` prints exactly
+/// that shape. So does `NPM_TOKEN` (`npm_`).
+const TOKEN_PREFIXES: &[&str] = &[
     "ak-",
     "as-",
     "ghp_",
@@ -57,9 +63,28 @@ const TOKEN_PREFIXES: [&str; 11] = [
     "ghs_",
     "github_pat_",
     "sk-",
+    "sk_",
+    "rk_",
+    "npm_",
+    "glpat-",
+    "AKIA",
+    "ASIA",
     "xoxb-",
     "xoxp-",
     "dop_v1_",
+];
+/// Punctuation that wraps a token in program output: quotes, JSON and array
+/// delimiters, and sentence punctuation. Trimmed before a token is classified,
+/// so `{"password":` and `password=` are the same shape to the classifier.
+const TOKEN_PUNCTUATION: &[char] = &['"', '\'', '(', ')', ',', ';', '`', '{', '}', '[', ']'];
+/// Header names whose value is a credential no shape rule can recognize: a JWT
+/// or session cookie carries no provider prefix. `curl -v`, an HTTP debug log,
+/// and a failing request dump all print these, so the whole line goes.
+const SECRET_HEADER_MARKERS: &[&str] = &[
+    "authorization:",
+    "proxy-authorization:",
+    "x-api-key:",
+    "x-auth-token:",
 ];
 
 /// Receives one already-redacted line of remote output as it arrives.
@@ -240,18 +265,26 @@ pub(crate) fn redact_sidecar_stderr(raw: &str) -> String {
 /// build a value-based redactor would re-create the exact defect the audit
 /// found (a `stack exec` carrying the full preprod bundle). So a line that
 /// merely *names* an allowlisted secret is dropped whole rather than gambled on.
+/// It is **best-effort**: shape is all that is available here, and a bare value
+/// with no recognizable shape — an AWS secret access key, a `SESSION_COOKIE_PASSWORD`,
+/// a PEM body — survives. Agents are told so in the contract: do not `exec` a
+/// command whose job is to print a secret value.
 pub(crate) fn redact_stream_line(line: &str) -> String {
-    let line = truncate_chars(line, STREAM_LINE_CHARS);
-    if line_names_a_secret(&line) {
+    // Classify the *whole* line before bounding it. Truncating first disabled
+    // the drop-whole layer for exactly the lines that most needed it: a config
+    // dump whose value appears early and whose `DATABASE_URL` appears past the
+    // bound kept the value and lost the name that would have dropped it.
+    if line_names_a_secret(line) {
         return "[redacted: line named a secret]".to_owned();
     }
-    redact_values_preserving_layout(&line)
+    truncate_chars(&redact_values_preserving_layout(line), STREAM_LINE_CHARS)
 }
 
 /// [`redact_secret_values`] without the whitespace collapse.
 fn redact_values_preserving_layout(line: &str) -> String {
     let mut redacted = String::with_capacity(line.len());
     let mut rest = line;
+    let mut value_is_deferred = false;
     while !rest.is_empty() {
         let boundary = rest
             .find(|character: char| !character.is_whitespace())
@@ -262,7 +295,13 @@ fn redact_values_preserving_layout(line: &str) -> String {
             break;
         }
         let boundary = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        redacted.push_str(&redact_secret_token(&rest[..boundary]));
+        let token = &rest[..boundary];
+        if std::mem::take(&mut value_is_deferred) {
+            redacted.push_str(&mask_deferred_value(token));
+        } else {
+            value_is_deferred = token_defers_its_secret_value(token);
+            redacted.push_str(&redact_secret_token(token));
+        }
         rest = &rest[boundary..];
     }
     redacted
@@ -276,14 +315,57 @@ fn redact_values_preserving_layout(line: &str) -> String {
 /// masks what a name list misses: URLs carrying credentials, database URLs,
 /// `NAME=value` for secret-ish names, and provider token prefixes.
 pub(crate) fn redact_secret_values(text: &str) -> String {
-    text.split_whitespace()
-        .map(redact_secret_token)
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut redacted = Vec::new();
+    let mut value_is_deferred = false;
+    for token in text.split_whitespace() {
+        if std::mem::take(&mut value_is_deferred) {
+            redacted.push(mask_deferred_value(token));
+            continue;
+        }
+        value_is_deferred = token_defers_its_secret_value(token);
+        redacted.push(redact_secret_token(token));
+    }
+    redacted.join(" ")
+}
+
+/// True when a token is a secret-ish *name* whose value is the next token —
+/// the `"password": "value"` shape JSON, YAML, and HTTP headers all print.
+///
+/// The `NAME=value` rule cannot see it: the separator ends the token, so the
+/// value side is empty and the name side alone decides nothing. Any command
+/// that prints JSON — a config dump, an API response, `jq`, a failing
+/// assertion diff — takes this shape rather than the env-pair one.
+fn token_defers_its_secret_value(token: &str) -> bool {
+    split_assignment(trim_token_punctuation(token))
+        .is_some_and(|(name, value)| value.is_empty() && name_is_secret_ish(name))
+}
+
+/// Mask a token that a preceding secret-ish name introduced, keeping the
+/// structural punctuation around it so the surrounding JSON still reads.
+fn mask_deferred_value(token: &str) -> String {
+    let head = token.len() - token.trim_start_matches(is_token_punctuation).len();
+    let tail = token.len() - token.trim_end_matches(is_token_punctuation).len();
+    if head + tail >= token.len() {
+        // Punctuation only: `"password": {` has no value to mask here.
+        return token.to_owned();
+    }
+    format!(
+        "{}[redacted]{}",
+        &token[..head],
+        &token[token.len() - tail..]
+    )
+}
+
+fn is_token_punctuation(character: char) -> bool {
+    TOKEN_PUNCTUATION.contains(&character)
+}
+
+fn trim_token_punctuation(token: &str) -> &str {
+    token.trim_matches(is_token_punctuation)
 }
 
 fn redact_secret_token(token: &str) -> String {
-    let bare = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | ';' | '`'));
+    let bare = trim_token_punctuation(token);
     if bare.is_empty() {
         return token.to_owned();
     }
@@ -338,6 +420,15 @@ fn name_is_secret_ish(name: &str) -> bool {
 
 fn line_names_a_secret(line: &str) -> bool {
     if SECRET_ALLOWLIST.iter().any(|name| line.contains(name)) {
+        return true;
+    }
+    // Header names are case-insensitive on the wire and every client prints
+    // them differently, so this one class is matched case-folded.
+    let lowered = line.to_ascii_lowercase();
+    if SECRET_HEADER_MARKERS
+        .iter()
+        .any(|marker| lowered.contains(marker))
+    {
         return true;
     }
     if line.contains("DATABASE_URL")
@@ -1018,5 +1109,124 @@ mod tests {
         let redacted = redact_stream_line(&"z".repeat(STREAM_LINE_CHARS * 3));
         assert_eq!(redacted.chars().count(), STREAM_LINE_CHARS + 1);
         assert!(redacted.ends_with('…'));
+    }
+
+    /// The bound must not disable the drop-whole layer. Truncating before
+    /// classifying meant a line whose value appeared early and whose secret
+    /// *name* appeared past the bound kept the value and lost the name — the
+    /// single-line config dump is exactly that shape.
+    #[test]
+    fn a_secret_name_past_the_bound_still_drops_the_whole_line() {
+        let line = format!(
+            "leakvalue-CANARY-abc123 {} GITHUB_TOKEN",
+            "x".repeat(STREAM_LINE_CHARS + 1_000)
+        );
+        assert_eq!(redact_stream_line(&line), "[redacted: line named a secret]");
+        // The surviving-line path is still bounded.
+        let harmless = format!("value {}", "x".repeat(STREAM_LINE_CHARS + 1_000));
+        assert_eq!(
+            redact_stream_line(&harmless).chars().count(),
+            STREAM_LINE_CHARS + 1
+        );
+    }
+
+    /// A name list cannot see a bare value, and the value shapes that actually
+    /// live in a hosted sandbox are wider than the Modal/GitHub/Slack set the
+    /// stderr tail was written for. `WORKOS_API_KEY` is the first entry of the
+    /// hosted allowlist, so `printenv WORKOS_API_KEY` prints an `sk_` value
+    /// into the transcript; `NPM_TOKEN` prints an `npm_` one.
+    #[test]
+    fn provider_token_shapes_cover_the_keys_this_sandbox_actually_holds() {
+        for (line, canary) in [
+            (
+                "printenv says sk_test_canary_workos_value_12345 ok",
+                "canary_workos_value",
+            ),
+            (
+                "registry auth npm_canaryregistrytoken0123",
+                "canaryregistry",
+            ),
+            ("aws id AKIAIOSFODNN7CANARY used", "IOSFODNN7CANARY"),
+            ("sts id ASIAIOSFODNN7CANARY used", "IOSFODNN7CANARY"),
+            (
+                "stripe rk_EXAMPLErestrictedkeynotreal used",
+                "canaryrestricted",
+            ),
+            ("gitlab glpat-canarygitlabtoken01 used", "canarygitlabtoken"),
+        ] {
+            let redacted = redact_stream_line(line);
+            assert!(!redacted.contains(canary), "{canary} survived: {redacted}");
+            assert!(
+                redacted.contains("[redacted: token]"),
+                "{line} was not masked: {redacted}"
+            );
+        }
+        // Ordinary uppercase prose must not be mistaken for an AWS key id.
+        assert_eq!(redact_stream_line("ASIA REGION"), "ASIA REGION");
+    }
+
+    /// `NAME=value` is the env-pair shape; `"name": "value"` is the shape the
+    /// same output takes the moment a command prints JSON — a config dump, an
+    /// API response, `jq`, a failing assertion diff. The whitespace tokenizer
+    /// cannot see the second one, because the separator ends the token.
+    #[test]
+    fn json_and_yaml_name_value_pairs_are_masked_too() {
+        // The structural punctuation around the value survives, so the line
+        // still reads as the JSON the command printed.
+        assert_eq!(
+            redact_stream_line(r#"  {"db": {"password": "EXAMPLE-NOT-A-SECRET"}}"#),
+            r#"  {"db": {"password": "[redacted]"}}"#
+        );
+        assert_eq!(
+            redact_stream_line(r#"{"api_key": "sekrit-canary", "host": "db.example"}"#),
+            r#"{"api_key": "[redacted]", "host": "db.example"}"#
+        );
+        assert_eq!(
+            redact_stream_line("  secret_token:  hunter2-canary"),
+            "  secret_token:  [redacted]"
+        );
+        // The value-side rule still applies to the tokens a name did not claim.
+        assert_eq!(
+            redact_stream_line(r#"{"note": "fine", "count": 3}"#),
+            r#"{"note": "fine", "count": 3}"#
+        );
+    }
+
+    /// A JWT and a session cookie carry no provider prefix, so the value layer
+    /// is blind to them. The header name is the only signal, and `curl -v`,
+    /// an HTTP debug log, and a failing request dump all print it.
+    #[test]
+    fn credential_bearing_headers_drop_the_whole_line() {
+        for line in [
+            "> Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.canarypayloadvalue.sigcanary",
+            "  authorization: Basic Y2FuYXJ5OnNlY3JldA==",
+            "x-api-key: canary-api-key-value",
+            "Proxy-Authorization: Bearer canary",
+        ] {
+            assert_eq!(
+                redact_stream_line(line),
+                "[redacted: line named a secret]",
+                "{line} was not dropped"
+            );
+        }
+        // The word alone is not a header, and dropping ordinary prose would
+        // make the stream useless.
+        assert_eq!(
+            redact_stream_line("authorization failed for user"),
+            "authorization failed for user"
+        );
+    }
+
+    /// The deferral must not swallow a diagnostic: `AuthError:` names nothing.
+    #[test]
+    fn ordinary_colon_terminated_words_do_not_defer() {
+        assert_eq!(
+            redact_stream_line("AuthError: token ghp_averyrealgithubtokenvalue rejected"),
+            "AuthError: token [redacted: token] rejected"
+        );
+        assert_eq!(
+            redact_stream_line("FAILED: tests/test_api.py::test_login"),
+            "FAILED: tests/test_api.py::test_login"
+        );
     }
 }
