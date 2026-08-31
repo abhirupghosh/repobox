@@ -156,16 +156,22 @@ impl Harness {
     }
 }
 
+/// The verb's final answer.
+///
+/// Every line the streaming protocol carries is `ok`-bearing, so "has an `ok`"
+/// no longer identifies it: a `result` event is what ends an `exec`, and a
+/// failure line is the one that does not say `ok` at all.
 fn response(lines: &[Value]) -> &Value {
     lines
         .iter()
-        .find(|line| line.get("ok").is_some())
+        .find(|line| line["event"] == "result" || line["ok"] != Value::Bool(true))
         .expect("the sidecar emits a structured response")
 }
 
 fn streamed(lines: &[Value]) -> Vec<(&str, &str)> {
     lines
         .iter()
+        .filter(|line| line["event"] == "line")
         .filter_map(|line| Some((line.get("stream")?.as_str()?, line.get("line")?.as_str()?)))
         .collect()
 }
