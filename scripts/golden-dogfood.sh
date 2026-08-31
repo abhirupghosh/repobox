@@ -1,0 +1,2430 @@
+#!/usr/bin/env bash
+#
+# golden-dogfood.sh — the machine-checkable half of repobox's golden-dogfood
+# acceptance gate.
+#
+# The locked goal this gate exists to prove:
+#
+#   "A fresh agent with zero prior context, given only the repo's own docs,
+#    takes a platform worktree from cold checkout to a booted, reachable,
+#    observable, disposable stack with one command — and every single claim the
+#    tooling makes along the way is true."
+#
+# `docs/golden-dogfood.md` is the runbook: it carries the item table, the
+# contracted citation behind every assertion here, and the COLD-AGENT PROTOCOL
+# for item 1's other half (a fresh zero-context agent, which is a protocol an
+# orchestrator runs, not something a script can fake).
+#
+# What this script does NOT prove, stated up front so nobody reads more into a
+# green run than it earns:
+#   * It is not the cold agent. It runs the documented commands itself, so it
+#     proves the commands are true, not that the docs lead an agent to them.
+#   * It does not re-execute every block of the consuming repo's §3 (item 7);
+#     it runs the adoption-standard smoke, the pin identity check, and §3's
+#     designated first command. The rest is the runbook's human/agent half.
+#   * A SKIP is never a PASS. Every feature this binary does not have is
+#     reported as SKIPPED with the error code or probe that proved its absence.
+#
+# Secret discipline, absolute:
+#   * No credential value is ever printed, captured, or written. Environment
+#     variable NAMES only.
+#   * The console transcript carries verdict/check/metric/note lines only, with
+#     URLs masked. Full command output goes to the results directory on local
+#     disk, and the leak scanner runs over exactly that directory at the end.
+#   * A non-zero credential-shaped-string count fails the whole run.
+
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# Constants and defaults
+# ---------------------------------------------------------------------------
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPOBOX_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+
+# The warm command-to-ready threshold from the goal statement. Configurable
+# because a cold image bake is a different animal: ADR 0001 §5 budgets 45
+# minutes for one, and `REPOBOX_HOSTED_READY_TIMEOUT_SECONDS` is what moves the
+# binary's own gate.
+READY_BUDGET_SECONDS_DEFAULT=300
+
+# How long item 5 may wait for `stack status` to report the killed sandbox as
+# exited. One hosted status is a bounded read — at worst one 10s HTTP request
+# timeout plus one 15s liveness poll (docs/agent-contract.md, "Hosted stacks on
+# the read surfaces") — so this budget is several such reads, not an open wait.
+EXITED_BUDGET_SECONDS_DEFAULT=120
+
+# How long item 2 follows the supervisor log before interrupting it. `--follow`
+# has no call deadline by contract, so the interrupt is ours to send.
+FOLLOW_SECONDS_DEFAULT=25
+
+# `stack prune` requires `--older-than` whatever the hosted half does with it,
+# and the two halves read it differently. `stack prune --help` states the hosted
+# rule: "Each record's own expiry decides — `expires_at`, or `launched_at +
+# ttl_seconds` when that cannot be read; `--older-than` is the floor only for
+# records naming no expiry at all". The record this gate plants carries an
+# `expires_at`, so *any* `--older-than` reaps it identically.
+#
+# The Xata half reads the same flag as a real age threshold over remote branches
+# on the configured target — branches this run never created. `0h` is therefore
+# the single most destructive value available and buys the hosted half nothing.
+# One year is far past any live sandbox branch, so the Xata half selects nothing
+# while the hosted half behaves exactly as it would at `0h`. The blast-radius
+# guard in `phase_6_reap` is the belt to this braces.
+PRUNE_OLDER_THAN_DEFAULT=8760h
+
+# Defaults that the CLI overrides.
+ENV_PREFIX=""
+RESULTS_DIR=""
+BINARY=""
+PHASE_SELECTOR="all"
+DRY_RUN=0
+SELF_TEST=0
+READY_BUDGET_SECONDS=$READY_BUDGET_SECONDS_DEFAULT
+EXITED_BUDGET_SECONDS=$EXITED_BUDGET_SECONDS_DEFAULT
+FOLLOW_SECONDS=$FOLLOW_SECONDS_DEFAULT
+PRUNE_OLDER_THAN=$PRUNE_OLDER_THAN_DEFAULT
+STATE_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/repobox"
+ADOPTION_DOC=""
+AUTH_MODE=auto
+AUTH_LOGIN_PATH=/api/dev/login
+AUTH_DATA_PATH=/api/work-items
+AUTH_EXPECT_SOURCE=pepper
+LAUNCH_IF_NEEDED=0
+REQUIRE_PASS=0
+WORKTREES=()
+
+usage() {
+  cat <<'USAGE'
+golden-dogfood.sh — machine-checkable phases of the repobox golden-dogfood gate
+
+USAGE:
+  scripts/golden-dogfood.sh [OPTIONS] PRIMARY_WORKTREE [EXTRA_WORKTREE ...]
+  scripts/golden-dogfood.sh --self-test
+
+ARGUMENTS:
+  PRIMARY_WORKTREE   Absolute path to a platform worktree carrying
+                     repobox.workspace.yml. Items 1, 2, 3 and 5 run here.
+  EXTRA_WORKTREE     Additional distinct worktrees. Item 4 needs at least two
+                     of them (three concurrent stacks including the primary);
+                     with fewer, item 4 is SKIPPED, never PASSED.
+
+OPTIONS:
+  --env-prefix NAME          Environment-name prefix for every stack this gate
+                             creates. Required unless --self-test.
+                             Shape: ^[a-z0-9][a-z0-9-]{1,30}$
+  --results-dir DIR          Where captured output and verdicts are written.
+                             Default: ./golden-dogfood-<utc timestamp>
+  --binary PATH              repobox binary under test.
+                             Default: $CARGO_TARGET_DIR/debug/repobox, else
+                             <repo>/target/debug/repobox.
+  --phase SELECTOR           all (default), or a comma-separated list of item
+                             numbers 1-8, or their names:
+                             boot,observe,exec,concurrency,failure,disposal,
+                             docs,selftest. `all` composes: `--phase all,7` is
+                             the same set as `--phase all`.
+  --dry-run                  Validate arguments, preflights and per-phase
+                             preconditions, print the plan, execute no phase.
+  --self-test                Offline self-test: leak-scanner fixtures, verdict
+                             line format, and the --dry-run path against a
+                             synthetic fixture worktree. No network, no Modal.
+  --ready-budget-seconds N   Warm command-to-ready threshold (default 300).
+  --exited-budget-seconds N  Item 5 flip-to-exited budget (default 120).
+  --follow-seconds N         Item 2 log-follow window (default 25).
+  --prune-older-than DUR     --older-than passed to stack prune (default 8760h).
+                             The hosted reap honours each record's own expiry,
+                             so this only moves the Xata half's blast radius.
+  --state-root DIR           repobox XDG state root (default
+                             ${XDG_STATE_HOME:-$HOME/.local/state}/repobox).
+  --adoption-doc PATH        Item 7's adoption doc, relative to the primary
+                             worktree or absolute. Default: first match of
+                             TESTING-WITH-REPOBOX.md, docs/how-to/testing-with-repobox.md.
+  --auth-mode MODE           auto|host|sandbox|off for item 2's authed leg.
+  --auth-login-path PATH     Default /api/dev/login
+  --auth-data-path PATH      Default /api/work-items
+  --auth-expect-source NAME  Default pepper
+  --launch-if-needed         Let a phase that requires a live primary stack
+                             launch one when run alone.
+  --require-pass             Treat a SKIPPED item as a failed run (exit 1). A
+                             skip is an unproven claim, so an orchestrator that
+                             wants "green means proven" passes this.
+  -h, --help                 This text.
+
+ENVIRONMENT (names only; this script never reads or prints a value):
+  MODAL_TOKEN_ID, MODAL_TOKEN_SECRET   Modal control plane, host-side only.
+  DEV_LOGIN_SECRET                     Optional; enables item 2's host-side
+                                       authed leg without an in-sandbox exec.
+  CARGO_TARGET_DIR                     Where --binary defaults look first.
+
+OUTPUT:
+  One verdict line per item, on stdout and in <results>/verdicts.txt:
+    ITEM=<n> VERDICT=PASS|FAIL|SKIPPED EVIDENCE=<one line>
+  Sub-checks:
+    CHECK ITEM=<n> NAME=<slug> VERDICT=... EVIDENCE=<one line>
+  Metrics:
+    METRIC NAME=<slug> VALUE=<value>
+
+EXIT CODES:
+  0  every selected item PASSED — or was honestly SKIPPED, unless
+     --require-pass is passed — and zero credential-shaped strings.
+  1  at least one item FAILED, the leak scan found anything, or --require-pass
+     was passed and at least one item was SKIPPED.
+  2  usage error or a failed preflight.
+  3  --self-test only: no check failed, but at least one leg did not run.
+
+  A SKIPPED item is never a pass. Without --require-pass, exit 0 means "nothing
+  this run measured was false", NOT "every claim was proven". The SUMMARY line
+  carries SKIPPED=<n>; branch on that, or pass --require-pass.
+USAGE
+}
+
+die() {
+  printf 'golden-dogfood: %s\n' "$1" >&2
+  exit "${2:-2}"
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+
+# A missing option value is a usage error, and this script documents usage
+# errors as exit 2. `${2:?…}` raises the shell's own parameter-unset error and
+# exits 1, which is the code reserved for "an item failed" — an orchestrator
+# reading that as a failed gate rather than a typo is exactly the confusion the
+# EXIT CODES block exists to prevent.
+need_value() { # need_value <flag> <remaining argc>
+  [ "$2" -ge 2 ] || die "$1 needs a value"
+}
+
+parse_args() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --env-prefix) need_value "$1" "$#"; ENV_PREFIX=$2; shift 2 ;;
+      --env-prefix=*) ENV_PREFIX=${1#*=}; shift ;;
+      --results-dir) need_value "$1" "$#"; RESULTS_DIR=$2; shift 2 ;;
+      --results-dir=*) RESULTS_DIR=${1#*=}; shift ;;
+      --binary) need_value "$1" "$#"; BINARY=$2; shift 2 ;;
+      --binary=*) BINARY=${1#*=}; shift ;;
+      --phase) need_value "$1" "$#"; PHASE_SELECTOR=$2; shift 2 ;;
+      --phase=*) PHASE_SELECTOR=${1#*=}; shift ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      --self-test) SELF_TEST=1; shift ;;
+      --ready-budget-seconds) need_value "$1" "$#"; READY_BUDGET_SECONDS=$2; shift 2 ;;
+      --ready-budget-seconds=*) READY_BUDGET_SECONDS=${1#*=}; shift ;;
+      --exited-budget-seconds) need_value "$1" "$#"; EXITED_BUDGET_SECONDS=$2; shift 2 ;;
+      --exited-budget-seconds=*) EXITED_BUDGET_SECONDS=${1#*=}; shift ;;
+      --follow-seconds) need_value "$1" "$#"; FOLLOW_SECONDS=$2; shift 2 ;;
+      --follow-seconds=*) FOLLOW_SECONDS=${1#*=}; shift ;;
+      --prune-older-than) need_value "$1" "$#"; PRUNE_OLDER_THAN=$2; shift 2 ;;
+      --prune-older-than=*) PRUNE_OLDER_THAN=${1#*=}; shift ;;
+      --state-root) need_value "$1" "$#"; STATE_ROOT=$2; shift 2 ;;
+      --state-root=*) STATE_ROOT=${1#*=}; shift ;;
+      --adoption-doc) need_value "$1" "$#"; ADOPTION_DOC=$2; shift 2 ;;
+      --adoption-doc=*) ADOPTION_DOC=${1#*=}; shift ;;
+      --auth-mode) need_value "$1" "$#"; AUTH_MODE=$2; shift 2 ;;
+      --auth-mode=*) AUTH_MODE=${1#*=}; shift ;;
+      --auth-login-path) need_value "$1" "$#"; AUTH_LOGIN_PATH=$2; shift 2 ;;
+      --auth-login-path=*) AUTH_LOGIN_PATH=${1#*=}; shift ;;
+      --auth-data-path) need_value "$1" "$#"; AUTH_DATA_PATH=$2; shift 2 ;;
+      --auth-data-path=*) AUTH_DATA_PATH=${1#*=}; shift ;;
+      --auth-expect-source) need_value "$1" "$#"; AUTH_EXPECT_SOURCE=$2; shift 2 ;;
+      --auth-expect-source=*) AUTH_EXPECT_SOURCE=${1#*=}; shift ;;
+      --launch-if-needed) LAUNCH_IF_NEEDED=1; shift ;;
+      --require-pass) REQUIRE_PASS=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      --) shift; while [ "$#" -gt 0 ]; do WORKTREES+=("$1"); shift; done ;;
+      -*) die "unknown option: $1" ;;
+      *) WORKTREES+=("$1"); shift ;;
+    esac
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Reporting. The console transcript is the only thing that leaves this machine,
+# so it carries verdicts, checks, metrics and notes — never child output, never
+# a URL, never a value.
+# ---------------------------------------------------------------------------
+
+FAILED_ITEMS=0
+SKIPPED_ITEMS=0
+PASSED_ITEMS=0
+INTERVENTIONS=0
+LEAK_COUNT=-1
+ENTROPY_COLLATERAL=0
+
+# Feature detection results: unknown | present | absent. A SKIP is never a PASS,
+# so anything that stays `absent` reports the probe that proved it.
+FEATURE_HOSTED_EXEC=unknown
+FEATURE_HOSTED_EXEC_WHY="not probed"
+FEATURE_HOSTED_REAP=unknown
+FEATURE_HOSTED_REAP_WHY="not probed"
+
+# One line, no newlines, no tabs: the verdict grammar has to stay grep-able.
+oneline() {
+  printf '%s' "$1" | tr '\n\t' '  ' | sed 's/  */ /g; s/^ //; s/ $//'
+}
+
+emit() {
+  printf '%s\n' "$1"
+  if [ -n "${VERDICT_FILE:-}" ]; then
+    printf '%s\n' "$1" >>"$VERDICT_FILE"
+  fi
+}
+
+note() { emit "NOTE $(oneline "$1")"; }
+
+check() { # check <item> <name> <verdict> <evidence>
+  emit "CHECK ITEM=$1 NAME=$2 VERDICT=$3 EVIDENCE=$(oneline "$4")"
+}
+
+metric() { # metric <name> <value>
+  emit "METRIC NAME=$1 VALUE=$(oneline "$2")"
+  if [ -n "${METRIC_FILE:-}" ]; then
+    printf '%s\t%s\n' "$1" "$(oneline "$2")" >>"$METRIC_FILE"
+  fi
+}
+
+verdict() { # verdict <item> <verdict> <evidence>
+  emit "ITEM=$1 VERDICT=$2 EVIDENCE=$(oneline "$3")"
+  case "$2" in
+    PASS) PASSED_ITEMS=$((PASSED_ITEMS + 1)) ;;
+    FAIL) FAILED_ITEMS=$((FAILED_ITEMS + 1)) ;;
+    SKIPPED) SKIPPED_ITEMS=$((SKIPPED_ITEMS + 1)) ;;
+    *) die "internal: bad verdict '$2'" ;;
+  esac
+}
+
+# Per-item sub-check accumulator. FAIL beats SKIPPED beats PASS, because a
+# partially-skipped item has not proven its claim and must never read as one
+# that has.
+ITEM_STATE=PASS
+ITEM_NOTES=""
+item_begin() { ITEM_STATE=PASS; ITEM_NOTES=""; }
+item_check() { # item_check <item> <name> <verdict> <evidence>
+  check "$1" "$2" "$3" "$4"
+  case "$3" in
+    FAIL) ITEM_STATE=FAIL ;;
+    SKIPPED) [ "$ITEM_STATE" = FAIL ] || ITEM_STATE=SKIPPED ;;
+  esac
+  if [ "$3" != PASS ]; then
+    ITEM_NOTES="${ITEM_NOTES:+$ITEM_NOTES; }$2:$3 $(oneline "$4")"
+  fi
+}
+item_end() { # item_end <item> <pass evidence>
+  if [ "$ITEM_STATE" = PASS ]; then
+    verdict "$1" PASS "$2"
+  else
+    verdict "$1" "$ITEM_STATE" "$ITEM_NOTES"
+  fi
+}
+
+# A URL is not a secret, but a hosted tunnel is a publicly reachable
+# unauthenticated environment and this transcript ships to telemetry. Evidence
+# lines carry the shape, never the host.
+mask_url() {
+  printf '%s' "$1" | sed -E 's#^(https?://)[^/]*#\1[masked-host]#'
+}
+
+# ---------------------------------------------------------------------------
+# Cleanup. Two stacks: run-scoped (the primary stack, drained when the script
+# exits however it exits) and phase-scoped (everything a single phase creates,
+# drained unconditionally when that phase ends). Nothing is ever cleaned by
+# guessing a pathname — teardown is always by (worktree, environment) identity,
+# and record files are only touched after their contents are matched.
+# ---------------------------------------------------------------------------
+
+RUN_CLEANUP=()
+PHASE_CLEANUP=()
+
+push_run_cleanup() { RUN_CLEANUP+=("$1"); }
+push_phase_cleanup() { PHASE_CLEANUP+=("$1"); }
+
+# Drop the most recently registered phase cleanup, for the case where the phase
+# has just performed that teardown itself as the thing under test. Leaving it
+# registered ran `stack down` twice on the happy path, and the second one errors
+# against a real binary — which the teardown helper then reports as "needed
+# --force", retries with `--force`, and possibly reports as "FAILED even with
+# --force": three alarming NOTE lines describing a clean disposal.
+pop_phase_cleanup() {
+  local last=$(( ${#PHASE_CLEANUP[@]} - 1 ))
+  if [ "$last" -ge 0 ]; then
+    unset 'PHASE_CLEANUP[last]'
+    PHASE_CLEANUP=("${PHASE_CLEANUP[@]}")
+  fi
+}
+
+drain_phase_cleanup() {
+  local index
+  for (( index=${#PHASE_CLEANUP[@]} - 1; index >= 0; index-- )); do
+    eval "${PHASE_CLEANUP[$index]}" || note "phase cleanup step failed: ${PHASE_CLEANUP[$index]}"
+  done
+  PHASE_CLEANUP=()
+}
+
+drain_run_cleanup() {
+  local index
+  drain_phase_cleanup
+  for (( index=${#RUN_CLEANUP[@]} - 1; index >= 0; index-- )); do
+    eval "${RUN_CLEANUP[$index]}" || note "run cleanup step failed: ${RUN_CLEANUP[$index]}"
+  done
+  RUN_CLEANUP=()
+}
+
+on_exit() {
+  local status=$?
+  trap - EXIT INT TERM HUP
+  drain_run_cleanup
+  exit "$status"
+}
+trap on_exit EXIT INT TERM HUP
+
+# ---------------------------------------------------------------------------
+# Command execution. Every child gets stdin from /dev/null: this gate is
+# unattended by construction, and a command that would have prompted is an
+# intervention, which the goal statement says must be zero.
+# ---------------------------------------------------------------------------
+
+LAST_EXIT=0
+LAST_STDOUT=""
+LAST_STDERR=""
+
+run_capture() { # run_capture <slug> <argv...>
+  local slug=$1; shift
+  local dir="$RESULTS_DIR/capture"
+  mkdir -p "$dir"
+  LAST_STDOUT="$dir/$slug.stdout"
+  LAST_STDERR="$dir/$slug.stderr"
+  printf '%s\n' "$*" >"$dir/$slug.argv"
+  set +e
+  "$@" >"$LAST_STDOUT" 2>"$LAST_STDERR" </dev/null
+  LAST_EXIT=$?
+  set -e
+  printf '%s\n' "$LAST_EXIT" >"$dir/$slug.exit"
+  count_interventions "$LAST_STDERR"
+  return 0
+}
+
+# An intervention is a place the tooling stopped and asked a human. Two error
+# codes mean exactly that, and both are contracted: `confirmation_required`
+# (docs/agent-contract.md, JSON error shape) and the `auth_pending` event
+# (agent-contract.md, Authentication). The item 5 fault injection is deliberate
+# and scripted, so it is not one.
+count_interventions() {
+  local file=$1 hits
+  [ -f "$file" ] || return 0
+  hits=$(grep -c -e 'confirmation_required' -e 'auth_pending' "$file" 2>/dev/null || true)
+  [ -n "$hits" ] || hits=0
+  if [ "$hits" -gt 0 ]; then
+    INTERVENTIONS=$((INTERVENTIONS + hits))
+  fi
+}
+
+# Deliberately not named `repobox`: a shell function by that name shadows the
+# binary for `command -v`, and resolve_binary would then "find" itself.
+run_repobox() { # run_repobox <slug> <args...>
+  local slug=$1; shift
+  run_capture "$slug" env REPOBOX_NO_UPDATE_CHECK=1 "$BINARY" "$@"
+}
+
+# The last parsable JSON error code in a captured stderr. repobox writes
+# diagnostics to stderr alongside the JSON envelope, so this scans rather than
+# assuming the whole file is JSON.
+json_error_code() {
+  local file=$1 line code last=""
+  [ -f "$file" ] || return 0
+  while IFS= read -r line; do
+    code=$(printf '%s' "$line" | jq -r '.error.code // empty' 2>/dev/null || true)
+    [ -n "$code" ] && last=$code
+  done <"$file"
+  printf '%s' "$last"
+}
+
+# The last one-shot success envelope in a captured stdout, as JSON. A stream
+# ends with its `result` event; a one-shot is a single envelope.
+json_last_data() {
+  local file=$1 line parsed last=""
+  [ -f "$file" ] || return 0
+  while IFS= read -r line; do
+    parsed=$(printf '%s' "$line" | jq -c 'select(has("data")) | .data' 2>/dev/null || true)
+    [ -n "$parsed" ] && last=$parsed
+  done <"$file"
+  printf '%s' "$last"
+}
+
+# Does a JSONL capture contain an event with this name?
+has_event() { # has_event <file> <event>
+  [ -f "$1" ] || return 1
+  jq -e --arg event "$2" 'select(.event == $event)' <"$1" >/dev/null 2>&1
+}
+
+# First value of a jq filter across a JSONL capture.
+event_field() { # event_field <file> <event> <jq filter over .data>
+  [ -f "$1" ] || return 0
+  jq -r --arg event "$2" "select(.event == \$event) | .data | $3 // empty" <"$1" 2>/dev/null | head -1
+}
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+now_seconds() { date -u +%s; }
+utc_stamp() { date -u +%Y%m%dT%H%M%SZ; }
+
+require_tool() {
+  command -v "$1" >/dev/null 2>&1 || die "required tool not on PATH: $1"
+}
+
+# Mirrors `repobox_runtime_modal::record::host_id` — sha256 of the trimmed
+# /etc/machine-id (else $HOSTNAME), first 16 bytes hex.
+compute_host_id() {
+  local raw=""
+  if [ -r /etc/machine-id ]; then
+    raw=$(tr -d '[:space:]' </etc/machine-id)
+  fi
+  if [ -z "$raw" ]; then
+    raw=${HOSTNAME:-unknown-host}
+  fi
+  printf '%s' "$raw" | sha256sum | cut -c1-32
+}
+
+# A canary presence check, never a length check: exit code, non-empty, no
+# ESC/ANSI bytes. An expired credential helper prints a TUI and exits 0, so a
+# byte count reads chrome as a present secret. The value is discarded here and
+# never leaves this function.
+env_present() { # env_present <NAME>
+  local name=$1 value
+  value=${!name-}
+  [ -n "$value" ] || return 1
+  case "$value" in
+    *$'\033'*) return 1 ;;
+  esac
+  return 0
+}
+
+phase_selected() { # phase_selected <n>
+  case ",$PHASES," in
+    *",$1,"*) return 0 ;;
+  esac
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# Leak scan
+#
+# The shapes are the ones repobox's own unified redactor documents in
+# crates/repobox-runtime-modal/src/sidecar.rs — provider token prefixes, JWTs,
+# NAME=value for secret-shaped names, presigned-URL signature parameters, the
+# value after a credential header, database and userinfo-bearing URLs, the
+# `rbx`-prefixed object-store key the launcher mints, and bare high-entropy
+# values.
+#
+# The divergences from that redactor are enumerated in docs/golden-dogfood.md
+# under "Where this scanner and the redactor differ" — deliberate ones and
+# known gaps both, because a list that claims to be exhaustive and is not is
+# worse than no list. The two deliberate ones:
+#
+#  1. A bare *mention* of a denied name (MODAL_TOKEN…, INFISICAL_…, XATA_…,
+#     RAILWAY_…, dev_login) is not a finding here. The redactor drops such a
+#     line whole because a sandbox has no reason to name them at all; this
+#     gate's own transcript names them by design, as environment variable
+#     names. Only an assignment with a value is a finding.
+#  2. The entropy rule's documented collateral — a 32/40/64 character hex-only
+#     value, i.e. an md5/git-object/sha256 digest — is counted as collateral,
+#     not as a leak. The launcher's own generated credentials are 48 hex
+#     characters (`random_token(24)`), so they stay on the leak side of that
+#     line. The cost, stated: a hypothetical secret that happened to be exactly
+#     32, 40 or 64 hex characters would be missed here.
+#
+# The report records rule, file and line number. It never records the matched
+# text, because a leak report that quotes the leak is a second leak.
+#
+# Header-introduced rules require a *value*, not merely a non-space character.
+# `Cookie:` followed by the English word "header" is prose about a cookie, and
+# a scanner that fails the run on it is a scanner an operator learns to ignore
+# — which is how the finding that mattered gets waved through. Twelve
+# credential-class characters is the floor; the cost is that a genuinely tiny
+# header credential is missed, and that is written down rather than pretended
+# away.
+# ---------------------------------------------------------------------------
+
+# Introducer names, matched with `-`/`_` optional the way the redactor
+# normalizes them, so `X-Api-Key:` on the wire, `"api_key":` in a JSON dump and
+# `apikey:` in a MinIO banner are one name. Mirrors CREDENTIAL_INTRODUCERS in
+# crates/repobox-runtime-modal/src/sidecar.rs.
+LEAK_INTRODUCERS='([Pp]roxy[-_]?)?[Aa]uthorization|([Ss]et[-_]?)?[Cc]ookie|[Xx][-_]?[Aa]pi[-_]?[Kk]ey|[Aa]pi[-_]?[Kk]ey|[Xx][-_]?[Aa]uth[-_]?[Tt]oken|[Xx][-_]?[Dd]ev[-_]?[Ll]ogin[-_]?[Ss]ecret|[Aa]ccess[-_]?[Kk]ey|[Ss]ecret[-_]?[Kk]ey|[Rr]oot[Pp]ass|[Pp]ass(word|wd)'
+
+leak_rule_regexes() {
+  cat <<REGEX
+dsn_password|(postgres|postgresql|mysql|mongodb|redis|amqp)://[^:@/[:space:]]+:[^@/[:space:]]+@
+encoded_dsn_password|(postgres|postgresql|mysql|mongodb|redis|amqp)%3[Aa]%2[Ff]%2[Ff][^[:space:]]*%3[Aa][^[:space:]]*%40
+url_userinfo|https?://[^:@/[:space:]]+:[^@/[:space:]]+@
+provider_token|\\b(ak-|as-|sk-|sk_|rk_|npm_|glpat-|ghp[_-]|gho[_-]|ghs[_-]|dop_v1_|github_pat_)[A-Za-z0-9_-]{8,}
+slack_token|(xoxb-|xoxp-)[A-Za-z0-9-]{10,}
+aws_access_key|(AKIA|ASIA)[0-9A-Z]{16}
+jwt|eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.
+query_credential|[?&](secret|token|api_key|apikey|password|sig|signature|X-Amz-Signature|X-Amz-Credential)=[^&[:space:]"']+
+credential_header|($LEAK_INTRODUCERS)["']?[[:space:]]*[:=][[:space:]]*["']?([Bb]earer|[Bb]asic|[Tt]oken|[Dd]igest)?[[:space:]]*[A-Za-z0-9+/=_.~-]{12,}
+secret_assignment|[A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|DATABASE_URL)[A-Z0-9_]*["']?[[:space:]]*[=:][[:space:]]*["']?[^[:space:]"']
+denied_name_assignment|(MODAL_TOKEN[A-Z_]*|INFISICAL_[A-Z_]+|XATA_[A-Z_]+|RAILWAY_[A-Z_]+)["']?[[:space:]]*[=:][[:space:]]*["']?[^[:space:]"']
+dev_login_url|dev_login_url["'[:space:]:=]+[^[:space:]]
+minted_object_store_key|\\brbx[0-9a-f]{12,}\\b
+REGEX
+}
+
+# A redaction marker is the redactor working, not a leak — but it is evidence
+# about the *substring it replaced*, not about the rest of the line. Dropping
+# the whole line meant a live DSN went unreported because the redactor had
+# fired on a bearer token earlier on the same line, which is precisely the
+# stream this gate audits. So the markers are erased from the line and the rule
+# is re-applied to what is left: a match that survives is a match the redactor
+# did not make.
+LEAK_MARKER_STRIP='\[redacted[^]]*\]|\[masked-host\]|\*{4,}'
+
+# Match a rule against one file, erasing redaction markers first. `grep -En`
+# runs per file rather than recursively so the only text prefixed to the line
+# is a line number, which no rule can match — a recursive scan puts the *path*
+# in front of the content, and re-matching after the strip would then let a
+# directory name manufacture a finding.
+leak_scan_file() { # leak_scan_file <rule> <regex> <file>
+  grep -En --binary-files=text -e "$2" "$3" 2>/dev/null |
+    sed -E "s@$LEAK_MARKER_STRIP@ @g" |
+    grep -E -e "$2" |
+    cut -d: -f1 |
+    sed "s#^#RULE=$1 FILE=$3:#" || true
+}
+
+leak_scan() { # leak_scan <dir> <report>
+  local dir=$1 report=$2 rule regex hits total=0 candidates file collateral_file
+  : >"$report"
+  while IFS='|' read -r rule regex; do
+    [ -n "$rule" ] || continue
+    candidates=$(grep -REl --binary-files=text -e "$regex" "$dir" 2>/dev/null || true)
+    [ -n "$candidates" ] || continue
+    while IFS= read -r file; do
+      [ -n "$file" ] || continue
+      # The report lives inside the directory being scanned. It quotes no
+      # match, so it can hold no leak — but a rule that matched its own
+      # `RULE=… FILE=…` line would make the count grow with every rule.
+      [ "$file" != "$report" ] || continue
+      hits=$(leak_scan_file "$rule" "$regex" "$file")
+      if [ -n "$hits" ]; then
+        printf '%s\n' "$hits" >>"$report"
+        total=$((total + $(printf '%s\n' "$hits" | grep -c . || true)))
+      fi
+    done <<EOF
+$candidates
+EOF
+  done <<EOF
+$(leak_rule_regexes)
+EOF
+
+  # The entropy rule needs more than a regex: 32+ alphanumeric with both a
+  # digit and a letter, minus the hex-digest collateral the redactor's own
+  # documentation names, minus the two shapes a Next.js-behind-nginx sandbox
+  # emits by the hundred — a subresource-integrity digest and a content-hashed
+  # asset filename. Both are counted as collateral, not waved away: an operator
+  # who wants to know how much this rule is swallowing reads the metric.
+  #
+  # Written to a `mktemp` file, never to the results directory's parent: that
+  # parent is not ours, may not be writable, and a second concurrent run would
+  # race the same name.
+  local entropy
+  collateral_file=$(mktemp)
+  # shellcheck disable=SC2016 # the awk program is deliberately unexpanded
+  entropy=$(find "$dir" -type f ! -path "$report" -print0 2>/dev/null |
+    xargs -0 --no-run-if-empty awk '
+    {
+      n = split($0, tok, /[^A-Za-z0-9]+/)
+      for (i = 1; i <= n; i++) {
+        t = tok[i]
+        if (length(t) < 32) continue
+        if (t !~ /[0-9]/) continue
+        if (t !~ /[A-Za-z]/) continue
+        if ((length(t) == 32 || length(t) == 40 || length(t) == 64) &&
+            (t ~ /^[0-9a-f]+$/ || t ~ /^[0-9A-F]+$/)) { collateral++; continue }
+        p = index($0, t)
+        before = substr($0, 1, p - 1)
+        after = substr($0, p + length(t))
+        # A subresource-integrity value: `integrity sha512-<base64>`, whose
+        # base64 the tokenizer has already chopped at every + and /.
+        if (before ~ /(sha512|sha384|sha256|sha1|md5)-[A-Za-z0-9+\/=]*$/) { collateral++; continue }
+        if (before ~ /integrity[":=[:space:]]+[A-Za-z0-9+\/=-]*$/) { collateral++; continue }
+        # A content-hashed asset filename: `main.<hash>.js`.
+        if (after ~ /^\.(js|mjs|cjs|css|map|woff2?|png|svg|ico)([^A-Za-z0-9]|$)/) { collateral++; continue }
+        print "RULE=high_entropy FILE=" FILENAME ":" FNR
+      }
+    }
+    END { print "COLLATERAL=" collateral + 0 > "/dev/stderr" }
+  ' 2>"$collateral_file" || true)
+  if [ -n "$entropy" ]; then
+    printf '%s\n' "$entropy" >>"$report"
+    total=$((total + $(printf '%s\n' "$entropy" | grep -c . || true)))
+  fi
+  ENTROPY_COLLATERAL=$(sed -n 's/^COLLATERAL=//p' "$collateral_file" 2>/dev/null |
+    awk '{ sum += $1 } END { print sum + 0 }')
+  rm -f "$collateral_file"
+  LEAK_COUNT=$total
+}
+
+# ---------------------------------------------------------------------------
+# Phase selection
+# ---------------------------------------------------------------------------
+
+normalize_phases() {
+  local raw=$1 out="" token
+  raw=${raw//[[:space:]]/}
+  while [ -n "$raw" ]; do
+    token=${raw%%,*}
+    if [ "$token" = "$raw" ]; then raw=""; else raw=${raw#*,}; fi
+    [ -n "$token" ] || continue
+    # `all` composes with the numeric list rather than excluding it: a caller
+    # who writes `--phase all,7` means "all of them", and rejecting that as an
+    # unknown token teaches nothing.
+    if [ "$token" = all ]; then
+      for token in 1 2 3 4 5 6 7 8; do
+        case ",$out," in
+          *",$token,"*) ;;
+          *) out="${out:+$out,}$token" ;;
+        esac
+      done
+      continue
+    fi
+    case "$token" in
+      1|boot) token=1 ;;
+      2|observe|observability) token=2 ;;
+      3|exec) token=3 ;;
+      4|concurrency|concurrent) token=4 ;;
+      5|failure|honesty) token=5 ;;
+      6|disposal|dispose|reap) token=6 ;;
+      7|docs|doc) token=7 ;;
+      8|selftest|self-test|gate) token=8 ;;
+      *) die "unknown --phase token: $token" ;;
+    esac
+    case ",$out," in
+      *",$token,"*) ;;
+      *) out="${out:+$out,}$token" ;;
+    esac
+  done
+  [ -n "$out" ] || die "--phase selected nothing"
+  # Ascending, so `run.tsv` records the same string however the caller spelled
+  # the selector.
+  PHASES=$(printf '%s' "$out" | tr ',' '\n' | sort -n | tr '\n' ',' | sed 's/,$//')
+}
+
+# ---------------------------------------------------------------------------
+# Preflight
+# ---------------------------------------------------------------------------
+
+PRIMARY_WORKTREE=""
+BINARY_SHA=""
+PIN_SHA=""
+
+resolve_binary() {
+  if [ -z "$BINARY" ]; then
+    if [ -n "${CARGO_TARGET_DIR:-}" ] && [ -x "$CARGO_TARGET_DIR/debug/repobox" ]; then
+      BINARY="$CARGO_TARGET_DIR/debug/repobox"
+    elif [ -x "$REPOBOX_ROOT/target/debug/repobox" ]; then
+      BINARY="$REPOBOX_ROOT/target/debug/repobox"
+    elif [ -n "$(type -P repobox)" ]; then
+      BINARY=$(type -P repobox)
+    else
+      die "no repobox binary: pass --binary PATH, or build one at \$CARGO_TARGET_DIR/debug/repobox"
+    fi
+  fi
+  # `-x` alone accepts a directory, and every directory a user can enter is
+  # executable. The failure then surfaces three checks later as "/tmp has no
+  # 'stack' subcommand — this is a pre-0.2 binary", which sends the reader
+  # looking for the wrong thing entirely.
+  [ -f "$BINARY" ] || die "not a file: $BINARY"
+  [ -x "$BINARY" ] || die "not executable: $BINARY"
+  case "$BINARY" in
+    /*) ;;
+    *) BINARY=$(cd "$(dirname "$BINARY")" && pwd)/$(basename "$BINARY") ;;
+  esac
+  # The adoption standard's first rationalization: a stale 0.1.0 on PATH
+  # predates `stack` and answers `unrecognized subcommand 'stack'`. Fail here
+  # rather than let six items measure the wrong binary.
+  if ! "$BINARY" stack --help >/dev/null 2>&1 </dev/null; then
+    die "$BINARY has no 'stack' subcommand — this is a pre-0.2 binary. Build or install the pinned ref and pass --binary PATH."
+  fi
+}
+
+# Arguments are validated before the binary is resolved: an argument error must
+# be an argument error, not a report about the binary that would have run.
+preflight_common() {
+  require_tool jq
+  require_tool grep
+  require_tool awk
+  require_tool sed
+  require_tool find
+  require_tool sha256sum
+
+  [ "${#WORKTREES[@]}" -ge 1 ] || die "a primary platform worktree path is required"
+  local worktree canonical seen="" index=0
+  for worktree in "${WORKTREES[@]}"; do
+    case "$worktree" in
+      /*) ;;
+      *) die "worktree paths must be absolute: $worktree" ;;
+    esac
+    [ -d "$worktree" ] || die "not a directory: $worktree"
+    [ -f "$worktree/repobox.workspace.yml" ] ||
+      die "no repobox.workspace.yml in $worktree (stack commands would answer workspace_manifest_not_found, exit 3)"
+    # Item 4's whole claim is "distinct checkouts", and `/w`, `/w/` and `/w/.`
+    # are one checkout spelled three ways. Deduplicating on the literal string
+    # let three spellings of one worktree report three concurrent stacks — and
+    # then diagnose the contract's own per-worktree `hosted_checkout_lock_held`
+    # refusal, which is correct behaviour, as a defect.
+    canonical=$(cd "$worktree" && pwd -P) || die "cannot resolve worktree path: $worktree"
+    case "|$seen|" in
+      *"|$canonical|"*) die "duplicate worktree path: $worktree resolves to $canonical — item 4 needs distinct checkouts" ;;
+    esac
+    seen="$seen|$canonical"
+    WORKTREES[index]=$canonical
+    index=$((index + 1))
+  done
+  PRIMARY_WORKTREE=${WORKTREES[0]}
+
+  [ -n "$ENV_PREFIX" ] || die "--env-prefix is required"
+  printf '%s' "$ENV_PREFIX" | grep -Eq '^[a-z0-9][a-z0-9-]{1,30}$' ||
+    die "--env-prefix must match ^[a-z0-9][a-z0-9-]{1,30}\$ (got: $ENV_PREFIX)"
+  case "$ENV_PREFIX" in
+    main|preprod|prod|production)
+      die "--env-prefix names a base environment; repobox refuses those with base_environment_attach_only (exit 5)" ;;
+  esac
+
+  local number
+  for number in "$READY_BUDGET_SECONDS" "$EXITED_BUDGET_SECONDS" "$FOLLOW_SECONDS"; do
+    printf '%s' "$number" | grep -Eq '^[0-9]+$' || die "budget values must be whole seconds (got: $number)"
+  done
+  printf '%s' "$PRUNE_OLDER_THAN" | grep -Eq '^[0-9]+[smhd]$' ||
+    die "--prune-older-than must be a duration like 0h or 168h (got: $PRUNE_OLDER_THAN)"
+
+  case "$AUTH_MODE" in
+    auto|host|sandbox|off) ;;
+    *) die "--auth-mode must be auto, host, sandbox or off" ;;
+  esac
+
+  if [ -z "$RESULTS_DIR" ]; then
+    RESULTS_DIR="$PWD/golden-dogfood-$(utc_stamp)"
+  fi
+  case "$RESULTS_DIR" in
+    /*) ;;
+    *) RESULTS_DIR="$PWD/$RESULTS_DIR" ;;
+  esac
+
+  resolve_binary
+}
+
+# The binary's identity against the consuming repo's committed pin. `--version`
+# embeds the 12-character compile-time SHA (crates/repobox/build.rs), and
+# `.repobox-pin` is 40 characters, so the comparison is on the prefix.
+read_identity() {
+  local version_json
+  set +e
+  version_json=$("$BINARY" --version --json </dev/null 2>/dev/null)
+  set -e
+  BINARY_SHA=$(printf '%s' "$version_json" | jq -r '.data.git_sha // empty' 2>/dev/null || true)
+  if [ -f "$PRIMARY_WORKTREE/.repobox-pin" ]; then
+    PIN_SHA=$(tr -d '[:space:]' <"$PRIMARY_WORKTREE/.repobox-pin")
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Feature detection. Item 3's in-sandbox exec (ADR 0001 PR7) and item 6's TTL
+# reap (ADR 0001 §9, PR6) may not be in the binary under test. Probing is
+# mandatory: reporting a missing feature as PASS would be exactly the class of
+# untrue claim this gate exists to catch.
+# ---------------------------------------------------------------------------
+
+probe_hosted_reap() {
+  local help
+  set +e
+  help=$("$BINARY" stack prune --help </dev/null 2>&1)
+  set -e
+  if printf '%s' "$help" | grep -q 'HOSTED MODAL:'; then
+    FEATURE_HOSTED_REAP=present
+    FEATURE_HOSTED_REAP_WHY="stack prune --help documents the hosted reap"
+  else
+    FEATURE_HOSTED_REAP=absent
+    FEATURE_HOSTED_REAP_WHY="stack prune --help has no HOSTED MODAL section; ADR 0001 §9 PR6 still open"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Stack helpers
+# ---------------------------------------------------------------------------
+
+env_name() { printf '%s-%s' "$ENV_PREFIX" "$1"; }
+
+# Every sandbox this run creates is recorded here so item 6's orphan audit can
+# check for exactly those ids afterwards. Audit-verify; never assume.
+record_launched() { # record_launched <sandbox_id>
+  [ -n "$1" ] || return 0
+  printf '%s\n' "$1" >>"$RESULTS_DIR/launched-sandboxes.txt"
+}
+
+stack_up() { # stack_up <slug> <worktree> <environment>
+  run_repobox "$1" stack up --hosted modal --local postgres \
+    --json --no-input --repo "$2" --environment "$3"
+}
+
+stack_down() { # stack_down <slug> <worktree> <environment> [--force]
+  local slug=$1 worktree=$2 environment=$3
+  shift 3
+  run_repobox "$slug" stack down --json --no-input --repo "$worktree" --environment "$environment" "$@"
+}
+
+# Unconditional teardown, run from a cleanup trap. Tries the clean path first,
+# then --force, and says which one it needed. Identity is (worktree,
+# environment) — never a pathname guess at a record file.
+teardown_stack() { # teardown_stack <slug> <worktree> <environment>
+  local slug=$1 worktree=$2 environment=$3
+  stack_down "$slug-teardown" "$worktree" "$environment" || true
+  if [ "$LAST_EXIT" -ne 0 ]; then
+    note "teardown of $environment needed --force (first attempt: $(json_error_code "$LAST_STDERR"))"
+    stack_down "$slug-teardown-force" "$worktree" "$environment" --force || true
+    if [ "$LAST_EXIT" -ne 0 ]; then
+      note "teardown of $environment FAILED even with --force: $(json_error_code "$LAST_STDERR")"
+    fi
+  fi
+}
+
+# Sets SANDBOX_ID rather than printing it, for the same reason
+# `require_primary_stack` sets REQUIRE_REASON: this runs a captured command, and
+# `count_interventions` inside a `$( )` increments a counter in a shell that is
+# about to be discarded. `intervention_count` must be 0 by contract, and the way
+# a required-zero counter stays 0 is by quietly losing its increments.
+SANDBOX_ID=""
+
+sandbox_id_of() { # sandbox_id_of <worktree> <environment>
+  run_repobox "status-probe-$(printf '%s' "$2" | tr '/' '-')" \
+    stack status --json --no-input --repo "$1" --environment "$2"
+  SANDBOX_ID=$(json_last_data "$LAST_STDOUT" | jq -r '.runtime.sandbox_id // empty' 2>/dev/null || true)
+}
+
+# The launch record for a sandbox id, located by matching its contents rather
+# than by constructing the path. ADR 0001 §8 puts it under
+# workspaces/<workspace id>/<environment component>/hosted/modal/<launch id>.json,
+# and the environment component is a derived slug, so a constructed path is a
+# guess and a guess is how a cleanup races the wrong file.
+find_record_files() { # find_record_files <sandbox_id> <environment>
+  local sandbox=$1 environment=$2 file
+  [ -d "$STATE_ROOT" ] || return 0
+  find "$STATE_ROOT" -type f -name '*.json' -path '*/hosted/modal/*' 2>/dev/null |
+    while IFS= read -r file; do
+      if jq -e --arg s "$sandbox" --arg e "$environment" \
+        'select(.sandbox_id == $s and .environment == $e)' "$file" >/dev/null 2>&1; then
+        printf '%s\n' "$file"
+      fi
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Item 1 — cold-agent boot
+#
+# Contract: `stack up --hosted modal` runs a host-side readiness gate before it
+# may report success; `000` and `502` are not ready, only `200` is; the only
+# opt-out reports `readiness: not_checked`, never `ready`
+# (docs/agent-contract.md, "After the tunnels exist…"). `seed_role_verified` is
+# the supervisor's own phase stamp, written to /tmp/neura-logs/phases.tsv
+# and echoed into supervisor.log by `phase()`.
+# ---------------------------------------------------------------------------
+
+PRIMARY_ENV=""
+PRIMARY_SANDBOX=""
+PRIMARY_LIVE=0
+
+phase_1_preflight() {
+  env_present MODAL_TOKEN_ID || { printf 'MODAL_TOKEN_ID is not present in the environment'; return 1; }
+  env_present MODAL_TOKEN_SECRET || { printf 'MODAL_TOKEN_SECRET is not present in the environment'; return 1; }
+  command -v uv >/dev/null 2>&1 || { printf 'uv is not on PATH; --hosted modal would fail hosted_sdk_unavailable (exit 2)'; return 1; }
+  [ -f "$PRIMARY_WORKTREE/scripts/modal_neura_start.sh" ] ||
+    { printf 'the primary worktree has no scripts/modal_neura_start.sh; the launch would fail hosted_start_script_missing (exit 2)'; return 1; }
+  return 0
+}
+
+phase_1() {
+  local reason started finished elapsed readiness ready_class phases_seen=""
+  item_begin
+  PRIMARY_ENV=$(env_name primary)
+  if ! reason=$(phase_1_preflight); then
+    item_check 1 preflight SKIPPED "$reason"
+    item_end 1 ""
+    return 0
+  fi
+  item_check 1 preflight PASS "modal credentials present by name, uv on PATH, start script in the checkout"
+
+  push_run_cleanup "teardown_stack primary '$PRIMARY_WORKTREE' '$PRIMARY_ENV'"
+  started=$(now_seconds)
+  stack_up boot-up "$PRIMARY_WORKTREE" "$PRIMARY_ENV"
+  finished=$(now_seconds)
+  elapsed=$((finished - started))
+  metric command_to_ready_seconds "$elapsed"
+
+  if [ "$LAST_EXIT" -ne 0 ]; then
+    item_check 1 exit_zero FAIL "stack up exited $LAST_EXIT with $(json_error_code "$LAST_STDERR")"
+    item_end 1 ""
+    return 0
+  fi
+  item_check 1 exit_zero PASS "stack up exited 0"
+  PRIMARY_LIVE=1
+
+  ready_class=$(event_field "$LAST_STDOUT" hosted_ready '.http_class')
+  if [ "$ready_class" = "200" ]; then
+    item_check 1 api_health_200 PASS "hosted_ready http_class=200 path=$(event_field "$LAST_STDOUT" hosted_ready '.path')"
+  else
+    item_check 1 api_health_200 FAIL "no hosted_ready event with http_class 200 (saw: ${ready_class:-none})"
+  fi
+
+  readiness=$(json_last_data "$LAST_STDOUT" | jq -r '.runtime.readiness // empty' 2>/dev/null || true)
+  if [ "$readiness" = ready ]; then
+    item_check 1 readiness_ready PASS "result envelope runtime.readiness=ready"
+  else
+    item_check 1 readiness_ready FAIL "result envelope runtime.readiness=${readiness:-absent}, which never means ready"
+  fi
+
+  PRIMARY_SANDBOX=$(event_field "$LAST_STDOUT" hosted_runtime '.sandbox_id')
+  record_launched "$PRIMARY_SANDBOX"
+
+  # seed_role_verified. The supervisor's phases.tsv is not a `stack logs`
+  # source (the sources are the .log files under LOG_DIR), but `phase()` echoes
+  # every stamp into the supervisor's own stdout, which is teed to
+  # supervisor.log. The stronger read — the TSV itself — needs in-sandbox exec.
+  run_repobox boot-supervisor-log stack logs supervisor --tail 4000 --json --no-input \
+    --repo "$PRIMARY_WORKTREE" --environment "$PRIMARY_ENV"
+  if [ "$LAST_EXIT" -eq 0 ] && grep -q 'seed_role_verified' "$LAST_STDOUT"; then
+    phases_seen=supervisor.log
+  fi
+  if [ -z "$phases_seen" ]; then
+    ensure_hosted_exec_probed
+  fi
+  if [ -z "$phases_seen" ] && [ "$FEATURE_HOSTED_EXEC" = present ]; then
+    run_repobox boot-phases-tsv stack exec --json --no-input \
+      --repo "$PRIMARY_WORKTREE" --environment "$PRIMARY_ENV" -- \
+      cat /tmp/neura-logs/phases.tsv
+    if [ "$LAST_EXIT" -eq 0 ] && grep -q 'seed_role_verified' "$LAST_STDOUT"; then
+      phases_seen=phases.tsv
+    fi
+  fi
+  if [ -n "$phases_seen" ]; then
+    item_check 1 seed_role_verified PASS "supervisor stamped seed_role_verified, read from $phases_seen"
+  else
+    item_check 1 seed_role_verified FAIL "no seed_role_verified stamp in the supervisor log or phases.tsv"
+  fi
+
+  if [ "$elapsed" -le "$READY_BUDGET_SECONDS" ]; then
+    item_check 1 within_budget PASS "command-to-ready ${elapsed}s <= ${READY_BUDGET_SECONDS}s"
+  else
+    item_check 1 within_budget FAIL "command-to-ready ${elapsed}s > ${READY_BUDGET_SECONDS}s"
+  fi
+
+  item_end 1 "one command reached genuine readiness in ${elapsed}s"
+}
+
+# ---------------------------------------------------------------------------
+# Item 2 — observability true
+# ---------------------------------------------------------------------------
+
+# Sets REQUIRE_REASON and returns 1 when there is no primary stack.
+#
+# The reason is a global rather than this function's stdout on purpose. Called
+# as `reason=$(require_primary_stack)` it runs in a subshell, and a subshell
+# discards everything this function exists to establish: `PRIMARY_ENV`,
+# `PRIMARY_LIVE`, `PRIMARY_SANDBOX`, and — worst — the `push_run_cleanup`
+# registration. Under `--launch-if-needed` that made the gate launch a billed
+# sandbox and register a teardown that died with the subshell, leaving the
+# sandbox to the 6h compile-time TTL. Every later `--environment` argument was
+# empty, too, because `PRIMARY_ENV` never made it back to the caller.
+REQUIRE_REASON=""
+
+require_primary_stack() {
+  REQUIRE_REASON=""
+  if [ "$PRIMARY_LIVE" -eq 1 ]; then
+    return 0
+  fi
+  PRIMARY_ENV=${PRIMARY_ENV:-$(env_name primary)}
+  sandbox_id_of "$PRIMARY_WORKTREE" "$PRIMARY_ENV"
+  if [ -n "$SANDBOX_ID" ] && [ "$SANDBOX_ID" != null ]; then
+    PRIMARY_SANDBOX=$SANDBOX_ID
+    PRIMARY_LIVE=1
+    return 0
+  fi
+  if [ "$LAUNCH_IF_NEEDED" -eq 1 ]; then
+    push_run_cleanup "teardown_stack primary '$PRIMARY_WORKTREE' '$PRIMARY_ENV'"
+    stack_up launch-if-needed "$PRIMARY_WORKTREE" "$PRIMARY_ENV"
+    if [ "$LAST_EXIT" -eq 0 ]; then
+      PRIMARY_SANDBOX=$(event_field "$LAST_STDOUT" hosted_runtime '.sandbox_id')
+      record_launched "$PRIMARY_SANDBOX"
+      PRIMARY_LIVE=1
+      return 0
+    fi
+    REQUIRE_REASON="no live primary stack and --launch-if-needed launch failed with $(json_error_code "$LAST_STDERR")"
+    return 1
+  fi
+  REQUIRE_REASON="no live primary stack for $PRIMARY_ENV; run --phase 1 first or pass --launch-if-needed"
+  return 1
+}
+
+phase_2() {
+  local gateway health_url code source status_json health liveness lines
+  item_begin
+  if ! require_primary_stack; then
+    item_check 2 prerequisite SKIPPED "$REQUIRE_REASON"
+    item_end 2 ""
+    return 0
+  fi
+
+  # status: health_state live
+  run_repobox obs-status stack status --json --no-input \
+    --repo "$PRIMARY_WORKTREE" --environment "$PRIMARY_ENV"
+  status_json=$(json_last_data "$LAST_STDOUT")
+  health=$(printf '%s' "$status_json" |
+    jq -r '[.bindings[]? | select(.kind == "code") | .health_state] | unique | join(",")' 2>/dev/null || true)
+  liveness=$(printf '%s' "$status_json" | jq -r '.liveness.state // "absent"' 2>/dev/null || true)
+  if printf '%s' "$health" | grep -q 'healthy' && ! printf '%s' "$health" | grep -q 'unhealthy'; then
+    item_check 2 status_health_state PASS "code bindings report health_state=$health, liveness=$liveness"
+  else
+    item_check 2 status_health_state FAIL "code binding health_state=${health:-absent}, liveness=$liveness"
+  fi
+
+  # url: returns a working gateway
+  run_repobox obs-url stack url --json --no-input \
+    --repo "$PRIMARY_WORKTREE" --environment "$PRIMARY_ENV"
+  gateway=$(json_last_data "$LAST_STDOUT" | jq -r '.gateway // empty' 2>/dev/null || true)
+  health_url=$(json_last_data "$LAST_STDOUT" | jq -r '.urls.health // empty' 2>/dev/null || true)
+  if [ -z "$gateway" ]; then
+    item_check 2 url_gateway FAIL "stack url returned no gateway"
+  elif printf '%s' "$gateway" | grep -q '?'; then
+    item_check 2 url_gateway FAIL "gateway URL carries a query string, which the contract forbids"
+  else
+    code=$(curl_status "$health_url")
+    if [ "$code" = 200 ]; then
+      item_check 2 url_gateway PASS "GET $(mask_url "$health_url") answered 200"
+    else
+      item_check 2 url_gateway FAIL "GET $(mask_url "$health_url") answered ${code:-000}"
+    fi
+  fi
+
+  # logs --follow: streams redacted-but-diagnostic supervisor lines
+  follow_supervisor_log obs-follow
+  if [ "$LAST_EXIT" -ne 0 ]; then
+    item_check 2 logs_follow FAIL "stack logs --follow exited $LAST_EXIT with $(json_error_code "$LAST_STDERR")"
+  else
+    lines=$(jq -r 'select(.event == "hosted_log") | .data.line' <"$LAST_STDOUT" 2>/dev/null |
+      grep -cv '^\[redacted' || true)
+    [ -n "$lines" ] || lines=0
+    if [ "$lines" -gt 0 ]; then
+      item_check 2 logs_follow PASS "$lines diagnostic supervisor lines survived the redactor over ${FOLLOW_SECONDS}s"
+    else
+      item_check 2 logs_follow FAIL "every followed line was dropped whole; the stream is redacted but not diagnostic"
+    fi
+  fi
+
+  # authed round-trip
+  authed_round_trip "$gateway"
+
+  item_end 2 "status, url, logs and an authed read all answered from the running sandbox"
+}
+
+# `--write-out '%{http_code}'` prints whatever curl knows even when curl then
+# exits non-zero, so `curl … || printf '000'` prints *both*: a request killed by
+# `--max-time` after the response line yields `200000`, and `case … in 2*)`
+# matches that. The status is read once, from `--write-out` alone, and an empty
+# read — curl never got far enough to write one — becomes `000`.
+curl_status() { # curl_status <url>
+  local url=$1 code=""
+  [ -n "$url" ] || { printf '000'; return 0; }
+  command -v curl >/dev/null 2>&1 || { printf '000'; return 0; }
+  code=$(curl --silent --show-error --max-time 20 --output /dev/null \
+    --write-out '%{http_code}' "$url" 2>/dev/null) || true
+  printf '%s' "${code:-000}"
+}
+
+follow_supervisor_log() { # follow_supervisor_log <slug>
+  if ! command -v timeout >/dev/null 2>&1; then
+    LAST_EXIT=1
+    return 0
+  fi
+  # `--follow` has no call deadline by contract; the interrupt is ours to send,
+  # and an interrupt exits 0 with hosted_log_eof reason=interrupted.
+  run_capture "$1" timeout --signal=INT --kill-after=15s "${FOLLOW_SECONDS}s" \
+    env REPOBOX_NO_UPDATE_CHECK=1 "$BINARY" stack logs supervisor --follow --json --no-input \
+    --repo "$PRIMARY_WORKTREE" --environment "$PRIMARY_ENV"
+}
+
+# ---------------------------------------------------------------------------
+# Item 2's authed leg.
+#
+# Two lanes, because the credential involved is one repobox deliberately never
+# emits. `DEV_LOGIN_SECRET` is derived per launch and is never written to a
+# record, an event or a log line (docs/agent-contract.md,
+# `hosted_supervisor_contract`), so the host only has it if an operator already
+# had it.
+#
+#   host    — the gate's own environment carries DEV_LOGIN_SECRET. The value
+#             reaches curl through a 0600 config file, never argv.
+#   sandbox — in-sandbox exec, where the value is already in the environment
+#             and never crosses to the host at all. Needs ADR 0001 PR7.
+#
+# Neither available is SKIPPED, never PASS.
+#
+# One nuance the runbook repeats: the certified sandbox runs with
+# NEURA_SANDBOX_E2E_AUTH=1, so an *unauthenticated* read of the data path
+# also answers 200. The proof that a sign-in happened is the session cookie,
+# which is why that is its own sub-check.
+# ---------------------------------------------------------------------------
+
+AUTH_TMP=""
+
+authed_round_trip() { # authed_round_trip <gateway>
+  local gateway=$1 lane=$AUTH_MODE
+
+  if [ "$lane" = off ]; then
+    item_check 2 authed_round_trip SKIPPED "--auth-mode off"
+    return 0
+  fi
+  if [ "$lane" = auto ]; then
+    if env_present DEV_LOGIN_SECRET; then
+      lane=host
+    else
+      ensure_hosted_exec_probed
+      if [ "$FEATURE_HOSTED_EXEC" = present ]; then
+        lane=sandbox
+      else
+        item_check 2 authed_round_trip SKIPPED \
+          "no DEV_LOGIN_SECRET in this environment and no in-sandbox exec to borrow the sandbox's copy ($FEATURE_HOSTED_EXEC_WHY)"
+        return 0
+      fi
+    fi
+  fi
+
+  case "$lane" in
+    host) authed_round_trip_host "$gateway" ;;
+    sandbox) authed_round_trip_sandbox ;;
+  esac
+}
+
+authed_round_trip_host() { # authed_round_trip_host <gateway>
+  local gateway=$1 config jar body login_code data_code source
+  if [ -z "$gateway" ]; then
+    item_check 2 authed_round_trip SKIPPED "no gateway URL to sign in against"
+    return 0
+  fi
+  if ! env_present DEV_LOGIN_SECRET; then
+    item_check 2 authed_round_trip SKIPPED "--auth-mode host but DEV_LOGIN_SECRET is absent from this environment"
+    return 0
+  fi
+  command -v curl >/dev/null 2>&1 || {
+    item_check 2 authed_round_trip SKIPPED "curl is not on PATH"
+    return 0
+  }
+
+  AUTH_TMP=$(mktemp -d)
+  chmod 700 "$AUTH_TMP"
+  push_phase_cleanup "rm -rf '$AUTH_TMP'"
+  config="$AUTH_TMP/curlrc"
+  jar="$AUTH_TMP/cookies"
+  body="$AUTH_TMP/body.json"
+  # The secret reaches curl through a 0600 config file. Never argv: every agent
+  # tool call is a fresh shell and argv is world-readable in /proc.
+  ( umask 077; printf 'header = "x-dev-login-secret: %s"\n' "$DEV_LOGIN_SECRET" >"$config" )
+
+  login_code=$(curl --config "$config" --silent --show-error --max-time 30 \
+    --request POST --cookie-jar "$jar" --output /dev/null \
+    --write-out '%{http_code}' "${gateway%/}$AUTH_LOGIN_PATH" 2>/dev/null) || true
+  login_code=${login_code:-000}
+  rm -f "$config"
+
+  # Exactly three digits, compared as a number. A prefix glob on a status that
+  # curl may have written twice reads `200000` as a 2xx.
+  if printf '%s' "$login_code" | grep -Eq '^[23][0-9]{2}$'; then
+    item_check 2 authed_signin PASS "POST $AUTH_LOGIN_PATH answered $login_code"
+  else
+    item_check 2 authed_signin FAIL "POST $AUTH_LOGIN_PATH answered $login_code"
+    return 0
+  fi
+
+  if [ -f "$jar" ] && grep -q 'wos-session' "$jar"; then
+    item_check 2 authed_session_cookie PASS "the sign-in set a wos-session cookie"
+  else
+    item_check 2 authed_session_cookie FAIL "no wos-session cookie in the jar; the read below would prove only the E2E auth bypass"
+  fi
+
+  data_code=$(curl --silent --show-error --max-time 30 --cookie "$jar" \
+    --output "$body" --write-out '%{http_code}' "${gateway%/}$AUTH_DATA_PATH" 2>/dev/null) || true
+  data_code=${data_code:-000}
+  source=$(jq -r '.source // empty' <"$body" 2>/dev/null || true)
+  printf 'status=%s source=%s\n' "$data_code" "${source:-none}" >"$RESULTS_DIR/capture/authed-read.txt"
+  if [ "$data_code" = 200 ] && [ "$source" = "$AUTH_EXPECT_SOURCE" ]; then
+    item_check 2 authed_round_trip PASS "GET $AUTH_DATA_PATH answered 200 source:$source"
+  else
+    item_check 2 authed_round_trip FAIL "GET $AUTH_DATA_PATH answered ${data_code} source:${source:-none}, wanted 200 source:$AUTH_EXPECT_SOURCE"
+  fi
+}
+
+authed_round_trip_sandbox() {
+  local script line
+  ensure_hosted_exec_probed
+  if [ "$FEATURE_HOSTED_EXEC" != present ]; then
+    item_check 2 authed_round_trip SKIPPED "in-sandbox exec is not available: $FEATURE_HOSTED_EXEC_WHY"
+    return 0
+  fi
+  # Runs entirely inside the sandbox, where DEV_LOGIN_SECRET already lives. The
+  # value goes into a 0600 curl config there and never into argv or stdout; the
+  # only thing that crosses back is the assertion line.
+  # shellcheck disable=SC2016 # $DEV_LOGIN_SECRET must expand inside the sandbox, never here
+  script='set -eu
+command -v curl >/dev/null 2>&1 || { echo "AUTHED unavailable=curl"; exit 0; }
+d=$(mktemp -d); trap "rm -rf $d" EXIT
+umask 077
+printf "header = \"x-dev-login-secret: %s\"\n" "$DEV_LOGIN_SECRET" > "$d/curlrc"
+l=$(curl --config "$d/curlrc" -s -o /dev/null -w "%{http_code}" -X POST -c "$d/jar" "http://127.0.0.1:8080'"$AUTH_LOGIN_PATH"'" || echo 000)
+rm -f "$d/curlrc"
+c=no; grep -q wos-session "$d/jar" 2>/dev/null && c=yes
+s=$(curl -s -o "$d/body" -w "%{http_code}" -b "$d/jar" "http://127.0.0.1:8080'"$AUTH_DATA_PATH"'" || echo 000)
+src=$(sed -n "s/.*\"source\"[ ]*:[ ]*\"\([a-z_-]*\)\".*/\1/p" "$d/body" | head -1)
+echo "AUTHED login=$l cookie=$c data=$s source=${src:-none}"'
+
+  run_repobox obs-authed-exec stack exec --json --no-input \
+    --repo "$PRIMARY_WORKTREE" --environment "$PRIMARY_ENV" -- bash -lc "$script"
+  line=$(grep -o 'AUTHED [^"]*' "$LAST_STDOUT" 2>/dev/null | tail -1 || true)
+  if [ -z "$line" ]; then
+    item_check 2 authed_round_trip FAIL "in-sandbox sign-in produced no assertion line (exec exit $LAST_EXIT, $(json_error_code "$LAST_STDERR"))"
+    return 0
+  fi
+  case "$line" in
+    *unavailable=curl*)
+      item_check 2 authed_round_trip SKIPPED "the sandbox has no curl to sign in with"
+      return 0 ;;
+  esac
+  if printf '%s' "$line" | grep -q 'cookie=yes'; then
+    item_check 2 authed_session_cookie PASS "the in-sandbox sign-in set a wos-session cookie"
+  else
+    item_check 2 authed_session_cookie FAIL "no wos-session cookie: $line"
+  fi
+  if printf '%s' "$line" | grep -q "data=200" && printf '%s' "$line" | grep -q "source=$AUTH_EXPECT_SOURCE"; then
+    item_check 2 authed_round_trip PASS "in-sandbox authed read: $line"
+  else
+    item_check 2 authed_round_trip FAIL "in-sandbox authed read did not reach 200 source:$AUTH_EXPECT_SOURCE — $line"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Item 3 — `stack exec` returns the child's real exit code
+#
+# Contract: after a `stack exec` child that started and completed — including a
+# non-zero wait status, including Unix signal death mapped as `128+signal` —
+# repobox emits a JSONL `result` event carrying `exit_code` and terminates with
+# that same code (docs/agent-contract.md, Exit codes). While a hosted record
+# exists and PR7 has not landed, the honest answer is
+# `hosted_exec_unsupported` (exit 2), and this item is SKIPPED.
+# ---------------------------------------------------------------------------
+
+probe_hosted_exec() {
+  local code
+  run_repobox exec-probe stack exec --json --no-input \
+    --repo "$PRIMARY_WORKTREE" --environment "$PRIMARY_ENV" -- /bin/sh -c 'exit 0'
+  code=$(json_error_code "$LAST_STDERR")
+  case "$code" in
+    hosted_exec_unsupported|hosted_operation_unsupported)
+      FEATURE_HOSTED_EXEC=absent
+      FEATURE_HOSTED_EXEC_WHY="the binary answers $code (exit $LAST_EXIT); ADR 0001 PR7 still open"
+      ;;
+    "")
+      if [ "$LAST_EXIT" -eq 0 ]; then
+        FEATURE_HOSTED_EXEC=present
+        FEATURE_HOSTED_EXEC_WHY="stack exec ran in the sandbox and exited 0"
+      else
+        FEATURE_HOSTED_EXEC=absent
+        FEATURE_HOSTED_EXEC_WHY="stack exec exited $LAST_EXIT with no error code"
+      fi
+      ;;
+    *)
+      FEATURE_HOSTED_EXEC=absent
+      FEATURE_HOSTED_EXEC_WHY="stack exec answered $code (exit $LAST_EXIT)"
+      ;;
+  esac
+}
+
+# Probe lazily, at every consumer, because the probe needs a live sandbox and
+# so cannot run in `main` beside `probe_hosted_reap`.
+#
+# It used to be called from `phase_3` alone, which runs *after* the two other
+# consumers — item 1's `phases.tsv` read and item 2's in-sandbox auth lane.
+# Both therefore saw `unknown`, took the absent branch, and reported "in-sandbox
+# exec is not available: not probed": an assertion that a capability is missing,
+# on the strength of a probe that was never run. That is the exact failure class
+# this gate exists to catch, so it must not be the gate's own behaviour.
+ensure_hosted_exec_probed() {
+  if [ "$FEATURE_HOSTED_EXEC" != unknown ]; then
+    return 0
+  fi
+  if [ "$PRIMARY_LIVE" -ne 1 ] || [ -z "$PRIMARY_ENV" ]; then
+    FEATURE_HOSTED_EXEC_WHY="no live primary stack to probe exec against"
+    return 0
+  fi
+  probe_hosted_exec
+}
+
+# Sets EXEC_VERDICT and EXEC_EVIDENCE rather than printing them.
+#
+# Two reasons. The `hosted_exec` `returncode` is asserted here, not merely
+# interpolated into the evidence string — the runbook says "each with the
+# matching `hosted_exec` `returncode`", and a number that is printed but never
+# compared is a claim the gate makes about itself and does not check. And
+# `outcome=$(exec_direction …)` ran `run_capture` inside a subshell, so the
+# `count_interventions` increments it makes were discarded: `intervention_count`
+# is contractually required to be 0, and a counter that silently under-reports
+# is how it stays 0.
+#
+# `returncode` is comparable to the process exit for all three directions
+# because the sidecar already normalizes signal death: `normalized_returncode`
+# in python/modal_sidecar.py maps a negative wait status to `128 + signal`.
+EXEC_VERDICT=SKIPPED
+EXEC_EVIDENCE=""
+
+exec_direction() { # exec_direction <slug> <expected exit> <shell argv...>
+  local slug=$1 expected=$2; shift 2
+  local returncode
+  run_repobox "$slug" stack exec --json --no-input \
+    --repo "$PRIMARY_WORKTREE" --environment "$PRIMARY_ENV" -- "$@"
+  returncode=$(event_field "$LAST_STDOUT" hosted_exec '.returncode')
+  if [ "$LAST_EXIT" != "$expected" ]; then
+    EXEC_VERDICT=FAIL
+    EXEC_EVIDENCE="process exit $LAST_EXIT, wanted $expected (hosted_exec returncode=${returncode:-absent}, error $(json_error_code "$LAST_STDERR"))"
+  elif [ -z "$returncode" ]; then
+    EXEC_VERDICT=FAIL
+    EXEC_EVIDENCE="process exit $LAST_EXIT matched the child, but no hosted_exec event carried a returncode to corroborate it"
+  elif [ "$returncode" != "$expected" ]; then
+    EXEC_VERDICT=FAIL
+    EXEC_EVIDENCE="process exit $LAST_EXIT matched the child but hosted_exec returncode=$returncode disagrees; the event and the exit status must be one number"
+  else
+    EXEC_VERDICT=PASS
+    EXEC_EVIDENCE="process exit $LAST_EXIT and hosted_exec returncode=$returncode both matched the child"
+  fi
+}
+
+phase_3() {
+  item_begin
+  if ! require_primary_stack; then
+    item_check 3 prerequisite SKIPPED "$REQUIRE_REASON"
+    item_end 3 ""
+    return 0
+  fi
+  ensure_hosted_exec_probed
+  if [ "$FEATURE_HOSTED_EXEC" != present ]; then
+    item_check 3 feature SKIPPED "$FEATURE_HOSTED_EXEC_WHY"
+    item_end 3 ""
+    return 0
+  fi
+  item_check 3 feature PASS "$FEATURE_HOSTED_EXEC_WHY"
+
+  exec_direction exec-pass 0 /bin/sh -c 'exit 0'
+  item_check 3 passing_direction "$EXEC_VERDICT" "$EXEC_EVIDENCE"
+  exec_direction exec-fail 42 /bin/sh -c 'exit 42'
+  item_check 3 failing_direction "$EXEC_VERDICT" "$EXEC_EVIDENCE"
+  exec_direction exec-signal 143 /bin/sh -c 'kill -TERM $$'
+  item_check 3 signal_direction "$EXEC_VERDICT" "$EXEC_EVIDENCE"
+
+  item_end 3 "stack exec propagated the child's exit code in both directions"
+}
+
+# ---------------------------------------------------------------------------
+# Item 4 — concurrent stacks from distinct worktrees
+#
+# Contract: the checkout lock is per-worktree but records its owning
+# environment *and* a per-acquire nonce, so a second launch from the same
+# checkout is refused with `hosted_checkout_lock_held` while distinct checkouts
+# never collide (docs/agent-contract.md, `hosted_checkout_lock`).
+# ---------------------------------------------------------------------------
+
+phase_4() {
+  local extras=$((${#WORKTREES[@]} - 1))
+  local concurrent index worktree environment slug pids=() ids="" duplicate=0 failures=0
+  local collisions=0 crosstalk=0 sandbox
+  item_begin
+
+  concurrent=$extras
+  if [ "$PRIMARY_LIVE" -eq 1 ]; then
+    concurrent=$((concurrent + 1))
+  fi
+  if [ "$concurrent" -lt 3 ]; then
+    item_check 4 worktree_count SKIPPED \
+      "only $concurrent distinct worktrees available (primary live: $PRIMARY_LIVE, extras: $extras); item 4 needs 3"
+    item_end 4 ""
+    return 0
+  fi
+  item_check 4 worktree_count PASS "$concurrent distinct worktrees"
+
+  for (( index = 1; index <= extras; index++ )); do
+    worktree=${WORKTREES[$index]}
+    environment=$(env_name "c$index")
+    slug="conc-$index"
+    mkdir -p "$RESULTS_DIR/capture"
+    push_phase_cleanup "teardown_stack '$slug' '$worktree' '$environment'"
+    (
+      env REPOBOX_NO_UPDATE_CHECK=1 "$BINARY" stack up --hosted modal --local postgres \
+        --json --no-input --repo "$worktree" --environment "$environment" \
+        >"$RESULTS_DIR/capture/$slug.stdout" 2>"$RESULTS_DIR/capture/$slug.stderr" </dev/null
+      printf '%s\n' "$?" >"$RESULTS_DIR/capture/$slug.exit"
+    ) &
+    pids+=("$!")
+  done
+  for index in "${pids[@]}"; do
+    wait "$index" || true
+  done
+
+  if [ "$PRIMARY_LIVE" -eq 1 ]; then
+    ids="$PRIMARY_SANDBOX"
+  fi
+  for (( index = 1; index <= extras; index++ )); do
+    slug="conc-$index"
+    worktree=${WORKTREES[$index]}
+    environment=$(env_name "c$index")
+    count_interventions "$RESULTS_DIR/capture/$slug.stderr"
+    if [ "$(cat "$RESULTS_DIR/capture/$slug.exit" 2>/dev/null || printf 1)" != 0 ]; then
+      failures=$((failures + 1))
+      if [ "$(json_error_code "$RESULTS_DIR/capture/$slug.stderr")" = hosted_checkout_lock_held ]; then
+        collisions=$((collisions + 1))
+      fi
+      continue
+    fi
+    sandbox=$(event_field "$RESULTS_DIR/capture/$slug.stdout" hosted_runtime '.sandbox_id')
+    record_launched "$sandbox"
+    case " $ids " in
+      *" $sandbox "*) duplicate=$((duplicate + 1)) ;;
+    esac
+    ids="$ids $sandbox"
+    sandbox_id_of "$worktree" "$environment"
+    if [ "$SANDBOX_ID" != "$sandbox" ]; then
+      crosstalk=$((crosstalk + 1))
+    fi
+  done
+
+  if [ "$failures" -eq 0 ]; then
+    item_check 4 all_launched PASS "$extras concurrent launches from distinct worktrees all exited 0"
+  else
+    item_check 4 all_launched FAIL "$failures of $extras concurrent launches failed"
+  fi
+  if [ "$collisions" -eq 0 ]; then
+    item_check 4 no_lock_collision PASS "no hosted_checkout_lock_held across distinct checkouts"
+  else
+    item_check 4 no_lock_collision FAIL "$collisions launches were refused with hosted_checkout_lock_held"
+  fi
+  if [ "$duplicate" -eq 0 ]; then
+    item_check 4 distinct_sandboxes PASS "every concurrent stack reported a distinct sandbox id"
+  else
+    item_check 4 distinct_sandboxes FAIL "$duplicate concurrent stacks reported an id another stack already had"
+  fi
+  if [ "$crosstalk" -eq 0 ]; then
+    item_check 4 no_crosstalk PASS "each worktree's stack status reported that worktree's own sandbox"
+  else
+    item_check 4 no_crosstalk FAIL "$crosstalk worktrees reported another worktree's sandbox"
+  fi
+
+  drain_phase_cleanup
+  item_end 4 "$concurrent concurrent stacks, zero cross-interference, zero record or lock collisions"
+}
+
+# ---------------------------------------------------------------------------
+# Item 5 — failure honesty
+#
+# Kills the sandbox out of band, then measures how long the read surfaces take
+# to stop claiming it is alive. Contract: `stack status` polls liveness only
+# when the HTTP probe did not prove the gateway is serving, and a sandbox whose
+# `liveness.state` is `exited` reports `health_state: unhealthy` whatever the
+# HTTP class said (docs/agent-contract.md, "Hosted stacks on the read
+# surfaces"). Bare `stack list` never probes, so its `readiness` is always
+# `not_checked` — asserting that is asserting that it does not claim liveness
+# it never checked.
+#
+# The kill is a control-plane terminate through the Modal SDK, by the recorded
+# sandbox id. It is a deliberate fault injection, not an intervention.
+# ---------------------------------------------------------------------------
+
+PRIMARY_KILLED=0
+
+kill_sandbox_out_of_band() { # kill_sandbox_out_of_band <sandbox_id>
+  command -v uv >/dev/null 2>&1 || return 1
+  GOLDEN_DOGFOOD_SANDBOX_ID=$1 run_capture kill-sandbox \
+    uv run --quiet --with modal --python 3.12 python -c '
+import os
+import modal
+sandbox_id = os.environ["GOLDEN_DOGFOOD_SANDBOX_ID"]
+modal.Sandbox.from_id(sandbox_id).terminate()
+print("terminated", sandbox_id)
+'
+  return "$LAST_EXIT"
+}
+
+phase_5() {
+  local started waited state health code list_readiness
+  item_begin
+  if ! require_primary_stack; then
+    item_check 5 prerequisite SKIPPED "$REQUIRE_REASON"
+    item_end 5 ""
+    return 0
+  fi
+  if [ -z "$PRIMARY_SANDBOX" ] || [ "$PRIMARY_SANDBOX" = null ]; then
+    item_check 5 prerequisite SKIPPED "no recorded sandbox id to terminate"
+    item_end 5 ""
+    return 0
+  fi
+
+  # Read the diagnostic surface while the sandbox is still alive. `stack logs`
+  # runs a process *inside* the sandbox (ADR 0001 A5, "the cost, stated"), so
+  # after the kill the honest outcome is a named failure, not a full log.
+  run_repobox fail-logs-before stack logs supervisor --tail 200 --json --no-input \
+    --repo "$PRIMARY_WORKTREE" --environment "$PRIMARY_ENV"
+
+  if ! kill_sandbox_out_of_band "$PRIMARY_SANDBOX"; then
+    item_check 5 injection SKIPPED "could not terminate the sandbox out of band (uv/modal SDK unavailable, or terminate failed)"
+    item_end 5 ""
+    return 0
+  fi
+  PRIMARY_KILLED=1
+  item_check 5 injection PASS "terminated the recorded sandbox through the Modal SDK"
+
+  started=$(now_seconds)
+  state=""
+  while :; do
+    run_repobox fail-status stack status --json --no-input \
+      --repo "$PRIMARY_WORKTREE" --environment "$PRIMARY_ENV"
+    state=$(json_last_data "$LAST_STDOUT" | jq -r '.liveness.state // "absent"' 2>/dev/null || true)
+    health=$(json_last_data "$LAST_STDOUT" |
+      jq -r '[.bindings[]? | select(.kind == "code") | .health_state] | unique | join(",")' 2>/dev/null || true)
+    waited=$(( $(now_seconds) - started ))
+    [ "$state" = exited ] && break
+    [ "$waited" -ge "$EXITED_BUDGET_SECONDS" ] && break
+  done
+  metric seconds_to_exited "$waited"
+
+  if [ "$state" = exited ]; then
+    item_check 5 status_flips_exited PASS "stack status reported liveness.state=exited after ${waited}s"
+  else
+    item_check 5 status_flips_exited FAIL "stack status still reported liveness.state=${state:-absent} after ${waited}s"
+  fi
+  if printf '%s' "$health" | grep -q 'unhealthy'; then
+    item_check 5 health_state_unhealthy PASS "code bindings report health_state=$health, not starting"
+  else
+    item_check 5 health_state_unhealthy FAIL "code bindings report health_state=${health:-absent} for a corpse"
+  fi
+
+  run_repobox fail-logs-after stack logs supervisor --tail 50 --json --no-input \
+    --repo "$PRIMARY_WORKTREE" --environment "$PRIMARY_ENV"
+  code=$(json_error_code "$LAST_STDERR")
+  if [ "$LAST_EXIT" -ne 0 ] && [ -n "$code" ]; then
+    item_check 5 logs_say_why PASS "post-kill stack logs failed with $code (exit $LAST_EXIT) instead of an empty success"
+  elif [ "$LAST_EXIT" -eq 0 ]; then
+    item_check 5 logs_say_why FAIL "post-kill stack logs exited 0; a reader inside a dead sandbox cannot have succeeded"
+  else
+    item_check 5 logs_say_why FAIL "post-kill stack logs exited $LAST_EXIT with no error code"
+  fi
+
+  run_repobox fail-list stack list --json --no-input \
+    --repo "$PRIMARY_WORKTREE" --environment "$PRIMARY_ENV"
+  list_readiness=$(json_last_data "$LAST_STDOUT" | jq -r '.runtime.readiness // "absent"' 2>/dev/null || true)
+  if [ "$list_readiness" = not_checked ]; then
+    item_check 5 no_unchecked_liveness PASS "bare stack list reports readiness=not_checked; it never probes and never claims"
+  else
+    item_check 5 no_unchecked_liveness FAIL "bare stack list reports readiness=$list_readiness without probing"
+  fi
+
+  item_end 5 "the sandbox died and every read surface said so within ${waited}s"
+}
+
+# ---------------------------------------------------------------------------
+# Item 6 — disposal, orphan audit, and a provable reap
+# ---------------------------------------------------------------------------
+
+# Exact audit: for every sandbox this run created, ask the control plane
+# whether its task is still running. `Sandbox.poll()` returns None while the
+# task runs and the entrypoint's exit code once it has finished — the same
+# question the readiness gate's liveness poll asks. Prints one line per id that
+# is still alive. Never assumes; an audit that cannot run says so.
+audit_modal_orphans() { # audit_modal_orphans <ids file> <out file>
+  command -v uv >/dev/null 2>&1 || return 1
+  GOLDEN_DOGFOOD_IDS_FILE=$1 GOLDEN_DOGFOOD_AUDIT_OUT=$2 run_capture audit-modal \
+    uv run --quiet --with modal --python 3.12 python -c '
+import os
+import modal
+
+ids = []
+with open(os.environ["GOLDEN_DOGFOOD_IDS_FILE"], encoding="utf-8") as handle:
+    for line in handle:
+        line = line.strip()
+        if line and line not in ids:
+            ids.append(line)
+
+alive = []
+for sandbox_id in ids:
+    try:
+        if modal.Sandbox.from_id(sandbox_id).poll() is None:
+            alive.append(sandbox_id)
+    except Exception as exc:  # noqa: BLE001 - a gone sandbox is the good case
+        message = str(exc).lower()
+        if "not found" not in message and "notexist" not in message:
+            raise
+
+with open(os.environ["GOLDEN_DOGFOOD_AUDIT_OUT"], "w", encoding="utf-8") as handle:
+    for sandbox_id in alive:
+        handle.write(sandbox_id + "\n")
+print("audited", len(ids), "sandboxes,", len(alive), "still running")
+'
+  return "$LAST_EXIT"
+}
+
+# Rewrites a launch record so its own expiry is in the past, after matching its
+# contents. There is no CLI or environment lever for the sandbox TTL — it is
+# the compile-time TTL_SECONDS (6h) handed to `Sandbox.create`, and ADR 0001 §9
+# deliberately added no flag — so an abandoned stack cannot be given a tiny TTL
+# and must instead be aged. `launched_at` moves with `expires_at` so both
+# derivations of expiry agree.
+plant_expired_record() { # plant_expired_record <record file>
+  local file=$1 tmp
+  tmp="$file.golden-dogfood.tmp"
+  ( umask 077
+    jq '.expires_at = (now - 60 | todate)
+        | .launched_at = (now - 60 - (.ttl_seconds // 21600) | todate)' "$file" >"$tmp" )
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$file"
+}
+
+phase_6a() {
+  local environment sandbox release
+  environment=$(env_name disp)
+  push_phase_cleanup "teardown_stack disp '$PRIMARY_WORKTREE' '$environment'"
+  stack_up disp-up "$PRIMARY_WORKTREE" "$environment"
+  if [ "$LAST_EXIT" -ne 0 ]; then
+    item_check 6 clean_teardown SKIPPED "could not launch a disposal subject: $(json_error_code "$LAST_STDERR")"
+    return 0
+  fi
+  sandbox=$(event_field "$LAST_STDOUT" hosted_runtime '.sandbox_id')
+  record_launched "$sandbox"
+
+  stack_down disp-down "$PRIMARY_WORKTREE" "$environment"
+  if [ "$LAST_EXIT" -ne 0 ]; then
+    item_check 6 clean_teardown FAIL "stack down exited $LAST_EXIT with $(json_error_code "$LAST_STDERR"); --force was not permitted here"
+    return 0
+  fi
+  # The clean `stack down` above *is* item 6's disposal, and it succeeded. The
+  # registered teardown was the safety net for the paths that do not reach here.
+  pop_phase_cleanup
+  release=$(event_field "$LAST_STDOUT" hosted_checkout_lock '.release')
+  if has_event "$LAST_STDOUT" hosted_sandbox_unreaped; then
+    item_check 6 clean_teardown FAIL "stack down emitted hosted_sandbox_unreaped; the sandbox's death was not proven"
+  elif [ "$release" = released ]; then
+    item_check 6 clean_teardown PASS "stack down exited 0, checkout lock release=released, no hosted_sandbox_unreaped"
+  else
+    item_check 6 clean_teardown FAIL "checkout lock release=${release:-absent}, wanted released"
+  fi
+  if has_event "$LAST_STDOUT" hosted_record_deleted; then
+    item_check 6 record_deleted PASS "hosted_record_deleted named launch $(event_field "$LAST_STDOUT" hosted_record_deleted '.launch_id')"
+  else
+    item_check 6 record_deleted FAIL "stack down emitted no hosted_record_deleted"
+  fi
+  if [ -z "$(find_record_files "$sandbox" "$environment")" ]; then
+    item_check 6 record_absent PASS "no launch record on disk still names that sandbox"
+  else
+    item_check 6 record_absent FAIL "a launch record still names the torn-down sandbox"
+  fi
+}
+
+phase_6_audit() {
+  local ids="$RESULTS_DIR/launched-sandboxes.txt"
+  local out="$RESULTS_DIR/modal-orphan-audit.txt" alive branches
+  if [ ! -s "$ids" ]; then
+    item_check 6 modal_orphans SKIPPED "no sandbox ids recorded, so there is nothing to audit"
+  elif audit_modal_orphans "$ids" "$out"; then
+    # `grep -c` on an empty file prints `0` and *exits 1*, so `|| printf 0`
+    # appended a second zero and `alive` became the two-line string "0\n0".
+    # `[ "$alive" -eq 0 ]` then died with "integer expression expected" and the
+    # else branch fired: the clean, zero-orphan path reported FAIL, every time.
+    alive=$(grep -c . "$out" 2>/dev/null || true)
+    [ -n "$alive" ] || alive=0
+    if [ "$alive" -eq 0 ]; then
+      item_check 6 modal_orphans PASS "control plane reports every sandbox this run created has finished"
+    else
+      item_check 6 modal_orphans FAIL "$alive sandboxes this run created are still running"
+    fi
+  else
+    item_check 6 modal_orphans SKIPPED "the Modal audit could not run; orphan freedom is unproven, not proven"
+  fi
+
+  if env_present REPOBOX_XATA_API_KEY || env_present XATA_API_KEY; then
+    run_repobox audit-xata stack list --remote --json --no-input --repo "$PRIMARY_WORKTREE"
+    if [ "$LAST_EXIT" -ne 0 ]; then
+      item_check 6 xata_orphans SKIPPED "stack list --remote failed with $(json_error_code "$LAST_STDERR"); orphan freedom is unproven"
+    else
+      branches=$(jq -r '.data.branches[]?.name // empty' <"$LAST_STDOUT" 2>/dev/null |
+        grep -c -- "$ENV_PREFIX" || true)
+      [ -n "$branches" ] || branches=0
+      if [ "$branches" -eq 0 ]; then
+        item_check 6 xata_orphans PASS "no remote branch names carry this run's env prefix"
+      else
+        item_check 6 xata_orphans FAIL "$branches remote branches still carry this run's env prefix"
+      fi
+    fi
+  else
+    item_check 6 xata_orphans SKIPPED "no Xata control-plane key by name; a clean audit cannot be claimed without one"
+  fi
+}
+
+phase_6_reap() {
+  local environment sandbox launch_id record files xata_candidates planned
+  if [ "$FEATURE_HOSTED_REAP" = unknown ]; then
+    probe_hosted_reap
+  fi
+  if [ "$FEATURE_HOSTED_REAP" != present ]; then
+    item_check 6 reap SKIPPED "$FEATURE_HOSTED_REAP_WHY"
+    return 0
+  fi
+
+  environment=$(env_name reap)
+  push_phase_cleanup "teardown_stack reap '$PRIMARY_WORKTREE' '$environment'"
+  stack_up reap-up "$PRIMARY_WORKTREE" "$environment"
+  if [ "$LAST_EXIT" -ne 0 ]; then
+    item_check 6 reap SKIPPED "could not launch a reap subject: $(json_error_code "$LAST_STDERR")"
+    return 0
+  fi
+  sandbox=$(event_field "$LAST_STDOUT" hosted_runtime '.sandbox_id')
+  launch_id=$(event_field "$LAST_STDOUT" hosted_record_written '.launch_id')
+  record_launched "$sandbox"
+
+  files=$(find_record_files "$sandbox" "$environment")
+  if [ -z "$files" ]; then
+    item_check 6 reap FAIL "no launch record on disk matches the sandbox just launched"
+    return 0
+  fi
+  while IFS= read -r record; do
+    [ -n "$record" ] || continue
+    plant_expired_record "$record"
+  done <<EOF
+$files
+EOF
+  item_check 6 reap_planted PASS "aged $(printf '%s\n' "$files" | grep -c .) record(s) for launch ${launch_id:-unknown} past their own TTL"
+
+  run_repobox reap-dry stack prune --older-than "$PRUNE_OLDER_THAN" --dry-run --json --no-input \
+    --repo "$PRIMARY_WORKTREE"
+  planned=$(jq -r --arg s "$sandbox" \
+    'select(.event == "hosted_reap_planned") | select(.data.sandbox_id == $s) | .data.sandbox_id' \
+    <"$LAST_STDOUT" 2>/dev/null | head -1 || true)
+  if [ "$planned" != "$sandbox" ]; then
+    item_check 6 reap SKIPPED "prune --dry-run did not plan the aged record; nothing destructive was run"
+    return 0
+  fi
+  item_check 6 reap_planned PASS "prune --dry-run emitted hosted_reap_planned for the aged launch"
+
+  # Refuse the destructive half while prune's Xata side names any candidate. The
+  # Xata half sweeps identity-stamped sandbox branches on the configured target
+  # — including branches this run never created — and an acceptance gate does
+  # not delete other people's branches to prove its own point.
+  #
+  # Read from the one place a dry run actually says it: the `stack prune`
+  # one-shot envelope's `branches`, where each `RemoteBranchRow` carries `name`
+  # and `selected`. The `prune_rejected`/`prune_selected` *stream* events exist
+  # only on a non-dry run, so a guard reading those counted zero on every dry
+  # run there has ever been — a documented safety guard that could not fire,
+  # gating a destructive sweep.
+  xata_candidates=$(jq -r 'select(has("data")) | .data.branches[]? | select(.selected == true) | .name' \
+    <"$LAST_STDOUT" 2>/dev/null | grep -c . || true)
+  [ -n "$xata_candidates" ] || xata_candidates=0
+  if [ "$xata_candidates" -gt 0 ]; then
+    item_check 6 reap SKIPPED \
+      "prune --dry-run selected $xata_candidates Xata branch(es) at --older-than $PRUNE_OLDER_THAN; refusing to run the destructive half"
+    return 0
+  fi
+  item_check 6 reap_blast_radius PASS "prune --dry-run selected zero Xata branches at --older-than $PRUNE_OLDER_THAN, so --yes touches only the hosted half"
+
+  run_repobox reap-yes stack prune --older-than "$PRUNE_OLDER_THAN" --yes --json --no-input \
+    --repo "$PRIMARY_WORKTREE"
+  if [ "$LAST_EXIT" -ne 0 ]; then
+    item_check 6 reap FAIL "stack prune --yes exited $LAST_EXIT with $(json_error_code "$LAST_STDERR")"
+    return 0
+  fi
+  if jq -e --arg s "$sandbox" 'select(.event == "hosted_reaped") | select(.data.sandbox_id == $s)' \
+    <"$LAST_STDOUT" >/dev/null 2>&1; then
+    item_check 6 reap PASS "prune emitted hosted_reaped for the abandoned launch"
+  else
+    item_check 6 reap FAIL "prune ran but emitted no hosted_reaped for the abandoned launch"
+  fi
+  if [ -z "$(find_record_files "$sandbox" "$environment")" ]; then
+    item_check 6 reap_record_absent PASS "the reaped launch's record is gone from disk"
+  else
+    item_check 6 reap_record_absent FAIL "the reaped launch's record is still on disk"
+  fi
+}
+
+phase_6() {
+  item_begin
+  if [ "${#WORKTREES[@]}" -lt 1 ]; then
+    item_check 6 prerequisite SKIPPED "no worktree"
+    item_end 6 ""
+    return 0
+  fi
+  # The primary is torn down before the audit so that "zero orphans" covers
+  # every sandbox this run created, including the one item 5 killed.
+  if [ "$PRIMARY_LIVE" -eq 1 ]; then
+    if [ "$PRIMARY_KILLED" -eq 1 ]; then
+      note "tearing down the primary, which item 5 killed out of band; --force here is expected, not a defect"
+    fi
+    teardown_stack primary "$PRIMARY_WORKTREE" "$PRIMARY_ENV"
+    PRIMARY_LIVE=0
+  fi
+  phase_6a
+  drain_phase_cleanup
+  phase_6_reap
+  drain_phase_cleanup
+  phase_6_audit
+  item_end 6 "clean release, zero audited orphans, and an abandoned stack provably reaped"
+}
+
+# ---------------------------------------------------------------------------
+# Item 7 — docs truthfulness at the current pin
+#
+# The adoption standard owns the conformance check, so this runs the standard's
+# own smoke rather than a paraphrase of it: the fenced block is extracted from
+# docs/adoption-standard.md in this checkout and executed with `sh`. That way a
+# standard bump cannot leave a stale copy here passing docs the standard would
+# now reject.
+#
+# What this proves and what it delegates is stated in docs/golden-dogfood.md:
+# the script runs the smoke, the pin identity check, §3's designated first
+# command, and the UNTESTED count in §3. Re-executing every §3 block is the
+# runbook's agent half.
+# ---------------------------------------------------------------------------
+
+extract_adoption_smoke() { # extract_adoption_smoke <out file>
+  local standard="$REPOBOX_ROOT/docs/adoption-standard.md"
+  [ -f "$standard" ] || return 1
+  awk '
+    /^The smoke checks the stamp/ { armed = 1 }
+    armed && /^```sh$/ && !inside { inside = 1; next }
+    inside && /^```$/ { exit }
+    inside { print }
+  ' "$standard" >"$1"
+  [ "$(grep -c . "$1")" -ge 10 ]
+}
+
+resolve_adoption_doc() {
+  local candidate
+  if [ -n "$ADOPTION_DOC" ]; then
+    case "$ADOPTION_DOC" in
+      /*) printf '%s' "$ADOPTION_DOC" ;;
+      *) printf '%s/%s' "$PRIMARY_WORKTREE" "$ADOPTION_DOC" ;;
+    esac
+    return 0
+  fi
+  for candidate in \
+    "$PRIMARY_WORKTREE/TESTING-WITH-REPOBOX.md" \
+    "$PRIMARY_WORKTREE/docs/how-to/testing-with-repobox.md"; do
+    if [ -f "$candidate" ]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+phase_7() {
+  local doc smoke ref untested_3 untested_all
+  item_begin
+
+  if ! doc=$(resolve_adoption_doc); then
+    item_check 7 doc_present FAIL "no adoption doc found in the primary worktree; every adopting repo ships one"
+    item_end 7 ""
+    return 0
+  fi
+  item_check 7 doc_present PASS "adoption doc at ${doc#"$PRIMARY_WORKTREE"/}"
+
+  smoke="$RESULTS_DIR/capture/adoption-smoke.sh"
+  mkdir -p "$RESULTS_DIR/capture"
+  if extract_adoption_smoke "$smoke"; then
+    run_capture adoption-smoke sh "$smoke" "$doc"
+    if [ "$LAST_EXIT" -eq 0 ]; then
+      item_check 7 adoption_smoke PASS "the standard's own smoke reports conformance"
+    else
+      item_check 7 adoption_smoke FAIL "adoption smoke exited $LAST_EXIT: $(oneline "$(head -3 "$LAST_STDOUT")")"
+    fi
+  else
+    item_check 7 adoption_smoke SKIPPED "could not extract the smoke from docs/adoption-standard.md"
+  fi
+
+  ref=$(sed -n 's/^<!-- repobox-ref: \([0-9a-f]\{40\}\) -->$/\1/p' "$doc" | head -1)
+  if [ -z "$PIN_SHA" ]; then
+    item_check 7 pin_identity FAIL "the consuming repo commits no .repobox-pin"
+  elif [ -z "$ref" ]; then
+    # Not the same defect as a disagreeing stamp, and saying so sends the reader
+    # to add a stamp rather than to hunt for a mismatch that does not exist.
+    item_check 7 pin_identity FAIL "the adoption doc carries no <!-- repobox-ref: … --> stamp to compare against .repobox-pin ${PIN_SHA:0:12}"
+  elif [ "$ref" != "$PIN_SHA" ]; then
+    item_check 7 pin_identity FAIL "the doc's repobox-ref ${ref:0:12} and .repobox-pin ${PIN_SHA:0:12} name different commits"
+  else
+    item_check 7 pin_identity PASS "doc stamp and .repobox-pin agree on ${PIN_SHA:0:12}"
+  fi
+
+  if [ -z "$BINARY_SHA" ]; then
+    item_check 7 binary_is_the_pin SKIPPED "this binary reports no compile-time git sha"
+  elif [ -z "$PIN_SHA" ]; then
+    item_check 7 binary_is_the_pin SKIPPED "no pin to compare the binary against"
+  elif [ "${PIN_SHA:0:${#BINARY_SHA}}" = "$BINARY_SHA" ]; then
+    item_check 7 binary_is_the_pin PASS "binary $BINARY_SHA is the pinned ref"
+  else
+    item_check 7 binary_is_the_pin FAIL "binary $BINARY_SHA is not the pinned ${PIN_SHA:0:12}; every claim below was measured on a different build"
+  fi
+
+  untested_3=$(awk '/^## 3\./ { inside = 1; next } /^## 4\./ { inside = 0 } inside && /^> UNTESTED against/ { count++ } END { print count + 0 }' "$doc")
+  untested_all=$(grep -c '^> UNTESTED against' "$doc" || true)
+  [ -n "$untested_all" ] || untested_all=0
+  if [ "$untested_3" -eq 0 ]; then
+    item_check 7 no_untested_happy_path PASS "zero UNTESTED markers in §3 ($untested_all elsewhere in the doc, which T1 allows)"
+  else
+    item_check 7 no_untested_happy_path FAIL "$untested_3 UNTESTED markers inside §3, the happy path"
+  fi
+
+  run_repobox docs-discovery agent-context --json --no-input --repo "$PRIMARY_WORKTREE"
+  if [ "$LAST_EXIT" -eq 0 ]; then
+    item_check 7 discovery_command PASS "§3's designated first command exited 0 and returned one envelope"
+  else
+    item_check 7 discovery_command FAIL "agent-context exited $LAST_EXIT with $(json_error_code "$LAST_STDERR")"
+  fi
+
+  item_end 7 "the adoption doc conforms, names this build, and its happy path carries no UNTESTED marker"
+}
+
+# ---------------------------------------------------------------------------
+# Item 8 — the gate itself: committed, repeatable, and self-tested
+#
+# Offline. Proves the machinery the other seven items depend on: the verdict
+# grammar is stable and grep-able, the leak scanner catches every shape it
+# claims to and does not cry wolf on the entropy rule's documented collateral,
+# and the --dry-run path validates a worktree without executing anything.
+#
+# The fixtures live in a temp directory, never in the results directory and
+# never in the repository: a committed fixture full of credential-shaped
+# strings is a secret scanner's false positive forever, and a fixture inside
+# the results directory would make the run's own leak scan fail by design.
+# ---------------------------------------------------------------------------
+
+selftest_fail() {
+  printf 'SELFTEST FAIL: %s\n' "$1"
+  SELFTEST_FAILURES=$((SELFTEST_FAILURES + 1))
+}
+
+selftest_ok() { printf 'SELFTEST ok: %s\n' "$1"; }
+
+# A leg that did not run is not a leg that passed. The self-test used to print
+# its skip and still report "all checks passed", so `--self-test` on a machine
+# with no built binary was a green that never exercised the argument or
+# preflight path — and item 8 recorded that green as PASS.
+selftest_skip() {
+  printf 'SELFTEST skip: %s\n' "$1"
+  SELFTEST_SKIPS=$((SELFTEST_SKIPS + 1))
+}
+
+self_test() {
+  local tmp fixtures report rule
+  SELFTEST_FAILURES=0
+  SELFTEST_SKIPS=0
+  require_tool jq
+  require_tool awk
+  tmp=$(mktemp -d)
+  SELFTEST_TMP=$tmp
+  # Register with the run's cleanup stack rather than replacing the EXIT trap:
+  # stealing it here would disarm the teardown every other phase depends on.
+  push_run_cleanup "rm -rf '$SELFTEST_TMP'"
+  fixtures="$tmp/fixtures"
+  RESULTS_DIR="$tmp/results"
+  mkdir -p "$fixtures" "$RESULTS_DIR"
+
+  # --- verdict grammar ---------------------------------------------------
+  VERDICT_FILE="$tmp/verdicts.txt"
+  METRIC_FILE="$tmp/metrics.tsv"
+  : >"$VERDICT_FILE"
+  verdict 1 PASS "one line
+with a newline	and a tab"
+  check 2 authed_round_trip SKIPPED "no secret"
+  metric command_to_ready_seconds 187
+  if [ "$(grep -c '^ITEM=[1-8] VERDICT=\(PASS\|FAIL\|SKIPPED\) EVIDENCE=' "$VERDICT_FILE")" -eq 1 ]; then
+    selftest_ok "verdict line matches the documented grammar"
+  else
+    selftest_fail "verdict line does not match ^ITEM=<n> VERDICT=<v> EVIDENCE=<one line>"
+  fi
+  if [ "$(grep -c '^CHECK ITEM=2 NAME=authed_round_trip VERDICT=SKIPPED EVIDENCE=' "$VERDICT_FILE")" -eq 1 ]; then
+    selftest_ok "check line matches the documented grammar"
+  else
+    selftest_fail "check line does not match its grammar"
+  fi
+  if [ "$(grep -c '^METRIC NAME=command_to_ready_seconds VALUE=187$' "$VERDICT_FILE")" -eq 1 ]; then
+    selftest_ok "metric line matches the documented grammar"
+  else
+    selftest_fail "metric line does not match its grammar"
+  fi
+  if [ "$(grep -c . "$VERDICT_FILE")" -eq 3 ]; then
+    selftest_ok "an evidence string carrying a newline and a tab still occupies exactly one line"
+  else
+    selftest_fail "evidence flattening did not hold the line count at 3"
+  fi
+  PASSED_ITEMS=0; SKIPPED_ITEMS=0; FAILED_ITEMS=0
+
+  # --- leak scanner: shapes it must catch --------------------------------
+  #
+  # Every credential-shaped value here is ASSEMBLED at run time from a provider
+  # prefix and a body that says out loud it is not a key, and the two halves
+  # never sit adjacent in the source. Nothing in this repository's tree — or in
+  # its history — may carry a literal in the shape of a live credential.
+  #
+  # This is not fastidiousness. This repository's own CI runs
+  # `gitleaks git --redact` over the commit graph (.github/workflows/ci.yml),
+  # so one key-shaped literal fails the gate on every commit from then on,
+  # forever, and the honest fix is expensive: a history rewrite. Allowlisting
+  # the file is the wrong answer — an allowlisted path is where a real leak
+  # hides later. So the shape is built, never written. The scanner under test
+  # sees the identical bytes either way, which is the whole point: it is the
+  # assembled string that is fed to `leak_scan`, so nothing about the rules
+  # being tested is weakened. This is the same playbook PR #242 used for the
+  # redactor's own provider-token fixtures.
+  local example_pw='EXAMPLE-not-a-real-password'
+  local example_body='EXAMPLEnotarealcredential0123'
+  {
+    printf 'DATABASE_URL=%s://user:%s@db.example:5432/app\n' postgres "$example_pw"
+    printf 'connecting to %s://svc:%s@api.example/v1\n' https "$example_pw"
+    printf 'encoded %s%s%s%s%s\n' 'postgres' '%3A%2F%2Fuser%3A' 'EXAMPLEnotarealpw' '%40db.example' '%2Fapp'
+    printf 'token %s%s\n' 'ghp_' "$example_body"
+    printf 'token %s%s\n' 'ghp' '-EXAMPLEgithubtokennotreal'
+    printf 'short prefix %s%s\n' 'ak' '-EXAMPLEnotarealkey'
+    printf 'slack %s%s\n' 'xoxb' '-111111111111-abcdefghijkl'
+    printf 'aws %s%s\n' 'AKIA' 'EXAMPLE7NOTAREALKEYI'
+    printf 'bearer %s.%s.%s\n' 'eyJhbGciOiJIUzI1NiJ9' 'eyJzdWIiOiIxMjM0NTY3ODkwIn0' 'c2lnbmF0dXJl'
+    printf 'GET /login?%s=%s HTTP/1.1\n' 'secret' 'EXAMPLEnotarealvalue'
+    printf 'Authorization: Bearer %s\n' "$example_body"
+    printf '{"db": {"%s": "%s"}}\n' 'password' "$example_pw"
+    printf 'MinIO %s: %s\n' 'SecretKey' "$example_body"
+    printf 'proxy-authorization: Basic %s\n' "$example_body"
+    printf 'MINIO_ROOT_PASSWORD=%s\n' "$(printf 'b%.0s' $(seq 1 48))"
+    printf 'INFISICAL_TOKEN=%s\n' 'st.abcdefghij.klmnopqrst'
+    printf '{"env": {"%s": "%s"}}\n' 'MODAL_TOKEN_SECRET' "$example_body"
+    printf 'mc alias set local http://127.0.0.1:9000 rbx%s %s\n' 'abc123def456' "$(printf 'c%.0s' $(seq 1 40))1"
+    printf 'dev_login_url: %s%s\n' 'https://example/api/dev/login?secret=' 'EXAMPLEnotarealvalue'
+  } >"$fixtures/leaky.log"
+
+  # --- leak scanner: a marker on the line must not hide the rest of it ----
+  # The redactor firing on one substring says nothing about the next one. This
+  # line carries a masked bearer token AND an unmasked DSN password; whole-line
+  # exclusion reported it clean.
+  printf 'nginx: Authorization: Bearer %s upstream=%s://u:%s@db.example/app\n' \
+    '[redacted: credential]' 'postgres' "$example_pw" >"$fixtures/marker-mixed.log"
+
+  # --- leak scanner: shapes it must NOT flag ------------------------------
+  {
+    printf 'pinned repobox ref d5cad805b8e5e57f742d300f6177e34540e105ca\n'
+    printf 'image digest sha256:%s\n' "$(printf 'a1%.0s' $(seq 1 32))"
+    printf 'md5 %s\n' "$(printf '0f%.0s' $(seq 1 16))"
+    printf 'MODAL_TOKEN_ID is present in the environment\n'
+    printf 'XATA_ORG_API_KEY is never injected into the sandbox\n'
+    printf 'NAME=[redacted] and [redacted: credential] and [redacted: high-entropy value]\n'
+    printf 'gateway https://[masked-host]/api-health answered 200\n'
+    printf 'DEV_LOGIN_SECRET is derived per launch and never emitted\n'
+    # The sandbox runs Next.js behind nginx and item 2 captures its logs, so
+    # these four shapes arrive by the hundred on an ordinary healthy run.
+    printf 'Authorization: Bearer %s\n' '[redacted: credential]'
+    printf 'set-cookie: header name is WORKOS_COOKIE_NAME\n'
+    printf 'the Cookie: header is masked by the redactor\n'
+    printf 'integrity sha512-%s\n' 'Kk8vLKlPuBHDMTIni6MRr4wGuMk2mFaBGMLnotarealintegrityvalue0123456789'
+    printf 'webpack asset main.%s.js\n' '9c2e4f8a1b7d60359c2e4f8a1b7d6035ab'
+  } >"$fixtures/benign.log"
+
+  report="$tmp/leak-report.txt"
+  leak_scan "$fixtures" "$report"
+  for rule in dsn_password encoded_dsn_password url_userinfo provider_token slack_token \
+    aws_access_key jwt query_credential credential_header secret_assignment \
+    denied_name_assignment dev_login_url minted_object_store_key high_entropy; do
+    # The rule name goes LAST on the line. `dev_login_url` followed by a space
+    # and a letter is itself a match for the `dev_login_url` rule, so a
+    # transcript that named the rule mid-sentence failed the run's own leak
+    # scan — item 8 writes this transcript into the results directory, and item
+    # 8 is in the default `all` selector, so no default run could ever be green.
+    if grep -q "RULE=$rule " "$report"; then
+      selftest_ok "leak rule fired on its fixture: $rule"
+    else
+      selftest_fail "leak rule did not fire on its fixture: $rule"
+    fi
+  done
+  if grep -q 'RULE=dsn_password .*marker-mixed.log' "$report"; then
+    selftest_ok "a redaction marker suppresses only what it replaced, not the rest of the line"
+  else
+    selftest_fail "a redaction marker on the line hid an unmasked DSN password from the scanner"
+  fi
+  if grep -q 'benign.log' "$report"; then
+    printf 'SELFTEST detail: unexpected findings in the benign fixture:\n'
+    grep 'benign.log' "$report" | sed 's/^/  /'
+    selftest_fail "the benign fixture produced findings; the scanner cries wolf"
+  else
+    selftest_ok "no finding in the benign fixture: git sha, digests, redaction markers, bare env names, header prose, an integrity hash and a content-hashed asset are all clean"
+  fi
+  if [ "$ENTROPY_COLLATERAL" -ge 3 ]; then
+    selftest_ok "entropy collateral counted separately ($ENTROPY_COLLATERAL values), consistent with the redactor's documented trade"
+  else
+    selftest_fail "expected the hex digests to be counted as entropy collateral, saw $ENTROPY_COLLATERAL"
+  fi
+
+  # --- --dry-run against a synthetic worktree ----------------------------
+  mkdir -p "$tmp/wt/scripts"
+  printf 'version: 1\n' >"$tmp/wt/repobox.workspace.yml"
+  printf '#!/bin/sh\n' >"$tmp/wt/scripts/modal_neura_start.sh"
+  printf 'd5cad805b8e5e57f742d300f6177e34540e105ca\n' >"$tmp/wt/.repobox-pin"
+  local candidate=""
+  for candidate in "$BINARY" "${CARGO_TARGET_DIR:-$REPOBOX_ROOT/target}/debug/repobox" "$(type -P repobox)"; do
+    [ -n "$candidate" ] && [ -x "$candidate" ] &&
+      "$candidate" stack --help >/dev/null 2>&1 </dev/null && break
+    candidate=""
+  done
+  if [ -n "$candidate" ]; then
+    if "$0" --dry-run --env-prefix gd-selftest --results-dir "$tmp/plan" \
+      --binary "$candidate" "$tmp/wt" >"$tmp/plan.txt" 2>&1; then
+      selftest_ok "--dry-run validated a synthetic worktree and executed nothing"
+    else
+      printf 'SELFTEST detail:\n'; sed 's/^/  /' "$tmp/plan.txt"
+      selftest_fail "--dry-run against a synthetic worktree failed"
+    fi
+    if grep -q '^PLAN ITEM=' "$tmp/plan.txt"; then
+      selftest_ok "--dry-run emitted per-item PLAN lines"
+    else
+      selftest_fail "--dry-run emitted no PLAN lines"
+    fi
+  else
+    selftest_skip "no stack-capable repobox binary available, so the --dry-run leg did not run"
+  fi
+
+  # --- argument validation ------------------------------------------------
+  # These do not need a stack-capable binary: every one of them is rejected
+  # before `resolve_binary` runs, which is itself the contract — an argument
+  # error must be an argument error, not a report about the binary that would
+  # have run. Each must exit 2, the documented usage-error code.
+  local argv rc
+  while IFS='|' read -r argv rule; do
+    [ -n "$argv" ] || continue
+    argv=${argv//%WT%/$tmp\/wt}
+    argv=${argv//%TMP%/$tmp}
+    rc=0
+    # shellcheck disable=SC2086 # the argument list is deliberately re-split
+    "$0" --dry-run $argv >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 2 ]; then
+      selftest_ok "rejected with the documented exit 2: $rule"
+    elif [ "$rc" -eq 0 ]; then
+      selftest_fail "accepted a usage error it documents as exit 2: $rule"
+    else
+      selftest_fail "rejected with exit $rc, not the documented 2: $rule"
+    fi
+  done <<'CASES'
+--env-prefix NotValid %WT%|an invalid --env-prefix
+--env-prefix main %WT%|a reserved base environment name
+--env-prefix|a --env-prefix with no value
+--env-prefix gd-selftest --phase 99 %WT%|an unknown --phase token
+--env-prefix gd-selftest --phase|a --phase with no value
+--env-prefix gd-selftest --prune-older-than always %WT%|a --prune-older-than that is not a duration
+--env-prefix gd-selftest --binary /tmp %WT%|a --binary that is a directory, not a file
+--env-prefix gd-selftest %WT% %WT%|the same worktree named twice
+--env-prefix gd-selftest %TMP%|a worktree with no repobox.workspace.yml
+CASES
+
+  rm -rf "$tmp"
+  if [ "$SELFTEST_FAILURES" -ne 0 ]; then
+    printf 'SELFTEST: %s check(s) failed, %s skipped\n' "$SELFTEST_FAILURES" "$SELFTEST_SKIPS"
+    return 1
+  fi
+  if [ "$SELFTEST_SKIPS" -ne 0 ]; then
+    printf 'SELFTEST: no check failed, but %s did not run — this is not a pass\n' "$SELFTEST_SKIPS"
+    return 3
+  fi
+  printf 'SELFTEST: all checks passed\n'
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# --dry-run: validate arguments, preflights and per-item preconditions, print
+# the plan, execute no phase. The only binary invocations here are
+# `--version --json` and `stack prune --help`: read-only, no network, no state,
+# and they are what makes the plan's feature detection honest rather than
+# hopeful.
+# ---------------------------------------------------------------------------
+
+plan() { # plan <item> <would> <reason>
+  emit "PLAN ITEM=$1 WOULD=$2 REASON=$(oneline "$3")"
+}
+
+dry_run_plan() {
+  local reason extras=$((${#WORKTREES[@]} - 1)) concurrent doc
+
+  note "binary $BINARY${BINARY_SHA:+ (git ${BINARY_SHA})}"
+  note "primary worktree $PRIMARY_WORKTREE${PIN_SHA:+, pinned to ${PIN_SHA:0:12}}"
+  note "extra worktrees: $extras; env prefix: $ENV_PREFIX; results: $RESULTS_DIR"
+  note "budgets: ready ${READY_BUDGET_SECONDS}s, exited ${EXITED_BUDGET_SECONDS}s, follow ${FOLLOW_SECONDS}s"
+  note "feature hosted reap: $FEATURE_HOSTED_REAP ($FEATURE_HOSTED_REAP_WHY)"
+  note "feature hosted exec: $FEATURE_HOSTED_EXEC ($FEATURE_HOSTED_EXEC_WHY)"
+
+  if phase_selected 1; then
+    if reason=$(phase_1_preflight); then
+      plan 1 RUN "would launch $(env_name primary) from the primary worktree and time it against ${READY_BUDGET_SECONDS}s"
+    else
+      plan 1 SKIPPED "$reason"
+    fi
+  fi
+  if phase_selected 2; then
+    case "$AUTH_MODE" in
+      off) plan 2 RUN "status, url and logs only; the authed leg is off by request" ;;
+      host) if env_present DEV_LOGIN_SECRET; then
+              plan 2 RUN "host-side authed leg, secret read from DEV_LOGIN_SECRET by name"
+            else
+              plan 2 RUN "status, url and logs would run; the authed leg would be SKIPPED (DEV_LOGIN_SECRET absent)"
+            fi ;;
+      sandbox) plan 2 RUN "in-sandbox authed leg, gated on ADR 0001 PR7 exec at run time" ;;
+      auto) if env_present DEV_LOGIN_SECRET; then
+              plan 2 RUN "authed leg would take the host lane (DEV_LOGIN_SECRET present by name)"
+            else
+              plan 2 RUN "authed leg would take the sandbox lane if exec is present, else SKIPPED"
+            fi ;;
+    esac
+  fi
+  if phase_selected 3; then
+    plan 3 RUN "exec is probed behaviourally against the live sandbox; a refusal code SKIPs the item"
+  fi
+  if phase_selected 4; then
+    concurrent=$((extras + 1))
+    if [ "$concurrent" -ge 3 ]; then
+      plan 4 RUN "$concurrent concurrent stacks from distinct worktrees"
+    else
+      plan 4 SKIPPED "only $concurrent distinct worktrees; item 4 needs 3"
+    fi
+  fi
+  if phase_selected 5; then
+    if command -v uv >/dev/null 2>&1; then
+      plan 5 RUN "would terminate the recorded sandbox through the Modal SDK and time the flip to exited"
+    else
+      plan 5 SKIPPED "uv is not on PATH, so the out-of-band terminate cannot run"
+    fi
+  fi
+  if phase_selected 6; then
+    if [ "$FEATURE_HOSTED_REAP" = present ]; then
+      plan 6 RUN "clean teardown, orphan audit, and a reap proof at --older-than $PRUNE_OLDER_THAN"
+    else
+      plan 6 RUN "clean teardown and orphan audit; the reap proof would be SKIPPED ($FEATURE_HOSTED_REAP_WHY)"
+    fi
+  fi
+  if phase_selected 7; then
+    if doc=$(resolve_adoption_doc); then
+      plan 7 RUN "adoption smoke and pin identity against ${doc#"$PRIMARY_WORKTREE"/}"
+    else
+      plan 7 SKIPPED "no adoption doc found in the primary worktree"
+    fi
+  fi
+  if phase_selected 8; then
+    plan 8 RUN "offline self-test of the verdict grammar, the leak scanner and this dry-run path"
+  fi
+  note "dry run complete; nothing was launched, mutated or torn down"
+}
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+
+SELFTEST_FAILURES=0
+SELFTEST_SKIPS=0
+SELFTEST_TMP=""
+
+main() {
+  parse_args "$@"
+
+  if [ "$SELF_TEST" -eq 1 ]; then
+    self_test
+    return $?
+  fi
+
+  preflight_common
+  normalize_phases "$PHASE_SELECTOR"
+
+  mkdir -p "$RESULTS_DIR/capture"
+  VERDICT_FILE="$RESULTS_DIR/verdicts.txt"
+  METRIC_FILE="$RESULTS_DIR/metrics.tsv"
+  : >"$VERDICT_FILE"
+  : >"$METRIC_FILE"
+  : >"$RESULTS_DIR/launched-sandboxes.txt"
+  {
+    printf 'started_utc\t%s\n' "$(date -u +%FT%TZ)"
+    printf 'binary\t%s\n' "$BINARY"
+    printf 'env_prefix\t%s\n' "$ENV_PREFIX"
+    printf 'phases\t%s\n' "$PHASES"
+    printf 'ready_budget_seconds\t%s\n' "$READY_BUDGET_SECONDS"
+    printf 'host_id\t%s\n' "$(compute_host_id)"
+    printf 'worktree_count\t%s\n' "${#WORKTREES[@]}"
+  } >"$RESULTS_DIR/run.tsv"
+
+  read_identity
+  if [ -n "$PIN_SHA" ] && [ -n "$BINARY_SHA" ] && [ "${PIN_SHA:0:${#BINARY_SHA}}" != "$BINARY_SHA" ]; then
+    note "binary $BINARY_SHA is NOT the consuming repo's pinned ${PIN_SHA:0:12}; every measurement below describes a different build (item 7 records this as a failure)"
+  fi
+  probe_hosted_reap
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    dry_run_plan
+    return 0
+  fi
+
+  phase_selected 1 && phase_1
+  phase_selected 2 && phase_2
+  phase_selected 3 && phase_3
+  phase_selected 4 && phase_4
+  phase_selected 5 && phase_5
+  phase_selected 6 && phase_6
+  phase_selected 7 && phase_7
+  if phase_selected 8; then
+    local selftest_rc=0
+    item_begin
+    ( self_test >"$RESULTS_DIR/capture/self-test.txt" 2>&1 ) || selftest_rc=$?
+    case "$selftest_rc" in
+      0) item_check 8 self_test PASS "the gate's own machinery self-tested clean" ;;
+      3) item_check 8 self_test SKIPPED "the self-test skipped a leg, so it proved less than it claims; see capture/self-test.txt" ;;
+      *) item_check 8 self_test FAIL "the gate's own self-test failed; see capture/self-test.txt" ;;
+    esac
+    # `[ -f "$REPOBOX_ROOT/scripts/golden-dogfood.sh" ]` tests for the file
+    # currently executing, which is true by construction. The claim is that the
+    # gate is *committed*, so ask git, which is the only thing that knows.
+    if git -C "$REPOBOX_ROOT" ls-files --error-unmatch \
+      scripts/golden-dogfood.sh docs/golden-dogfood.md >/dev/null 2>&1; then
+      item_check 8 committed PASS "git tracks both scripts/golden-dogfood.sh and docs/golden-dogfood.md in this checkout"
+    elif ! git -C "$REPOBOX_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+      item_check 8 committed SKIPPED "this checkout is not a git repository, so whether the gate is committed cannot be read here"
+    else
+      item_check 8 committed FAIL "git does not track the gate alongside its runbook"
+    fi
+    item_end 8 "the gate is committed, and repeatable enough to test itself"
+  fi
+
+  # Teardown before the scan, so the teardown's own output is scanned too.
+  drain_run_cleanup
+
+  leak_scan "$RESULTS_DIR" "$RESULTS_DIR/leak-scan.txt"
+  metric intervention_count "$INTERVENTIONS"
+  metric credential_shaped_strings "$LEAK_COUNT"
+  metric entropy_collateral "$ENTROPY_COLLATERAL"
+
+  if [ "$INTERVENTIONS" -ne 0 ]; then
+    verdict 0 FAIL "the run needed $INTERVENTIONS operator intervention(s); the goal statement requires zero"
+  fi
+  if [ "$LEAK_COUNT" -ne 0 ]; then
+    verdict 0 FAIL "$LEAK_COUNT credential-shaped string(s) in this run's captured output; see leak-scan.txt"
+  fi
+
+  if [ "$SKIPPED_ITEMS" -ne 0 ] && [ "$REQUIRE_PASS" -eq 0 ]; then
+    note "$SKIPPED_ITEMS item(s) were SKIPPED: this run's exit status says nothing was false, not that everything was proven. Pass --require-pass to make an unproven claim a failed run."
+  fi
+
+  emit "SUMMARY PASS=$PASSED_ITEMS FAIL=$FAILED_ITEMS SKIPPED=$SKIPPED_ITEMS LEAKS=$LEAK_COUNT INTERVENTIONS=$INTERVENTIONS RESULTS=$RESULTS_DIR"
+  [ "$FAILED_ITEMS" -eq 0 ] || return 1
+  if [ "$REQUIRE_PASS" -eq 1 ] && [ "$SKIPPED_ITEMS" -ne 0 ]; then
+    return 1
+  fi
+  return 0
+}
+
+main "$@"
