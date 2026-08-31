@@ -29,8 +29,30 @@ const DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 10;
 /// A liveness check is a sidecar round trip (`uv run --with modal`), which is
 /// far dearer than an HTTP probe, so it is rate-limited rather than run on
 /// every attempt — but the *first* not-ready attempt always checks, which is
-/// what turns the audit's four-minute corpse probe into a fail-fast.
+/// what turns the audit's four-minute corpse probe into a fail-fast. The one
+/// exception is a leg left with less than [`LIVENESS_TIMEOUT_GRACE_MILLIS`],
+/// which has no time to hand a probe at all.
 const DEFAULT_LIVENESS_INTERVAL_MILLIS: u64 = 30_000;
+/// Ceiling on one liveness poll made *inside* the readiness loop.
+///
+/// A poll is a sidecar round trip, and the sidecar's ordinary control-plane
+/// deadline is 300s. Awaiting that from inside the gate is what let a poll
+/// begun near the readiness deadline run minutes past the budget `stack up`
+/// promised, and it blinds the HTTP leg for the whole time it runs. A minute is
+/// far under the control deadline and still long enough for a cold
+/// `uv run --with modal` resolve to answer, so the corpse fail-fast keeps its
+/// teeth. The budget that is left bounds it again, always.
+const DEFAULT_LIVENESS_TIMEOUT_MILLIS: u64 = 60_000;
+/// How far ahead of the loop's own backstop a probe is asked to finish, so a
+/// probe that honours its deadline reports its own verdict — and emits its own
+/// `hosted_liveness` event — instead of racing the backstop that would drop it.
+///
+/// It doubles as the floor on spending a poll at all: with less than this left,
+/// the probe's own deadline would be zero, and asking for an observation while
+/// handing over no time to make it is not asking. The gate leaves it unmade and
+/// the timeout says so. Deliberately small — the audit's fail-fast has to keep
+/// working for the short budgets CI sets, not only for the 45-minute default.
+const LIVENESS_TIMEOUT_GRACE_MILLIS: u64 = 250;
 
 const BUDGET_ENV: &str = "REPOBOX_HOSTED_READY_TIMEOUT_SECONDS";
 const INTERVAL_ENV: &str = "REPOBOX_HOSTED_READY_INTERVAL_MILLIS";
@@ -84,8 +106,13 @@ pub struct ReadyBudget {
     pub interval: Duration,
     pub request_timeout: Duration,
     /// Minimum spacing between control-plane liveness polls. The first
-    /// not-ready attempt always polls regardless of this.
+    /// not-ready attempt always polls regardless of this, provided the leg has
+    /// budget left to spend on one.
     pub liveness_interval: Duration,
+    /// Ceiling on one liveness poll. The bound a poll actually runs under is
+    /// the smaller of this and the budget still left, so no poll can outlive
+    /// the gate that started it.
+    pub liveness_timeout: Duration,
 }
 
 impl Default for ReadyBudget {
@@ -97,6 +124,7 @@ impl Default for ReadyBudget {
             interval: Duration::from_millis(DEFAULT_POLL_INTERVAL_MILLIS),
             request_timeout: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECONDS),
             liveness_interval: Duration::from_millis(DEFAULT_LIVENESS_INTERVAL_MILLIS),
+            liveness_timeout: Duration::from_millis(DEFAULT_LIVENESS_TIMEOUT_MILLIS),
         }
     }
 }
@@ -271,9 +299,37 @@ fn describe_exit_code(exit_code: Option<i64>) -> String {
 /// Implementations never fail: an observation that cannot be made is
 /// [`Liveness::Unknown`], because a failed poll is not evidence of death and
 /// tearing a launch down on one would be worse than the bug this fixes.
+///
+/// `deadline` is how long the caller can afford to wait — never the
+/// implementation's own idea of a control-plane timeout. An implementation that
+/// overruns it is bounded by the caller anyway ([`observe_within`]); honouring
+/// it is what lets the implementation report — and stream — its own verdict
+/// instead of being dropped mid-flight.
 #[async_trait]
 pub trait LivenessProbe: Sync {
-    async fn observe(&self) -> Liveness;
+    async fn observe(&self, deadline: Duration) -> Liveness;
+}
+
+/// One liveness observation under a hard bound.
+///
+/// Two layers, deliberately. The probe is *handed* the bound so the real one
+/// can kill its sidecar and report its own `unknown`, and the call is *also*
+/// wrapped, because the trait is public and the gate's promise about its budget
+/// cannot rest on an implementation honouring what it was told. The probe's
+/// share is a quarter-second shorter than the backstop so the two do not race
+/// for the same instant. An observation that did not finish is
+/// [`Liveness::Unknown`]: it proves neither life nor death, which is exactly
+/// what not finishing means.
+async fn observe_within(probe: &dyn LivenessProbe, bound: Duration) -> Liveness {
+    let deadline = bound.saturating_sub(Duration::from_millis(LIVENESS_TIMEOUT_GRACE_MILLIS));
+    (tokio::time::timeout(bound, probe.observe(deadline)).await).unwrap_or_else(|_| {
+        Liveness::Unknown {
+            reason: format!(
+                "the control-plane poll did not answer within the {}ms the readiness budget allowed",
+                bound.as_millis()
+            ),
+        }
+    })
 }
 
 /// Whether a probe class means the leg is serving.
@@ -360,6 +416,11 @@ pub fn health_url(origin: &str, path: &str) -> String {
 /// audit's live P0 kept probing a corpse's gateway for four minutes after its
 /// entrypoint had died. A liveness observation that fails is never treated as
 /// death; it is remembered so the timeout message can say so.
+///
+/// Each poll runs under `min(budget.liveness_timeout, remaining budget)`, so
+/// the leg returns inside `budget.budget` whatever the control plane does. A
+/// remainder too short to ask in ends the gate on the timeout path with the
+/// liveness it had actually observed — never with a guess.
 pub async fn wait_until_ready<F>(
     probe: &ReadinessProbe,
     leg: ReadyLeg,
@@ -387,10 +448,21 @@ where
         if let Some(liveness) = liveness
             && observed_at.is_none_or(|last| last.elapsed() >= budget.liveness_interval)
         {
-            observed = liveness.observe().await;
-            observed_at = Some(tokio::time::Instant::now());
-            if let Liveness::Exited { exit_code } = observed {
-                return Err(sandbox_exited(leg, attempt, &class, exit_code));
+            // Every in-loop poll is bounded by what is left of this leg's
+            // budget, never by the sidecar's own control-plane deadline: a poll
+            // begun near the deadline under that deadline could hold the gate
+            // for minutes after the budget it promised had run out. Too little
+            // left to ask is not a licence to guess — the observation is left
+            // unmade and the timeout below says so.
+            let bound = budget
+                .liveness_timeout
+                .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            if bound > Duration::from_millis(LIVENESS_TIMEOUT_GRACE_MILLIS) {
+                observed = observe_within(liveness, bound).await;
+                observed_at = Some(tokio::time::Instant::now());
+                if let Liveness::Exited { exit_code } = observed {
+                    return Err(sandbox_exited(leg, attempt, &class, exit_code));
+                }
             }
         }
         let now = tokio::time::Instant::now();

@@ -664,6 +664,18 @@ fn hosted_liveness_is_documented_as_distinct_from_readiness() {
         ),
         "status must document that an exited sandbox is unhealthy, not starting"
     );
+    // The gate's half of the same arithmetic. A poll awaited under the
+    // sidecar's 300s control deadline could push `stack up` minutes past the
+    // budget it promised, so the bound is part of the contract, not an
+    // implementation detail.
+    assert!(
+        flowed.contains("A poll can never outlive the readiness budget that started it"),
+        "the contract must promise that a liveness poll cannot overshoot the readiness budget"
+    );
+    assert!(
+        flowed.contains("the smaller of a 60s ceiling and the budget still left"),
+        "the gate's liveness bound must be stated, not merely asserted to exist"
+    );
     // The cost of the poll, quantified. "dearer than the HTTP probe" is not a
     // budget; a read surface has to name its ceiling.
     assert!(
