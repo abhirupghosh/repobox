@@ -513,3 +513,63 @@ fn a_machine_with_no_hosted_records_still_gets_the_xata_refusal() {
     let error: Value = serde_json::from_slice(&output.stderr).expect("JSON error envelope");
     assert_eq!(error["error"]["code"], "workspace_branch_xata_invalid");
 }
+
+/// The field lists in `docs/agent-contract.md` are parsed and compared against
+/// what `stack prune` really emits.
+///
+/// A substring pin in `contract_docs.rs` proves the contract *says* something;
+/// this proves the contract says what the product *does*. Without it, both
+/// event payloads could drift a field at a time and every doc test would still
+/// pass.
+#[test]
+fn the_documented_event_shapes_are_the_shapes_prune_emits() {
+    let fixture = Fixture::new();
+    let record = fixture.seed("expired", -Duration::hours(1), Some("sb-proven"));
+    let reference = fixture.lock(&fixture.path().join("worktree"));
+    Fixture::attach_lock(&record, &reference);
+
+    let output = fixture.prune("proven", &["--yes"]);
+    assert!(output.status.success());
+    let stream = stream(&output);
+
+    for event in ["hosted_reap_planned", "hosted_reaped"] {
+        let emitted = events(&stream, event);
+        let emitted = emitted
+            .first()
+            .unwrap_or_else(|| panic!("{event} must be emitted"))
+            .as_object()
+            .expect("event data is an object")
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        // `serde_json` maps are ordered, so both sides are compared sorted:
+        // this pins the field *set*, which is what an agent reads.
+        let mut documented = documented_fields(event);
+        documented.sort();
+        assert_eq!(
+            documented, emitted,
+            "the agent contract's field list for {event} must be exactly the set prune emits"
+        );
+    }
+}
+
+/// The `{a, b, c}` field list the agent contract documents for one event.
+fn documented_fields(event: &str) -> Vec<String> {
+    let contract = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/agent-contract.md"),
+    )
+    .expect("agent contract");
+    let marker = format!("`{event}` data is `{{");
+    let start = contract
+        .find(&marker)
+        .unwrap_or_else(|| panic!("the agent contract must document {event}'s data shape"))
+        + marker.len();
+    let end = start
+        + contract[start..]
+            .find("}`")
+            .expect("the documented field list must be closed");
+    contract[start..end]
+        .split(',')
+        .map(|field| field.trim().to_owned())
+        .collect()
+}
