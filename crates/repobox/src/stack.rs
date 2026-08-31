@@ -1653,12 +1653,13 @@ async fn terminate_hosted_modal_stub(
             }),
         )?;
     }
+    // Read the filesystem back rather than trusting the teardown's own report:
+    // `held` is the state an agent will act on next.
+    let lock_still_held = termination.is_some() && runtime.checkout_lock_held();
     if termination.is_some() {
-        // Read the filesystem back rather than trusting the teardown's own
-        // report: `held` is the state an agent will act on next.
         output.stream(
             "hosted_checkout_lock",
-            &serde_json::json!({ "held": runtime.checkout_lock_held() }),
+            &serde_json::json!({ "held": lock_still_held }),
         )?;
     }
     output.mutation(
@@ -1676,6 +1677,12 @@ async fn terminate_hosted_modal_stub(
             // No record existed: say so rather than claim a termination that
             // never happened.
             "hosted Modal checkout lock released; no launch record remained to terminate"
+        } else if terminated == 0 && lock_still_held {
+            // The only way to get here is a lock this teardown was not allowed
+            // to clear: its owning environment could not be read. Claiming a
+            // termination would send the agent to `stack up`, which the lock
+            // still refuses.
+            "hosted Modal checkout lock kept: its owning environment could not be read, so re-run with --force to clear it"
         } else {
             "hosted Modal sandbox terminated"
         },
@@ -9542,7 +9549,11 @@ pub(crate) async fn dispatch_with_workspace_branch(
             // lock this environment owns counts: a `down` on some other
             // environment must not free a live launch's checkout (ADR 0001:413).
             let hosted = hosted_modal_runtime(&context, &environment);
-            let hosted_present = hosted.has_records()? || hosted.checkout_lock_owned_here();
+            // A lock whose owner cannot be read counts as present so `--force`
+            // can reach it; the release itself still refuses without `--force`.
+            let hosted_present = hosted.has_records()?
+                || hosted.checkout_lock_owned_here()
+                || hosted.checkout_lock_owner_unknown();
             if hosted_present {
                 terminate_hosted_modal_stub(cli, output, &context, &environment, args.force)
                     .await?;
