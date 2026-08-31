@@ -437,11 +437,32 @@ fn hosted_readiness_events_are_documented_with_the_000_502_200_rule() {
 }
 
 #[test]
-fn hosted_read_surfaces_are_documented_including_detach_readiness() {
+fn the_contract_denies_that_detach_skips_the_hosted_readiness_gate() {
+    let contract = agent_contract();
+    assert!(
+        contract.contains("`--detach` does **not** skip the gate"),
+        "the contract must state that --detach cannot opt out of the readiness gate"
+    );
+    assert!(
+        contract.contains("`REPOBOX_HOSTED_SKIP_READY=1`"),
+        "the one readiness opt-out must be named"
+    );
+    assert!(
+        contract.contains("`REPOBOX_HOSTED_STATUS_PROBE=0`"),
+        "the status probe's cost and its opt-out must be documented"
+    );
+    assert!(
+        contract.contains("`stack exec`"),
+        "hosted `stack exec` must be documented as refused, not silently host-run"
+    );
+}
+
+#[test]
+fn hosted_read_surfaces_are_documented_including_the_readiness_opt_out() {
     let contract = agent_contract();
     assert!(
         contract.contains("`runtime.readiness: \"not_checked\"`"),
-        "--detach must be documented as reporting not_checked readiness"
+        "an opted-out gate must be documented as reporting not_checked readiness"
     );
     assert!(
         contract.contains(
