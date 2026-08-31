@@ -100,6 +100,17 @@ async fn invoke_inner(
     secret_file: Option<&Path>,
     sink: Option<StreamSink<'_>>,
 ) -> Result<serde_json::Value> {
+    invoke_uncorrected(verb, request, secret_file, sink)
+        .await
+        .map_err(|error| retarget_suggestion(error, verb))
+}
+
+async fn invoke_uncorrected(
+    verb: &str,
+    request: &serde_json::Value,
+    secret_file: Option<&Path>,
+    sink: Option<StreamSink<'_>>,
+) -> Result<serde_json::Value> {
     let payload = serde_json::to_vec(request).map_err(|error| {
         RepoboxError::new(
             ErrorKind::Runtime,
@@ -121,6 +132,24 @@ async fn invoke_inner(
         let _ = std::fs::remove_file(path);
     }
     result
+}
+
+/// Re-aim a sidecar failure's recovery guidance at the verb that raised it.
+///
+/// `exec` shares `hosted_sidecar_timeout`, `hosted_sidecar_failed`, and
+/// `hosted_sdk_unavailable` with `create`, whose catalog suggestions tell an
+/// agent to clear the record a failed launch left behind and retry the launch.
+/// A failed `exec` leaves nothing behind — the sandbox it ran in is live and
+/// still recorded — so that advice destroys a working stack and then loops into
+/// `hosted_stack_active`. One choke point, so no error site can forget.
+fn retarget_suggestion(error: RepoboxError, verb: &str) -> RepoboxError {
+    if verb != "exec" {
+        return error;
+    }
+    match StackErrorCode::from_code(&error.code).and_then(StackErrorCode::exec_suggestion) {
+        Some(suggestion) => error.with_suggestion(suggestion),
+        None => error,
+    }
 }
 
 /// The operator override, or `default` when it is absent, non-numeric, or zero.

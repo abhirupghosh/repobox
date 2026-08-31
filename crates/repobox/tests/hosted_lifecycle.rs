@@ -1005,9 +1005,40 @@ fn hosted_exec_without_a_returncode_fails_instead_of_reporting_success() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
-    assert_eq!(
-        error_envelope(&output)["error"]["code"],
-        "hosted_sidecar_failed"
+    let error = error_envelope(&output);
+    assert_eq!(error["error"]["code"], "hosted_sidecar_failed");
+    assert_exec_failure_spares_the_sandbox(&error);
+}
+
+/// The suggestion is the field an agent acts on, and the three sidecar codes
+/// `exec` shares with `stack up` carry launch text: "clear the record the
+/// failed launch left behind, then retry the launch". A failed `exec` leaves
+/// nothing behind — the sandbox is live and still recorded — so that advice
+/// destroys a working stack and then loops into `hosted_stack_active`, which is
+/// the guaranteed-failure class the hosted audit raised.
+fn assert_exec_failure_spares_the_sandbox(error: &Value) {
+    let suggestion = error["error"]["suggestion"]
+        .as_str()
+        .expect("every catalog error carries a suggestion");
+    assert!(
+        suggestion.contains("do not run `repobox stack down`"),
+        "an exec failure must tell an agent not to destroy the live sandbox: {suggestion}"
+    );
+    assert!(
+        !suggestion.contains("stack down --force"),
+        "an exec failure must not send an agent to destroy the live sandbox: {suggestion}"
+    );
+    assert!(
+        !suggestion.contains("repobox stack up"),
+        "an exec failure must not loop an agent into hosted_stack_active: {suggestion}"
+    );
+    assert!(
+        suggestion.contains("repobox stack exec"),
+        "an exec failure must name the command to re-run: {suggestion}"
+    );
+    assert!(
+        suggestion.contains("still running and still recorded"),
+        "an exec failure must say the sandbox survived it: {suggestion}"
     );
 }
 
@@ -1108,6 +1139,27 @@ fn hosted_exec_honours_the_sidecar_deadline() {
             .contains("`exec`"),
         "the timeout must name the verb that hung: {error}"
     );
+    assert_exec_failure_spares_the_sandbox(&error);
+}
+
+/// The sidecar itself never started: uv, Python, or the script is missing. The
+/// envelope is `hosted_sdk_unavailable`, and its launch suggestion is the third
+/// one that would have an agent tear down a healthy sandbox.
+#[test]
+fn hosted_exec_without_a_sidecar_still_spares_the_sandbox() {
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    let output = fixture
+        .command()
+        .env("REPOBOX_MODAL_SIDECAR", "/nonexistent/sidecar-is-missing")
+        .args(["stack", "exec", "--json", "--no-input", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let error = error_envelope(&output);
+    assert_eq!(error["error"]["code"], "hosted_sdk_unavailable");
+    assert_exec_failure_spares_the_sandbox(&error);
 }
 
 /// `--dry-run` on a hosted stack previews and touches nothing: no sidecar, no
