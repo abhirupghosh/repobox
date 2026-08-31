@@ -607,6 +607,214 @@ fn hosted_readiness_events_are_documented_with_the_000_502_200_rule() {
     );
 }
 
+/// Readiness is not liveness. The Wave-1 gate proved the two are different
+/// facts by probing a corpse for four minutes and then reporting it as running,
+/// so the contract has to name the poll, its four states, the fail-fast, and —
+/// most importantly — that the timeout no longer asserts liveness.
+#[test]
+fn hosted_liveness_is_documented_as_distinct_from_readiness() {
+    let contract = agent_contract();
+    let flowed = contract.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        contract.contains("`hosted_liveness`"),
+        "agent contract must name the hosted_liveness event"
+    );
+    assert!(
+        contract.contains("{sandbox_id, state, exit_code}"),
+        "the liveness payload must be documented field by field"
+    );
+    assert!(
+        flowed.contains("Readiness is not liveness"),
+        "the contract must say the two are different observations"
+    );
+    for state in ["`running`", "`exited`", "`unknown`", "`not_checked`"] {
+        assert!(
+            contract.contains(state),
+            "the liveness enum must document {state}"
+        );
+    }
+    // The exact overclaim the audit caught, denied in so many words.
+    assert!(
+        flowed
+            .contains("never asserts that a sandbox is running on the strength of a gateway probe"),
+        "the contract must deny that a readiness timeout can claim liveness"
+    );
+    assert!(
+        flowed.contains(
+            "a death the provider reported without a code stays `null` rather than becoming `0`"
+        ),
+        "an unreported exit code must be documented as null, not zero"
+    );
+    assert!(
+        contract.contains("`REPOBOX_HOSTED_LIVENESS_INTERVAL_MILLIS`"),
+        "the liveness poll cadence control must be named"
+    );
+    assert!(
+        contract.contains("`hosted_sandbox_exited`"),
+        "the fail-fast refusal must be named in the prose, not only the table"
+    );
+    // The read-surface half.
+    assert!(
+        flowed.contains("additive `liveness` object"),
+        "stack status must document its liveness key"
+    );
+    assert!(
+        flowed.contains(
+            "A sandbox whose `liveness.state` is `exited` reports `health_state: unhealthy`"
+        ),
+        "status must document that an exited sandbox is unhealthy, not starting"
+    );
+    // The gate's half of the same arithmetic. A poll awaited under the
+    // sidecar's 300s control deadline could push `stack up` minutes past the
+    // budget it promised, so the bound is part of the contract, not an
+    // implementation detail.
+    assert!(
+        flowed.contains("A poll can never outlive the readiness budget that started it"),
+        "the contract must promise that a liveness poll cannot overshoot the readiness budget"
+    );
+    assert!(
+        flowed.contains("the smaller of a 60s ceiling and the budget still left"),
+        "the gate's liveness bound must be stated, not merely asserted to exist"
+    );
+    // The cost of the poll, quantified. "dearer than the HTTP probe" is not a
+    // budget; a read surface has to name its ceiling.
+    assert!(
+        flowed.contains("the poll runs under a 15s ceiling of its own"),
+        "the status liveness poll's ceiling must be documented next to the 10s HTTP figure"
+    );
+    assert!(
+        flowed.contains(
+            "the worst case for a hosted `stack status` is one 10s HTTP request timeout plus one 15s poll"
+        ),
+        "the worst case for a hosted stack status must be stated"
+    );
+}
+
+/// ADR 0001 PR5. The pins here assert the **live** behaviour — the source
+/// vocabulary, the redaction guarantee, the honest EOF, and the follow-cancel
+/// semantics — rather than the absence of the "lands in Wave 2" prose, which
+/// deleting the feature would also satisfy.
+#[test]
+fn hosted_log_streaming_is_documented_end_to_end() {
+    let contract = agent_contract();
+    let flowed = contract.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        contract.contains("### Hosted stack logs"),
+        "the contract must have a hosted logs section"
+    );
+    assert!(
+        contract.contains("/tmp/neura-logs/"),
+        "the certified log surface must be named"
+    );
+    // The design choice the ADR made, stated where an agent will read it.
+    assert!(
+        flowed.contains("It does **not** read the sandbox's entrypoint stdout"),
+        "the rejected alternative must be documented, not implied"
+    );
+    // Every source an agent may pass, and the alias table.
+    for (source, _) in repobox_runtime_modal::HOSTED_LOG_SOURCES {
+        assert!(
+            contract.contains(&format!("`{source}`")),
+            "the hosted log source `{source}` must be documented"
+        );
+    }
+    assert!(
+        flowed.contains("`web` -> `frontend`"),
+        "the binding alias table must be documented"
+    );
+    // Events, field by field.
+    assert!(contract.contains("`hosted_log_source`"));
+    assert!(
+        contract.contains("{binding, source, path, tail, follow, sandbox_id}"),
+        "the hosted_log_source payload must be documented field by field"
+    );
+    assert!(contract.contains("`hosted_log`"));
+    assert!(
+        flowed.contains("`hosted_log` stays `{binding, stream, line}` per line"),
+        "the per-line payload must be documented"
+    );
+    assert!(contract.contains("`hosted_log_eof`"));
+    assert!(
+        contract.contains("{binding, source, lines, stream_errors, exit_code, reason}"),
+        "the hosted_log_eof payload must be documented field by field"
+    );
+    assert!(
+        flowed.contains("`hosted_log` also carries an additive `source`"),
+        "the joinable key between the two log events must be documented"
+    );
+    // The redaction guarantee, stated as a guarantee.
+    assert!(
+        flowed.contains("**Every line is redacted**, by name-adjacency and by shape"),
+        "the redaction claim must be explicit and say how it works"
+    );
+    assert!(
+        flowed.contains("[redacted: line named a secret]"),
+        "the whole-line replacement must be documented verbatim"
+    );
+    // …and the limit of it, in the same place. A guarantee stated without its
+    // boundary is the failure this pin exists to stop: the shape redactor
+    // cannot see a credential it was never handed the value of.
+    assert!(
+        flowed.contains("This is a *shape* redactor, not a literal-value one"),
+        "the redaction guarantee must state what it does not cover"
+    );
+    assert!(
+        flowed.contains("any bare 32+ character alphanumeric value"),
+        "the rule that catches the launcher's own generated credentials must be documented"
+    );
+    assert!(
+        flowed.contains("Merely *naming* a secret does not delete a line"),
+        "the contract must say the supervisor's own diagnostics survive"
+    );
+    // Honest EOF.
+    assert!(
+        flowed.contains("it is `null` — not `0` — when no exit was observed"),
+        "an unobserved remote exit must be documented as null, not zero"
+    );
+    for reason in ["`remote_exit`", "`stream_ended`", "`interrupted`"] {
+        assert!(
+            contract.contains(reason),
+            "the {reason} EOF reason must be documented"
+        );
+    }
+    // Follow-cancel semantics: the ADR's constraint, in the contract.
+    assert!(
+        flowed
+            .contains("An interrupt closes the sidecar's stdin, which cancels the **remote** read"),
+        "the follow-cancel mechanism must be documented"
+    );
+    assert!(
+        contract.contains("`hosted_log_source_unknown`")
+            && contract.contains("`hosted_log_unavailable`"),
+        "both hosted log refusals must be named in the prose"
+    );
+}
+
+/// The `hosted_operation_unsupported` suggestion is pinned byte-for-byte by the
+/// error table, so it can only stop naming hosted logs as pending if the doc
+/// moves with the catalog. Guard the direction that matters: after PR5 nothing
+/// in the contract may still tell an agent hosted log streaming is unshipped.
+#[test]
+fn the_contract_no_longer_defers_hosted_logs_to_a_future_wave() {
+    let contract = agent_contract();
+    let flowed = contract.split_whitespace().collect::<Vec<_>>().join(" ");
+    for stale in [
+        "hosted log streaming lands in Wave 2",
+        "Hosted `repobox stack logs` streaming lands in Wave 2",
+        "hosted streaming, exec, and restart land in Wave 2",
+    ] {
+        assert!(
+            !flowed.contains(stale),
+            "the contract still defers hosted logs: {stale}"
+        );
+    }
+    // And the positive claim, so this pin cannot be satisfied by deletion.
+    assert!(
+        flowed.contains("`repobox stack logs` reads the sandbox's log surface"),
+        "the maturity note must say hosted logs work"
+    );
+}
+
 #[test]
 fn the_contract_denies_that_detach_skips_the_hosted_readiness_gate() {
     let contract = agent_contract();
@@ -745,26 +953,36 @@ fn hosted_exec_documents_the_limits_that_bite_an_agent() {
     );
 }
 
-/// `hosted_exec_unsupported` was removed from the catalog, so the row that
-/// said `exec` carries its own code became false. `documented == catalog`
-/// compares code *sets*, not narrative, so this drift is invisible to it —
-/// the same "the doc says something the code cannot do" class the vacuous-pin
-/// fix was aimed at.
+/// The generic refusal row outlived every verb that raised it: PR5 implemented
+/// `logs`, PR7 implemented `exec` and gave `restart` its own code, and
+/// `hosted_exec_unsupported` left the catalog entirely. `documented ==
+/// catalog` compares code *sets*, not narrative, so a row still promising that
+/// some verb refuses this way is invisible to it — the same "the doc says
+/// something the code cannot do" class the vacuous-pin fix was aimed at.
+///
+/// The code itself stays: removing a stable code is a contract break, and it
+/// remains the shape a future unshipped hosted verb would refuse in.
 #[test]
-fn the_generic_hosted_refusal_row_names_only_the_verb_that_still_raises_it() {
+fn the_generic_hosted_refusal_row_claims_no_verb_still_raises_it() {
     let contract = agent_contract();
     let row = contract
         .lines()
         .find(|line| line.starts_with("| `hosted_operation_unsupported` |"))
         .expect("the contract documents hosted_operation_unsupported");
     assert!(
-        row.contains("`stack logs` is the only verb that answers this code"),
-        "the row must name the one verb that can still raise it: {row}"
+        row.contains("No stack verb emits this today"),
+        "the row must say no verb raises it rather than naming an implemented one: {row}"
     );
-    assert!(
-        !row.contains("`exec` and `restart` carry"),
-        "the row must not claim exec carries a code that no longer exists: {row}"
-    );
+    for stale in [
+        "`stack logs` is the only verb",
+        "lands in Wave 2",
+        "ADR 0001 PR5)",
+    ] {
+        assert!(
+            !row.contains(stale),
+            "the row still defers a shipped verb to a future increment: {row}"
+        );
+    }
     assert!(
         StackErrorCode::from_code("hosted_exec_unsupported").is_none(),
         "the removed code must stay removed"

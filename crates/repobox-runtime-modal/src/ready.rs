@@ -9,6 +9,7 @@
 
 use std::time::Duration;
 
+use async_trait::async_trait;
 use repobox_core::stack::{BindingHealth, HostedReadiness};
 use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::{ErrorKind, RepoboxError, Result};
@@ -23,9 +24,39 @@ pub const MINIO_HEALTH_PATH: &str = "/minio/health/ready";
 pub const DEFAULT_READY_BUDGET_SECONDS: u64 = 45 * 60;
 const DEFAULT_POLL_INTERVAL_MILLIS: u64 = 5_000;
 const DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 10;
+/// How often the gate may spend a control-plane liveness poll.
+///
+/// A liveness check is a sidecar round trip (`uv run --with modal`), which is
+/// far dearer than an HTTP probe, so it is rate-limited rather than run on
+/// every attempt — but the *first* not-ready attempt always checks, which is
+/// what turns the audit's four-minute corpse probe into a fail-fast. The one
+/// exception is a leg left with less than [`LIVENESS_TIMEOUT_GRACE_MILLIS`],
+/// which has no time to hand a probe at all.
+const DEFAULT_LIVENESS_INTERVAL_MILLIS: u64 = 30_000;
+/// Ceiling on one liveness poll made *inside* the readiness loop.
+///
+/// A poll is a sidecar round trip, and the sidecar's ordinary control-plane
+/// deadline is 300s. Awaiting that from inside the gate is what let a poll
+/// begun near the readiness deadline run minutes past the budget `stack up`
+/// promised, and it blinds the HTTP leg for the whole time it runs. A minute is
+/// far under the control deadline and still long enough for a cold
+/// `uv run --with modal` resolve to answer, so the corpse fail-fast keeps its
+/// teeth. The budget that is left bounds it again, always.
+const DEFAULT_LIVENESS_TIMEOUT_MILLIS: u64 = 60_000;
+/// How far ahead of the loop's own backstop a probe is asked to finish, so a
+/// probe that honours its deadline reports its own verdict — and emits its own
+/// `hosted_liveness` event — instead of racing the backstop that would drop it.
+///
+/// It doubles as the floor on spending a poll at all: with less than this left,
+/// the probe's own deadline would be zero, and asking for an observation while
+/// handing over no time to make it is not asking. The gate leaves it unmade and
+/// the timeout says so. Deliberately small — the audit's fail-fast has to keep
+/// working for the short budgets CI sets, not only for the 45-minute default.
+const LIVENESS_TIMEOUT_GRACE_MILLIS: u64 = 250;
 
 const BUDGET_ENV: &str = "REPOBOX_HOSTED_READY_TIMEOUT_SECONDS";
 const INTERVAL_ENV: &str = "REPOBOX_HOSTED_READY_INTERVAL_MILLIS";
+const LIVENESS_INTERVAL_ENV: &str = "REPOBOX_HOSTED_LIVENESS_INTERVAL_MILLIS";
 /// Opt out of the launch-time gate entirely. Deliberately an environment
 /// variable and not a flag: `--detach` is the flag every CI invocation already
 /// passes by habit, and overloading it into "skip the readiness proof" is how
@@ -74,6 +105,14 @@ pub struct ReadyBudget {
     pub total: Duration,
     pub interval: Duration,
     pub request_timeout: Duration,
+    /// Minimum spacing between control-plane liveness polls. The first
+    /// not-ready attempt always polls regardless of this, provided the leg has
+    /// budget left to spend on one.
+    pub liveness_interval: Duration,
+    /// Ceiling on one liveness poll. The bound a poll actually runs under is
+    /// the smaller of this and the budget still left, so no poll can outlive
+    /// the gate that started it.
+    pub liveness_timeout: Duration,
 }
 
 impl Default for ReadyBudget {
@@ -84,6 +123,8 @@ impl Default for ReadyBudget {
             total: budget,
             interval: Duration::from_millis(DEFAULT_POLL_INTERVAL_MILLIS),
             request_timeout: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECONDS),
+            liveness_interval: Duration::from_millis(DEFAULT_LIVENESS_INTERVAL_MILLIS),
+            liveness_timeout: Duration::from_millis(DEFAULT_LIVENESS_TIMEOUT_MILLIS),
         }
     }
 }
@@ -100,6 +141,9 @@ impl ReadyBudget {
         }
         if let Some(millis) = read_u64(INTERVAL_ENV) {
             budget.interval = Duration::from_millis(millis);
+        }
+        if let Some(millis) = read_u64(LIVENESS_INTERVAL_ENV) {
+            budget.liveness_interval = Duration::from_millis(millis);
         }
         // A per-request timeout longer than the whole budget would turn one
         // hung connection into the entire gate.
@@ -188,6 +232,106 @@ impl ReadinessProbe {
     }
 }
 
+/// What one control-plane observation proved about the sandbox itself.
+///
+/// Deliberately four states, not a `bool`. The audit's readiness gate asserted
+/// "the sandbox is still running" in a message that had never asked, so the
+/// type makes "nobody looked" and "the look failed" separately expressible from
+/// "it is running" — and neither of them may be reported as liveness.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum Liveness {
+    /// No liveness observation was made. Never means running.
+    #[default]
+    NotChecked,
+    /// The provider reported the sandbox task as still running.
+    Running,
+    /// The provider reported the sandbox task as finished. `exit_code` is
+    /// `None` when the provider reported a death without a code.
+    Exited { exit_code: Option<i64> },
+    /// The observation itself failed. Proves neither running nor exited.
+    Unknown { reason: String },
+}
+
+impl Liveness {
+    /// The wire word for this observation: `not_checked`, `running`,
+    /// `exited`, or `unknown`.
+    pub const fn state(&self) -> &'static str {
+        match self {
+            Self::NotChecked => "not_checked",
+            Self::Running => "running",
+            Self::Exited { .. } => "exited",
+            Self::Unknown { .. } => "unknown",
+        }
+    }
+
+    pub const fn exit_code(&self) -> Option<i64> {
+        match self {
+            Self::Exited { exit_code } => *exit_code,
+            _ => None,
+        }
+    }
+
+    /// A clause an error message can assert without overclaiming.
+    fn clause(&self) -> String {
+        match self {
+            Self::NotChecked => "the sandbox's liveness was not checked".to_owned(),
+            Self::Running => "the sandbox was still running at the last liveness check".to_owned(),
+            Self::Exited { exit_code } => format!(
+                "the sandbox had already exited ({})",
+                describe_exit_code(*exit_code)
+            ),
+            Self::Unknown { reason } => {
+                format!("the sandbox's liveness could not be read ({reason})")
+            }
+        }
+    }
+}
+
+fn describe_exit_code(exit_code: Option<i64>) -> String {
+    exit_code.map_or_else(
+        || "the provider reported no exit code".to_owned(),
+        |code| format!("exit code {code}"),
+    )
+}
+
+/// A control-plane liveness observer for the sandbox behind a readiness gate.
+///
+/// Implementations never fail: an observation that cannot be made is
+/// [`Liveness::Unknown`], because a failed poll is not evidence of death and
+/// tearing a launch down on one would be worse than the bug this fixes.
+///
+/// `deadline` is how long the caller can afford to wait — never the
+/// implementation's own idea of a control-plane timeout. An implementation that
+/// overruns it is bounded by the caller anyway ([`observe_within`]); honouring
+/// it is what lets the implementation report — and stream — its own verdict
+/// instead of being dropped mid-flight.
+#[async_trait]
+pub trait LivenessProbe: Sync {
+    async fn observe(&self, deadline: Duration) -> Liveness;
+}
+
+/// One liveness observation under a hard bound.
+///
+/// Two layers, deliberately. The probe is *handed* the bound so the real one
+/// can kill its sidecar and report its own `unknown`, and the call is *also*
+/// wrapped, because the trait is public and the gate's promise about its budget
+/// cannot rest on an implementation honouring what it was told. The probe's
+/// share is a quarter-second shorter than the backstop so the two do not race
+/// for the same instant. An observation that did not finish is
+/// [`Liveness::Unknown`]: it proves neither life nor death, which is exactly
+/// what not finishing means.
+async fn observe_within(probe: &dyn LivenessProbe, bound: Duration) -> Liveness {
+    let deadline = bound.saturating_sub(Duration::from_millis(LIVENESS_TIMEOUT_GRACE_MILLIS));
+    (tokio::time::timeout(bound, probe.observe(deadline)).await).unwrap_or_else(|_| {
+        Liveness::Unknown {
+            reason: format!(
+                "the control-plane poll did not answer within the {}ms the readiness budget allowed",
+                bound.as_millis()
+            ),
+        }
+    })
+}
+
 /// Whether a probe class means the leg is serving.
 pub fn class_is_ready(class: &str) -> bool {
     class == "200"
@@ -226,12 +370,25 @@ pub async fn observe_readiness(origin: Option<&str>, leg: ReadyLeg) -> HostedRea
     readiness_from_class(&probe.class(&health_url(origin, leg.path())).await)
 }
 
-/// Map a readiness verdict and a prior `200` onto binding health.
+/// Map a readiness verdict, a prior `200`, and a liveness observation onto
+/// binding health.
 ///
 /// ADR 0001 §5: `000`/`502` are `starting` while the stack has never served,
 /// but once a `200` has been observed for this launch a later non-200 is
 /// `unhealthy` — a stack that regressed is not a stack that is still booting.
-pub fn binding_health(readiness: HostedReadiness, has_served_before: bool) -> BindingHealth {
+///
+/// A sandbox the control plane says has **exited** is `unhealthy` whatever the
+/// HTTP class said, including on its first probe: `starting` for a corpse is
+/// exactly the claim the audit caught the gate making, and an agent that reads
+/// `starting` will keep waiting for a process that can never serve.
+pub fn binding_health(
+    readiness: HostedReadiness,
+    has_served_before: bool,
+    liveness: &Liveness,
+) -> BindingHealth {
+    if matches!(liveness, Liveness::Exited { .. }) {
+        return BindingHealth::Unhealthy;
+    }
     match readiness {
         HostedReadiness::Ready => BindingHealth::Healthy,
         HostedReadiness::NotReady if has_served_before => BindingHealth::Unhealthy,
@@ -251,11 +408,25 @@ pub fn health_url(origin: &str, path: &str) -> String {
 /// the caller can emit `hosted_not_ready`; a ready attempt does not call it.
 /// The first probe happens immediately — a warm sandbox should not pay a full
 /// poll interval before its first `200`.
+///
+/// `liveness`, when supplied, is interleaved into the same loop: the first
+/// not-ready attempt polls the control plane, and later attempts poll no more
+/// often than `budget.liveness_interval`. A sandbox the control plane reports
+/// as **exited** ends the gate immediately with `hosted_sandbox_exited` — the
+/// audit's live P0 kept probing a corpse's gateway for four minutes after its
+/// entrypoint had died. A liveness observation that fails is never treated as
+/// death; it is remembered so the timeout message can say so.
+///
+/// Each poll runs under `min(budget.liveness_timeout, remaining budget)`, so
+/// the leg returns inside `budget.budget` whatever the control plane does. A
+/// remainder too short to ask in ends the gate on the timeout path with the
+/// liveness it had actually observed — never with a guess.
 pub async fn wait_until_ready<F>(
     probe: &ReadinessProbe,
     leg: ReadyLeg,
     origin: &str,
     budget: ReadyBudget,
+    liveness: Option<&dyn LivenessProbe>,
     mut on_attempt: F,
 ) -> Result<u32>
 where
@@ -265,6 +436,8 @@ where
     let started = tokio::time::Instant::now();
     let deadline = started + budget.budget;
     let mut attempt = 0_u32;
+    let mut observed = Liveness::NotChecked;
+    let mut observed_at: Option<tokio::time::Instant> = None;
     let last_class = loop {
         attempt = attempt.saturating_add(1);
         let class = probe.class(&url).await;
@@ -272,6 +445,26 @@ where
             return Ok(attempt);
         }
         on_attempt(attempt, &class)?;
+        if let Some(liveness) = liveness
+            && observed_at.is_none_or(|last| last.elapsed() >= budget.liveness_interval)
+        {
+            // Every in-loop poll is bounded by what is left of this leg's
+            // budget, never by the sidecar's own control-plane deadline: a poll
+            // begun near the deadline under that deadline could hold the gate
+            // for minutes after the budget it promised had run out. Too little
+            // left to ask is not a licence to guess — the observation is left
+            // unmade and the timeout below says so.
+            let bound = budget
+                .liveness_timeout
+                .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            if bound > Duration::from_millis(LIVENESS_TIMEOUT_GRACE_MILLIS) {
+                observed = observe_within(liveness, bound).await;
+                observed_at = Some(tokio::time::Instant::now());
+                if let Liveness::Exited { exit_code } = observed {
+                    return Err(sandbox_exited(leg, attempt, &class, exit_code));
+                }
+            }
+        }
         let now = tokio::time::Instant::now();
         if now >= deadline {
             break class;
@@ -286,22 +479,57 @@ where
     // the remainder handed to a second leg, and reporting that would describe
     // a 45-minute gate as a few seconds.
     let waited = budget.total.saturating_sub(budget.budget) + started.elapsed();
-    Err(not_ready_timeout(leg, budget, attempt, &last_class, waited))
+    Err(not_ready_timeout(
+        leg,
+        budget,
+        attempt,
+        &last_class,
+        waited,
+        &observed,
+    ))
 }
 
+/// The gate's answer to a sandbox whose task is already finished.
+///
+/// Runtime class (exit 1), the same family as `hosted_not_ready_timeout`: the
+/// launch really did create a billed sandbox and really did leave a record, so
+/// this is a failed operation, not a misuse of the CLI.
+fn sandbox_exited(
+    leg: ReadyLeg,
+    attempts: u32,
+    last_class: &str,
+    exit_code: Option<i64>,
+) -> repobox_core::RepoboxError {
+    StackErrorCode::HostedSandboxExited.error(format!(
+        "the hosted Modal sandbox exited ({}) while the host-side readiness gate was waiting for HTTP 200 on {} ({} probe(s), last class {last_class}); its launch record was kept so the sandbox can still be torn down",
+        describe_exit_code(exit_code),
+        leg.path(),
+        attempts,
+    ))
+}
+
+/// The exhausted-budget message.
+///
+/// It reports only what was observed. The pre-Wave-2 wording ended "the sandbox
+/// is still running and still recorded" on a gate that had never asked whether
+/// the sandbox was running — and the audit's live repro proved it wrong, since
+/// the entrypoint had died 80 seconds in. The liveness clause now comes from an
+/// actual observation, or says plainly that none was made.
 fn not_ready_timeout(
     leg: ReadyLeg,
     budget: ReadyBudget,
     attempts: u32,
     last_class: &str,
     waited: Duration,
+    liveness: &Liveness,
 ) -> repobox_core::RepoboxError {
     StackErrorCode::HostedNotReadyTimeout.error(format!(
-        "hosted Modal {} never answered HTTP 200 on {} after {attempts} host-side probe(s) over {}s of the {}s readiness budget (last class {last_class}); the sandbox is still running and still recorded",
+        "hosted Modal {} never answered HTTP 200 on {} after {attempts} host-side probe(s) over {}s of the {}s readiness budget (last class {last_class}); {}, and its launch record was kept",
         leg.label(),
         leg.path(),
         waited.as_secs(),
         budget.total.as_secs(),
+        liveness.clause(),
     ))
 }
 
@@ -310,8 +538,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        DEFAULT_READY_BUDGET_SECONDS, GATEWAY_HEALTH_PATH, MINIO_HEALTH_PATH, ReadyBudget,
-        ReadyLeg, binding_health, class_is_ready, health_url, readiness_from_class,
+        DEFAULT_READY_BUDGET_SECONDS, GATEWAY_HEALTH_PATH, Liveness, MINIO_HEALTH_PATH,
+        ReadyBudget, ReadyLeg, binding_health, class_is_ready, health_url, readiness_from_class,
     };
     use repobox_core::stack::{BindingHealth, HostedReadiness};
 
@@ -347,25 +575,82 @@ mod tests {
 
     #[test]
     fn a_regressed_stack_is_unhealthy_not_starting() {
+        let unchecked = Liveness::NotChecked;
         assert_eq!(
-            binding_health(HostedReadiness::NotReady, false),
+            binding_health(HostedReadiness::NotReady, false, &unchecked),
             BindingHealth::Starting
         );
         assert_eq!(
-            binding_health(HostedReadiness::NotReady, true),
+            binding_health(HostedReadiness::NotReady, true, &unchecked),
             BindingHealth::Unhealthy
         );
         assert_eq!(
-            binding_health(HostedReadiness::Ready, false),
+            binding_health(HostedReadiness::Ready, false, &unchecked),
             BindingHealth::Healthy
         );
         assert_eq!(
-            binding_health(HostedReadiness::Unknown, true),
+            binding_health(HostedReadiness::Unknown, true, &unchecked),
             BindingHealth::Unknown
         );
         assert_eq!(
-            binding_health(HostedReadiness::NotChecked, true),
+            binding_health(HostedReadiness::NotChecked, true, &unchecked),
             BindingHealth::Unknown
+        );
+    }
+
+    /// A corpse is never "still booting", however its gateway answered and
+    /// whether or not it ever served. Reporting `starting` for an exited
+    /// sandbox is the read-surface twin of the audit's launch-time P0.
+    #[test]
+    fn an_exited_sandbox_is_unhealthy_whatever_the_http_class_said() {
+        let exited = Liveness::Exited { exit_code: Some(1) };
+        for readiness in [
+            HostedReadiness::NotReady,
+            HostedReadiness::Unknown,
+            HostedReadiness::NotChecked,
+            HostedReadiness::Ready,
+        ] {
+            assert_eq!(
+                binding_health(readiness, false, &exited),
+                BindingHealth::Unhealthy,
+                "{readiness:?} on an exited sandbox must be unhealthy"
+            );
+        }
+    }
+
+    /// Neither "nobody looked" nor "the look failed" may read as liveness.
+    #[test]
+    fn only_an_observation_can_claim_the_sandbox_is_running() {
+        assert_eq!(Liveness::NotChecked.state(), "not_checked");
+        assert_eq!(Liveness::Running.state(), "running");
+        assert_eq!(Liveness::Exited { exit_code: Some(7) }.state(), "exited");
+        assert_eq!(
+            Liveness::Unknown {
+                reason: "sidecar".to_owned()
+            }
+            .state(),
+            "unknown"
+        );
+        assert_eq!(Liveness::Exited { exit_code: Some(7) }.exit_code(), Some(7));
+        assert_eq!(Liveness::Running.exit_code(), None);
+        for liveness in [
+            Liveness::NotChecked,
+            Liveness::Unknown {
+                reason: "sidecar".to_owned(),
+            },
+            Liveness::Exited { exit_code: None },
+        ] {
+            let clause = liveness.clause();
+            assert!(
+                !clause.contains("still running"),
+                "{liveness:?} must not claim liveness: {clause}"
+            );
+        }
+        assert!(Liveness::Running.clause().contains("still running"));
+        assert!(
+            Liveness::Exited { exit_code: None }
+                .clause()
+                .contains("no exit code")
         );
     }
 

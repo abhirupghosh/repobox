@@ -11,8 +11,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use repobox_core::stack_errors::StackErrorCode;
-use repobox_runtime_modal::{ReadinessProbe, ReadyBudget, ReadyLeg, wait_until_ready};
+use repobox_runtime_modal::{
+    Liveness, LivenessProbe, ReadinessProbe, ReadyBudget, ReadyLeg, wait_until_ready,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -88,6 +91,67 @@ fn fast_budget(budget_millis: u64) -> ReadyBudget {
         total: budget,
         interval: Duration::from_millis(10),
         request_timeout: Duration::from_secs(5),
+        liveness_interval: Duration::from_millis(10),
+        liveness_timeout: Duration::from_mins(1),
+    }
+}
+
+/// A scripted control plane: answers a sequence of liveness verdicts, then
+/// repeats its last answer, and counts how many times it was asked.
+struct ScriptedLiveness {
+    answers: Vec<Liveness>,
+    asked: AtomicUsize,
+}
+
+impl ScriptedLiveness {
+    fn new(answers: Vec<Liveness>) -> Self {
+        Self {
+            answers,
+            asked: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl LivenessProbe for ScriptedLiveness {
+    async fn observe(&self, _deadline: Duration) -> Liveness {
+        let index = self.asked.fetch_add(1, Ordering::SeqCst);
+        self.answers
+            .get(index)
+            .or_else(|| self.answers.last())
+            .cloned()
+            .unwrap_or(Liveness::NotChecked)
+    }
+}
+
+/// A control plane that accepts the poll and never answers, ignoring the
+/// deadline it was handed.
+///
+/// Ignoring it is the point: the gate's budget promise must not rest on an
+/// implementation honouring what it was told, and the sidecar's real ceiling
+/// (300s) is a deadline no readiness budget can absorb.
+struct HangingLiveness {
+    asked: AtomicUsize,
+    /// What the caller asked this poll to finish inside, recorded so a test can
+    /// prove the gate hands down a bound rather than a control-plane timeout.
+    deadline: tokio::sync::Mutex<Option<Duration>>,
+}
+
+impl HangingLiveness {
+    fn new() -> Self {
+        Self {
+            asked: AtomicUsize::new(0),
+            deadline: tokio::sync::Mutex::new(None),
+        }
+    }
+}
+
+#[async_trait]
+impl LivenessProbe for HangingLiveness {
+    async fn observe(&self, deadline: Duration) -> Liveness {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        *self.deadline.lock().await = Some(deadline);
+        std::future::pending::<Liveness>().await
     }
 }
 
@@ -109,7 +173,8 @@ async fn a_gateway_that_answers_000_then_502_then_200_is_ready_only_on_the_200()
         ReadyLeg::Gateway,
         &gateway.origin,
         fast_budget(10_000),
-        |attempt, class| {
+        None,
+        |attempt, class: &str| {
             observed.push((attempt, class.to_owned()));
             Ok(())
         },
@@ -140,7 +205,8 @@ async fn a_gateway_stuck_at_502_exhausts_the_budget_with_hosted_not_ready_timeou
         ReadyLeg::Gateway,
         &gateway.origin,
         fast_budget(150),
-        |_, class| {
+        None,
+        |_, class: &str| {
             observed.push(class.to_owned());
             Ok(())
         },
@@ -184,7 +250,8 @@ async fn a_dead_gateway_reports_000_and_never_ready() {
         ReadyLeg::Gateway,
         &format!("http://127.0.0.1:{port}"),
         fast_budget(120),
-        |_, class| {
+        None,
+        |_, class: &str| {
             observed.push(class.to_owned());
             Ok(())
         },
@@ -205,9 +272,14 @@ async fn a_second_leg_reports_the_whole_gate_budget_not_its_remainder() {
         total: Duration::from_mins(45),
         ..fast_budget(120)
     };
-    let error = wait_until_ready(&probe(), ReadyLeg::Minio, &minio.origin, budget, |_, _| {
-        Ok(())
-    })
+    let error = wait_until_ready(
+        &probe(),
+        ReadyLeg::Minio,
+        &minio.origin,
+        budget,
+        None,
+        |_, _| Ok(()),
+    )
     .await
     .expect_err("a leg that never serves must not report success");
 
@@ -231,6 +303,7 @@ async fn the_minio_leg_gates_on_the_certified_browser_health_path() {
         ReadyLeg::Minio,
         &minio.origin,
         fast_budget(10_000),
+        None,
         |_, _| Ok(()),
     )
     .await
@@ -244,6 +317,291 @@ async fn the_minio_leg_gates_on_the_certified_browser_health_path() {
     );
 }
 
+/// The Wave-1 gate's own defect: the audit's sandbox died 80 seconds in and the
+/// gate kept probing its gateway for four more minutes, then timed out claiming
+/// "the sandbox is still running". A control-plane poll that reports the task
+/// finished must end the gate at once with its own code.
+#[tokio::test]
+async fn an_exited_sandbox_fails_the_gate_before_a_second_poll_interval() {
+    let gateway = Gateway::script(vec![Answer::Hangup]).await;
+    let liveness = ScriptedLiveness::new(vec![Liveness::Exited { exit_code: Some(1) }]);
+    // A budget generous enough that only the liveness check can end this.
+    let budget = ReadyBudget {
+        interval: Duration::from_millis(50),
+        ..fast_budget(60_000)
+    };
+    let started = std::time::Instant::now();
+    let error = wait_until_ready(
+        &probe(),
+        ReadyLeg::Gateway,
+        &gateway.origin,
+        budget,
+        Some(&liveness),
+        |_, _| Ok(()),
+    )
+    .await
+    .expect_err("a corpse must not be waited on");
+
+    assert_eq!(error.code, StackErrorCode::HostedSandboxExited.code());
+    assert_eq!(
+        error.kind.exit_code(),
+        1,
+        "a dead sandbox is a runtime failure"
+    );
+    assert!(
+        error.message.contains("exit code 1"),
+        "the exit code must be reported: {}",
+        error.message
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "the gate must fail inside two poll intervals, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        gateway.requests.load(Ordering::SeqCst),
+        1,
+        "the gate must stop probing a sandbox it knows has exited"
+    );
+    let suggestion = error.suggestion.as_deref().unwrap_or_default();
+    assert!(
+        suggestion.contains("repobox stack logs"),
+        "the fix for a dead sandbox is to read its supervisor log: {suggestion}"
+    );
+    assert!(
+        suggestion.contains("repobox stack down"),
+        "the record is still on disk, so teardown must be named: {suggestion}"
+    );
+}
+
+/// A poll that could not be made is not a death. Failing a launch because the
+/// control plane hiccuped would be a worse lie than the one being fixed.
+///
+/// The budget clears the floor under which a poll is not spent at all: a gate
+/// with no time to hand a probe does not ask one.
+#[tokio::test]
+async fn an_unreadable_liveness_poll_never_ends_the_gate_and_never_claims_liveness() {
+    let gateway = Gateway::script(vec![Answer::Status(502)]).await;
+    let liveness = ScriptedLiveness::new(vec![Liveness::Unknown {
+        reason: "the Modal sidecar failed `poll`".to_owned(),
+    }]);
+    let error = wait_until_ready(
+        &probe(),
+        ReadyLeg::Gateway,
+        &gateway.origin,
+        fast_budget(600),
+        Some(&liveness),
+        |_, _| Ok(()),
+    )
+    .await
+    .expect_err("a gateway stuck at 502 still times out");
+
+    assert_eq!(error.code, StackErrorCode::HostedNotReadyTimeout.code());
+    assert!(
+        error.message.contains("could not be read"),
+        "an unreadable poll must be reported as such: {}",
+        error.message
+    );
+    assert!(
+        !error.message.contains("still running"),
+        "the timeout must not assert liveness it never observed: {}",
+        error.message
+    );
+    assert!(liveness.asked.load(Ordering::SeqCst) >= 1);
+}
+
+/// With no probe supplied at all the message says so rather than inventing a
+/// verdict — the exact overclaim the Wave-1 wording made.
+#[tokio::test]
+async fn a_timeout_without_a_liveness_probe_says_liveness_was_not_checked() {
+    let gateway = Gateway::script(vec![Answer::Status(502)]).await;
+    let error = wait_until_ready(
+        &probe(),
+        ReadyLeg::Gateway,
+        &gateway.origin,
+        fast_budget(120),
+        None,
+        |_, _| Ok(()),
+    )
+    .await
+    .expect_err("a gateway stuck at 502 times out");
+
+    assert!(
+        error.message.contains("liveness was not checked"),
+        "{}",
+        error.message
+    );
+    assert!(
+        !error.message.contains("still running"),
+        "{}",
+        error.message
+    );
+}
+
+/// A live sandbox that simply has not finished booting must still be waited on,
+/// and the timeout may then say so, because that claim was actually observed.
+#[tokio::test]
+async fn a_running_sandbox_is_waited_on_and_the_timeout_may_say_it_was_running() {
+    let gateway = Gateway::script(vec![Answer::Status(502)]).await;
+    let liveness = ScriptedLiveness::new(vec![Liveness::Running]);
+    let error = wait_until_ready(
+        &probe(),
+        ReadyLeg::Gateway,
+        &gateway.origin,
+        fast_budget(600),
+        Some(&liveness),
+        |_, _| Ok(()),
+    )
+    .await
+    .expect_err("a gateway stuck at 502 still times out");
+
+    assert_eq!(error.code, StackErrorCode::HostedNotReadyTimeout.code());
+    assert!(
+        error
+            .message
+            .contains("still running at the last liveness check"),
+        "{}",
+        error.message
+    );
+    assert!(gateway.requests.load(Ordering::SeqCst) > 1);
+}
+
+/// Liveness is a control-plane round trip, far dearer than an HTTP probe, so it
+/// is rate-limited — but the first not-ready attempt always checks, whenever the
+/// leg has the budget to spend on one.
+#[tokio::test]
+async fn liveness_is_polled_on_the_first_attempt_and_then_rate_limited() {
+    let gateway = Gateway::script(vec![Answer::Status(502)]).await;
+    let liveness = ScriptedLiveness::new(vec![Liveness::Running]);
+    let budget = ReadyBudget {
+        interval: Duration::from_millis(5),
+        liveness_interval: Duration::from_mins(10),
+        ..fast_budget(600)
+    };
+    let _ = wait_until_ready(
+        &probe(),
+        ReadyLeg::Gateway,
+        &gateway.origin,
+        budget,
+        Some(&liveness),
+        |_, _| Ok(()),
+    )
+    .await;
+
+    assert!(
+        gateway.requests.load(Ordering::SeqCst) > 2,
+        "the HTTP probe must keep running"
+    );
+    assert_eq!(
+        liveness.asked.load(Ordering::SeqCst),
+        1,
+        "the first attempt polls; a 10-minute cadence forbids a second inside 600ms"
+    );
+}
+
+/// A liveness poll may not outlive the gate that started it.
+///
+/// The gate used to await a poll under the sidecar's own control-plane deadline
+/// (300s), so a poll begun near the readiness deadline could hold `stack up`
+/// for five minutes after the budget it promised had run out. Here the ceiling
+/// is set to that same five minutes on purpose: the only thing that can end
+/// this gate on time is the *remaining budget* bounding the poll.
+#[tokio::test]
+async fn a_liveness_poll_begun_near_the_deadline_cannot_outlive_the_readiness_budget() {
+    let gateway = Gateway::script(vec![Answer::Status(502)]).await;
+    let liveness = HangingLiveness::new();
+    let budget = ReadyBudget {
+        // Clear of the floor, so the poll really is started and really is
+        // bounded — by the budget, since the ceiling here cannot bind.
+        liveness_timeout: Duration::from_mins(5),
+        ..fast_budget(600)
+    };
+    let started = std::time::Instant::now();
+    let error = wait_until_ready(
+        &probe(),
+        ReadyLeg::Gateway,
+        &gateway.origin,
+        budget,
+        Some(&liveness),
+        |_, _| Ok(()),
+    )
+    .await
+    .expect_err("a gateway stuck at 502 times out");
+    let waited = started.elapsed();
+
+    assert_eq!(error.code, StackErrorCode::HostedNotReadyTimeout.code());
+    assert!(
+        waited < Duration::from_millis(1_100),
+        "the gate must return inside its 600ms budget, took {waited:?}"
+    );
+    assert_eq!(
+        liveness.asked.load(Ordering::SeqCst),
+        1,
+        "the poll must actually have been started"
+    );
+    let handed = liveness
+        .deadline
+        .lock()
+        .await
+        .expect("the poll must be handed a deadline");
+    assert!(
+        handed <= Duration::from_millis(600),
+        "the poll must be handed the budget's remainder, not a control-plane timeout: {handed:?}"
+    );
+    assert!(
+        error.message.contains("could not be read"),
+        "a poll the gate had to cut short is unknown, not a verdict: {}",
+        error.message
+    );
+    assert!(
+        !error.message.contains("still running"),
+        "an unanswered poll must never read as liveness: {}",
+        error.message
+    );
+}
+
+/// With too little left to hand a probe, the gate does not start one. It
+/// reports the honest non-observation instead: an `unknown` squeezed out of a
+/// poll that was given no time to answer would blame the control plane for the
+/// gate's own clock.
+#[tokio::test]
+async fn a_leg_with_no_budget_for_a_poll_says_liveness_was_not_checked() {
+    let gateway = Gateway::script(vec![Answer::Status(502)]).await;
+    let liveness = HangingLiveness::new();
+    let budget = ReadyBudget {
+        liveness_timeout: Duration::from_mins(5),
+        ..fast_budget(150)
+    };
+    let started = std::time::Instant::now();
+    let error = wait_until_ready(
+        &probe(),
+        ReadyLeg::Gateway,
+        &gateway.origin,
+        budget,
+        Some(&liveness),
+        |_, _| Ok(()),
+    )
+    .await
+    .expect_err("a gateway stuck at 502 times out");
+    let waited = started.elapsed();
+
+    assert_eq!(error.code, StackErrorCode::HostedNotReadyTimeout.code());
+    assert!(
+        waited < Duration::from_millis(650),
+        "a 150ms leg must not wait on a poll it cannot afford, took {waited:?}"
+    );
+    assert_eq!(
+        liveness.asked.load(Ordering::SeqCst),
+        0,
+        "a poll with no budget behind it must not be started"
+    );
+    assert!(
+        error.message.contains("liveness was not checked"),
+        "the unmade observation must be reported as unmade: {}",
+        error.message
+    );
+}
+
 #[tokio::test]
 async fn a_trailing_slash_on_the_tunnel_does_not_double_the_health_path() {
     let gateway = Gateway::script(vec![Answer::Status(200)]).await;
@@ -252,6 +610,7 @@ async fn a_trailing_slash_on_the_tunnel_does_not_double_the_health_path() {
         ReadyLeg::Gateway,
         &format!("{}/", gateway.origin),
         fast_budget(10_000),
+        None,
         |_, _| Ok(()),
     )
     .await

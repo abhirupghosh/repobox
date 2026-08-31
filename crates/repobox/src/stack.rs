@@ -33,11 +33,12 @@ use repobox_runtime_compose::{
 };
 use repobox_runtime_modal::{
     DevLoginSecretSource, GATEWAY_HEALTH_PATH, HostedCheckoutLockRelease, HostedRecord,
-    HostedRuntimeSelector, ModalRuntime, ReadinessProbe, ReadyBudget, ReadyLeg,
+    HostedRuntimeSelector, Liveness, ModalRuntime, ReadinessProbe, ReadyBudget, ReadyLeg,
     SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES,
     SUPERVISOR_DB_XATA, SupervisorContract, compose_sandbox_env, extract_hosted_runtime,
-    hosted_frontend_root, is_supervisor_control, is_supervisor_generated, mark_hosted_record_ready,
-    observe_readiness, supervisor_control_env, sweep_orphaned_hosted_secret_files,
+    hosted_frontend_root, hosted_log_path, hosted_log_unavailable, is_supervisor_control,
+    is_supervisor_generated, mark_hosted_record_ready, observe_readiness,
+    resolve_hosted_log_source, supervisor_control_env, sweep_orphaned_hosted_secret_files,
     wait_until_ready,
 };
 use serde::{Deserialize, Serialize};
@@ -967,7 +968,13 @@ async fn launch_hosted_modal_stub(
             )?;
         }
     }
-    let readiness = gate_hosted_readiness(output, &mut launch, cancellation).await?;
+    let readiness = gate_hosted_readiness(
+        output,
+        &hosted_modal_runtime(context, &table.environment),
+        &mut launch,
+        cancellation,
+    )
+    .await?;
     let mut result = table;
     result.hosted_runtime_observed =
         Some(hosted_runtime_info_from_record(&launch.record, readiness));
@@ -1002,8 +1009,15 @@ async fn launch_hosted_modal_stub(
 /// passed `--detach` — so honouring it here would hand every CI invocation the
 /// exit-0-for-a-dead-sandbox bug back. The only opt-out is
 /// `REPOBOX_HOSTED_SKIP_READY=1`, which reports `not_checked`, never `ready`.
+///
+/// The gate also interleaves control-plane **liveness** polls, because the
+/// audit's P0 was not only an exit-0: the Wave-1 gate that replaced it then
+/// probed a corpse's gateway for four minutes and timed out claiming "the
+/// sandbox is still running". An exited sandbox now ends the gate at the first
+/// liveness poll with `hosted_sandbox_exited`.
 async fn gate_hosted_readiness(
     output: &Output,
+    runtime: &ModalRuntime,
     launch: &mut repobox_runtime_modal::HostedLaunch,
     cancellation: &OperationCancellation,
 ) -> Result<HostedReadiness> {
@@ -1015,6 +1029,25 @@ async fn gate_hosted_readiness(
     };
     let budget = ReadyBudget::from_environment();
     let probe = ReadinessProbe::new(budget.request_timeout)?;
+    // A snapshot, because `mark_hosted_record_ready` below takes `&mut
+    // launch.record`. Only `sandbox_id` decides a poll, and that is fixed for
+    // the life of the launch.
+    let gated_record = launch.record.clone();
+    // Reporting every observation matters as much as the verdict: without it an
+    // agent watching a long `hosted_not_ready` run cannot tell "still booting"
+    // from "nobody ever asked", which is the confusion the old timeout message
+    // created by asserting liveness the gate had never checked. A failed emit
+    // must not read as a dead sandbox, so the write is not allowed to fail the
+    // poll; every other write on this path is checked and surfaces the same
+    // broken stdout.
+    let report = |liveness: &Liveness| {
+        let _ = output.stream(
+            "hosted_liveness",
+            &hosted_liveness_event(&gated_record, liveness),
+        );
+    };
+    let liveness =
+        repobox_runtime_modal::RecordedSandboxLiveness::new(runtime, &gated_record, &report);
     let mut legs = vec![(ReadyLeg::Gateway, gateway)];
     if let Some(minio) = launch.record.minio_url().map(str::to_owned) {
         legs.push((ReadyLeg::Minio, minio));
@@ -1024,17 +1057,24 @@ async fn gate_hosted_readiness(
     let started = std::time::Instant::now();
     for (leg, origin) in legs {
         let budget = budget.remaining_after(started.elapsed());
-        let attempts = wait_until_ready(&probe, leg, &origin, budget, |attempt, class| {
-            cancellation.check()?;
-            output.stream(
-                "hosted_not_ready",
-                &serde_json::json!({
-                    "path": leg.path(),
-                    "http_class": class,
-                    "attempt": attempt,
-                }),
-            )
-        })
+        let attempts = wait_until_ready(
+            &probe,
+            leg,
+            &origin,
+            budget,
+            Some(&liveness),
+            |attempt, class| {
+                cancellation.check()?;
+                output.stream(
+                    "hosted_not_ready",
+                    &serde_json::json!({
+                        "path": leg.path(),
+                        "http_class": class,
+                        "attempt": attempt,
+                    }),
+                )
+            },
+        )
         .await?;
         output.stream(
             "hosted_ready",
@@ -1054,6 +1094,16 @@ async fn gate_hosted_readiness(
         }
     }
     Ok(HostedReadiness::Ready)
+}
+
+/// The secret-free `hosted_liveness` payload, also used as the additive
+/// `liveness` object on `stack status`.
+fn hosted_liveness_event(record: &HostedRecord, liveness: &Liveness) -> serde_json::Value {
+    serde_json::json!({
+        "sandbox_id": record.sandbox_id,
+        "state": liveness.state(),
+        "exit_code": liveness.exit_code(),
+    })
 }
 
 /// The newest hosted launch record for this workspace and environment that
@@ -1115,20 +1165,128 @@ fn hosted_url_map(record: &HostedRecord) -> BTreeMap<String, String> {
     urls
 }
 
-/// Refuse a hosted lifecycle verb that this release has not shipped.
+// `StackErrorCode::HostedOperationUnsupported` has no constructor here any
+// more: `logs` was its last caller and ADR 0001 PR5 implemented it, while
+// `exec` and `restart` carry their own codes so their suggestions can name a
+// concrete recovery. The catalog entry stays — removing a stable error code is
+// a contract break, and it remains the shape a future unshipped hosted verb
+// refuses in — but keeping a dead constructor for it would be the "dead code
+// standing in for a surface" the audit called out.
+
+/// Resolves when the operator asks a hosted follow to stop.
 ///
-/// The honest answer is "not implemented for hosted stacks yet", not
-/// `stack_not_running` — which both denies a billed sandbox exists and sends
-/// the agent back to `repobox stack up`, straight into the checkout lock.
+/// `stack logs --follow` is the one stack verb with no natural end, and
+/// `stack logs` is not on `main.rs`'s graceful-interruption list, so nothing
+/// else in this process turns a Ctrl-C into an exit. Something in the process
+/// *does* catch SIGINT — an interrupted follow was observed hanging until
+/// SIGKILL — so this listens explicitly rather than relying on the default
+/// disposition.
 ///
-/// `logs` is the only verb left answering this generic code. `exec` now runs
-/// in the sandbox, and `restart` carries `hosted_restart_unsupported`, whose
-/// suggestion names the concrete recovery. Hosted log streaming is still
-/// waiting on ADR 0001 PR5.
-fn hosted_operation_unsupported(verb: &str) -> RepoboxError {
-    StackErrorCode::HostedOperationUnsupported.error(format!(
-        "`repobox stack {verb}` has no hosted Modal implementation yet; a hosted sandbox is recorded for this workspace and environment, so falling back to the host would target a different stack"
-    ))
+/// A bounded tail never waits on this: it has its own deadline, and a future
+/// that can never resolve is cheaper than a signal registration.
+async fn follow_interrupted(cancellation: &OperationCancellation, follow: bool) {
+    if !follow {
+        return std::future::pending().await;
+    }
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        if let Some(terminate) = terminate.as_mut() {
+            tokio::select! {
+                () = cancellation.cancelled() => {}
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    tokio::select! {
+        () = cancellation.cancelled() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+}
+
+/// `stack logs` for a workspace whose stack lives in a Modal sandbox.
+///
+/// The certified supervisor writes every service's output to a file under
+/// `/tmp/neura-logs`, so this reads that surface through the sidecar's
+/// `logs` verb (`sandbox.exec tail`) rather than the sandbox's entrypoint
+/// stdout — see the module docs on `repobox_runtime_modal::logs` for why.
+///
+/// Every line is redacted inside the runtime crate before it gets here: the
+/// supervisor log is the entrypoint's own stdout, which prints composition
+/// axes, `psql` invocations and `MinIO` startup banners.
+async fn hosted_stack_logs(
+    output: &Output,
+    context: &WorkspaceContext,
+    environment: &str,
+    record: &HostedRecord,
+    args: &crate::cli::StackLogsArgs,
+    cancellation: &OperationCancellation,
+) -> Result<()> {
+    let source = resolve_hosted_log_source(args.binding.as_deref())?;
+    // One event names the mapping, so `hosted_log` can stay the ADR's
+    // `{binding, stream, line}` instead of repeating the path on every line.
+    output.stream(
+        "hosted_log_source",
+        &serde_json::json!({
+            "binding": args.binding,
+            "source": source,
+            "path": hosted_log_path(source),
+            "tail": args.tail,
+            "follow": args.follow,
+            "sandbox_id": record.sandbox_id,
+        }),
+    )?;
+    let runtime = hosted_modal_runtime(context, environment);
+    let outcome = runtime
+        .stream_hosted_logs(
+            record,
+            source,
+            args.tail,
+            args.follow,
+            follow_interrupted(cancellation, args.follow),
+            |stream, line| {
+                cancellation.check()?;
+                output.stream(
+                    "hosted_log",
+                    &serde_json::json!({
+                        "binding": source,
+                        // Additive, and the key an agent can actually join on:
+                        // `hosted_log_source.binding` is what was *typed*
+                        // (`blob`, or null), while ADR 0001 §10 fixes this
+                        // event's `binding` as the resolved source (`minio`).
+                        // Two keys that disagree under one name join to
+                        // nothing; `source` is identical in both events.
+                        "source": source,
+                        "stream": stream,
+                        "line": line,
+                    }),
+                )
+            },
+        )
+        .await?;
+    // Honest EOF: `exit_code` is the remote `tail`'s, and it is `null` — not
+    // `0` — when the stream ended without the sidecar reporting one, because a
+    // finish nobody observed is not a clean finish.
+    output.stream(
+        "hosted_log_eof",
+        &serde_json::json!({
+            "binding": source,
+            "source": source,
+            "lines": outcome.lines,
+            // A broken remote stream contributes a marker line to the output
+            // but not to `lines`: the count is what the log held.
+            "stream_errors": outcome.stream_errors,
+            "exit_code": outcome.exit_code,
+            "reason": outcome.reason(),
+        }),
+    )?;
+    match outcome.failing_exit_code() {
+        Some(code) => Err(hosted_log_unavailable(source, code)),
+        None => Ok(()),
+    }
 }
 
 /// Report the database this hosted launch really baked, not the manifest default.
@@ -1184,8 +1342,22 @@ async fn hosted_stack_status(
     local_also_live: bool,
 ) -> Result<()> {
     let readiness = observe_readiness(record.gateway_url(), ReadyLeg::Gateway).await;
+    // Liveness only when the HTTP probe did not prove the gateway is serving.
+    // A `200` needs no second opinion, and a probe the operator turned off
+    // (`readiness: not_checked`) must not be quietly turned back on by spending
+    // a control-plane round trip instead.
+    let liveness = if matches!(
+        readiness,
+        HostedReadiness::NotReady | HostedReadiness::Unknown
+    ) {
+        hosted_modal_runtime(context, environment)
+            .observe_sandbox_liveness_for_status(record)
+            .await
+    } else {
+        Liveness::NotChecked
+    };
     let gateway_health =
-        repobox_runtime_modal::binding_health(readiness, record.ready_at.is_some());
+        repobox_runtime_modal::binding_health(readiness, record.ready_at.is_some(), &liveness);
     let mut table = resolve_modes_with_hosted_runtime(
         &context.config,
         environment,
@@ -1242,6 +1414,17 @@ async fn hosted_stack_status(
                     "instance": record.sandbox_id,
                 }],
             }]),
+        );
+    // Additive, always present on a hosted status: `readiness` is what the
+    // gateway answered, `liveness` is whether the sandbox behind it is still
+    // running at all. A `not_ready` reading means something entirely different
+    // depending on which of the two it is, and the audit's live P0 is exactly
+    // the case where they disagreed.
+    data.as_object_mut()
+        .expect("StackStatus serializes as an object")
+        .insert(
+            "liveness".to_owned(),
+            hosted_liveness_event(record, &liveness),
         );
     if local_also_live {
         // Additive, and only present when the conflict is real. The bindings
@@ -9965,8 +10148,16 @@ pub(crate) async fn dispatch_with_workspace_branch(
             let environment =
                 selected_environment(repository, args.environment.environment.as_deref(), false)
                     .await?;
-            if hosted_record_for(&context, &environment)?.is_some() {
-                return Err(hosted_operation_unsupported("logs"));
+            if let Some(record) = hosted_record_for(&context, &environment)? {
+                return hosted_stack_logs(
+                    output,
+                    &context,
+                    &environment,
+                    &record,
+                    &args,
+                    cancellation,
+                )
+                .await;
             }
             let state_path = stack_state_path(&context, &environment);
             let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;

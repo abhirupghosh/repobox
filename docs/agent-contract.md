@@ -174,7 +174,7 @@ Streams write one JSON object per line. `sequence` increases within the command 
 
 One hosted plan warning reports a supervisor composition the launcher cannot repair. `hosted_seed_mode_superuser_role` fires for in-sandbox Postgres: the certified supervisor's `seed` data mode leaves the app on the `postgres` superuser, and the API refuses to start under a role that can bypass RLS. A second warning comes from a different place — the secret bundle rather than the supervisor contract. `hosted_bundle_divergence_collapsed` fires when a declared `secrets.bundle_divergence` name resolved to the frontend copy: one sandbox environment cannot split it, so every member receives the copy the manifest declared for one of them. Both are `warnings[]` entries, not errors, and both appear on **both** the `--dry-run` preview plan and the launch plan (and on the `warnings[]` of the result envelope), so an agent that previews first sees them before any sandbox is billed. `--branch postgres` no longer warns: it is refused outright at plan time with `hosted_branch_unsupported`, because the image skips the PostgreSQL install for `NEURA_MODAL_DB=xata` and nothing injects a `DATABASE_URL`, so the sandbox it would bake has no database at all. That refusal is scaffolding — when ADR 0001 §9 wires host Xata provisioning, it is removed and a `hosted_xata_database_url_missing` warning takes its place again.
 
-**Hosted Modal is control-plane-only in this release.** `--hosted modal` creates, images, tunnels, records, and tears down a sandbox, and injects the full environment described above — but the sandbox's API does not currently reach a ready state: the certified supervisor's `seed` data mode leaves it on the in-sandbox `postgres` superuser, which the app refuses (`hosted_seed_mode_superuser_role` says so on every plan). Repairing that needs a supervisor-side change, not a repobox-side one. Two further facts about the sandbox's posture, unchanged from the certified launcher and not repobox's to set: `NEURA_SANDBOX_E2E_AUTH` defaults to `1` (frontend auth bypass) and `NEURA_FGA_STUB_ALLOW_ALL` to `1`, on tunnels that are publicly reachable. Treat a hosted sandbox as an unauthenticated environment and put nothing in it you would not publish.
+**Hosted Modal is control-plane-only in this release.** `--hosted modal` creates, images, tunnels, records, and tears down a sandbox, and injects the full environment described above — but the sandbox's API does not currently reach a ready state: the certified supervisor's `seed` data mode leaves it on the in-sandbox `postgres` superuser, which the app refuses (`hosted_seed_mode_superuser_role` says so on every plan). Repairing that needs a supervisor-side change, not a repobox-side one. `repobox stack logs` reads the sandbox's log surface, so what the supervisor got to before it stopped is readable from the host. Two further facts about the sandbox's posture, unchanged from the certified launcher and not repobox's to set: `NEURA_SANDBOX_E2E_AUTH` defaults to `1` (frontend auth bypass) and `NEURA_FGA_STUB_ALLOW_ALL` to `1`, on tunnels that are publicly reachable. Treat a hosted sandbox as an unauthenticated environment and put nothing in it you would not publish.
 
 After the tunnels exist, `stack up --hosted modal` runs a **host-side** readiness
 gate before it may report success: tunnel-up is not service-up, and a sandbox
@@ -191,6 +191,28 @@ sandbox is detached by construction, so the flag is a no-op there and a
 detached launch still fails closed. The only opt-out is
 `REPOBOX_HOSTED_SKIP_READY=1`, which reports `runtime.readiness: "not_checked"`
 — never `ready`.
+
+**Readiness is not liveness.** The gate also polls the control plane for
+whether the sandbox's task is still running, and reports each poll as
+`hosted_liveness` `{sandbox_id, state, exit_code}`. `state` is `running`,
+`exited`, `unknown` (the poll itself failed — never read as either verdict), or
+`not_checked`; `exit_code` is non-null only for `exited`, and a death the
+provider reported without a code stays `null` rather than becoming `0`. A
+sandbox observed as `exited` ends the gate immediately with
+`hosted_sandbox_exited` (exit 1) naming that exit code, instead of spending the
+readiness budget probing a gateway that can never answer. The first not-ready
+attempt always polls; later attempts poll no more often than
+`REPOBOX_HOSTED_LIVENESS_INTERVAL_MILLIS` (default 30000), because a poll is a
+control-plane round trip rather than an HTTP probe. **A poll can never outlive
+the readiness budget that started it**: each one runs under the smaller of a
+60s ceiling and the budget still left, so a poll begun near the deadline cannot
+push `stack up` past the budget it promised, and a remainder too short to hand a
+probe at all buys no poll. A poll cut short that way is `unknown`, an unstarted
+one is `not_checked`; neither is ever read as a verdict.
+`hosted_not_ready_timeout`
+now reports the liveness it actually observed — including "the sandbox's
+liveness was not checked" — and never asserts that a sandbox is running on the
+strength of a gateway probe.
 
 A hosted sandbox and a local stack are **mutually exclusive** for one workspace
 and environment, enforced when either is created. A local `stack up` over a
@@ -255,6 +277,23 @@ rather than report a sandbox that never existed.
   timeout (10s) per call, so a polling agent should set
   `REPOBOX_HOSTED_STATUS_PROBE=0`, which skips it and reports
   `readiness: not_checked` with `health_state: unknown`.
+- A hosted `stack status --json` carries an additive `liveness` object with the
+  same `{sandbox_id, state, exit_code}` shape as the `hosted_liveness` event.
+  It is polled only when the HTTP probe did **not** prove the gateway is
+  serving: a `200` needs no second opinion, and `REPOBOX_HOSTED_STATUS_PROBE=0`
+  skips the liveness poll too, reporting `state: not_checked`. Budget for it —
+  a liveness poll is a control-plane round trip through the sidecar, dearer
+  than the HTTP probe, so a polling agent should set that variable. `stack
+  status` stays a **bounded** read: the poll runs under a 15s ceiling of its
+  own, tighter still than the launch gate's, so the worst case for
+  a hosted `stack status` is one 10s HTTP request timeout plus one 15s poll. A
+  poll that does not answer in time is `state: unknown`, which is what an
+  unmade observation means; it is never read as either verdict.
+  `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS` can lower that ceiling but not raise
+  it. A sandbox whose
+  `liveness.state` is `exited` reports `health_state: unhealthy` whatever the
+  HTTP class said and whether or not it ever served — a corpse is not a stack
+  that is still starting.
 - A hosted stack never reports `shared` Postgres. `--hosted modal` refuses
   shared Postgres outright, so `stack status` reports the data plane the launch
   baked — `local` for the in-sandbox server, `branch` for a host Xata fork —
@@ -273,30 +312,27 @@ rather than report a sandbox that never existed.
   `/workspace/platform`, where the image mounts the checkout; the sidecar
   reports the directory it actually used and a command that ran anywhere else
   fails with `hosted_sidecar_failed` rather than reporting success from the
-  wrong place. Remote stdout and
-  stderr stream as `log` events `{service: "sandbox", stream, line}` while the
-  command runs, and each line is redacted first: a line that *names* an
-  allowlisted secret, `DATABASE_URL`, a database/Xata URL, URL userinfo, or a
-  credential-bearing header (`Authorization:`, `X-Api-Key:`) is
-  replaced whole with `[redacted: line named a secret]`, and credential-shaped
-  values (provider token prefixes, `NAME=value` and `"name": "value"` for
-  secret-shaped names) are
-  masked on the lines that survive. The host composes **no** secret bundle for
-  this path — the sandbox already holds the environment its launch injected —
-  so the redaction is by shape, not by a list of live values, and it is
-  therefore **best-effort**: a bare value with no recognizable shape (an AWS
-  secret access key, a `SESSION_COOKIE_PASSWORD`, a PEM body) survives it. Do
-  not `exec` a command whose job is to print a secret value. Output is also
-  bounded: one line is truncated at 8000 characters, and a line that exceeds
-  the host's raw bound is reported as dropped rather than silently discarded.
-  Completion emits
+  wrong place. Remote stdout and stderr stream as `log` events
+  `{service: "sandbox", stream, line}` while the command runs, and **every line
+  goes through the same redactor, with the same per-line bound, as hosted
+  `stack logs`** — see *Hosted stack logs* below for exactly what is dropped and
+  what is masked. That redactor's stated limit applies here too, and it is
+  sharper on this path: the host composes **no** secret bundle for `exec` — the
+  sandbox already holds the environment its launch injected — so redaction is by
+  shape, not by a list of live values. It is therefore **best-effort**, and a
+  bare value with no recognizable shape (an AWS *secret* access key, a
+  `SESSION_COOKIE_PASSWORD` with no name beside it, a PEM body) survives it. Do
+  not `exec` a command whose job is to print a secret value. A line that exceeds
+  the host's raw byte bound is reported as dropped rather than silently
+  discarded. Completion emits
   `hosted_exec` `{argv_head, returncode}` in `--json` mode: `argv_head` is
   `argv[0]` alone, never
   the command's arguments, and no environment is reported. The command's own
   exit status is then this process's exit status, exactly as for a local
   `stack exec` (see **Exit codes**); a remote signal death arrives as
-  `128+signal`, and a sidecar that finishes without a usable `returncode` fails
-  with `hosted_sidecar_failed` rather than reporting success. So does one that
+  `128+signal`, and a sidecar that finishes without a usable `returncode` — or
+  that streams no final result at all — fails with `hosted_sidecar_failed`
+  rather than reporting success. So does one that
   lost part of the command's output, because "printed nothing" and "we lost all
   of it" are otherwise the same answer. Stdin is **not**
   forwarded: the remote command reads no input, so use `--` argv rather than a
@@ -318,8 +354,88 @@ rather than report a sandbox that never existed.
   with a new id and new tunnels. Use `repobox stack down` then
   `repobox stack up --hosted modal` for that, or `repobox stack exec` to run
   something inside the sandbox you already have.
-- `stack logs` fails with `hosted_operation_unsupported` (exit 2) rather than
-  `stack_not_running`; hosted log streaming lands with ADR 0001 PR5.
+- `stack logs` reads the **sandbox's** log surface (see below).
+
+### Hosted stack logs
+
+`repobox stack logs` against a recorded hosted sandbox reads the certified
+supervisor's log surface — `/tmp/neura-logs/` inside the sandbox, where
+`scripts/modal_neura_start.sh` tees its own stdout to `supervisor.log` and
+redirects every service it starts into its own file. It does **not** read the
+sandbox's entrypoint stdout: that stream is only the supervisor's, cannot
+answer `stack logs api`, and has no bounded tail or exit code.
+
+- The optional argument is a **log source**, not a process: `alembic`, `api`,
+  `branch-baseline`, `frontend`, `frontend-build`, `minio`, `nginx`,
+  `nginx-access`, `pg-restore`, `postgres`, `rls-gate-post`, `seed`,
+  `supervisor`, `temporal`, `temporal-worker`, `tenant-probe-baseline`,
+  `tenant-probe-post` — every file the certified supervisor writes under
+  `LOG_DIR`, including the one-shot RLS-gate, tenant-probe and restore
+  diagnostics. Manifest binding names
+  are translated (`web` -> `frontend`, `blob` -> `minio`, `worker` ->
+  `temporal-worker`, `workflows` -> `temporal`, `gateway` -> `nginx`). Omitting
+  it reads `supervisor`, the only log that exists before any service starts.
+  A name that is neither is refused with `hosted_log_source_unknown` (exit 2)
+  and a message listing every source, never an empty successful stream.
+- `hosted_log_source` `{binding, source, path, tail, follow, sandbox_id}` is
+  emitted once and names the mapping, so `hosted_log` stays `{binding, stream,
+  line}` per line. `stream` is `stdout` or `stderr` from the in-sandbox reader.
+  The two events' `binding` keys mean different things — `hosted_log_source`
+  reports what was *typed* (`blob`, or `null` when the argument was omitted),
+  `hosted_log` reports the resolved source (`minio`) — so `hosted_log` also
+  carries an additive `source`, which is identical in both and is the key to
+  join them on.
+- **Every line is redacted**, by name-adjacency and by shape, by the *same*
+  redactor `stack exec` output and the sidecar's stderr tail go through. There
+  is one implementation on purpose: a second one written for a second surface is
+  a weaker one, and the surfaces leak the same shapes. A line that
+  *assigns* a credential-bearing name a value, mentions a name the sandbox is
+  denied outright (`MODAL_TOKEN…`, `INFISICAL_…`, `XATA_…`, `RAILWAY_…`), or
+  carries a database or userinfo-bearing URL is replaced whole with `[redacted:
+  line named a secret]`. Every surviving line has credential-shaped *values*
+  masked: provider token prefixes and JWTs (`ak-`, `as-`, `ghp_`,
+  `github_pat_`, `sk-`, `sk_`, `rk_`, `npm_`, `glpat-`, `AKIA`/`ASIA`, `xoxb-`,
+  `dop_v1_`, `eyJ` → `[redacted: token]`), `NAME=value`
+  for secret-shaped names (`NAME=[redacted]`), the `X-Amz-Signature` /
+  `X-Amz-Credential` parameters of a presigned URL, the value after a
+  credential-bearing header or `"name": "value"` JSON key such as
+  `Authorization:`, `Cookie:`, `X-Api-Key:`, `RootPass:` or `"password":`
+  (`[redacted: credential]`), and any bare 32+ character alphanumeric value
+  (`[redacted: high-entropy value]`), which is the shape of every credential
+  the launcher generates. Lines are capped at 8000 characters — one bound for
+  a log line and for a command's own output line, because one function bounds
+  both. Whitespace is preserved, so a traceback keeps its indentation.
+- **The limit of that guarantee, stated once for both surfaces.** This is a
+  *shape* redactor, not a
+  literal-value one: it never sees the launch's resolved secret bundle, so it
+  recognizes a credential by the name next to it or by how it looks, not by
+  comparing against what was injected. A short or word-shaped secret an
+  application echoes in prose can still reach the stream, and conversely a 32+
+  character checksum or git object id is masked as if it were one. The list of
+  names whose *next* token is masked is closed rather than fuzzy, so
+  `test_authorization: PASSED` keeps its result — the cost being that
+  `"session_password": "…"` is masked only if the value itself has a shape. A
+  hosted sandbox is an unauthenticated environment on public tunnels (see
+  above); treat its logs, and anything you `exec`, on the same terms.
+- Merely *naming* a secret does not delete a line. The certified supervisor's
+  own diagnostics are name-dense — `FATAL: NEURA_MODAL_DB=xata requires
+  DATABASE_URL from the launcher` — and those are exactly the lines
+  `hosted_sandbox_exited` and `hosted_not_ready_timeout` send you here to read.
+- `hosted_log_eof` `{binding, source, lines, stream_errors, exit_code, reason}`
+  ends every
+  read. `lines` counts what the log held; a broken remote stream contributes a
+  marker line to the output and increments `stream_errors` instead, so a
+  non-zero `stream_errors` means the read is incomplete whatever `exit_code`
+  says. `exit_code` is the **in-sandbox** reader's, and it is `null` — not
+  `0` — when no exit was observed. `reason` is `remote_exit` (the sandbox
+  reported one), `stream_ended` (the stream stopped without one), or
+  `interrupted` (the operator ended a follow). A non-zero `exit_code` fails
+  with `hosted_log_unavailable` (exit 1); the usual cause is a log the
+  supervisor has not created yet because it never started that service.
+- `--follow` streams until you interrupt it. It has no call deadline, unlike a
+  bounded tail. An interrupt closes the sidecar's stdin, which cancels the
+  **remote** read — not the sandbox, and not by killing the sidecar — and exits
+  0 with `hosted_log_eof` `reason: interrupted`.
 
 ## Database connection profile
 
@@ -665,8 +781,11 @@ A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.co
 | `hosted_branch_unsupported` | 2 | `--hosted modal` resolved Postgres to `branch` mode, which would bake a sandbox with no database because host Xata provisioning is not wired. | Re-run with `--local postgres` for in-sandbox Postgres; `--branch postgres` under `--hosted modal` needs host Xata provisioning that is not wired yet. |
 | `hosted_stack_active` | 2 | A hosted Modal sandbox is recorded for this environment, so a local `stack up` for the same environment is refused: the two stacks do not see each other and the sandbox keeps billing behind the local one. | Run `repobox stack down` to terminate the hosted Modal sandbox recorded for this environment before starting a local stack for it, adding `--force` if the teardown cannot prove the sandbox is gone. |
 | `local_stack_active` | 2 | A live local stack owns this environment, so launching a hosted Modal sandbox for the same environment is refused. | Run `repobox stack down` to stop the local stack for this environment before launching a hosted Modal sandbox for it. |
-| `hosted_not_ready_timeout` | 1 | The host-side readiness gate never observed HTTP 200 on the hosted gateway (or the MinIO browser leg) before the budget expired. The sandbox is still running and still recorded. | Re-probe with `repobox stack status --json`; the sandbox is still recorded, so run `repobox stack down` to terminate it. Hosted `repobox stack logs` streaming lands in Wave 2. |
-| `hosted_operation_unsupported` | 2 | A hosted Modal sandbox is recorded for this workspace and environment, and the requested stack verb has no hosted implementation in this release. `stack logs` is the only verb that answers this code: `restart` carries `hosted_restart_unsupported`, and `exec` runs in the sandbox. | Use `repobox stack status --json` or `repobox stack url --json` to observe the hosted sandbox, and `repobox stack down` to terminate it; hosted log streaming lands in Wave 2 (ADR 0001 PR5). |
+| `hosted_not_ready_timeout` | 1 | The host-side readiness gate never observed HTTP 200 on the hosted gateway (or the MinIO browser leg) before the budget expired. The message reports the liveness the gate actually observed, and the launch record is kept. | Read `repobox stack logs --json` for the sandbox supervisor log, re-probe with `repobox stack status --json`, whose `liveness` says whether the sandbox is still running, then run `repobox stack down` to terminate the sandbox this launch left recorded. |
+| `hosted_sandbox_exited` | 1 | A control-plane liveness poll found the hosted Modal sandbox's task already finished while the readiness gate was waiting; the message reports its exit code. | Read `repobox stack logs --json` for the supervisor output that ends at this exit, then run `repobox stack down` to clear the record the exited sandbox left behind, adding `--force` if the teardown cannot prove the sandbox is gone. |
+| `hosted_log_source_unknown` | 2 | `repobox stack logs NAME` named something that is neither a hosted log source nor a manifest binding that maps to one; the message lists every source. | Re-run `repobox stack logs SOURCE --json` with one of the hosted log sources listed in this message, or omit the argument to read the sandbox supervisor log. |
+| `hosted_log_unavailable` | 1 | The in-sandbox reader for this log source exited non-zero, usually because the certified supervisor never started that service and so never created its log. | Read `repobox stack logs --json` for the supervisor log, which exists from the first second of boot, and check `repobox stack status --json` for whether the sandbox is still running before retrying this source. |
+| `hosted_operation_unsupported` | 2 | A hosted Modal sandbox is recorded for this workspace and environment, and the requested stack verb has no hosted implementation in this release. No stack verb emits this today: `logs` is implemented and `exec`/`restart` carry their own codes. | Use `repobox stack status --json`, `repobox stack url --json`, or `repobox stack logs --json` to observe the hosted sandbox, and `repobox stack down` to terminate it. |
 | `hosted_secret_source_unsupported` | 2 | `--hosted modal` was selected for a workspace whose `secrets.source` the Modal runtime cannot compose. | Set `secrets.source: infisical` in the workspace manifest, or drop `--hosted modal` until the Modal runtime can compose your secret source. |
 
 ## Compatibility
