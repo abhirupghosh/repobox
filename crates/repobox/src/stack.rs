@@ -24,7 +24,9 @@ use repobox_core::workspace::{
     TierOverride, WorkspaceConfig, is_container_runtime_control_name, valid_environment_name,
 };
 use repobox_core::{ErrorKind, RepoboxError, Result};
-use repobox_process::{RuntimeCleanupIdentity, RuntimeCleanupReport, RuntimeLogOptions};
+use repobox_process::{
+    RuntimeCleanupIdentity, RuntimeCleanupReport, RuntimeLogOptions, operation_interrupted,
+};
 use repobox_runtime_compose::{
     ComposeRuntime, GeneratedComposeSpec, GeneratedHealthcheck, GeneratedService,
     ImageBindingService, generate_project,
@@ -1291,6 +1293,7 @@ async fn hosted_stack_exec(
     record: &HostedRecord,
     argv: &[String],
     dry_run: bool,
+    cancellation: &OperationCancellation,
 ) -> Result<()> {
     // `hosted_record_for` only yields proven records, so this is the guarantee
     // restated where it is used rather than assumed across a function boundary.
@@ -1328,39 +1331,60 @@ async fn hosted_stack_exec(
     // raised once the stream has drained.
     let mut stream_error: Option<RepoboxError> = None;
     let json = output.json();
-    let completed = runtime
-        .exec_in_sandbox(record, sandbox_id, argv, &mut |stream, line| {
-            if stream_error.is_some() {
-                return;
+    let mut sink = |stream: &str, line: &str| {
+        if stream_error.is_some() {
+            return;
+        }
+        if json {
+            if let Err(error) = output.stream(
+                "log",
+                &serde_json::json!({
+                    "service": "sandbox",
+                    "stream": stream,
+                    "line": line,
+                }),
+            ) {
+                stream_error = Some(error);
             }
-            if json {
-                if let Err(error) = output.stream(
-                    "log",
-                    &serde_json::json!({
-                        "service": "sandbox",
-                        "stream": stream,
-                        "line": line,
-                    }),
-                ) {
-                    stream_error = Some(error);
-                }
-            } else if stream == "stderr" {
-                eprintln!("{line}");
-            } else {
-                println!("{line}");
-            }
-        })
-        .await?;
+        } else if stream == "stderr" {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    };
+    let running = runtime.exec_in_sandbox(record, sandbox_id, argv, &mut sink);
+    // Ctrl-C and SIGTERM already reach here: `app::run` cancels this token for
+    // every stack verb. Without this select the token was never read, so an
+    // interrupt was swallowed and the caller waited out the full command —
+    // measured at 59s of a 60s command, then exit 0. Dropping the future
+    // signals the sidecar's process group (`SidecarProcessGroup::drop`); the
+    // *remote* command keeps running until its own deadline, which is why the
+    // suggestion below says so rather than claiming a cancellation.
+    let completed = tokio::select! {
+        biased;
+        completed = running => completed?,
+        () = cancellation.cancelled() => {
+            return Err(operation_interrupted().with_suggestion(
+                "The sandbox is still running and still recorded, so do not run `repobox stack down`: the remote command keeps running until its own deadline (`REPOBOX_MODAL_EXEC_TIMEOUT_SECONDS`), and re-running `repobox stack exec` starts a new one.",
+            ));
+        }
+    };
     if let Some(error) = stream_error {
         return Err(error);
     }
-    output.stream(
-        "hosted_exec",
-        &serde_json::json!({
-            "argv_head": completed.argv_head,
-            "returncode": completed.returncode,
-        }),
-    )?;
+    if json {
+        // Human mode already printed the command's own stdout and stderr, and
+        // the `result` receipt below carries the same `argv_head` and exit
+        // code. Emitting this as raw JSON there would corrupt
+        // `repobox stack exec -- cat x.json | jq` for no added information.
+        output.stream(
+            "hosted_exec",
+            &serde_json::json!({
+                "argv_head": completed.argv_head,
+                "returncode": completed.returncode,
+            }),
+        )?;
+    }
     output.stream_mutation(
         &serde_json::json!({
             "command": "stack exec",
@@ -9507,6 +9531,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
                     &record,
                     &args.command,
                     cli.dry_run,
+                    cancellation,
                 )
                 .await;
             }
