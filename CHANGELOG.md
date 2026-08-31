@@ -134,6 +134,39 @@ All notable changes to Repobox will be documented here.
   `stack status --json` gained an additive `conflict`
   `{code, surfaces, message, suggestion}` that names the local stack instead of
   silently reporting only the sandbox.
+- `repobox stack prune` now reaps expired hosted Modal sandboxes recorded on
+  this machine, alongside the Xata sandbox branches it already pruned (ADR 0001
+  §9). It terminates each expired launch through the sidecar, deletes its
+  record, releases the checkout lock that record named, and sweeps the secret
+  bundles the deletions orphaned. Selection is by the record's own `expires_at`
+  — the timeout its sandbox was created with — so prune never ends a launch
+  inside its TTL; `--older-than` is the floor only for records carrying no
+  readable expiry. `--dry-run` lists and writes nothing. New JSONL events
+  `hosted_reap_planned` `{sandbox_id, reason, owned_xata, launch_id,
+  sandbox_name, environment, expires_at, proven}` and `hosted_reaped`
+  `{sandbox_id, already_gone, launch_id, record_deleted, lock_release,
+  unproven}`; the prune receipt gains `data.hosted`. Existing `prune_*` events
+  and Xata counts are unchanged. The registry is per-machine and the docs say
+  so: a clean prune here claims nothing about another host's sandboxes.
+- Hosted launch records carry `checkout_lock: {fingerprint, nonce}`, written
+  with the pre-create reservation. It is what lets the machine-wide reap release
+  the *exact* lock a launch published, through the same identity-checked removal
+  path `stack down` uses — two checkouts on one machine share an environment, so
+  matching a lock by environment would free a live launch's checkout. Additive
+  and optional: a record written before this field simply has no lock reaped.
+  The sidecar's `terminate` response gained `already_gone`, so a reap can report
+  proving an id with nothing behind it instead of claiming a kill.
+
+### Changed
+
+- `repobox stack prune` no longer refuses outright in a workspace with no
+  `state.postgres.branch` **when this machine holds hosted Modal records**: the
+  hosted reap is machine-wide, and refusing there left a billed sandbox with no
+  reaper anywhere. Such a run reports the Xata half as `null` with
+  `data.xata_unavailable` naming the refusal. Unchanged otherwise — a machine
+  with no hosted records still gets that refusal as the command's error, a
+  broken Xata credential still fails as itself, and `stack list --remote` still
+  refuses. The prune confirmation prompt now names both halves.
 
 ### Fixed
 

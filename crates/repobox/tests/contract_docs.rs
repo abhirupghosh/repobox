@@ -730,3 +730,93 @@ fn unknown_help_topic_is_not_found() {
     let value: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(value["error"]["code"], "help_topic_not_found");
 }
+
+/// The TTL reap's contract, pinned on the claims that only hold while the reap
+/// actually works. Each assertion below names a behaviour a reader would act
+/// on — the selection rule, the identity rule, the honesty rules — so prose
+/// that merely announced the feature's removal could not satisfy it.
+/// `crates/repobox/tests/hosted_reap.rs` pins the two event payloads against
+/// what `stack prune` really emits, so the shapes here cannot drift either.
+#[test]
+fn hosted_reap_events_and_their_selection_rule_are_documented() {
+    let contract = agent_contract();
+    for event in ["`hosted_reap_planned`", "`hosted_reaped`"] {
+        assert!(
+            contract.contains(event),
+            "agent contract must name the {event} event"
+        );
+    }
+    assert!(
+        contract.contains(
+            "{sandbox_id, reason, owned_xata, launch_id, sandbox_name, environment, expires_at, proven}"
+        ),
+        "hosted_reap_planned data must be documented field by field"
+    );
+    assert!(
+        contract.contains(
+            "{sandbox_id, already_gone, launch_id, record_deleted, lock_release, unproven}"
+        ),
+        "hosted_reaped data must be documented field by field"
+    );
+    assert!(
+        contract.contains("it is never emitted under `--dry-run`"),
+        "the contract must say a dry run reaps nothing"
+    );
+    assert!(
+        contract.contains("A record's own `expires_at` governs, alone"),
+        "the expiry-vs-`--older-than` precedence must be stated, not inferred"
+    );
+    assert!(
+        contract.contains("cannot terminate a sandbox that is inside its TTL"),
+        "the contract must promise prune never ends a live hosted launch"
+    );
+    assert!(
+        contract.contains(
+            "`--older-than` is the floor only for a record with no readable `expires_at`"
+        ),
+        "the floor's narrow role must be documented"
+    );
+}
+
+/// The reap's three honesty rules: an unreadable tree is not a clean machine, a
+/// lock is released by identity or not at all, and an unproven terminate says
+/// so instead of claiming a kill.
+#[test]
+fn the_hosted_reaps_honesty_rules_are_documented() {
+    let contract = agent_contract();
+    assert!(
+        contract
+            .contains("`null` — never an empty list — when the state tree could not be enumerated"),
+        "the contract must deny that an unreadable tree reads as a clean machine"
+    );
+    assert!(
+        contract.contains(
+            "released only when the record names that exact lock by fingerprint and per-acquire nonce"
+        ),
+        "lock release must be documented as an identity operation, not a pathname one"
+    );
+    assert!(
+        contract.contains(
+            "a reap can never free another checkout's lock even when both name the same environment"
+        ),
+        "the same-environment case is the one ownership alone cannot decide"
+    );
+    assert!(
+        contract.contains("keeps both its record and its lock"),
+        "a proven record whose terminate failed must be documented as kept"
+    );
+    assert!(
+        contract.contains(
+            "`Sandbox.list()` tag matches are a hint for that lookup, never authority to terminate"
+        ),
+        "ADR 0001 §9's terminate-authority rule must be in the contract"
+    );
+    assert!(
+        contract.contains("a clean prune here says nothing about sandboxes another host launched"),
+        "the per-machine registry must not be documented as global cleanliness"
+    );
+    assert!(
+        contract.contains("may keep billing until its own timeout"),
+        "an unproven terminate's cost must be stated"
+    );
+}

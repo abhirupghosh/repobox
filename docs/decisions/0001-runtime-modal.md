@@ -288,6 +288,51 @@ Union this machine's hosted records with existing Xata `select_prune_candidates`
 - Unreachable Modal or Xata listings report `null` + note, never a fake zero.
 - Owned Xata (`owned=true`) deleted on down/reap/failed-provision. Caller-supplied (`owned=false`) never deleted. Failed create after a branch exists deletes the owned branch before propagating. If Infisical `/repobox` is down at teardown, surface `xata_cleanup_failed` without hiding a live Modal id.
 
+**A5 — how PR6 shipped, and where it departs from §9/§15 (amended 2026-08-31).**
+
+- **No machine index.** §8 reserved `{state_dir}/hosted/modal/index/{launch_id}.json` so prune could scan
+  without enumerating every workspace. It was not built. An index is a second source of truth for the
+  same fact, and a stale or missing entry makes the reap miss a record — fail-*open*, which is precisely
+  the failure a billing backstop cannot have. Prune instead walks
+  `workspaces/<id>/<environment>/hosted/modal` directly, through the same `walk_hosted_records` the
+  Wave-1 orphaned-bundle sweep now reads ownership from: one walker, one fail-closed semantic
+  (un-enumerable tree ⇒ classify nothing, reap nothing, report `null`). The index's stated motive was
+  scan cost, which does not bind at per-machine scale; revisit it only with a measurement.
+- **No standalone `Sandbox.list()` recovery verb.** §9 and §15 describe a list sweep filtered by
+  `purpose=repobox-hosted` AND `host_id=this` AND a local reservation row. The third conjunct makes the
+  first two redundant: a record is required either way, and the sidecar's existing `recover_sandbox_id`
+  ladder (`Sandbox.list()` by name, then `Sandbox.from_name`) already resolves a *recorded* name into an
+  id. Terminating on a tag match alone remains forbidden, and is now structurally impossible: the reap
+  iterates records, never a listing.
+- **`owned_xata` is always `false`, and `xata_cleanup_failed` is not emitted by the reap.** A4 refuses
+  `--branch postgres` under `--hosted modal` until host Xata provisioning exists, so no hosted record
+  owns a branch to delete. The field is still reported (§10 pins it) so a reader can tell "owns no
+  branch" from "not reported". Wiring the code, and the `xata_cleanup_failed` row, belongs to the
+  increment that writes provisioning — a catalog entry nothing can emit is dead contract.
+- **`--older-than` vs `expires_at`.** §9 says "older than TTL" without saying which wins. Decision: the
+  record's own `expires_at` governs alone, because it *is* the timeout handed to `Sandbox.create`;
+  `--older-than` is the floor only for a record that carries no readable expiry. So
+  `stack prune --older-than 0h` cannot end a sandbox inside its TTL — that stays `stack down`'s job —
+  and a long floor cannot spare a record its own expiry condemns.
+- **Records gained `checkout_lock: {fingerprint, nonce}`** (additive, `serde(default)`, secret-free,
+  written at reservation time). Locks are checkout-scoped and records are workspace+environment scoped,
+  so without it a machine-wide reap could only have matched locks by *environment* — which two checkouts
+  on one laptop share. Release goes through `CheckoutLock::release_recorded`, which delegates to the
+  same nonce-checked `remove_if_mine` critical section `release` and `Drop` use: one removal path, and an
+  unresolvable reference touches nothing.
+- **Asymmetric failure policy.** A record with a proven `sandbox_id` whose terminate failed keeps both
+  record and lock (§9: do not mark a record down without an SDK terminate when `from_id` still exists —
+  the id is the next prune's handle). An expired record with no proven id is cleared even when the
+  recovery ladder finds nothing: past its own TTL Modal has already expired it, and keeping it would
+  wedge its checkout forever, which is the deadlock the 2026-08-30 audit reproduced. What could not be
+  proven is reported, never dressed up as a kill.
+- **Prune reachability.** `stack prune` resolved Xata coordinates before anything else, so a hosted-only
+  workspace (no `state.postgres.branch`) refused outright and could never reach the machine-wide reap.
+  The two *configuration* refusals now divert to a hosted-only prune **when this machine holds hosted
+  records**, reporting the Xata half as `null` plus the refusal code (§9's "unreachable backends `null`
+  + note, never a fake zero"). A broken credential still fails as itself; `stack list --remote` is
+  unchanged; a machine with no hosted records gets the original refusal.
+
 ## 10. JSONL event contract additions
 
 Additive events under the existing stream-v1 envelope. `schema_version` stays `1`. Event names are free strings. Documented in `docs/agent-contract.md` and pinned by `crates/repobox/tests/contract_docs.rs`. Data never includes secret values, query strings, `DATABASE_URL`, Xata URLs, layer contents, or `dev_login_url`.
