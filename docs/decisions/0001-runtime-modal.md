@@ -2,7 +2,7 @@
 
 - **Status:** accepted
 - **Date:** 2026-08-28
-- **Deciders:** Phase C design panel (synthesized + revised against verifier); orchestrator review (A1–A3); user accepted 2026-08-28
+- **Deciders:** Phase C design panel (synthesized + revised against verifier); orchestrator review (A1–A3); user accepted 2026-08-28; Wave-2 fix train (A5–A9, 2026-08-31)
 - **Path:** `docs/decisions/0001-runtime-modal.md`
 - **Build:** `CARGO_TARGET_DIR=/tmp/repobox-target-phase-c`
 - **Stance:** STANCE A retained and tightened. `--hosted modal` is a reserved runtime selector intercepted after clap parse, never a `BindingMode` value and never a workspace binding named `modal`.
@@ -104,6 +104,72 @@ binding table is checked at plan time and `--branch postgres` under `--hosted mo
 the same terms rather than printing a preview of a plan the product will not execute; `stack exec --dry-run` is likewise refused
 while a hosted record exists (§5's "`--hosted modal --dry-run` is Supported" is narrowed to plans that can actually run). The
 refusal is reversible: `insert_database_url` and its tests are retained for the increment that wires host Xata forking.
+
+**A6 — PR7 as built: hosted exec ships, hosted restart is refused permanently (amended 2026-08-31).**
+PR7's `stack exec` landed as specified — sidecar verb `exec`, `sandbox.exec(*argv)` then `proc.wait()`, argv passed as a vector,
+the remote returncode carried on `hosted_exec` `{argv_head, returncode}` and on the `result` event's `exit_code`, and used as the
+process exit. Five deviations from the written increment, all forced by what Modal and the audit actually provide:
+
+1. **Restart is a refusal, not a deferral.** `modal.Sandbox` exposes create, exec, terminate, and wait — there is no in-place
+   restart primitive, and the entrypoint *is* the sandbox, so any "restart" is terminate+create of a **different** sandbox with a
+   new id and new tunnels. §13 already rejected that shape. `hosted_restart_unsupported` therefore stays, and its message and
+   suggestion were re-scoped from "in-sandbox restart ships with ADR 0001 PR7" to the reason plus the replacement (`stack down` +
+   `stack up --hosted modal`, or `stack exec` for the case an agent usually means). Per-service restart *inside* the sandbox
+   (`supervisorctl`-style) is not attempted: repobox does not own `scripts/modal_neura_start.sh` and cannot certify its
+   process-management contract from here. That remains open for a supervisor-side increment.
+2. **`hosted_exec_unsupported` is removed from the catalog**, not repurposed. The code can no longer be emitted by any path, and a
+   catalog row nothing can raise is the dead-surface class this fix train exists to remove. Its agent-contract row and its
+   `contract_docs` pin are removed with it; the pin that guarded it (a bare `` `stack exec` `` substring) was replaced with pins on
+   live behaviour, because a substring pin satisfiable by prose announcing a removal proves nothing.
+3. **No host secret bundle is composed for hosted exec**, so remote output is redacted **by shape** rather than against live
+   values, through the *same* two-layer classifier `stack logs` and the sidecar stderr tail use (A5, A8). §11 says logs go through
+   `SecretRedactor`; on the exec path the host holds no values to build one from, and materializing them would re-create the very
+   defect the audit found.
+4. **Exec carries its own deadline.** Neither the 300s control budget nor the 45-minute cold-bake budget describes a caller's test
+   suite. The remote process gets `Sandbox.exec(timeout=…)` (default 3600s, `REPOBOX_MODAL_EXEC_TIMEOUT_SECONDS`, falling back to
+   `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS`) so a sidecar this host kills cannot leave the command billing, and the host deadline is
+   that budget plus a grace window never larger than the budget itself. The dedicated variable exists because one variable for
+   three unrelated budgets meant an operator lowering it to fail a hung bake fast silently capped every hosted test suite.
+5. **`stack exec --dry-run` previews instead of refusing.** A4 refused it while hosted exec did not exist. It now emits a receipt
+   whose resource is `{command, environment, runtime, argv_head, workdir, executed: false}` and contacts nothing — no sidecar, no
+   Modal, no secret store. It does **not** emit the local path's `plan` / `secret_sources` pair, because the hosted path composes
+   neither.
+
+**A7 — corrections from the PR7 verification pass (amended 2026-08-31).** Executing the path rather than reading it found six
+defects, all of them on failure and redaction edges the increment's own tests did not reach. Recorded here because three of them
+change what §10 and §11 promise:
+
+- **Failure envelopes are verb-aware.** `exec` shares `hosted_sidecar_timeout`, `hosted_sidecar_failed`, and
+  `hosted_sdk_unavailable` with `stack up`, whose §10 suggestions say "clear the record the failed launch left behind, then retry
+  the launch". A failed `exec` leaves nothing behind, so that text destroys a live sandbox and then loops into
+  `hosted_stack_active` — the audit's headline class, re-opened. `StackErrorCode::exec_suggestion` carries the exec text and one
+  choke point per sidecar entry point (`invoke_with_secret_file_within` for the buffered verbs, `invoke_streaming` for the
+  streaming ones) applies it. The catalog suggestion and the documented row still describe the launch path.
+- **Interrupts are honoured.** `app::run` already cancels the operation token for every stack verb; the hosted exec path never read
+  it, so Ctrl-C was swallowed and the caller waited out the whole command (measured: 20.02s of a 20s command, exit 0).
+  `hosted_stack_exec` now selects on the token and answers `operation_interrupted`. The remote command still runs to its own
+  deadline, which is what §11's "do not killpg the Python sidecar as a follow-cancel" implies and what the contract now says.
+- **Redaction covers the shapes this sandbox actually holds**, and says where it stops. `sk_` (WorkOS/Stripe), `npm_`, `rk_`,
+  `glpat-`, and AWS `AKIA`/`ASIA` were missing; `"name": "value"` was invisible to a whitespace tokenizer, so any command printing
+  JSON leaked; `Authorization: Bearer <jwt>` matched neither layer. All three are fixed, and the classifier now runs on the whole
+  line before the display bound truncates it. The residual exposure — a bare value with no shape, an AWS secret access key, a PEM
+  body — is stated in the agent contract rather than implied. A8 records how these merged with A5's own extensions.
+- **Output is bounded on both sides.** The host read each line into an unbounded `String`, so one minified-bundle line cost ~3.3×
+  its size in RSS and a large enough one was OOM-killed. The host now caps the bytes it buffers per line and the sidecar caps the
+  characters it emits, with the sidecar's bound wider than the display bound so the secret classifier still sees a whole line.
+- **The sidecar stops guessing.** `normalized_returncode` fabricated exit 1 for an unreadable wait status, which made the
+  fail-closed guard unreachable and told an agent its suite had failed; it now returns nothing and the launcher's guard runs. A
+  drained stream that died reported `ok: true` with no output, indistinguishable from a command that printed nothing; it now sets
+  `output_truncated` and the launcher fails closed. The `except TypeError` workdir fallback silently ran the command somewhere
+  other than `/workspace/platform` while every receipt still promised it; support is probed with `inspect.signature`, the fallback
+  keeps the directory with an `sh -c 'cd … && exec "$@"'` wrapper that still passes argv as a vector, and the verb echoes the
+  directory it used so the launcher can refuse a mismatch.
+- **The Python verb has a gate.** Every other test drives a stub that imitates the sidecar, so none of the above was executed by
+  CI. `crates/repobox-runtime-modal/tests/python_sidecar_exec.rs` runs the shipped script against a fake `modal` module.
+
+PR7's status half was already delivered by the Wave-1 readiness work (`health_state` from the host HTTP class with post-200 502 as
+`unhealthy`, `pid: null` and `detail: in-sandbox process` on in-sandbox rows). Hosted exec deliberately does **not** poll liveness of
+its own; any richer `health_state` integration belongs to the readiness/liveness lane.
 
 `--hosted modal` short-circuits native/compose supervisors. No host-local child is spawned for code bindings.
 
@@ -288,7 +354,7 @@ Union this machine's hosted records with existing Xata `select_prune_candidates`
 - Unreachable Modal or Xata listings report `null` + note, never a fake zero.
 - Owned Xata (`owned=true`) deleted on down/reap/failed-provision. Caller-supplied (`owned=false`) never deleted. Failed create after a branch exists deletes the owned branch before propagating. If Infisical `/repobox` is down at teardown, surface `xata_cleanup_failed` without hiding a live Modal id.
 
-**A5 — how PR6 shipped, and where it departs from §9/§15 (amended 2026-08-31).**
+**A9 — how PR6 shipped, and where it departs from §9/§15 (amended 2026-08-31).**
 
 - **No machine index.** §8 reserved `{state_dir}/hosted/modal/index/{launch_id}.json` so prune could scan
   without enumerating every workspace. It was not built. An index is a second source of truth for the
@@ -408,14 +474,14 @@ New `StackErrorCode` rows (exit 2 unless noted), each with an agent-contract tab
 - `hosted_npmrc_literal_credential` (PR3)
 - `hosted_start_script_missing` (PR4)
 - `hosted_not_ready_timeout` (PR4)
-- `hosted_restart_unsupported` (PR7)
+- `hosted_restart_unsupported` (PR7; **permanent**, see A6 — not a placeholder)
 - `xata_cleanup_failed` (must not hide a live Modal id) (PR6 / Xata teardown)
 
 ## 11. Trait extensions (RuntimeDriver / RuntimeLogDriver / exec)
 
 **Decision: keep Modal logs and exec out of `RuntimeLogDriver` / `RuntimeLogStream` in v1.**
 
-- `ModalRuntime` implements core `RuntimeDriver` only: `name() = "modal"`, `instance() = sandbox_name`. `detect`/`status`/`start`/`stop` as below. `restart()` returns `hosted_restart_unsupported` (exit 2) — v1 is **not** terminate+create of the same identity.
+- `ModalRuntime` implements core `RuntimeDriver` only: `name() = "modal"`, `instance() = sandbox_name`. `detect`/`status`/`start`/`stop` as below. `restart()` returns `hosted_restart_unsupported` (exit 2) — v1 is **not** terminate+create of the same identity. **A6 makes this permanent rather than deferred:** Modal exposes no in-place restart to implement.
 - `status()` is host-side record ⋈ last HTTP class, never a self-tunnel probe. `RuntimeServiceStatus.instance` may carry `sandbox_name` (already additive).
 - `start()` always results in a detached Modal sandbox. The CLI may wait for `hosted_ready` then return **from PR4 onward**; `--detach` does not change the sandbox (it is already detached). PR2 `start()` returns after create+record.
 - `stop()` sidecar terminate + delete-on-down + owned Xata.
@@ -439,7 +505,7 @@ uv run --with modal --python 3.12 {crate}/python/modal_sidecar.py <verb>
 
 JSON request on stdin (or `REPOBOX_MODAL_SECRET_FILE`); JSONL on stdout. Control-plane tokens inherited from host env, never stdin JSON, never argv. Fail `hosted_sdk_unavailable` if `uv` is missing.
 
-Verbs: `reserve`, `create`, `terminate`, `list`, `exec`, `logs`, `tunnels`, `status`.
+Verbs: `reserve`, `create`, `terminate`, `list`, `exec`, `logs`, `poll`, `tunnels`, `status`. (`poll` is A5; see §17.)
 
 PR2 `create` is the stub image in §6. PR4 `create` ports certified `Sandbox.create("bash", "/workspace/start.sh", image, secrets, encrypted_ports=[8080, 9000], timeout/idle, cpu=4, memory=8192, name, tags)`. Tags: `purpose=repobox-hosted`, `workspace_id`, `host_id`, `environment`.
 
@@ -542,7 +608,7 @@ Must not in PR2: `add_local_dir`, `IGNORE_PATTERNS`, `start.sh`, `encrypted_port
 
 **PR6 (≤600, TTL/reap).** Machine index; prune union with `select_prune_candidates`; `hosted_reap_planned` / `hosted_reaped`; `--dry-run` never terminates; `--yes` SDK terminate then delete record + owned Xata; `Sandbox.list()` recovery sweep filtered by `purpose=repobox-hosted` AND `host_id=this` AND a local reservation row — never terminate on tag match alone; unreachable backends `null`+note; `xata_cleanup_failed` without hiding a live Modal id. Delete-on-down complete.
 
-**PR7 (≤600, status/exec).** `stack status` `health_state` `starting|healthy|unhealthy` from host HTTP class (post-200 502 is unhealthy); status `pid=null` and `detail=in-sandbox process` for in-sandbox code rows; `stack exec` via `sandbox.exec`+`wait` with process exit=returncode from day one of this PR (not `run_stack_process`); `hosted_exec`; `hosted_restart_unsupported`. Final dogfood: wt-7 then parallel wt-7+wt-8, two consecutive clean teardowns, zero Modal/Xata orphans on this host.
+**PR7 (≤600, status/exec).** `stack status` `health_state` `starting|healthy|unhealthy` from host HTTP class (post-200 502 is unhealthy); status `pid=null` and `detail=in-sandbox process` for in-sandbox code rows; `stack exec` via `sandbox.exec`+`wait` with process exit=returncode from day one of this PR (not `run_stack_process`); `hosted_exec`; `hosted_restart_unsupported` (**permanent per A6**). Final dogfood: wt-7 then parallel wt-7+wt-8, two consecutive clean teardowns, zero Modal/Xata orphans on this host.
 
 **Docs-only closer (not product code, not a 600-line PR):** how `neura-admin sandbox` / modal-sandbox skill would wrap `repobox stack up --hosted modal`. Do not modify the platform harness or agent-skills.
 
@@ -561,3 +627,213 @@ None remaining. User accepted 2026-08-28 including orchestrator amendments A1–
 - Certified image bake is PR4, not PR2, so the lifecycle PR stays under 600 non-test lines and does not hang on `/tmp/public-url`.
 - `--help` names the reserved selector; EXAMPLES alone is not enough.
 - `Sandbox.list()` is not terminate authority without a local reservation.
+
+## 17. A5 — Wave-2 amendments (2026-08-31)
+
+Accepted as part of the Wave-2 fix train, after the 2026-08-30 main audit. Each
+item is either a delivery record for an increment this ADR planned, or a
+deviation from what it planned, stated as one.
+
+**PR5 (hosted logs) delivered, as §11 intended.** The sidecar `logs` verb runs
+`tail` on `/tmp/neura-logs/<file>` through `sandbox.exec`. Modal's SDK
+exposes the sandbox's entrypoint stdout, and it was reconsidered here and
+rejected on three grounds that are properties of the certified image rather
+than taste: it carries only the supervisor's stream (every service is
+redirected into a file before reaching fd 1, so `stack logs api` is
+unanswerable from it), it offers no bounded tail (`--tail N` would mean reading
+and buffering a whole cold-boot log on the host), and it has no per-stream
+separation or exit code (so a log the supervisor never created would be an
+empty success rather than `hosted_log_unavailable`). The cost, stated: the
+chosen design runs a process inside the sandbox and therefore needs the sandbox
+alive.
+
+Deviations from §11's sketch, all additive:
+
+- **Seventeen sources, not five.** §11 listed
+  `supervisor|api|frontend|nginx|frontend-build`. The table is now *every* file
+  the certified `start.sh` writes under `LOG_DIR`, verified by grep against the
+  script rather than by memory: the long-running services (`minio.log`,
+  `postgres.log`, `temporal.log`, `temporal-worker.log`, `alembic.log`,
+  `seed.log`, `nginx-access.log`) and the one-shot database diagnostics
+  (`branch-baseline.log`, `tenant-probe-baseline.log`, `pg-restore.log`,
+  `rls-gate-post.log`, `tenant-probe-post.log`). The last five are the RLS-gate
+  and restore transcripts — the surface that explains the
+  `hosted_seed_mode_superuser_role` failure hosted mode currently dies on — and
+  an earlier draft of this entry claimed twelve was the whole set, which the
+  script refutes. Manifest binding names are
+  translated onto sources (`web` -> `frontend`, `blob` -> `minio`, `worker` ->
+  `temporal-worker`, `workflows` -> `temporal`, `gateway` -> `nginx`) because
+  the binding name is what an agent reads off `stack status`.
+- **`--follow` does not require an exact binding.** §11 required one, matching
+  native/compose follow exclusivity. That rule exists because several local
+  runtime groups can be live at once; a hosted read resolves exactly one source
+  either way, so the restriction would only forbid the useful default of
+  following `supervisor`.
+- **The follow cancel is stdin EOF, and the process-group kill is a backstop.**
+  §11 rules out killpg as the cancel. The sidecar therefore reads its request
+  as one *line* and treats the rest of stdin as a cancel channel; closing the
+  pipe makes it `terminate()` the remote exec. The group kill fires only after
+  a five-second grace, against a sidecar that ignored the EOF, and exists to
+  stop a leaked `uv` on this host — not to cancel anything remote.
+- **`hosted_log` keeps §10's `{binding, stream, line}`.** The
+  binding-to-source-to-path mapping is emitted once as `hosted_log_source`
+  rather than repeated per line, and `hosted_log_eof` closes every read with
+  the in-sandbox exit code (`null` when none was observed).
+- New codes `hosted_log_source_unknown` (exit 2) and `hosted_log_unavailable`
+  (exit 1), each with an agent-contract row and a `contract_docs` pin.
+- **`SecretRedactor` is not what redacts `hosted_log`.** §7, §10, §11 and §14
+  all name `crates/repobox-core/src/redaction.rs`'s `SecretRedactor`, and §14
+  calls it a shipping gate. It is a *literal-value* redactor: it works by
+  holding the resolved secret values and substituting them. `stack logs` is a
+  separate process from `stack up`, and the values that leak loudest here are
+  the ones the launcher **generates** per launch — `MINIO_ROOT_USER` is `rbx` +
+  `random_token(8)`, `MINIO_ROOT_PASSWORD` and `DEV_LOGIN_SECRET` are
+  `random_token(24)`, and `minio.log` is a first-class source on a `MinIO` the
+  certified image publishes on its own public tunnel. Seeding a `SecretRedactor`
+  in the `logs` process would mean persisting those values next to the 0600
+  record, which contradicts `supervisor.rs`'s standing invariant that nothing it
+  returns is ever written to a record, an event, or a log line, and would put a
+  root password on disk for the life of the record rather than the life of the
+  sandbox. What ships instead is a *shape* redactor in
+  `crates/repobox-runtime-modal/src/sidecar.rs`, extended for this: bare
+  high-entropy values (32+ alphanumeric, the shape of every generated
+  credential), the `rbx`-prefixed object-store key repobox mints itself, JWTs,
+  presigned-URL `X-Amz-Signature`/`X-Amz-Credential` parameters, and the value
+  after a credential header (`Authorization:`, `Cookie:`, `RootPass:`). The
+  guarantee is weaker than §14's and the agent contract now says so in the same
+  paragraph that makes the claim. Reinstating the literal-value path — by
+  filtering inside the sandbox, where the values are already in the environment,
+  the way the certified `start.sh` does when it tails `minio.log` — is the
+  follow-up, and it needs a live gate this lane is not allowed to run.
+- **Naming a secret is not a reason to delete a log line.** The redactor's
+  first layer was written for a twelve-line sidecar stderr tail, where dropping
+  any line that *mentions* an allowlisted name is cheap. On a log stream it
+  deleted the supervisor's own `FATAL:` and `WARNING` diagnostics — twelve
+  `echo`s in the certified `start.sh`, including the three-line explanation of
+  the `${NPM_TOKEN}`-literal `.npmrc` failure — none of which carries a value.
+  Layer one now fires on an *assignment* (`NAME=v`, `NAME: v`, `'NAME': 'v'`),
+  and the allowlist's six non-credential entries (`PEPPER_API_URL`,
+  `NEURA_API_BASE_URL`, `WORKOS_COOKIE_NAME`, the two redirect URIs, the SSO
+  provider list) are no longer drop triggers at all; layer two still masks their
+  assigned values. Names the sandbox is denied outright still drop on a bare
+  mention.
+- **Whitespace is preserved.** The value masker split on whitespace and rejoined
+  on single spaces, which destroyed the indentation of every traceback frame and
+  the column alignment of `nginx-access.log` — in lines with no secret in them.
+- **`hosted_log_eof` gained `stream_errors`, `hosted_log` gained `source`.**
+  `lines` counted a broken-stream marker as a log line, reporting `N + 1` for a
+  read that lost the tail. And the two events' `binding` keys mean different
+  things by design (typed argument versus resolved source), so joining them on
+  `binding` yielded nothing; `source` is identical in both.
+
+**Liveness is added to the §5 readiness gate.** §5 specified readiness only,
+and the audit's live P0 showed why that is not enough: the gate probed a
+sandbox whose entrypoint had died 80 seconds earlier for four more minutes, and
+then failed with a message asserting the sandbox was still running. A sidecar
+`poll` verb (`Sandbox.poll()`) is interleaved into the gate's loop — the first
+not-ready attempt always polls, later attempts at most every
+`REPOBOX_HOSTED_LIVENESS_INTERVAL_MILLIS` (default 30s) — and an observed exit
+ends the gate with `hosted_sandbox_exited` (exit 1, runtime). A poll that fails
+is `unknown` and never a verdict. New event `hosted_liveness`
+`{sandbox_id, state, exit_code}`; `hosted_not_ready_timeout` now reports the
+liveness it observed instead of asserting one. `stack status` carries the same
+object as an additive `liveness` key and reports an exited sandbox as
+`health_state: unhealthy` rather than `starting`.
+
+That status poll runs under a **15-second ceiling of its own**, not the 300s
+control-plane deadline. `stack status` was a bounded read before liveness
+existed — one HTTP probe, one 10s request timeout — and a sidecar spawn under
+the launch budget would have let a hung control plane, or a cold `uv` cache
+resolving `--with modal`, hold a read surface for five minutes.
+`REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS` can lower the ceiling but not raise it,
+and a poll that expires is `Liveness::Unknown`, which is already the correct
+non-verdict.
+
+**The gate's own polls are bounded by the budget too.** The first cut of this
+fixed the read surface and left the launch path awaiting a poll under the bare
+300s control deadline, so a poll begun near the readiness deadline could hold
+`stack up` for up to five minutes past the budget it had promised — measured at
+1/100 scale, a 300ms leg overshot by 2763ms and a 1200ms leg by 1841ms. Every
+in-loop poll now runs under `min(60s ceiling, remaining budget)`. The bound is
+enforced twice: the probe is handed the deadline so the real one can kill its
+sidecar and stream its own `hosted_liveness`, and the gate wraps the call anyway,
+because `LivenessProbe` is a public trait and a budget promise cannot rest on an
+implementation honouring what it was told. The cost is one exception to "the
+first not-ready attempt always polls" — a leg left with less than the 250ms
+grace the probe needs to answer for itself reports `not_checked`, which is what
+happened. The floor is deliberately that small rather than a round second: CI
+sets `REPOBOX_HOSTED_READY_TIMEOUT_SECONDS=1`, and a floor above it would have
+switched the corpse fail-fast off exactly where it is tested.
+
+**PR size.** This lane is ~1000 non-test source lines, over §15's ≤600 per-PR
+cap. It carries PR5, the liveness fix the audit's live P0 requires, and the
+streaming transport both depend on; splitting them would have shipped a log
+reader that still could not tell an agent its sandbox was dead.
+
+**Still open after A5:** PR6 (TTL/reap via `stack prune`) and PR7 (in-sandbox
+`exec`, `restart`, and the `hosted_exec` event). `hosted_exec_unsupported` and
+`hosted_restart_unsupported` remain the honest refusals until then.
+
+*(A5 was written before PR7 landed. A6–A8 record PR7 as built: `exec` ships,
+`hosted_exec_unsupported` is removed from the catalog, and
+`hosted_restart_unsupported` becomes permanent rather than a deferral. A9 then
+records PR6, the last of the three, so nothing in this list is still open.)*
+
+## 18. A8 — merging the Wave-2 lanes (amended 2026-08-31)
+
+A5 (logs + liveness) and A6/A7 (exec) were built in parallel against the same
+audit and landed on the same three files. Where they overlapped they had each
+found something the other had not, so the merge is a union with three
+deliberate reconciliations rather than a pick.
+
+**One redactor, carrying both extension sets.** Both lanes extended the shape
+redactor in `sidecar.rs` and neither is a superset of the other: A5 added bare
+high-entropy values, the minted `rbx` object-store key, presigned-URL
+`X-Amz-*` parameters, punctuation-restoring masks, and the assignment-not-
+mention rule for layer one; A7 added `sk_`/`rk_`/`npm_`/`glpat-`/`AKIA`/`ASIA`,
+the `"name": "value"` JSON shape, classify-before-truncate, and the guard that
+stops a header marker eating `test_authorization: PASSED`. There is now one
+implementation with all of it, used by `stack logs`, `stack exec`, and the
+sidecar stderr tail alike. Writing a second one for a second surface is how the
+weaker of the two ends up on the surface that leaks.
+
+Two contract statements had to become one, and each cost one lane something:
+
+- **A credential header masks its value; it does not delete the line.** A7
+  dropped any line containing `Authorization:`, `X-Api-Key:` or
+  `X-Auth-Token:`. A5 masked the token *after* such a name, from a closed list.
+  The masking rule wins: the credential is gone either way, and dropping takes
+  the failing request line with it — on `exec`, that is a caller's own `curl -v`
+  transcript. A7's real finding is kept as the reason the introducer list stays
+  closed rather than fuzzy: a substring rule eats the `PASSED` after
+  `test_authorization:`. The list is matched after folding `-` and `_` away, so
+  `X-Api-Key:`, `api_key` and `apikey` are one name. The stated cost is that
+  `"session_password": "…"` is masked only if the value has a shape of its own.
+- **A mention is not an assignment, on a command's output too.** A7's layer one
+  dropped a line that merely *named* an allowlisted secret. A5 narrowed that to
+  an assignment because it was deleting the supervisor's own `FATAL:`
+  diagnostics. The narrower rule now applies to `exec` output as well, which is
+  what makes a caller's `grep DATABASE_URL` still tell them which file matched.
+
+**One line bound.** A5 capped a log line at 4096 characters and A7 capped an
+exec output line at 8000. One function bounds both now, at 8000: they are the
+same kind of thing to everything downstream, and two numbers in two paragraphs
+of the same contract are two numbers that drift. The sidecar's own emit bound
+(20 000) still exceeds it, so the classifier sees more of a line than the
+display shows.
+
+**One streaming engine.** Both lanes wrote an `invoke_streaming`. A5's is the
+one that survives — it has the ADR-mandated stdin-EOF cancel, an optional
+deadline, and structured-failure handling — and `exec` now speaks its event
+protocol (`{ok, verb, event: "line"|"result", …}`) instead of its own
+chunk-then-response shape. Two engines would have meant two cancel semantics
+and two line bounds. The merge is not symmetric: A7's `read_capped_line` byte
+bound replaces A5's unbounded `next_line`, so `logs` inherits the fix that was
+written for `exec`, and a line cut by that bound is reported on the stream
+rather than silently dropped for either verb.
+
+`exec` deliberately does **not** adopt A5's stdin-EOF cancel. The sidecar's
+`exec` verb reads its request to EOF, an interrupt on this path is answered by
+`hosted_stack_exec` (A7), and the remote command keeps running to its own
+`Sandbox.exec(timeout=…)` budget — which is what the agent contract says, and
+changing it here would be a new feature rather than a merge.
