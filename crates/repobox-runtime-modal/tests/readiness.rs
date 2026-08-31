@@ -333,8 +333,8 @@ async fn an_exited_sandbox_fails_the_gate_before_a_second_poll_interval() {
     );
     let suggestion = error.suggestion.as_deref().unwrap_or_default();
     assert!(
-        suggestion.contains("repobox stack status"),
-        "the agent needs a read surface that confirms the death: {suggestion}"
+        suggestion.contains("repobox stack logs"),
+        "the fix for a dead sandbox is to read its supervisor log: {suggestion}"
     );
     assert!(
         suggestion.contains("repobox stack down"),

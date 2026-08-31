@@ -666,6 +666,125 @@ fn hosted_liveness_is_documented_as_distinct_from_readiness() {
     );
 }
 
+/// ADR 0001 PR5. The pins here assert the **live** behaviour — the source
+/// vocabulary, the redaction guarantee, the honest EOF, and the follow-cancel
+/// semantics — rather than the absence of the "lands in Wave 2" prose, which
+/// deleting the feature would also satisfy.
+#[test]
+fn hosted_log_streaming_is_documented_end_to_end() {
+    let contract = agent_contract();
+    let flowed = contract.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        contract.contains("### Hosted stack logs"),
+        "the contract must have a hosted logs section"
+    );
+    assert!(
+        contract.contains("/tmp/neura-logs/"),
+        "the certified log surface must be named"
+    );
+    // The design choice the ADR made, stated where an agent will read it.
+    assert!(
+        flowed.contains("It does **not** read the sandbox's entrypoint stdout"),
+        "the rejected alternative must be documented, not implied"
+    );
+    // Every source an agent may pass, and the alias table.
+    for source in [
+        "`alembic`",
+        "`api`",
+        "`frontend`",
+        "`frontend-build`",
+        "`minio`",
+        "`nginx`",
+        "`nginx-access`",
+        "`postgres`",
+        "`seed`",
+        "`supervisor`",
+        "`temporal`",
+        "`temporal-worker`",
+    ] {
+        assert!(
+            contract.contains(source),
+            "the hosted log source {source} must be documented"
+        );
+    }
+    assert!(
+        flowed.contains("`web` -> `frontend`"),
+        "the binding alias table must be documented"
+    );
+    // Events, field by field.
+    assert!(contract.contains("`hosted_log_source`"));
+    assert!(
+        contract.contains("{binding, source, path, tail, follow, sandbox_id}"),
+        "the hosted_log_source payload must be documented field by field"
+    );
+    assert!(contract.contains("`hosted_log`"));
+    assert!(
+        flowed.contains("`hosted_log` stays `{binding, stream, line}` per line"),
+        "the per-line payload must be documented"
+    );
+    assert!(contract.contains("`hosted_log_eof`"));
+    assert!(
+        contract.contains("{binding, source, lines, exit_code, reason}"),
+        "the hosted_log_eof payload must be documented field by field"
+    );
+    // The redaction guarantee, stated as a guarantee.
+    assert!(
+        flowed.contains("**Every line is redacted** by the same two-layer redactor"),
+        "the redaction claim must be explicit and name the shared redactor"
+    );
+    assert!(
+        flowed.contains("[redacted: line named a secret]"),
+        "the whole-line replacement must be documented verbatim"
+    );
+    // Honest EOF.
+    assert!(
+        flowed.contains("it is `null` — not `0` — when no exit was observed"),
+        "an unobserved remote exit must be documented as null, not zero"
+    );
+    for reason in ["`remote_exit`", "`stream_ended`", "`interrupted`"] {
+        assert!(
+            contract.contains(reason),
+            "the {reason} EOF reason must be documented"
+        );
+    }
+    // Follow-cancel semantics: the ADR's constraint, in the contract.
+    assert!(
+        flowed
+            .contains("An interrupt closes the sidecar's stdin, which cancels the **remote** read"),
+        "the follow-cancel mechanism must be documented"
+    );
+    assert!(
+        contract.contains("`hosted_log_source_unknown`")
+            && contract.contains("`hosted_log_unavailable`"),
+        "both hosted log refusals must be named in the prose"
+    );
+}
+
+/// The `hosted_operation_unsupported` suggestion is pinned byte-for-byte by the
+/// error table, so it can only stop naming hosted logs as pending if the doc
+/// moves with the catalog. Guard the direction that matters: after PR5 nothing
+/// in the contract may still tell an agent hosted log streaming is unshipped.
+#[test]
+fn the_contract_no_longer_defers_hosted_logs_to_a_future_wave() {
+    let contract = agent_contract();
+    let flowed = contract.split_whitespace().collect::<Vec<_>>().join(" ");
+    for stale in [
+        "hosted log streaming lands in Wave 2",
+        "Hosted `repobox stack logs` streaming lands in Wave 2",
+        "hosted streaming, exec, and restart land in Wave 2",
+    ] {
+        assert!(
+            !flowed.contains(stale),
+            "the contract still defers hosted logs: {stale}"
+        );
+    }
+    // And the positive claim, so this pin cannot be satisfied by deletion.
+    assert!(
+        flowed.contains("`repobox stack logs` reads the sandbox's log surface"),
+        "the maturity note must say hosted logs work"
+    );
+}
+
 #[test]
 fn the_contract_denies_that_detach_skips_the_hosted_readiness_gate() {
     let contract = agent_contract();

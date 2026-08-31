@@ -58,6 +58,8 @@ pub enum StackErrorCode {
     HostedStartScriptMissing,
     HostedNotReadyTimeout,
     HostedSandboxExited,
+    HostedLogSourceUnknown,
+    HostedLogUnavailable,
     HostedOperationUnsupported,
     HostedSecretSourceUnsupported,
     HostedSidecarFailed,
@@ -126,6 +128,8 @@ impl StackErrorCode {
         Self::HostedStartScriptMissing,
         Self::HostedNotReadyTimeout,
         Self::HostedSandboxExited,
+        Self::HostedLogSourceUnknown,
+        Self::HostedLogUnavailable,
         Self::HostedOperationUnsupported,
         Self::HostedSecretSourceUnsupported,
         Self::HostedSidecarFailed,
@@ -196,6 +200,8 @@ impl StackErrorCode {
             Self::HostedStartScriptMissing => "hosted_start_script_missing",
             Self::HostedNotReadyTimeout => "hosted_not_ready_timeout",
             Self::HostedSandboxExited => "hosted_sandbox_exited",
+            Self::HostedLogSourceUnknown => "hosted_log_source_unknown",
+            Self::HostedLogUnavailable => "hosted_log_unavailable",
             Self::HostedOperationUnsupported => "hosted_operation_unsupported",
             Self::HostedSecretSourceUnsupported => "hosted_secret_source_unsupported",
             Self::HostedSidecarFailed => "hosted_sidecar_failed",
@@ -248,6 +254,7 @@ impl StackErrorCode {
             | Self::HostedRestartUnsupported
             | Self::HostedBranchUnsupported
             | Self::HostedStackActive
+            | Self::HostedLogSourceUnknown
             | Self::LocalStackActive
             | Self::HostedOperationUnsupported
             | Self::HostedSecretSourceUnsupported => ErrorKind::Usage,
@@ -272,6 +279,7 @@ impl StackErrorCode {
             | Self::HostedSidecarTimeout
             | Self::HostedNotReadyTimeout
             | Self::HostedSandboxExited
+            | Self::HostedLogUnavailable
             | Self::LocalStateNotReady => ErrorKind::Runtime,
             Self::SecretSourceUnauthorized | Self::ImageRegistryUnauthenticated => {
                 ErrorKind::Authentication
@@ -458,13 +466,19 @@ impl StackErrorCode {
                 "Run `repobox stack down` to stop the local stack for this environment before launching a hosted Modal sandbox for it."
             }
             Self::HostedNotReadyTimeout => {
-                "Re-probe with `repobox stack status --json`, whose `liveness` says whether the sandbox is still running; the sandbox is still recorded, so run `repobox stack down` to terminate it. Hosted `repobox stack logs` streaming lands in Wave 2."
+                "Read `repobox stack logs --json` for the sandbox supervisor log, re-probe with `repobox stack status --json`, whose `liveness` says whether the sandbox is still running, then run `repobox stack down` to terminate the sandbox this launch left recorded."
             }
             Self::HostedSandboxExited => {
-                "Confirm with `repobox stack status --json`, then run `repobox stack down` to clear the record the exited sandbox left behind, adding `--force` if the teardown cannot prove the sandbox is gone."
+                "Read `repobox stack logs --json` for the supervisor output that ends at this exit, then run `repobox stack down` to clear the record the exited sandbox left behind, adding `--force` if the teardown cannot prove the sandbox is gone."
+            }
+            Self::HostedLogSourceUnknown => {
+                "Re-run `repobox stack logs SOURCE --json` with one of the hosted log sources listed in this message, or omit the argument to read the sandbox supervisor log."
+            }
+            Self::HostedLogUnavailable => {
+                "Read `repobox stack logs --json` for the supervisor log, which exists from the first second of boot, and check `repobox stack status --json` for whether the sandbox is still running before retrying this source."
             }
             Self::HostedOperationUnsupported => {
-                "Use `repobox stack status --json` or `repobox stack url --json` to observe the hosted sandbox, and `repobox stack down` to terminate it; hosted log streaming lands in Wave 2 (ADR 0001 PR5)."
+                "Use `repobox stack status --json`, `repobox stack url --json`, or `repobox stack logs --json` to observe the hosted sandbox, and `repobox stack down` to terminate it."
             }
             Self::HostedSecretSourceUnsupported => {
                 "Set `secrets.source: infisical` in the workspace manifest, or drop `--hosted modal` until the Modal runtime can compose your secret source."
@@ -687,14 +701,40 @@ mod tests {
                 .contains("`repobox stack down`"),
             "the timeout leaves the sandbox up, so down must be named"
         );
-        assert!(
-            StackErrorCode::HostedNotReadyTimeout
-                .suggestion()
-                .contains("Wave 2"),
-            "hosted logs are not shipped yet and the suggestion must say so"
-        );
+        // ADR 0001 PR5 shipped hosted logs, so the remedy these suggestions
+        // name is a command that now exists. Pin the live command rather than
+        // the absence of the old "lands in Wave 2" prose: a pin satisfiable by
+        // deleting a sentence proves nothing.
         for code in [
             StackErrorCode::HostedNotReadyTimeout,
+            StackErrorCode::HostedSandboxExited,
+            StackErrorCode::HostedOperationUnsupported,
+            StackErrorCode::HostedLogUnavailable,
+        ] {
+            assert!(
+                code.suggestion().contains("`repobox stack logs"),
+                "{} must name the hosted log surface that diagnoses it",
+                code.code()
+            );
+            assert!(
+                !code.suggestion().contains("Wave 2"),
+                "{} still defers a shipped feature to a future wave",
+                code.code()
+            );
+        }
+        // A dead sandbox is a failed operation, not a malformed command.
+        assert_eq!(
+            StackErrorCode::HostedSandboxExited.kind().exit_code(),
+            1,
+            "an exited sandbox is retryable-by-relaunch, not a usage error"
+        );
+        // A source that does not exist *is* a malformed command: the same argv
+        // can never succeed.
+        assert_eq!(StackErrorCode::HostedLogSourceUnknown.kind().exit_code(), 2);
+        assert_eq!(StackErrorCode::HostedLogUnavailable.kind().exit_code(), 1);
+        for code in [
+            StackErrorCode::HostedNotReadyTimeout,
+            StackErrorCode::HostedSandboxExited,
             StackErrorCode::HostedOperationUnsupported,
         ] {
             assert!(
