@@ -143,6 +143,63 @@ def wait_and_write_public_urls(sandbox) -> tuple[str, str]:
     return gateway, minio
 
 
+def stream_exec_output(proc) -> None:
+    """Interleave the remote process's stdout and stderr as they arrive.
+
+    Draining one stream to exhaustion before touching the other can block
+    behind a full buffer on the stream nobody is reading, so both are drained
+    by threads onto one queue and emitted from this thread — `emit` stays
+    single-writer and the launcher still sees one JSON object per line.
+    """
+    import queue
+    import threading
+
+    lines: queue.Queue = queue.Queue()
+
+    def drain(name: str, reader) -> None:
+        try:
+            for line in reader:
+                lines.put((name, line.rstrip("\r\n")))
+        except Exception as exc:  # noqa: BLE001 - a broken stream must not hang exec
+            lines.put(("stderr", f"[sidecar: {name} stream ended: {type(exc).__name__}]"))
+        finally:
+            lines.put(None)
+
+    workers = [
+        threading.Thread(target=drain, args=("stdout", proc.stdout), daemon=True),
+        threading.Thread(target=drain, args=("stderr", proc.stderr), daemon=True),
+    ]
+    for worker in workers:
+        worker.start()
+    finished = 0
+    while finished < len(workers):
+        item = lines.get()
+        if item is None:
+            finished += 1
+            continue
+        stream, line = item
+        emit({"stream": stream, "line": line})
+    for worker in workers:
+        worker.join(timeout=5)
+
+
+def normalized_returncode(returncode) -> int:
+    """A remote wait status the launcher can use as its own process exit code.
+
+    A negative returncode is a signal death (`-SIGTERM`), reported as
+    `128+signal` exactly the way the local `stack exec` path reports one, and
+    anything still outside 0-255 collapses to 1 rather than wrapping into some
+    other exit code's meaning. Never returns 0 for an unknown status.
+    """
+    if not isinstance(returncode, int):
+        return 1
+    if returncode < 0:
+        returncode = 128 + (-returncode)
+    if returncode < 0 or returncode > 255:
+        return 1
+    return returncode
+
+
 def recover_sandbox_id(request: dict) -> str:
     import modal
 
@@ -211,6 +268,42 @@ def main() -> None:
             "db_mode": db_mode,
             "stack": stack,
             "tunnels": {"8080": gateway, "9000": minio},
+        })
+        return
+    if verb == "exec":
+        argv = request.get("argv")
+        if (
+            not isinstance(argv, list)
+            or not argv
+            or not all(isinstance(item, str) for item in argv)
+        ):
+            fail("exec requires a non-empty argv array of strings")
+        sandbox_id = request.get("sandbox_id")
+        if not sandbox_id:
+            sandbox_id = recover_sandbox_id(request)
+        try:
+            sandbox = modal.Sandbox.from_id(sandbox_id)
+        except Exception as exc:  # noqa: BLE001 - a gone sandbox is a normal failure
+            fail(f"exec could not open the recorded sandbox: {exc}")
+        workdir = str(request.get("workdir") or "/workspace/platform")
+        timeout_seconds = int(request.get("exec_timeout_seconds") or 3600)
+        # argv is a vector the whole way down. Nothing here joins it into a
+        # shell string, so an argument containing `;` or `$(...)` stays one
+        # argument to one program instead of becoming syntax.
+        try:
+            proc = sandbox.exec(*argv, workdir=workdir, timeout=timeout_seconds)
+        except TypeError:
+            # An SDK without `workdir` still gets the remote deadline: dropping
+            # `timeout` would leave a killed sidecar's command running in a
+            # billed sandbox, which is the one keyword that must not be lost.
+            proc = sandbox.exec(*argv, timeout=timeout_seconds)
+        stream_exec_output(proc)
+        emit({
+            "ok": True,
+            "verb": "exec",
+            "sandbox_id": sandbox_id,
+            "argv_head": argv[0],
+            "returncode": normalized_returncode(proc.wait()),
         })
         return
     if verb == "terminate":
