@@ -830,9 +830,189 @@ fn the_contract_denies_that_detach_skips_the_hosted_readiness_gate() {
         contract.contains("`REPOBOX_HOSTED_STATUS_PROBE=0`"),
         "the status probe's cost and its opt-out must be documented"
     );
+}
+
+/// Hosted `stack exec` used to be a refusal, and the pin that guarded it was a
+/// bare `` `stack exec` `` substring — satisfiable by any prose, including prose
+/// announcing the refusal's removal. These pin the *live* behaviour instead:
+/// the event and its exact payload, exit-code propagation, argv-as-a-vector,
+/// and the redaction guarantee on streamed output.
+#[test]
+fn hosted_exec_is_documented_with_exit_code_propagation_and_redaction() {
+    let contract = agent_contract();
+    let flowed = contract.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        contract.contains("`stack exec`"),
-        "hosted `stack exec` must be documented as refused, not silently host-run"
+        contract.contains("`hosted_exec`"),
+        "agent contract must name the hosted_exec event"
+    );
+    assert!(
+        contract.contains("{argv_head, returncode}"),
+        "hosted_exec data must be documented as argv_head and returncode"
+    );
+    assert!(
+        flowed.contains("`argv_head` is `argv[0]` alone, never the command's arguments"),
+        "the contract must say the command's own arguments never reach the event"
+    );
+    assert!(
+        flowed.contains("runs **inside the sandbox**"),
+        "the contract must say hosted exec runs in the sandbox, not on the host"
+    );
+    assert!(
+        flowed.contains("The command's own exit status is then this process's exit status"),
+        "exit-code propagation is the whole point of this increment and must be promised"
+    );
+    assert!(
+        flowed.contains("fails with `hosted_sidecar_failed` rather than reporting success"),
+        "a returncode-less response must be documented as a failure, not a zero"
+    );
+    assert!(
+        flowed.contains("never joined into a shell string"),
+        "argv must be documented as a vector so an agent knows quoting is not needed"
+    );
+    assert!(
+        flowed.contains("`[redacted: line named a secret]`"),
+        "streamed remote output must document what a dropped line looks like"
+    );
+    assert!(
+        contract.contains(r#"{service: "sandbox", stream, line}"#),
+        "the streamed log event's shape must be documented"
+    );
+    assert!(
+        flowed.contains("`{command, environment, runtime, argv_head, workdir, executed: false}`"),
+        "the hosted exec preview's receipt shape must be documented"
+    );
+    // Two facts an agent will otherwise discover by having a command hang or a
+    // sandbox keep billing.
+    assert!(
+        flowed.contains("Stdin is **not** forwarded"),
+        "the contract must say the remote command reads no input"
+    );
+    assert!(
+        flowed.contains("does not stop the remote command immediately"),
+        "the contract must not overclaim what killing the sidecar cancels"
+    );
+}
+
+/// The corrections a verification pass found by executing this path. Each of
+/// these is a promise the contract used to make that the code did not keep, or
+/// a limit an agent would otherwise discover by leaking a secret, losing a
+/// command's output, or waiting out a command it thought it had cancelled.
+#[test]
+fn hosted_exec_documents_the_limits_that_bite_an_agent() {
+    let contract = agent_contract();
+    let flowed = contract.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Redaction is by shape, so it is best-effort — saying so is the only
+    // thing that stops an agent trusting it with `printenv`.
+    assert!(
+        flowed.contains("best-effort"),
+        "the contract must not present shape-based redaction as complete"
+    );
+    assert!(
+        flowed.contains("Do not `exec` a command whose job is to print a secret value"),
+        "the contract must tell an agent what the redactor cannot cover"
+    );
+    for shape in [
+        r#"`"name": "value"`"#,
+        "`Authorization:`",
+        "credential-bearing header",
+    ] {
+        assert!(
+            flowed.contains(shape),
+            "the redactor's {shape} coverage must be documented"
+        );
+    }
+    // An interrupt now answers; it used to be swallowed while the contract
+    // claimed a mechanism no code implemented.
+    assert!(
+        flowed.contains("fails the command with `operation_interrupted`"),
+        "the contract must say what an interrupt actually does"
+    );
+    // Output is bounded at both ends, and a lost line says so.
+    assert!(
+        flowed.contains("reported as dropped rather than silently discarded"),
+        "the contract must say a dropped output line is reported"
+    );
+    assert!(
+        flowed.contains("lost part of the command's output"),
+        "losing a command's output must be documented as a failure, not a zero"
+    );
+    // The command runs where the receipt says it runs.
+    assert!(
+        flowed.contains("a command that ran anywhere else fails"),
+        "the contract must say the working directory is verified, not assumed"
+    );
+    // The exec budget is not the launch budget.
+    assert!(
+        contract.contains("`REPOBOX_MODAL_EXEC_TIMEOUT_SECONDS`"),
+        "the exec-specific deadline override must be named"
+    );
+    // And a failed exec must never send an agent to tear the sandbox down.
+    assert!(
+        flowed.contains("**not** to run `repobox stack down`"),
+        "the contract must say an exec failure leaves the sandbox up"
+    );
+}
+
+/// The generic refusal row outlived every verb that raised it: PR5 implemented
+/// `logs`, PR7 implemented `exec` and gave `restart` its own code, and
+/// `hosted_exec_unsupported` left the catalog entirely. `documented ==
+/// catalog` compares code *sets*, not narrative, so a row still promising that
+/// some verb refuses this way is invisible to it — the same "the doc says
+/// something the code cannot do" class the vacuous-pin fix was aimed at.
+///
+/// The code itself stays: removing a stable code is a contract break, and it
+/// remains the shape a future unshipped hosted verb would refuse in.
+#[test]
+fn the_generic_hosted_refusal_row_claims_no_verb_still_raises_it() {
+    let contract = agent_contract();
+    let row = contract
+        .lines()
+        .find(|line| line.starts_with("| `hosted_operation_unsupported` |"))
+        .expect("the contract documents hosted_operation_unsupported");
+    assert!(
+        row.contains("No stack verb emits this today"),
+        "the row must say no verb raises it rather than naming an implemented one: {row}"
+    );
+    for stale in [
+        "`stack logs` is the only verb",
+        "lands in Wave 2",
+        "ADR 0001 PR5)",
+    ] {
+        assert!(
+            !row.contains(stale),
+            "the row still defers a shipped verb to a future increment: {row}"
+        );
+    }
+    assert!(
+        StackErrorCode::from_code("hosted_exec_unsupported").is_none(),
+        "the removed code must stay removed"
+    );
+}
+
+/// The restart refusal survives, so its pin must be the *reason* — a pin on the
+/// code alone would still pass if the row degraded back to "not implemented
+/// yet", which is the claim this increment proved wrong.
+#[test]
+fn hosted_restart_refusal_documents_why_modal_cannot_restart_in_place() {
+    let contract = agent_contract();
+    let flowed = contract.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        contract.contains("hosted_restart_unsupported"),
+        "the contract must name the restart refusal"
+    );
+    assert!(
+        flowed.contains("Modal has no in-place restart"),
+        "the contract must say why restart is refused, not merely that it is"
+    );
+    assert!(
+        flowed.contains("a sandbox's entrypoint is the sandbox"),
+        "the contract must give the reason in Modal's own terms"
+    );
+    assert!(
+        flowed.contains(
+            "Use `repobox stack down` then `repobox stack up --hosted modal` for that, or `repobox stack exec` to run something inside the sandbox you already have."
+        ),
+        "the contract must name what to do instead"
     );
 }
 
