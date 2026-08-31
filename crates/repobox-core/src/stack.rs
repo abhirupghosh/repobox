@@ -200,10 +200,32 @@ pub struct StackWarning {
     pub suggestion: Option<String>,
 }
 
+/// What a host-side readiness probe proved about a hosted runtime.
+///
+/// `not_checked` is the honest answer whenever no probe ran — a `--dry-run`
+/// plan, or a `--detach` launch that deliberately skipped the gate. It never
+/// means "ready". `ready` is only ever set by an observed HTTP `200` from the
+/// host; `000` and `502` are `not_ready`, and `unknown` covers "no gateway URL
+/// exists yet" or "the probe itself could not run".
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostedReadiness {
+    /// No readiness probe was performed. Never implies the stack is up.
+    #[default]
+    NotChecked,
+    /// A host-side probe ran but could not classify the gateway.
+    Unknown,
+    /// A host-side probe ran and the gateway is not serving yet.
+    NotReady,
+    /// A host-side probe observed HTTP 200 on the gateway health path.
+    Ready,
+}
+
 /// Whole-stack hosted runtime selected for a plan or status snapshot.
 ///
 /// Ids and URLs are always present and JSON `null` until a launch record and
 /// tunnels exist. Location is `sandbox` for Modal; it is not a `BindingMode`.
+/// `readiness` is the host-side probe verdict and defaults to `not_checked`.
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct HostedRuntimeInfo {
     pub driver: String,
@@ -216,6 +238,7 @@ pub struct HostedRuntimeInfo {
     pub gateway_url: Option<String>,
     #[schemars(with = "RequiredNull<String>")]
     pub minio_url: Option<String>,
+    pub readiness: HostedReadiness,
 }
 
 /// The full plan a `repobox stack` mutation would execute.
@@ -276,11 +299,19 @@ pub struct StackStatus {
 /// cleanup journals and recorded image digests are leftover metadata. A cold
 /// workspace is success with `running: false`. Remote Xata listing stays on
 /// `stack list --remote`.
+///
+/// A hosted launch record for this workspace and environment also counts as
+/// running: `runtime` then carries the hosted provider, its sandbox identity,
+/// and its gateway URL. `stack list` never probes the network, so hosted
+/// `runtime.readiness` on this payload is always `not_checked` — use
+/// `stack status` for a live readiness verdict.
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct StackList {
     pub workspace: String,
     pub environment: String,
     pub running: bool,
+    #[schemars(with = "RequiredNull<HostedRuntimeInfo>")]
+    pub runtime: Option<HostedRuntimeInfo>,
 }
 
 #[cfg(test)]
@@ -301,13 +332,15 @@ mod tests {
             workspace: "demo".to_string(),
             environment: "sandbox-demo".to_string(),
             running: false,
+            runtime: None,
         };
         assert_eq!(
             serde_json::to_value(&list).unwrap(),
             serde_json::json!({
                 "workspace": "demo",
                 "environment": "sandbox-demo",
-                "running": false
+                "running": false,
+                "runtime": null
             })
         );
     }
@@ -571,6 +604,7 @@ mod tests {
             sandbox_name: None,
             gateway_url: None,
             minio_url: None,
+            readiness: HostedReadiness::NotChecked,
         };
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["driver"], "modal");
@@ -578,6 +612,30 @@ mod tests {
         for key in ["sandbox_id", "sandbox_name", "gateway_url", "minio_url"] {
             assert!(json[key].is_null(), "{key} must serialize as null");
         }
+        // An unprobed runtime block must never read as ready.
+        assert_eq!(json["readiness"], "not_checked");
+        assert_eq!(
+            serde_json::to_value(HostedReadiness::Ready).unwrap(),
+            "ready"
+        );
+        assert_eq!(
+            serde_json::to_value(HostedReadiness::NotReady).unwrap(),
+            "not_ready"
+        );
+        assert_eq!(
+            serde_json::to_value(HostedReadiness::Unknown).unwrap(),
+            "unknown"
+        );
+        let readiness_schema =
+            serde_json::to_value(schemars::schema_for!(HostedRuntimeInfo)).unwrap();
+        assert!(
+            readiness_schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| value == "readiness"),
+            "readiness must always be present on the runtime block"
+        );
 
         for schema in [
             serde_json::to_value(schemars::schema_for!(StackPlan)).unwrap(),
