@@ -223,7 +223,7 @@ impl RemoteStackFactory for ProductionRemoteStackFactory {
     fn confirm_prune(&self, cli: &Cli) -> Result<()> {
         confirm(
             cli,
-            "Prune identity-verified expired Xata sandbox branches?",
+            "Prune identity-verified expired Xata sandbox branches and reap expired hosted Modal sandboxes?",
         )
     }
 
@@ -363,10 +363,49 @@ async fn stack_command_with_factory(
     // This provider gate is deliberately before CredentialStore construction:
     // local stack commands and unsupported remote configurations must not load
     // a secret or authenticate just because a user asked for registry help.
-    let context = RemoteRegistryContext::load(repository)?;
-    let targets = context.targets()?;
-    let provider = factory.provider(&context)?;
+    //
+    // Which refusals divert to the hosted-only prune is decided by what the
+    // refusal *means* (`xata_registry_absent`), never by which call raised it:
+    // `RemoteRegistryContext::load` also reports a malformed manifest and an
+    // unparseable project config, and answering either of those with a success
+    // would hide a real configuration error behind a reap.
+    let context = match RemoteRegistryContext::load(repository) {
+        Ok(context) => context,
+        Err(refusal) => {
+            return hosted_only_prune_or(cli, output, &command, refusal, cancellation).await;
+        }
+    };
+    let targets = match context.targets() {
+        Ok(targets) => targets,
+        Err(refusal) => {
+            return hosted_only_prune_or(cli, output, &command, refusal, cancellation).await;
+        }
+    };
     let paths = factory.paths(&context);
+    let provider = match factory.provider(&context) {
+        Ok(provider) => provider,
+        // A credential that will not load is a failure, not an absent registry,
+        // so it is raised as itself. It still must not be allowed to cancel the
+        // billing backstop: the machine-wide reap runs first and streams what it
+        // did, then the refusal follows it unchanged.
+        Err(refusal) => {
+            let StackCommand::Prune(args) = &command else {
+                return Err(refusal);
+            };
+            if !crate::stack::machine_has_hosted_records(&paths) {
+                return Err(refusal);
+            }
+            return crate::stack::reap_hosted_before_refusal(
+                cli,
+                output,
+                &paths,
+                args.older_than.as_deref(),
+                refusal,
+                cancellation,
+            )
+            .await;
+        }
+    };
     crate::stack::dispatch_remote(
         cli,
         output,
@@ -382,6 +421,73 @@ async fn stack_command_with_factory(
         },
     )
     .await
+}
+
+/// Run the hosted half of `stack prune` when the Xata registry is not
+/// configured here, or re-raise the refusal that got us here.
+///
+/// The hosted TTL reap is machine-wide: which workspace the operator happens to
+/// be standing in has nothing to do with which sandboxes this laptop is being
+/// billed for. Refusing the whole command because *this* manifest carries no
+/// `state.postgres.branch` would leave a billed sandbox with no reaper at all,
+/// which is the one thing ADR 0001 §9 exists to prevent.
+///
+/// Everything else keeps today's behaviour exactly: `stack list --remote` still
+/// refuses, and so does a `stack prune` on a machine holding no hosted record —
+/// including one whose state tree could not be read, because a hosted-only
+/// prune there would have inspected nothing.
+async fn hosted_only_prune_or(
+    cli: &Cli,
+    output: &Output,
+    command: &StackCommand,
+    refusal: RepoboxError,
+    cancellation: &OperationCancellation,
+) -> Result<()> {
+    let StackCommand::Prune(args) = command else {
+        return Err(refusal);
+    };
+    if !xata_registry_absent(&refusal.code) {
+        return Err(refusal);
+    }
+    let Ok(paths) = RepoboxPaths::discover() else {
+        return Err(refusal);
+    };
+    if !crate::stack::machine_has_hosted_records(&paths) {
+        return Err(refusal);
+    }
+    crate::stack::dispatch_hosted_only_prune(
+        cli,
+        output,
+        &paths,
+        args.older_than.as_deref(),
+        refusal,
+        cancellation,
+    )
+    .await
+}
+
+/// Whether a refusal means *no Xata registry is configured here*, as opposed to
+/// *a configured one could not be read*.
+///
+/// Only an absent registry may be answered with a hosted-only prune, because
+/// only then is there nothing the operator needs to fix. The distinction cannot
+/// be made by where the refusal was raised: `RemoteRegistryContext::load` is one
+/// call site that reports all of "no `.repobox.yml`" (`config_not_found`), "the
+/// manifest declares no `state.postgres.branch`"
+/// (`workspace_branch_xata_invalid`), *and* "the manifest is malformed"
+/// (`workspace_manifest_invalid`) or "the project config would not parse". The
+/// last two are errors an operator has to see; reporting a success with a note
+/// would bury them under a reap that has nothing to do with them.
+///
+/// `workspace_branch_xata_invalid` is safe to treat as absence here because a
+/// descriptor that is *present and wrong* fails earlier, inside
+/// `WorkspaceConfig::load`, as `workspace_manifest_invalid` — the only way this
+/// code reaches this decision is the missing-descriptor branch.
+fn xata_registry_absent(code: &str) -> bool {
+    matches!(
+        code,
+        "config_not_found" | "workspace_branch_xata_invalid" | "provider_operation_unsupported"
+    )
 }
 
 fn confirm_workspace_branch(cli: &Cli) -> Result<()> {

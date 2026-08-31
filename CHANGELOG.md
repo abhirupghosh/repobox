@@ -264,6 +264,63 @@ All notable changes to Repobox will be documented here.
   that still passes argv as a vector, and the verb echoes the directory it used
   so a command that ran anywhere else is a failure rather than a silent
   relocation under a receipt that still claims `/workspace/platform`.
+- `repobox stack prune` now reaps expired hosted Modal sandboxes recorded on
+  this machine, alongside the Xata sandbox branches it already pruned (ADR 0001
+  §9). It terminates each expired launch through the sidecar, deletes its
+  record, releases the checkout lock that record named, and sweeps the secret
+  bundles the deletions orphaned. Selection is by the record's own expiry —
+  `expires_at`, or `launched_at + ttl_seconds` when that cannot be read, the
+  timeout its sandbox was created with — so prune never ends a launch inside a
+  TTL it can read; `--older-than` is the floor only for records naming no
+  readable expiry at all. `--older-than DURATION` is still required by
+  `stack prune` as a whole, so `--older-than 0h` is how you ask for "each hosted
+  record's own TTL and nothing more". `hosted_reaped` is streamed as each record
+  finishes and before the next is touched, and the loop honours cancellation
+  between records, so an interrupted prune still names every sandbox it
+  terminated. A record is cleared only on evidence of *absence*: for a proven
+  id, a terminate the sidecar confirmed; for a name-only reservation, a recovery
+  ladder that ran against a readable inventory and found the name in neither
+  `Sandbox.list()` nor the name index (new code `hosted_sandbox_absent`).
+  **Every other failure keeps the record and its lock** — an unreadable listing,
+  a lookup or terminate that errored, `hosted_sdk_unavailable`,
+  `hosted_sidecar_timeout`, a missing or unrunnable sidecar. None of them
+  observed absence; they failed to look, and treating "could not determine" as
+  "not there" would delete the only handle to a sandbox that may still be
+  running and billing — the orphan this reap is the backstop against. The
+  failure is reported per record, and the next pass retries it.
+  `--dry-run` lists and writes nothing. New JSONL events
+  `hosted_reap_planned` `{sandbox_id, reason, owned_xata, launch_id,
+  sandbox_name, environment, expires_at, proven}` and `hosted_reaped`
+  `{sandbox_id, already_gone, launch_id, record_deleted, lock_release,
+  unproven}`; the prune receipt gains `data.hosted`. Existing `prune_*` events
+  and Xata counts are unchanged. The registry is per-machine and the docs say
+  so: a clean prune here claims nothing about another host's sandboxes.
+- Hosted launch records carry `checkout_lock: {fingerprint, nonce}`, written
+  with the pre-create reservation. It is what lets the machine-wide reap release
+  the *exact* lock a launch published, through the same identity-checked removal
+  path `stack down` uses — two checkouts on one machine share an environment, so
+  matching a lock by environment would free a live launch's checkout. Additive
+  and optional: a record written before this field simply has no lock reaped.
+  The sidecar's `terminate` response gained `already_gone`, so a reap can report
+  proving an id with nothing behind it instead of claiming a kill.
+
+### Changed
+
+- `repobox stack prune` no longer refuses outright in a workspace with no
+  `state.postgres.branch` **when this machine holds hosted Modal records**: the
+  hosted reap is machine-wide, and refusing there left a billed sandbox with no
+  reaper anywhere. Such a run reports the Xata half as `null` with
+  `data.xata_unavailable` naming the refusal. Only refusals that mean *no Xata
+  registry is configured here* divert (`config_not_found`,
+  `workspace_branch_xata_invalid`, `provider_operation_unsupported`) — a
+  malformed workspace manifest or an unparseable project config still fails with
+  its own code and exit status. Unchanged otherwise — a machine with no hosted
+  records still gets the refusal as the command's error, and `stack list
+  --remote` still refuses. The prune confirmation prompt now names both halves.
+- A `stack prune` whose Xata credential will not load still fails as itself,
+  but now runs the machine-wide hosted reap first and raises the refusal after
+  it. Refusing at the credential gate left an hourly-billed sandbox with no
+  reaper anywhere and made `--dry-run` unable even to list one.
 
 ### Fixed
 
@@ -465,7 +522,7 @@ All notable changes to Repobox will be documented here.
   §13 already rejected. The message and suggestion now name the replacement
   (`stack down` then `stack up --hosted modal`) and point at `repobox stack
   exec` for running something inside the sandbox you already have. Recorded as
-  ADR 0001 amendment A5.
+  ADR 0001 amendment A9.
 
 ## [0.2.0] - 2026-08-28
 

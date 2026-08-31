@@ -58,6 +58,7 @@ pub enum StackErrorCode {
     HostedStartScriptMissing,
     HostedNotReadyTimeout,
     HostedSandboxExited,
+    HostedSandboxAbsent,
     HostedLogSourceUnknown,
     HostedLogUnavailable,
     HostedOperationUnsupported,
@@ -127,6 +128,7 @@ impl StackErrorCode {
         Self::HostedStartScriptMissing,
         Self::HostedNotReadyTimeout,
         Self::HostedSandboxExited,
+        Self::HostedSandboxAbsent,
         Self::HostedLogSourceUnknown,
         Self::HostedLogUnavailable,
         Self::HostedOperationUnsupported,
@@ -198,6 +200,7 @@ impl StackErrorCode {
             Self::HostedStartScriptMissing => "hosted_start_script_missing",
             Self::HostedNotReadyTimeout => "hosted_not_ready_timeout",
             Self::HostedSandboxExited => "hosted_sandbox_exited",
+            Self::HostedSandboxAbsent => "hosted_sandbox_absent",
             Self::HostedLogSourceUnknown => "hosted_log_source_unknown",
             Self::HostedLogUnavailable => "hosted_log_unavailable",
             Self::HostedOperationUnsupported => "hosted_operation_unsupported",
@@ -275,6 +278,7 @@ impl StackErrorCode {
             | Self::HostedSidecarTimeout
             | Self::HostedNotReadyTimeout
             | Self::HostedSandboxExited
+            | Self::HostedSandboxAbsent
             | Self::HostedLogUnavailable
             | Self::LocalStateNotReady => ErrorKind::Runtime,
             Self::SecretSourceUnauthorized | Self::ImageRegistryUnauthenticated => {
@@ -460,6 +464,9 @@ impl StackErrorCode {
             }
             Self::HostedNotReadyTimeout => {
                 "Read `repobox stack logs --json` for the sandbox supervisor log, re-probe with `repobox stack status --json`, whose `liveness` says whether the sandbox is still running, then run `repobox stack down` to terminate the sandbox this launch left recorded."
+            }
+            Self::HostedSandboxAbsent => {
+                "No action is required for the sandbox itself: the Modal control plane reports no sandbox under the recorded name, so there is nothing left to terminate. Re-run `repobox stack prune --older-than 0h` if a launch record naming it is still on this machine."
             }
             Self::HostedSandboxExited => {
                 "Read `repobox stack logs --json` for the supervisor output that ends at this exit, then run `repobox stack down` to clear the record the exited sandbox left behind, adding `--force` if the teardown cannot prove the sandbox is gone."

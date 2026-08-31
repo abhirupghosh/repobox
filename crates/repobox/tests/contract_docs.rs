@@ -1118,3 +1118,163 @@ fn unknown_help_topic_is_not_found() {
     let value: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(value["error"]["code"], "help_topic_not_found");
 }
+
+/// The TTL reap's contract, pinned on the claims that only hold while the reap
+/// actually works. Each assertion below names a behaviour a reader would act
+/// on — the selection rule, the identity rule, the honesty rules — so prose
+/// that merely announced the feature's removal could not satisfy it.
+/// `crates/repobox/tests/hosted_reap.rs` pins the two event payloads against
+/// what `stack prune` really emits, so the shapes here cannot drift either.
+#[test]
+fn hosted_reap_events_and_their_selection_rule_are_documented() {
+    let contract = agent_contract();
+    for event in ["`hosted_reap_planned`", "`hosted_reaped`"] {
+        assert!(
+            contract.contains(event),
+            "agent contract must name the {event} event"
+        );
+    }
+    assert!(
+        contract.contains(
+            "{sandbox_id, reason, owned_xata, launch_id, sandbox_name, environment, expires_at, proven}"
+        ),
+        "hosted_reap_planned data must be documented field by field"
+    );
+    assert!(
+        contract.contains(
+            "{sandbox_id, already_gone, launch_id, record_deleted, lock_release, unproven}"
+        ),
+        "hosted_reaped data must be documented field by field"
+    );
+    assert!(
+        contract.contains("it is never emitted under `--dry-run`"),
+        "the contract must say a dry run reaps nothing"
+    );
+    assert!(
+        contract.contains("A record's own expiry governs, alone"),
+        "the expiry-vs-`--older-than` precedence must be stated, not inferred"
+    );
+    assert!(
+        contract.contains("cannot terminate a sandbox that is inside its TTL"),
+        "the contract must promise prune never ends a live hosted launch"
+    );
+    // The promise above is only true because an unreadable `expires_at` still
+    // has `launched_at + ttl_seconds` behind it. Without the fallback named
+    // here, one mangled timestamp drops a seconds-old launch onto the floor and
+    // `--older-than 0h` ends it — the contract would be promising something the
+    // product does not do.
+    assert!(
+        contract.contains("or `launched_at + ttl_seconds` when `expires_at` cannot be read"),
+        "the derived expiry that makes the TTL promise true must be documented"
+    );
+    assert!(
+        contract.contains(
+            "`--older-than` is the floor only for a record with no readable expiry at all"
+        ),
+        "the floor's narrow role must be documented"
+    );
+    assert!(
+        contract.contains("the one classification that can end a launch whose remaining TTL nothing on disk can name"),
+        "the residual case the floor still decides must not be hidden"
+    );
+    assert!(
+        contract.contains("`stack prune` requires `--older-than DURATION`"),
+        "the flag the hosted backstop is unreachable without must be documented as required"
+    );
+}
+
+/// The reap's three honesty rules: an unreadable tree is not a clean machine, a
+/// lock is released by identity or not at all, and an unproven terminate says
+/// so instead of claiming a kill.
+#[test]
+fn the_hosted_reaps_honesty_rules_are_documented() {
+    let contract = agent_contract();
+    assert!(
+        contract
+            .contains("`null` — never an empty list — when the state tree could not be enumerated"),
+        "the contract must deny that an unreadable tree reads as a clean machine"
+    );
+    assert!(
+        contract.contains(
+            "released only when the record names that exact lock by fingerprint and per-acquire nonce"
+        ),
+        "lock release must be documented as an identity operation, not a pathname one"
+    );
+    assert!(
+        contract.contains(
+            "a reap can never free another checkout's lock even when both name the same environment"
+        ),
+        "the same-environment case is the one ownership alone cannot decide"
+    );
+    assert!(
+        contract.contains("keeps both its record and its lock"),
+        "a proven record whose terminate failed must be documented as kept"
+    );
+    assert!(
+        contract.contains(
+            "`Sandbox.list()` tag matches are a hint for that lookup, never authority to terminate"
+        ),
+        "ADR 0001 §9's terminate-authority rule must be in the contract"
+    );
+    assert!(
+        contract.contains("a clean prune here says nothing about sandboxes another host launched"),
+        "the per-machine registry must not be documented as global cleanliness"
+    );
+    assert!(
+        contract.contains("may keep billing until its own timeout"),
+        "an unproven terminate's cost must be stated"
+    );
+    // The general rule, not the special case it replaced. A local toolchain
+    // failure was only ever one shape of "we did not observe anything"; an
+    // unreadable listing and a lookup that errored are others, and the earlier
+    // pin on the toolchain sentence alone would have passed while those two
+    // still deleted a live sandbox's only handle.
+    assert!(
+        contract.contains("**Every other failure keeps the record and its lock**"),
+        "only proven absence may delete; every other failure must be documented as kept"
+    );
+    assert!(
+        contract.contains("a fate that could not be determined is not a sandbox that is gone"),
+        "the contract must name the inversion this reap must never perform"
+    );
+    assert!(
+        contract.contains("which the sidecar reports as `hosted_sandbox_absent`"),
+        "the one code that licenses a delete must be named, not left implicit"
+    );
+    assert!(
+        contract.contains("the next prune pass retries it"),
+        "keeping a record is only honest if the retry is documented"
+    );
+    assert!(
+        contract.contains("still names every sandbox it already terminated"),
+        "the per-record streaming guarantee is what an interrupted prune is read from"
+    );
+    assert!(
+        contract.contains(
+            "a credential refusal runs the machine-wide hosted reap **before** it is raised"
+        ),
+        "the credential path must document that the billing backstop still runs"
+    );
+    assert!(
+        contract.contains("a malformed workspace manifest, a project config that will not parse"),
+        "the refusals that are raised as themselves rather than diverted must be named"
+    );
+}
+
+/// `lock_release` is the field an agent reads to decide whether a checkout is
+/// free again, so its whole vocabulary has to be documented — including the two
+/// tokens the reap adds to the lock's own five, and the failure shape.
+#[test]
+fn the_hosted_reaps_lock_release_vocabulary_is_documented() {
+    let contract = agent_contract();
+    assert!(
+        contract.contains(
+            "`unrecorded` when the record named no resolvable lock, `not_attempted` when the record was kept"
+        ),
+        "the two tokens the reap adds to the lock's own five must be documented"
+    );
+    assert!(
+        contract.contains("`failed:<error code>` when the removal itself errored"),
+        "a lock removal that errored must be documented as its own outcome, not as a release"
+    );
+}
