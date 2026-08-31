@@ -148,8 +148,8 @@ All notable changes to Repobox will be documented here.
   death arrives as `128+signal`, and a response without a usable `returncode`
   fails `hosted_sidecar_failed` rather than reporting success. The remote
   command carries its own deadline (1 hour default,
-  `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS`) so a killed sidecar cannot leave it
-  billing. `exec --dry-run` now previews — `{command, environment, runtime,
+  `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS`), which bounds how long it can keep
+  billing after a killed or interrupted sidecar; stdin is not forwarded. `exec --dry-run` now previews — `{command, environment, runtime,
   argv_head, workdir, executed: false}` — instead of refusing, and contacts no
   sidecar, no Modal, and no secret store. The host composes **no** secret bundle
   for this path: the sandbox already holds the environment its launch injected.

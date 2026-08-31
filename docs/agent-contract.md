@@ -284,9 +284,12 @@ rather than report a sandbox that never existed.
   exit status is then this process's exit status, exactly as for a local
   `stack exec` (see **Exit codes**); a remote signal death arrives as
   `128+signal`, and a sidecar that finishes without a usable `returncode` fails
-  with `hosted_sidecar_failed` rather than reporting success. The remote command
-  carries its own deadline (default one hour, `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS`),
-  so a sidecar this host kills cannot leave it running in a billed sandbox.
+  with `hosted_sidecar_failed` rather than reporting success. Stdin is **not**
+  forwarded: the remote command reads no input, so use `--` argv rather than a
+  pipe. The remote command carries its own deadline (default one hour,
+  `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS`); a sidecar this host kills — by
+  deadline or by interrupt — does not stop the remote command immediately, but
+  that deadline bounds how long it can keep running in a billed sandbox.
   `stack exec --dry-run` contacts nothing and returns a receipt whose resource is
   `{command, environment, runtime, argv_head, workdir, executed: false}`.
 - `stack restart` fails with `hosted_restart_unsupported` (exit 2), and that is
