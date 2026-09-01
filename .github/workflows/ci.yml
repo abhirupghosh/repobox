@@ -31,6 +31,14 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --all-targets --locked
+      # Identical to the release workflow's "Check documentation" step. It lives
+      # here because a gate only the release runs is a gate discovered at release
+      # time: v0.3.0's first dispatch failed here with fully green PR CI behind
+      # it, on doc comments that had passed review twice.
+      - name: Check documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
       - name: Audit shell scripts
         run: shellcheck scripts/*.sh
       - name: Audit help surface
