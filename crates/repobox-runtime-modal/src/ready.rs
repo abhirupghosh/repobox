@@ -302,7 +302,7 @@ fn describe_exit_code(exit_code: Option<i64>) -> String {
 ///
 /// `deadline` is how long the caller can afford to wait — never the
 /// implementation's own idea of a control-plane timeout. An implementation that
-/// overruns it is bounded by the caller anyway ([`observe_within`]); honouring
+/// overruns it is bounded by the caller anyway (`observe_within`); honouring
 /// it is what lets the implementation report — and stream — its own verdict
 /// instead of being dropped mid-flight.
 #[async_trait]
