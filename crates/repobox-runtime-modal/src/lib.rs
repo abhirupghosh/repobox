@@ -327,7 +327,7 @@ impl ModalRuntime {
     ///
     /// `stack status` was a bounded read before liveness existed — one HTTP
     /// probe, one 10s request timeout — and it stays one. A poll that does not
-    /// answer inside [`status_liveness_deadline`] is [`Liveness::Unknown`],
+    /// answer inside `status_liveness_deadline` is [`Liveness::Unknown`],
     /// which is exactly what an unmade observation means, rather than a status
     /// call that blocks for the launch-path budget.
     pub async fn observe_sandbox_liveness_for_status(&self, record: &HostedRecord) -> Liveness {

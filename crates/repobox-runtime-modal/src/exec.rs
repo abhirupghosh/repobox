@@ -45,7 +45,7 @@ impl ModalRuntime {
     /// stays one argument to one program instead of becoming syntax.
     ///
     /// `sink` receives each line of remote output, already redacted by
-    /// [`crate::sidecar::redact_streamed_log_line`], as it arrives — the same
+    /// `crate::sidecar::redact_streamed_log_line`, as it arrives — the same
     /// redactor and the same per-line bound hosted `stack logs` uses.
     pub async fn exec_in_sandbox(
         &self,

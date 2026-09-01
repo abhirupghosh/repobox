@@ -238,7 +238,7 @@ impl CheckoutLock {
     /// later `acquire` for the same checkout cannot be clobbered by this guard.
     ///
     /// Removal is conditional on the lock still being *this* lock: see
-    /// [`remove_if_mine`].
+    /// `remove_if_mine`.
     pub fn release(mut self) -> Result<()> {
         self.armed = false;
         remove_if_mine(&self.path, &self.nonce, None).map(|_| ())
@@ -404,7 +404,7 @@ impl CheckoutLock {
     /// Release the lock a launch record names, if it is still that same lock.
     ///
     /// This is the machine-wide reap's only way to a lock: it delegates to
-    /// [`remove_if_mine`], the same nonce-checked critical section `release`
+    /// `remove_if_mine`, the same nonce-checked critical section `release`
     /// and `Drop` use, so there is exactly one removal path in this module and
     /// a reap can never unlink a replacement lock by pathname.
     ///
