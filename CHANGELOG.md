@@ -38,7 +38,11 @@ All notable changes to Repobox will be documented here.
   process keeps its pid, so an owner that has not waited on it cannot be looking
   at anyone else. A pid that has actually been released is still refused, and
   the read surfaces (`stack status`, `stack logs`), whose callers own nothing,
-  keep the strict check. (#260)
+  decide on the recorded identity instead: on Linux a zombie keeps its
+  `starttime`, so a workload read in the ordinary window between exiting and
+  being reaped is served rather than refused, while a recycled pid is still
+  rejected on its identity. macOS cannot see a zombie through `pidinfo`, so
+  those reads keep failing closed there as before. (#260)
 
 ## [0.3.1] - 2026-09-06
 
