@@ -334,13 +334,26 @@ never emits: it is derived per launch and never reaches a record, an event or a 
 this a round trip is `authed_session_cookie`: a session cookie set by the sign-in. Treat a hosted
 sandbox as an unauthenticated environment and put nothing in it you would not publish.
 
-**The sign-in is the certified callers' request, verbatim.** platform's supervisor patches
-`/api/dev/login` into a **GET** that reads `persona` and `to` and answers a **redirect** which sets
-the cookie; from loopback its `loopbackBypassAllowed` is true, so no secret is needed, and
-`x-dev-login-secret` appears nowhere in neura. So the gate signs in the way
+**The sign-in is the certified callers' request, verbatim — including where it is sent.** platform's
+supervisor patches `/api/dev/login` into a **GET** that reads `persona` and `to` and answers a
+**redirect** which sets the cookie; from loopback its `loopbackBypassAllowed` is true, so no secret is
+needed, and `x-dev-login-secret` appears nowhere in neura. So the gate signs in the way
 `scripts/certify-stack.sh` does — `curl -c jar -b jar -L
 ".../api/dev/login?persona=default&to=/tickets"` — and asserts the cookie by **name field** in the
 jar, not by grepping the file, because a path or a value carrying the name is not a sign-in.
+
+It sends that request to the **frontend's own port**, not through nginx, because the same request is
+a sign-in on one and a `403` on the other. The proxy sets `X-Forwarded-Proto https` unconditionally,
+and `loopbackBypassAllowed` returns false the moment that header says https — before it ever looks at
+the host. The `NEURA_SANDBOX_E2E_AUTH` branch sits *after* that check, so no posture rescues a
+request the loopback test has already rejected: run D's `authed_session_cookie` was
+`login=403 signed_in_jar=none`, body `Forbidden`, and it was the only failing sub-check of eight
+([#277](https://github.com/abhirupghosh/repobox/issues/277)). The port is resolved the way the
+certified callers resolve theirs — `FE_PORT` if the sandbox exports one, else **3517**, which
+`certify-stack.sh` and `branch_smoke.sh` default to and which the supervisor hard-codes into
+`next start -p 3517`; `--auth-frontend-port` overrides it, and the evidence line names the port that
+answered. The **data** round trip stays on 8080 deliberately: that is the surface the gateway serves,
+and a cookie is scoped to a host, not a port, so the jar the sign-in filled is sent there unchanged.
 
 Two cookie names are accepted and the evidence says which was found, because they mean different
 postures: `neura-sandbox-session` is what the certified sandbox sets under
@@ -593,7 +606,7 @@ Verified against `2b941b0` (main at the time of writing) with:
 
 - `bash -n` and `shellcheck scripts/golden-dogfood.sh` clean — the latter is already a CI gate, which
   runs `shellcheck scripts/*.sh`.
-- `--self-test`, 74 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
+- `--self-test`, 81 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
   `command_to_ready_seconds` as `n/a` with its `error.code` beside it, in both the console line and
   metrics.tsv, while only the launch that observed a `200` records a number; a failed launch draining
   the primary's teardown before the next subject touches the worktree and leaving nothing registered
@@ -620,7 +633,8 @@ Verified against `2b941b0` (main at the time of writing) with:
   that is the only place its request can be checked offline — and the cookie verdict driven from
   recorded assertion lines and again through the real lane against a recorder whose sign-in fails, so
   the body's whole trip — sandbox marker, capture, extraction, verdict — is exercised without a
-  sandbox that fails; all fourteen
+  sandbox that fails; the sign-in asserted to go to the resolved frontend port and not to nginx while
+  the data read stays on 8080, and the port carried into the evidence; all fourteen
   leak rules firing on their
   fixtures; zero findings on the benign fixture (git SHA, sha256 digest, md5, redaction markers, bare
   environment names, header *prose*, an `integrity sha512-` value and a content-hashed webpack asset);
