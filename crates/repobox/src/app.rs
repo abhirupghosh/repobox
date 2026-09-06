@@ -380,13 +380,15 @@ async fn stack_command_with_factory(
     let context = match RemoteRegistryContext::load(repository) {
         Ok(context) => context,
         Err(refusal) => {
-            return hosted_only_remote_or(cli, output, &command, refusal, cancellation).await;
+            return hosted_only_remote_or(cli, output, &command, modal, refusal, cancellation)
+                .await;
         }
     };
     let targets = match context.targets() {
         Ok(targets) => targets,
         Err(refusal) => {
-            return hosted_only_remote_or(cli, output, &command, refusal, cancellation).await;
+            return hosted_only_remote_or(cli, output, &command, modal, refusal, cancellation)
+                .await;
         }
     };
     let paths = factory.paths(&context);
@@ -408,7 +410,12 @@ async fn stack_command_with_factory(
                 refusal.code == crate::remote_credentials::XATA_API_KEY_MISSING;
             let StackCommand::Prune(args) = &command else {
                 if names_the_absent_key && modal {
-                    return crate::stack::dispatch_modal_only_remote_list(output, &paths, &refusal);
+                    return crate::stack::dispatch_modal_only_remote_list(
+                        output,
+                        &paths,
+                        &refusal,
+                        crate::remote_credentials::SkippedProvider::xata(),
+                    );
                 }
                 return Err(refusal);
             };
@@ -469,17 +476,21 @@ async fn stack_command_with_factory(
 /// `state.postgres.branch` would leave a billed sandbox with no reaper at all,
 /// which is the one thing ADR 0001 §9 exists to prevent.
 ///
-/// Everything else keeps today's behaviour exactly. `stack list --remote` still
-/// refuses here: this is the *configuration* gate, and a checkout that names no
-/// Xata registry has an answer its operator needs to see. Issue #252's
-/// per-provider rule is on the *credential* gate, which is a posture rather
-/// than a mistake. A `stack prune` on a machine holding no hosted record also
-/// still refuses — including one whose state tree could not be read, because a
-/// hosted-only prune there would have inspected nothing.
+/// `stack list --remote` answers the same way and for the same reason: the
+/// hosted listing reads this machine's own records, so a checkout that
+/// configures no Xata registry is no reason to withhold it. Both carry the
+/// refusal that got them here as `xata_unavailable`, so a real configuration
+/// error is still reported rather than buried under a success.
+///
+/// Everything else keeps today's behaviour exactly. Without a Modal credential
+/// the listing still refuses, and so does a `stack prune` on a machine holding
+/// no hosted record — including one whose state tree could not be read, because
+/// a hosted-only prune there would have inspected nothing.
 async fn hosted_only_remote_or(
     cli: &Cli,
     output: &Output,
     command: &StackCommand,
+    modal: bool,
     refusal: RepoboxError,
     cancellation: &OperationCancellation,
 ) -> Result<()> {
@@ -489,6 +500,21 @@ async fn hosted_only_remote_or(
     let Ok(paths) = RepoboxPaths::discover() else {
         return Err(refusal);
     };
+    // Issue #252's per-provider rule reaches the configuration gate too: the
+    // hosted listing is machine-wide, reads local records only, and needs
+    // neither a Xata registry nor a Modal control-plane call. Refusing it
+    // because *this* checkout configures no registry would leave a
+    // Modal-authenticated operator unable to see what this machine is billing
+    // for — the same shape the prune half already answers. The refusal that got
+    // us here still travels on the envelope as `xata_unavailable`, so a
+    // configuration error is reported rather than buried.
+    if matches!(command, StackCommand::List(args) if args.remote) {
+        if !modal {
+            return Err(refusal);
+        }
+        let skipped = crate::remote_credentials::SkippedProvider::xata_unavailable(&refusal.code);
+        return crate::stack::dispatch_modal_only_remote_list(output, &paths, &refusal, skipped);
+    }
     let StackCommand::Prune(args) = command else {
         return Err(refusal);
     };
@@ -6631,7 +6657,11 @@ services:
                 manifest,
             )
             .unwrap();
-            let refused = CountingRemoteFactory::new(false, "");
+            // Pinned absent: with a Modal credential this listing answers on
+            // the hosted surface instead (issue #252), which is asserted
+            // separately. What this loop is about is that a non-Xata remote is
+            // refused before any credential is loaded.
+            let refused = CountingRemoteFactory::new(false, "").without_modal_credentials();
             let error = Box::pin(stack_command_with_factory(
                 &Cli {
                     dry_run: true,
@@ -6658,6 +6688,18 @@ services:
             assert_eq!(refused.provider_calls.load(Ordering::SeqCst), 0);
             assert_eq!(refused.network_reads.load(Ordering::SeqCst), 0);
             assert_eq!(refused.deletes.load(Ordering::SeqCst), 0);
+
+            // The same non-Xata remote with a Modal credential: the hosted
+            // surface answers on its own and the refusal travels on the
+            // envelope as `xata_unavailable`, still without loading a
+            // credential or touching the provider.
+            let hosted = CountingRemoteFactory::new(false, "");
+            list_remote_workspace_checkout(repository.path(), &hosted)
+                .await
+                .unwrap();
+            assert_eq!(hosted.credential_loads.load(Ordering::SeqCst), 0);
+            assert_eq!(hosted.provider_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(hosted.network_reads.load(Ordering::SeqCst), 0);
         }
     }
 

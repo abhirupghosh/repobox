@@ -8317,7 +8317,9 @@ fn hosted_report_encode_failed(error: serde_json::Error) -> RepoboxError {
 /// runbook both prescribe — exited 4 with `xata_api_key_missing` and listed
 /// nothing at all, including the hosted sandboxes it needed no Xata key to
 /// list. The hosted half now answers on its own and the Xata half is reported
-/// skipped by the variables that would have reached it.
+/// skipped by the variables that would have reached it. `skipped` says which
+/// of the two the caller is reporting — an absent credential, or a registry
+/// this checkout does not configure — because the reader's next move differs.
 ///
 /// The key set mirrors the unified listing's exactly, with the Xata-side values
 /// `null`: a reader diffing the two receipts should find the Xata half reported
@@ -8327,6 +8329,7 @@ pub(crate) fn dispatch_modal_only_remote_list(
     output: &Output,
     paths: &RepoboxPaths,
     refusal: &RepoboxError,
+    skipped: SkippedProvider,
 ) -> Result<()> {
     output.data(
         "stack list",
@@ -8338,7 +8341,7 @@ pub(crate) fn dispatch_modal_only_remote_list(
             "xata_unavailable": refusal.code,
             "hosted": hosted_listing(paths, true),
             "providers": reachable_providers(true, false),
-            "skipped_providers": skipped_providers(true, false),
+            "skipped_providers": vec![skipped],
         }),
     )
 }
