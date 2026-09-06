@@ -344,8 +344,16 @@ query string is one of the shapes the leak scanner exists to catch.
 
 The value is read from the sandbox's own environment into a **mode-600 curl config inside the
 sandbox** and never crosses to the host: not into argv, which is world-readable in `/proc`; not into
-the transcript; not into any evidence line. What crosses back is `secret_header=sent|absent` —
-whether there was a secret to send, never what it was. When `DEV_LOGIN_SECRET` is not in the sandbox
+the transcript; not into any evidence line. What crosses back is `signin_header=sent|absent` —
+whether there was a secret to send, never what it was.
+
+That field is named `signin_header` and not the obvious `secret_header` because the sandbox's own
+redactor masks any assignment whose name *contains* `SECRET`, so the obvious spelling comes back
+`secret_header=[redacted]` and the gate could never observe its own result — the same trap that
+`cookie=yes` fell into. `dev_login_header` is worse: `DEV_LOGIN` drops the **whole line**. The name
+that survives is pinned by a unit test beside that rule in
+`crates/repobox-runtime-modal/src/sidecar.rs`, which asserts the complete assertion line passes
+through untouched and that all four abandoned spellings do not. When `DEV_LOGIN_SECRET` is not in the sandbox
 environment the sub-check fails **naming that variable and the posture that makes it necessary**,
 because "no cookie" would send a reader after the route when the credential was the problem.
 
