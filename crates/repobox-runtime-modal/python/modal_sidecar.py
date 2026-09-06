@@ -1,6 +1,7 @@
 """Modal sidecar. Tokens come from env, never argv or stdin."""
 from __future__ import annotations
 
+import collections
 import json
 import os
 import sys
@@ -360,6 +361,11 @@ LOG_SOURCES = {
 # burst; `--follow` is bounded by the host closing stdin.
 MAX_TAIL_LINES = 10_000
 
+# The one source a *finished* sandbox can still answer for. The supervisor is
+# the entrypoint, so its output is the sandbox's own stdout/stderr and survives
+# the task; every other source is a file in a filesystem that went away with it.
+SUPERVISOR_LOG_SOURCE = "supervisor"
+
 
 def pump(handle, stream: str) -> None:
     """Copy one remote stream to JSONL. Redaction is the launcher's job."""
@@ -407,6 +413,88 @@ def cancel_on_stdin_close(proc) -> None:
     threading.Thread(target=watch, daemon=True).start()
 
 
+def finished_returncode(sandbox):
+    """The sandbox's own exit code if its task has finished, else `None`.
+
+    An unreadable poll answers `None`: it proves neither life nor death, and
+    the live read below is the branch that degrades honestly when it is wrong
+    (it reports the exec failure), whereas the terminated branch would report a
+    truncated log as if it were the whole story.
+    """
+    try:
+        return sandbox.poll()
+    except Exception:  # noqa: BLE001 - an unreadable poll is not a death
+        return None
+
+
+def run_terminated_logs(sandbox, source: str, tail: int, returncode: int) -> None:
+    """Serve a finished sandbox's own output, because `tail` cannot run in it.
+
+    `sandbox.exec` needs a live task. Once the entrypoint has exited there is
+    nothing to exec into and `LOG_DIR` is gone with the filesystem, so the read
+    the live path performs is not merely empty — it fails. That is what
+    platform#250 hit: `stack up` died with `hosted_sandbox_exited` and pointed
+    at `stack logs` for the reason, and the only way to actually recover the
+    supervisor's last words was to read the terminated sandbox's stdout through
+    the SDK by hand, bypassing the launcher's redactor entirely.
+
+    The certified supervisor is the entrypoint, so the sandbox's stdout and
+    stderr *are* the supervisor log, and they outlive the task. They are
+    reported through the same `line` and `eof` events as a live read, which is
+    what puts them through the same host-side redactor.
+    """
+    if source != SUPERVISOR_LOG_SOURCE:
+        fail(
+            f"the hosted Modal sandbox has exited (returncode {returncode}) and "
+            f"{LOG_DIR} went with its filesystem, so `{source}` can no longer be "
+            f"read; `{SUPERVISOR_LOG_SOURCE}` is still served from the sandbox's "
+            f"own output"
+        )
+    for stream in ("stdout", "stderr"):
+        handle = getattr(sandbox, stream, None)
+        if handle is None:
+            continue
+        # `tail -n N` keeps the *last* N lines, so the fallback has to buffer
+        # rather than stream: the reason a supervisor exited is at the end.
+        kept: collections.deque = collections.deque(maxlen=tail)
+        broke = None
+        try:
+            for chunk in handle:
+                if isinstance(chunk, bytes):
+                    chunk = chunk.decode("utf-8", "replace")
+                kept.append(chunk.rstrip("\r\n"))
+        except Exception as exc:  # noqa: BLE001 - a broken stream is EOF, not a crash
+            broke = exc
+        for line in kept:
+            emit({
+                "ok": True,
+                "verb": "logs",
+                "event": "line",
+                "stream": stream,
+                "line": line,
+            })
+        if broke is not None:
+            emit({
+                "ok": True,
+                "verb": "logs",
+                "event": "stream_error",
+                "stream": stream,
+                "line": f"[{stream} stream ended: {type(broke).__name__}]",
+            })
+    # Zero, not the sandbox's own exit code: `returncode` on this event is the
+    # *reader's*, and the launcher fails `stack logs` on a non-zero one. The
+    # read succeeded. The sandbox's exit is already the subject of
+    # `hosted_sandbox_exited` and of `stack status`, and reporting it here would
+    # turn a successful diagnosis into `hosted_log_unavailable`.
+    emit({
+        "ok": True,
+        "verb": "logs",
+        "event": "eof",
+        "source": source,
+        "returncode": 0,
+    })
+
+
 def run_logs(modal, request: dict) -> None:
     source = request.get("source")
     if source not in LOG_SOURCES:
@@ -420,6 +508,19 @@ def run_logs(modal, request: dict) -> None:
         fail("logs tail must be an integer")
     tail = max(0, min(tail, MAX_TAIL_LINES))
     follow = bool(request.get("follow"))
+    try:
+        sandbox = modal.Sandbox.from_id(sandbox_id)
+    except Exception as exc:  # noqa: BLE001 - report, never guess
+        fail(f"logs sandbox lookup failed: {exc}")
+    # Ask before exec'ing, not after it throws: choosing the fallback from an
+    # observation rather than from the shape of an SDK exception is what keeps
+    # "the sandbox is gone" distinguishable from "the exec itself broke".
+    finished = finished_returncode(sandbox)
+    if finished is not None:
+        # A follow on a finished sandbox has nothing left to wait for; draining
+        # what it produced and ending is the honest answer, not a hang.
+        run_terminated_logs(sandbox, source, tail, int(finished))
+        return
     argv = ["tail", "-n", str(tail)]
     if follow:
         # `-F` (not `-f`) so a log the supervisor has not created yet is picked
@@ -427,7 +528,7 @@ def run_logs(modal, request: dict) -> None:
         argv.append("-F")
     argv.append(f"{LOG_DIR}/{LOG_SOURCES[source]}")
     try:
-        proc = modal.Sandbox.from_id(sandbox_id).exec(*argv)
+        proc = sandbox.exec(*argv)
     except Exception as exc:  # noqa: BLE001 - report, never guess
         fail(f"logs exec failed: {exc}")
     if follow:

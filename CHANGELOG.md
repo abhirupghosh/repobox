@@ -39,6 +39,25 @@ All notable changes to Repobox will be documented here.
   `(worktree, environment)` tears down. `stack down` remains the only disposal
   path the gate uses; when it refuses, the gate says so in a `NOTE` and
   continues. (#253)
+- `--hosted modal`: a sandbox that exits during the readiness gate no longer
+  strands the worktree. `hosted_sandbox_exited` now releases the checkout lock
+  before it returns and reports it as a `hosted_checkout_lock`
+  `{held, release}` pair, so a replacement `stack up` is accepted instead of
+  being refused with `hosted_checkout_lock_held` — whose own suggested recovery
+  was a teardown that had nothing left to reach. The release is keyed on the
+  lock identity the launch's own record published, so a lock a replacement
+  launch already holds is reported `superseded`, left alone, and named in a
+  message that says not to force a teardown that would terminate it. The launch
+  record is still kept, so `stack status`, `stack logs` and `stack down` all
+  resolve to the exited sandbox, and the error now names the sandbox id. A
+  readiness *timeout* still keeps the lock: that launch may own a live, billed
+  sandbox. (#250)
+- `stack logs` can read a hosted sandbox that has already exited. Its log files
+  died with its filesystem and nothing can `exec` a `tail` in it, so the
+  `supervisor` source is served from the sandbox's own stdout and stderr —
+  through the same redactor as a live read, instead of only being recoverable
+  by going around repobox to the Modal SDK. Per-service sources on an exited
+  sandbox are refused rather than answered with the entrypoint's output. (#250)
 
 - `stack list --remote` and `stack prune` are gated per provider. With Modal
   credentials present by name and no Xata key, the listing reports the hosted

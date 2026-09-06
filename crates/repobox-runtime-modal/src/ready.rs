@@ -308,6 +308,16 @@ fn describe_exit_code(exit_code: Option<i64>) -> String {
 #[async_trait]
 pub trait LivenessProbe: Sync {
     async fn observe(&self, deadline: Duration) -> Liveness;
+
+    /// The sandbox this probe answers about, when it knows one.
+    ///
+    /// [`Liveness`] carries a verdict, not an identity, so without this the
+    /// gate could report *that* a sandbox died but never *which* — and the
+    /// name is the whole handle an operator has left for `stack logs`,
+    /// `stack down`, or a control-plane look-up outside repobox.
+    fn sandbox_id(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// One liveness observation under a hard bound.
@@ -461,7 +471,13 @@ where
                 observed = observe_within(liveness, bound).await;
                 observed_at = Some(tokio::time::Instant::now());
                 if let Liveness::Exited { exit_code } = observed {
-                    return Err(sandbox_exited(leg, attempt, &class, exit_code));
+                    return Err(sandbox_exited(
+                        leg,
+                        attempt,
+                        &class,
+                        exit_code,
+                        liveness.sandbox_id(),
+                    ));
                 }
             }
         }
@@ -499,9 +515,11 @@ fn sandbox_exited(
     attempts: u32,
     last_class: &str,
     exit_code: Option<i64>,
+    sandbox_id: Option<&str>,
 ) -> repobox_core::RepoboxError {
+    let named = sandbox_id.map(|id| format!(" `{id}`")).unwrap_or_default();
     StackErrorCode::HostedSandboxExited.error(format!(
-        "the hosted Modal sandbox exited ({}) while the host-side readiness gate was waiting for HTTP 200 on {} ({} probe(s), last class {last_class}); its launch record was kept so the sandbox can still be torn down",
+        "the hosted Modal sandbox{named} exited ({}) while the host-side readiness gate was waiting for HTTP 200 on {} ({} probe(s), last class {last_class}); its launch record was kept so `repobox stack logs`, `repobox stack status` and `repobox stack down` can still reach it",
         describe_exit_code(exit_code),
         leg.path(),
         attempts,

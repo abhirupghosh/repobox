@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use allowlist::HostedSecretFile;
 use lock::{CheckoutLock, CheckoutLockRelease};
+use reap::release_recorded_lock;
 use record::{delete_hosted_record, list_hosted_records};
 use sidecar::{
     IDLE_TIMEOUT_SECONDS, TTL_SECONDS, invoke, invoke_with_secret_file, invoke_within,
@@ -181,6 +182,11 @@ impl ModalRuntime {
         self
     }
 
+    /// The environment this runtime's records and checkout lock are scoped to.
+    pub fn environment(&self) -> &str {
+        &self.environment
+    }
+
     pub fn has_records(&self) -> Result<bool> {
         Ok(!list_hosted_records(&self.paths, self.workspace_id, &self.environment)?.is_empty())
     }
@@ -215,6 +221,39 @@ impl ModalRuntime {
 
     pub fn checkout_lock_path(&self) -> PathBuf {
         CheckoutLock::path_for(&self.paths, &self.checkout)
+    }
+
+    /// Release this checkout's lock after a launch whose sandbox the control
+    /// plane has **proven** dead.
+    ///
+    /// ADR 0001 §8 already releases the lock on a failed *create*, for the
+    /// reason spelled out in [`Self::launch_stub_with_secrets`]: holding it
+    /// alongside a record nothing can use deadlocks the checkout. A launch
+    /// whose sandbox was created and then observed exited is that same state
+    /// one step later, and it deadlocked exactly the same way — every later
+    /// `stack up` refused with `hosted_checkout_lock_held`, whose own recovery
+    /// is a teardown of a launch that has nothing left to run.
+    ///
+    /// Call this **only** on a proven exit. A launch that merely ran out of
+    /// readiness budget may still own a live, billed sandbox, and the lock is
+    /// the one thing stopping a second `stack up` from creating a second one.
+    ///
+    /// Released **by identity**, never by environment. Matching on the
+    /// environment would release whatever lock that environment holds *now*,
+    /// and this call can arrive arbitrarily late — a `stack down` or a
+    /// `stack prune` may already have cleared this launch's lock and a
+    /// replacement `stack up` may already hold a new one. Releasing that would
+    /// let a third launch run concurrently with the second and bill a second
+    /// sandbox, which is the exact failure the lock exists to prevent. The
+    /// nonce this launch recorded before `create` is what makes the removal an
+    /// identity operation, so a replacement lock reports `superseded` and is
+    /// left where it is.
+    ///
+    /// Returns the same release token vocabulary as `stack prune`, including
+    /// `unrecorded` for a record written before `checkout_lock` shipped: a
+    /// launch that cannot name its lock releases nothing rather than guessing.
+    pub fn release_checkout_lock_for_exited_sandbox(&self, record: &HostedRecord) -> String {
+        release_recorded_lock(&self.paths, record.checkout_lock.as_ref())
     }
 
     /// Every hosted launch record for this workspace and environment, newest
@@ -732,6 +771,14 @@ impl LivenessProbe for RecordedSandboxLiveness<'_> {
             .await;
         (self.on_observe)(&liveness);
         liveness
+    }
+
+    fn sandbox_id(&self) -> Option<&str> {
+        self.record
+            .sandbox_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
     }
 }
 

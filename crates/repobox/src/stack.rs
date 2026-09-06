@@ -1056,7 +1056,7 @@ async fn gate_hosted_readiness(
     let started = std::time::Instant::now();
     for (leg, origin) in legs {
         let budget = budget.remaining_after(started.elapsed());
-        let attempts = wait_until_ready(
+        let waited = wait_until_ready(
             &probe,
             leg,
             &origin,
@@ -1074,7 +1074,18 @@ async fn gate_hosted_readiness(
                 )
             },
         )
-        .await?;
+        .await;
+        let attempts = match waited {
+            Ok(attempts) => attempts,
+            Err(error) => {
+                return Err(free_checkout_after_proven_exit(
+                    output,
+                    runtime,
+                    &gated_record,
+                    error,
+                ));
+            }
+        };
         output.stream(
             "hosted_ready",
             &serde_json::json!({
@@ -1093,6 +1104,82 @@ async fn gate_hosted_readiness(
         }
     }
     Ok(HostedReadiness::Ready)
+}
+
+/// Hand the checkout back as soon as the control plane proves this launch's
+/// sandbox is dead, and say so on the stream.
+///
+/// The gate runs *after* `launch_stub_with_secrets` has retained the checkout
+/// lock, which is outside the lock's RAII scope — so a launch that created a
+/// sandbox and then watched it exit used to keep the lock for a sandbox that
+/// could never serve. platform#250 recorded what that costs: every later
+/// `stack up` on the worktree was refused with `hosted_checkout_lock_held`
+/// whose suggestion is a `stack down`, and the run's only `hosted_checkout_lock`
+/// event for the whole launch said `{"held": true}` — the `{held, release}`
+/// pair the agent contract promises was never emitted at all.
+///
+/// Only a **proven** exit frees the lock. `hosted_not_ready_timeout` leaves it
+/// exactly where it is: that launch may still own a live, billed sandbox, and
+/// releasing on a timeout would let a second `stack up` bill a second one.
+///
+/// The record is deliberately kept, so the `stack logs` / `stack status` /
+/// `stack down` the error suggests still resolve to this sandbox.
+///
+/// The exit stays the diagnosis whatever the release does: a lock that could
+/// not be let go is reported on the event and in the message, never by
+/// replacing the error that explains why the launch failed. The message only
+/// claims the checkout is free once the release actually said so — the whole
+/// complaint in platform#250 is an error that promised something no later
+/// command could deliver, and a hedged sentence here would repeat it.
+fn free_checkout_after_proven_exit(
+    output: &Output,
+    runtime: &ModalRuntime,
+    record: &HostedRecord,
+    error: RepoboxError,
+) -> RepoboxError {
+    if error.code != StackErrorCode::HostedSandboxExited.code() {
+        return error;
+    }
+    let release = runtime.release_checkout_lock_for_exited_sandbox(record);
+    // Read `held` back off the filesystem rather than inferring it from the
+    // release, exactly as `stack down` does: `held` is the state an agent acts
+    // on next, and a superseded lock is still held by someone.
+    let held = runtime.checkout_lock_held();
+    let _ = output.stream(
+        "hosted_checkout_lock",
+        &serde_json::json!({ "held": held, "release": release }),
+    );
+    StackErrorCode::HostedSandboxExited.error(format!(
+        "{}{}",
+        error.message,
+        checkout_release_clause(held, &release, runtime.environment())
+    ))
+}
+
+/// What the launch should say about the checkout it was holding.
+///
+/// The recovery this names has to be safe as well as executable, and those
+/// pull apart on the `superseded` path: a `repobox stack down --force` walks
+/// **every** record in the environment, so recommending it when a replacement
+/// launch owns the lock would terminate that launch's live sandbox and delete
+/// its record. So `--force` is named only when the removal errored on a lock
+/// this launch had already resolved as its own (`failed:<code>`). Any other
+/// held lock is one this launch cannot prove it owns, and the safe advice is
+/// to leave it alone and let `stack prune` reap this launch's own record by
+/// its TTL.
+fn checkout_release_clause(held: bool, release: &str, environment: &str) -> String {
+    if !held {
+        return ", and this checkout's lock was released, so a replacement `repobox stack up` is not refused"
+            .to_owned();
+    }
+    if let Some(code) = release.strip_prefix("failed:") {
+        return format!(
+            ", but releasing this checkout's lock failed ({code}), so run `repobox stack down --environment {environment} --force` before relaunching"
+        );
+    }
+    format!(
+        ", and this checkout's lock is now held by a launch this one cannot prove is itself ({release}), so it was left alone; do not clear it with `repobox stack down --force`, which would terminate that launch's sandbox — this launch's own record is reaped by `repobox stack prune`"
+    )
 }
 
 /// The secret-free `hosted_liveness` payload, also used as the additive
@@ -10731,6 +10818,57 @@ fn validate_compose_runtime_target(
 
 #[cfg(test)]
 mod tests {
+    /// platform#250 follow-up: the recovery a failed launch names must be safe
+    /// as well as runnable. `--force` walks every record in the environment, so
+    /// naming it when a *replacement* launch holds the checkout would terminate
+    /// that launch's live sandbox.
+    mod checkout_release_clause {
+        use super::super::checkout_release_clause;
+
+        #[test]
+        fn a_released_lock_invites_a_relaunch() {
+            let clause = checkout_release_clause(false, "released", "feature/modal");
+            assert!(clause.contains("was released"), "{clause}");
+            assert!(clause.contains("repobox stack up"), "{clause}");
+            assert!(!clause.contains("--force"), "{clause}");
+        }
+
+        #[test]
+        fn a_superseded_lock_never_invites_a_forced_teardown() {
+            let clause = checkout_release_clause(true, "superseded", "feature/modal");
+            assert!(
+                !clause.contains("run `repobox stack down"),
+                "a newer launch owns this checkout; forcing its teardown kills a \
+                 live sandbox: {clause}"
+            );
+            assert!(
+                clause.contains("repobox stack prune"),
+                "it must still name how this launch's own record gets reaped: {clause}"
+            );
+        }
+
+        /// `unrecorded` is the pre-`checkout_lock` record: this launch cannot
+        /// prove the held lock is its own, so it fails safe the same way.
+        #[test]
+        fn a_lock_this_launch_cannot_name_is_left_alone() {
+            let clause = checkout_release_clause(true, "unrecorded", "feature/modal");
+            assert!(!clause.contains("run `repobox stack down"), "{clause}");
+        }
+
+        /// The one case `--force` is right: the lock *was* resolved as this
+        /// launch's own and the unlink itself errored.
+        #[test]
+        fn a_failed_removal_names_the_forced_teardown_it_needs() {
+            let clause =
+                checkout_release_clause(true, "failed:hosted_record_permission", "feature/modal");
+            assert!(
+                clause.contains("repobox stack down --environment feature/modal --force"),
+                "{clause}"
+            );
+            assert!(clause.contains("hosted_record_permission"), "{clause}");
+        }
+    }
+
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::future::Future;
