@@ -181,6 +181,11 @@ impl ModalRuntime {
         self
     }
 
+    /// The environment this runtime's records and checkout lock are scoped to.
+    pub fn environment(&self) -> &str {
+        &self.environment
+    }
+
     pub fn has_records(&self) -> Result<bool> {
         Ok(!list_hosted_records(&self.paths, self.workspace_id, &self.environment)?.is_empty())
     }
@@ -215,6 +220,33 @@ impl ModalRuntime {
 
     pub fn checkout_lock_path(&self) -> PathBuf {
         CheckoutLock::path_for(&self.paths, &self.checkout)
+    }
+
+    /// Release this checkout's lock after a launch whose sandbox the control
+    /// plane has **proven** dead.
+    ///
+    /// ADR 0001 §8 already releases the lock on a failed *create*, for the
+    /// reason spelled out in [`Self::launch_stub_with_secrets`]: holding it
+    /// alongside a record nothing can use deadlocks the checkout. A launch
+    /// whose sandbox was created and then observed exited is that same state
+    /// one step later, and it deadlocked exactly the same way — every later
+    /// `stack up` refused with `hosted_checkout_lock_held`, whose own recovery
+    /// is a teardown of a launch that has nothing left to run.
+    ///
+    /// Call this **only** on a proven exit. A launch that merely ran out of
+    /// readiness budget may still own a live, billed sandbox, and the lock is
+    /// the one thing stopping a second `stack up` from creating a second one.
+    ///
+    /// Environment-scoped and never forcing, like every other release: a lock a
+    /// newer launch has already taken over reports
+    /// [`CheckoutLockRelease::Superseded`] and is left where it is.
+    pub fn release_checkout_lock_for_exited_sandbox(&self) -> Result<CheckoutLockRelease> {
+        CheckoutLock::release_checkout_owned_by(
+            &self.paths,
+            &self.checkout,
+            &self.environment,
+            false,
+        )
     }
 
     /// Every hosted launch record for this workspace and environment, newest
@@ -732,6 +764,14 @@ impl LivenessProbe for RecordedSandboxLiveness<'_> {
             .await;
         (self.on_observe)(&liveness);
         liveness
+    }
+
+    fn sandbox_id(&self) -> Option<&str> {
+        self.record
+            .sandbox_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
     }
 }
 

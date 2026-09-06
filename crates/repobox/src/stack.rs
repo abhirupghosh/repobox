@@ -1055,7 +1055,7 @@ async fn gate_hosted_readiness(
     let started = std::time::Instant::now();
     for (leg, origin) in legs {
         let budget = budget.remaining_after(started.elapsed());
-        let attempts = wait_until_ready(
+        let waited = wait_until_ready(
             &probe,
             leg,
             &origin,
@@ -1073,7 +1073,11 @@ async fn gate_hosted_readiness(
                 )
             },
         )
-        .await?;
+        .await;
+        let attempts = match waited {
+            Ok(attempts) => attempts,
+            Err(error) => return Err(free_checkout_after_proven_exit(output, runtime, error)),
+        };
         output.stream(
             "hosted_ready",
             &serde_json::json!({
@@ -1092,6 +1096,62 @@ async fn gate_hosted_readiness(
         }
     }
     Ok(HostedReadiness::Ready)
+}
+
+/// Hand the checkout back as soon as the control plane proves this launch's
+/// sandbox is dead, and say so on the stream.
+///
+/// The gate runs *after* `launch_stub_with_secrets` has retained the checkout
+/// lock, which is outside the lock's RAII scope — so a launch that created a
+/// sandbox and then watched it exit used to keep the lock for a sandbox that
+/// could never serve. platform#250 recorded what that costs: every later
+/// `stack up` on the worktree was refused with `hosted_checkout_lock_held`
+/// whose suggestion is a `stack down`, and the run's only `hosted_checkout_lock`
+/// event for the whole launch said `{"held": true}` — the `{held, release}`
+/// pair the agent contract promises was never emitted at all.
+///
+/// Only a **proven** exit frees the lock. `hosted_not_ready_timeout` leaves it
+/// exactly where it is: that launch may still own a live, billed sandbox, and
+/// releasing on a timeout would let a second `stack up` bill a second one.
+///
+/// The record is deliberately kept, so the `stack logs` / `stack status` /
+/// `stack down` the error suggests still resolve to this sandbox.
+///
+/// The exit stays the diagnosis whatever the release does: a lock that could
+/// not be let go is reported on the event and in the message, never by
+/// replacing the error that explains why the launch failed. The message only
+/// claims the checkout is free once the release actually said so — the whole
+/// complaint in platform#250 is an error that promised something no later
+/// command could deliver, and a hedged sentence here would repeat it.
+fn free_checkout_after_proven_exit(
+    output: &Output,
+    runtime: &ModalRuntime,
+    error: RepoboxError,
+) -> RepoboxError {
+    if error.code != StackErrorCode::HostedSandboxExited.code() {
+        return error;
+    }
+    let release = match runtime.release_checkout_lock_for_exited_sandbox() {
+        Ok(release) => release.as_str().to_owned(),
+        Err(failure) => format!("failed:{}", failure.code),
+    };
+    // Read `held` back off the filesystem rather than inferring it from the
+    // release, exactly as `stack down` does: `held` is the state an agent acts
+    // on next, and a superseded lock is still held by someone.
+    let held = runtime.checkout_lock_held();
+    let _ = output.stream(
+        "hosted_checkout_lock",
+        &serde_json::json!({ "held": held, "release": release }),
+    );
+    let clause = if held {
+        format!(
+            ", but this checkout's lock could not be released ({release}), so run `repobox stack down --environment {} --force` before relaunching",
+            runtime.environment()
+        )
+    } else {
+        ", and this checkout's lock was released, so a replacement `repobox stack up` is not refused".to_owned()
+    };
+    StackErrorCode::HostedSandboxExited.error(format!("{}{clause}", error.message))
 }
 
 /// The secret-free `hosted_liveness` payload, also used as the additive
