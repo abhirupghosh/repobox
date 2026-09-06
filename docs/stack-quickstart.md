@@ -13,7 +13,7 @@ stamp and is deliberately not one of its eight-section artifacts.
 `--release` source build of `d5cad805b8e5e57f742d300f6177e34540e105ca` (`d5cad80`, `main`) — except
 the one block that deliberately runs the stale `repobox` already on `PATH`, which is the point of
 that block, and the install block in "Get a binary that has `stack`", which was executed on
-2026-09-06 against the published `v0.3.0` tag (`da7a8a02f36641e91ff8e2a6c0daab6f3674e4fb`) as its
+2026-09-06 against the published `v0.3.1` tag (`9386d157665d3964f7d55b1d755c057b815e552d`) as its
 own note states. Anything not executed carries an explicit `UNTESTED` line directly above it, and
 there is no third state. JSON on this page is re-indented and line-wrapped for reading; keys and values
 are as emitted, elisions are marked `…`, and no value is altered. Source citations are `path:line`
@@ -58,14 +58,14 @@ see the [Releases page](https://github.com/abhirupghosh/repobox/releases),
 [CHANGELOG.md](../CHANGELOG.md) and the [README Install section](../README.md#install). The block
 below stays pinned to the tag it was executed against, which is not necessarily the newest one.
 
-Verified 2026-09-06 against the published `v0.3.0` tag (`da7a8a02f36641e91ff8e2a6c0daab6f3674e4fb`),
+Verified 2026-09-06 against the published `v0.3.1` tag (`9386d157665d3964f7d55b1d755c057b815e552d`),
 Linux x86_64: from a fresh checkout of the tag, the block below installed a binary that printed
-`repobox 0.3.0 (da7a8a02f366)`. This block is verified against the tag it names, not against the
+`repobox 0.3.1 (9386d157665d)`. This block is verified against the tag it names, not against the
 `d5cad80` build the rest of this page was measured on.
 
 ```sh
 # POSIX sh; no jq. From a clone. Private repo: export GH_TOKEN or GITHUB_TOKEN first (never printed).
-./scripts/install.sh v0.3.0
+./scripts/install.sh v0.3.1
 ```
 
 Default bindir is `~/.local/bin`. Confirm the SHA before trusting PATH:
@@ -75,7 +75,7 @@ repobox --version
 repobox --json --version
 ```
 
-The binary the block above installs prints `repobox 0.3.0 (<12-char git sha>)`, and JSON
+The binary the block above installs prints `repobox 0.3.1 (<12-char git sha>)`, and JSON
 `data.version` is the same string; a binary from a later tag prints that tag's version in the same
 shape. A stale 0.1.0 on PATH still answers `unrecognized subcommand 'stack'` and still prints
 `repobox 0.1.0` with no SHA — **`--version` now tells them apart.**
