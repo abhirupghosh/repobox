@@ -2349,18 +2349,30 @@ class Sandbox:
     /// the next hosted run.
     #[test]
     fn the_golden_dogfood_authed_marker_survives_redaction() {
+        // The whole assertion line, as the gate's in-sandbox lane emits it: the
+        // gate parses every field back out of this, so any one of them being
+        // masked makes a sub-check unable to observe its own result.
+        let line = "AUTHED login=200 login_port=3517 signin_header=sent \
+signed_in_jar=neura-sandbox-session data=200 source=pepper";
         assert_eq!(
-            redact_streamed_log_line("AUTHED login=200 signed_in_jar=yes data=200 source=pepper"),
-            "AUTHED login=200 signed_in_jar=yes data=200 source=pepper",
-            "scripts/golden-dogfood.sh reads signed_in_jar out of this line"
+            redact_streamed_log_line(line),
+            line,
+            "scripts/golden-dogfood.sh parses signin_header and signed_in_jar out of this line"
         );
+        // Each of these is a spelling that was tried and had to be abandoned.
+        // `name_is_secret_ish` matches on a name *containing* the marker, so
+        // the obvious words all lose: COOKIE and SESSION mask the value, and
+        // DEV_LOGIN drops the entire line.
         for swallowed in [
             "AUTHED login=200 cookie=yes data=200 source=pepper",
             "AUTHED login=200 session_cookie_present=yes data=200 source=pepper",
+            "AUTHED login=200 secret_header=sent data=200 source=pepper",
+            "AUTHED login=200 dev_login_header=sent data=200 source=pepper",
         ] {
-            assert!(
-                redact_streamed_log_line(swallowed).contains("[redacted]"),
-                "a name carrying COOKIE or SESSION is expected to be dropped: {swallowed}"
+            assert_ne!(
+                redact_streamed_log_line(swallowed),
+                swallowed,
+                "a name carrying COOKIE, SESSION, SECRET or DEV_LOGIN is expected to be redacted: {swallowed}"
             );
         }
     }
