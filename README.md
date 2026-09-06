@@ -21,14 +21,14 @@ Linux and macOS (x86_64 and arm64) GitHub Release archives, with SHA-256 checksu
 
 ```sh
 ./scripts/install.sh          # latest tagged release
-./scripts/install.sh v0.3.0   # a specific tag
+./scripts/install.sh v0.3.1   # a specific tag
 ```
 
 The default bindir is `~/.local/bin` (`REPOBOX_BINDIR` overrides it). The script constructs the host archive name from `uname`, downloads it from the GitHub Release, and verifies `SHA256SUMS` when that asset is present.
 
 Releases are private while this repository is private. Set `GH_TOKEN` or `GITHUB_TOKEN` so the script can authorize the download via the GitHub releases API (`/releases/assets/{id}`); the public `releases/download` URL 404s for private assets. The token is written to a mode-600 curl config and is never printed. `python3` is required when a token is set.
 
-`repobox --version` and `repobox --json --version` report the package version plus the compile-time 12-character git SHA. Two 0.3.0 binaries are therefore distinguishable.
+`repobox --version` and `repobox --json --version` report the package version plus the compile-time 12-character git SHA — a binary installed from `v0.3.1` prints `repobox 0.3.1 (9386d157665d)`. Two binaries of the same version are therefore distinguishable.
 
 To build from source instead:
 
@@ -152,10 +152,10 @@ repobox job resume EXACT_UUID --yes --json --no-input
 
 The offline v0.1 implementation and test suite are complete. v0.2.0 was the
 first tagged GitHub Release (private while this repository is private), with
-linux/mac x86_64 and arm64 archives. **v0.3.1 is the cut this branch prepares**;
-until its tag is published, v0.3.0 remains the newest tag an install command can
-name, and the [Releases page](https://github.com/abhirupghosh/repobox/releases)
-is the source of truth for which that is. crates.io
+linux/mac x86_64 and arm64 archives; **v0.3.1 is the current cut**, published and
+installed from its own tag on 2026-09-06. The
+[Releases page](https://github.com/abhirupghosh/repobox/releases) stays the
+source of truth for which tag is current. crates.io
 and Homebrew stay optional until publication credentials exist. A public
 crates.io cut remains gated on rerunning the complete
 [live PlanetScale smoke](docs/live-smoke.md), resolving the OAuth-client
