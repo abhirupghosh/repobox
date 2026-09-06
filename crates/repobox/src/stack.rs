@@ -6346,7 +6346,11 @@ pub(crate) struct NativeJournalView {
     pub(crate) retention: repobox_process::NativeRetentionCounters,
 }
 
-fn verified_native_view(path: &Path, binding: &str) -> Result<NativeJournalView> {
+fn verified_native_view(
+    path: &Path,
+    binding: &str,
+    claim: IdentityClaim,
+) -> Result<NativeJournalView> {
     let state = read_stack_state(path)?;
     let process = state
         .processes
@@ -6453,7 +6457,7 @@ fn verified_native_view(path: &Path, binding: &str) -> Result<NativeJournalView>
     // instead, which lets a workload that has exited but not been reaped still
     // be read while a recycled pid is still refused.
     if native.phase != PersistedNativePhase::Exited
-        && !unowned_process_identity_still_held(workload_pid, workload_identity)?
+        && !process_identity_still_held(workload_pid, workload_identity, claim)?
     {
         return Err(invalid_stack_state(
             "Native workload identity is stale or has been reused",
@@ -6517,8 +6521,34 @@ pub(crate) fn native_process_start_identity(pid: u32) -> Result<String> {
     process_start_identity(pid)
 }
 
+/// Read a native binding's journal from a process that owns nothing.
+///
+/// Every CLI invocation is such a caller: it holds no handle on the workload, so
+/// it must decide the recorded pid is still the recorded process from the pid
+/// alone.
 pub(crate) fn native_journal_view(path: &Path, binding: &str) -> Result<NativeJournalView> {
-    with_stack_lock(path, || verified_native_view(path, binding))
+    with_stack_lock(path, || {
+        verified_native_view(path, binding, IdentityClaim::Unowned)
+    })
+}
+
+/// Read a native binding's journal from the supervisor that owns the workload.
+///
+/// The supervisor holds the workload's `Child` for every phase this view
+/// verifies: once it has reaped, it records `exited`, and the verification is
+/// skipped for that phase. So an unreaped workload here is provably still its
+/// own, whether or not the platform can see a zombie's start identity.
+///
+/// platform#260: the supervisor's read-back immediately after committing a
+/// restart is this caller, and the replacement it just adopted is allowed to
+/// have exited already. Reading it as an unowned caller made the commit succeed
+/// and the very next line fail with "Native workload identity is stale or has
+/// been reused" — on macOS only, because Linux can still match a zombie's
+/// identity and macOS cannot.
+pub(crate) fn native_journal_view_owned(path: &Path, binding: &str) -> Result<NativeJournalView> {
+    with_stack_lock(path, || {
+        verified_native_view(path, binding, IdentityClaim::Owned)
+    })
 }
 
 pub(crate) fn update_native_retention(
@@ -6846,7 +6876,11 @@ fn commit_native_restart_inner(
         // the proof of ownership. Between them the two paths cover every state
         // an owned child can be in, with no window in which neither applies.
         if require_live_identity
-            && !owned_process_identity_still_held(replacement_pid, &replacement_identity)?
+            && !process_identity_still_held(
+                replacement_pid,
+                &replacement_identity,
+                IdentityClaim::Owned,
+            )?
         {
             return Err(invalid_stack_state(
                 "Native gated replacement identity changed",
@@ -7205,55 +7239,58 @@ fn observed_process_start_identity(pid: u32) -> Result<Option<String>> {
     })
 }
 
-/// Whether `pid` still names the recorded process, for a caller that owns
-/// nothing and must decide from the pid alone.
+/// Who is asking whether a pid is still the recorded process.
 ///
-/// A live process must match. A zombie is accepted only when the platform can
-/// still prove it is the same process — Linux keeps a zombie's `starttime`, so
-/// a recycled pid that happens to be a zombie is rejected on its identity, not
-/// trusted on its state. Where that proof is unavailable (macOS, where `pidinfo`
-/// cannot see a zombie) this fails closed, which is the behaviour every reader
-/// had before.
+/// The answer legitimately differs, and only on a zombie. An owner holding an
+/// unreaped handle knows the pid cannot have been recycled, because that is
+/// what an unreaped process guarantees. A caller holding nothing knows no such
+/// thing and has to decide from the pid alone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IdentityClaim {
+    /// The caller still holds an unreaped handle on this process.
+    Owned,
+    /// The caller holds nothing; the pid is all it has.
+    Unowned,
+}
+
+/// Whether an observation still proves the recorded process, for this claimant.
 ///
-/// This exists because both directions are real failures. Rejecting every
-/// zombie makes `stack status` and `stack logs` answer `stack_state_invalid`
-/// during the ordinary window between a workload exiting and its supervisor
-/// reaping it — the moment an operator is most likely to run them. Accepting
-/// every zombie lets a stranger that recycled the pid pass as the recorded
-/// workload. Comparing the identity is what separates the two.
-fn unowned_process_identity_still_held(pid: u32, recorded: &str) -> Result<bool> {
-    Ok(match observe_process(pid)? {
+/// Pure so the whole matrix is testable without processes or a platform: what
+/// the OS can see is [`observe_process`]'s problem, and this is the decision
+/// made on top of it.
+///
+/// The rule is: use the identity whenever the platform still has one, and fall
+/// back to ownership only when it does not. So a live process must match, and a
+/// zombie whose `starttime` survived must match too — ownership does not excuse
+/// a record that disagrees with the process it names, which would be corrupt
+/// bookkeeping rather than a race. Only a zombie the platform cannot identify at
+/// all rests on the claim.
+///
+/// Both directions are real failures, which is why neither blanket answer works.
+/// Rejecting every zombie makes `stack status`, `stack logs` and the
+/// supervisor's own post-commit read answer `stack_state_invalid` during the
+/// ordinary window between a workload exiting and its supervisor reaping it —
+/// the moment those are most likely to run, and the flake in platform#260.
+/// Accepting every zombie lets a stranger that recycled the pid pass as the
+/// recorded workload.
+///
+/// Linux keeps a zombie's `starttime`, so it decides on identity and never
+/// needs the claim. macOS cannot see a zombie through `pidinfo` at all, so the
+/// claim is the only proof available there — which is why the flake outlived the
+/// first fix on that platform alone.
+fn identity_still_held(observed: &ObservedProcess, recorded: &str, claim: IdentityClaim) -> bool {
+    match observed {
         ObservedProcess::Live(identity) | ObservedProcess::Zombie(Some(identity)) => {
             identity == recorded
         }
-        ObservedProcess::Zombie(None) | ObservedProcess::Absent => false,
-    })
+        ObservedProcess::Zombie(None) => claim == IdentityClaim::Owned,
+        ObservedProcess::Absent => false,
+    }
 }
 
-/// Whether `pid` still names the process whose start identity was `recorded`,
-/// **for a caller that owns that process and has not reaped it**.
-///
-/// The precondition is in the name because it is what makes this sound. This
-/// differs from [`observed_process_start_identity`] on exactly one state — a
-/// process that has exited but not been reaped answers *yes* here — and that is
-/// only safe because an unreaped process holds its pid, so an owner who has not
-/// waited on it cannot be looking at anyone else. A caller without a handle on
-/// the process, such as any CLI reading durable state, has no such guarantee: it
-/// cannot tell its recorded pid from a recycled one that happens to be a zombie
-/// now. Those callers must keep using `observed_process_start_identity`.
-///
-/// platform#260: `commit_native_restart` is an owning caller, and a gated
-/// replacement is allowed to exit the instant its gate opens (the workload in
-/// the flaking test is `printf 'terminal-line'; exit 17`). Requiring a *live*
-/// identity there meant the commit was racing a process designed to die
-/// immediately, and it lost often enough on the slow macOS runner to fail a
-/// release run.
-fn owned_process_identity_still_held(pid: u32, recorded: &str) -> Result<bool> {
-    Ok(match observe_process(pid)? {
-        ObservedProcess::Live(identity) => identity == recorded,
-        ObservedProcess::Zombie(_) => true,
-        ObservedProcess::Absent => false,
-    })
+/// Whether `pid` still names the recorded process, for this claimant.
+fn process_identity_still_held(pid: u32, recorded: &str, claim: IdentityClaim) -> Result<bool> {
+    Ok(identity_still_held(&observe_process(pid)?, recorded, claim))
 }
 
 #[cfg(target_os = "linux")]
@@ -17289,6 +17326,65 @@ services:
         assert_eq!(error.suggestion.as_deref(), Some(code.suggestion()));
     }
 
+    /// The whole decision, every row, with no processes and no platform.
+    ///
+    /// platform#260 was reopened because the first fix left one row wrong: the
+    /// supervisor's read-back after committing a restart asked as an *unowned*
+    /// caller, so a replacement that had already exited was refused wherever the
+    /// platform cannot identify a zombie — macOS, which is where CI runs and
+    /// where the flake survived.
+    #[test]
+    fn the_identity_decision_uses_the_platform_proof_and_falls_back_to_ownership() {
+        use super::{
+            IdentityClaim::Owned, IdentityClaim::Unowned, ObservedProcess, identity_still_held,
+        };
+
+        let mine = "linux-starttime:100";
+        let theirs = "linux-starttime:999";
+
+        for claim in [Owned, Unowned] {
+            // A running process is decided on its identity, whoever asks.
+            assert!(identity_still_held(
+                &ObservedProcess::Live(mine.to_owned()),
+                mine,
+                claim
+            ));
+            assert!(!identity_still_held(
+                &ObservedProcess::Live(theirs.to_owned()),
+                mine,
+                claim
+            ));
+            // So is a zombie the platform can still identify. Ownership does not
+            // excuse a record that disagrees with the process it names.
+            assert!(identity_still_held(
+                &ObservedProcess::Zombie(Some(mine.to_owned())),
+                mine,
+                claim
+            ));
+            assert!(!identity_still_held(
+                &ObservedProcess::Zombie(Some(theirs.to_owned())),
+                mine,
+                claim
+            ));
+            // A released pid proves nothing to anyone.
+            assert!(!identity_still_held(&ObservedProcess::Absent, mine, claim));
+        }
+
+        // The only row where the claim decides: a zombie with no identity to
+        // compare. An owner holding an unreaped handle knows the pid cannot have
+        // been recycled; a caller holding nothing does not, and fails closed.
+        assert!(identity_still_held(
+            &ObservedProcess::Zombie(None),
+            mine,
+            Owned
+        ));
+        assert!(!identity_still_held(
+            &ObservedProcess::Zombie(None),
+            mine,
+            Unowned
+        ));
+    }
+
     /// platform#260: a gated replacement is allowed to exit the instant its
     /// gate opens, and the commit must still be able to adopt it.
     ///
@@ -17659,6 +17755,142 @@ services:
         cleanup(&mut guard);
         let _ = workload.wait();
         view.expect("a zombie whose recorded identity still matches is readable");
+    }
+
+    /// The row the reopened platform#260 was actually failing on, and the only
+    /// test here that fails on `main` — on macOS.
+    ///
+    /// The supervisor commits a restart and immediately reads the state back to
+    /// build its response. The replacement it just adopted is allowed to have
+    /// exited already, so that read sees a zombie. Asking as an unowned caller,
+    /// as `main` does, refuses it wherever the platform cannot identify a zombie
+    /// — which is macOS, and which is why the commit fix alone left the flake in
+    /// place there.
+    ///
+    /// Runs on both platforms deliberately. On Linux it passes either way, since
+    /// a zombie's `starttime` survives and the identity matches; on macOS it is
+    /// the regression check, and macOS CI is where this is really proven.
+    #[cfg(unix)]
+    #[test]
+    fn a_supervisor_read_back_accepts_a_workload_it_still_holds() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let directory = tempfile::tempdir().expect("state directory");
+        let path = directory.path().join("state.json");
+
+        let mut guard = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exec sleep 60")
+            .spawn()
+            .expect("spawn group guard");
+        let mut workload = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("read gate; exit 0")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn workload");
+        let guard_pid = guard.id();
+        let workload_pid = workload.id();
+        let cleanup = |guard: &mut std::process::Child| {
+            let _ = guard.kill();
+            let _ = guard.wait();
+        };
+        let guard_identity = match super::process_start_identity(guard_pid) {
+            Ok(identity) => identity,
+            Err(error) => {
+                cleanup(&mut guard);
+                let _ = workload.wait();
+                panic!("guard identity: {error}");
+            }
+        };
+        let workload_identity = match super::process_start_identity(workload_pid) {
+            Ok(identity) => identity,
+            Err(error) => {
+                cleanup(&mut guard);
+                let _ = workload.wait();
+                panic!("workload identity: {error}");
+            }
+        };
+
+        // `verified_native_view` refuses to read a journal unless the state
+        // directory is exactly 0700 and the endpoint really is the private
+        // socket the record names. Build both, so the test reaches the identity
+        // check it is actually about.
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+            .expect("private state directory");
+        let endpoint = directory.path().join("api");
+        let _listener = std::os::unix::net::UnixListener::bind(&endpoint).expect("bind endpoint");
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600))
+            .expect("private endpoint");
+        let endpoint_metadata = fs::symlink_metadata(&endpoint).expect("endpoint metadata");
+
+        let state = super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-00000000260e".to_owned(),
+            launch_complete: true,
+            status: super::sanitize_status(stack_status_from_table(
+                &status_table_with_private_metadata(),
+                &BTreeMap::new(),
+            )),
+            processes: vec![super::PersistedProcessState {
+                binding: "api".to_owned(),
+                launch_token_sha256: "0".repeat(64),
+                phase: super::PersistedProcessPhase::Running,
+                supervisor_pid: Some(guard_pid),
+                process_group_id: Some(i32::try_from(guard_pid).expect("pid fits in i32")),
+                supervisor_start_identity: Some(guard_identity.clone()),
+                workload_pid: Some(workload_pid),
+                workload_start_identity: Some(workload_identity),
+                started_at_unix_ms: Some(1),
+                native_control: Some(super::PersistedNativeControl {
+                    endpoint_name: "api".to_owned(),
+                    socket_device: endpoint_metadata.dev(),
+                    socket_inode: endpoint_metadata.ino(),
+                    phase: super::PersistedNativePhase::Running,
+                    restart_generation: 0,
+                    group_guard_pid: guard_pid,
+                    group_guard_start_identity: guard_identity,
+                    old_pid: None,
+                    old_start_identity: None,
+                    replacement_pid: None,
+                    replacement_start_identity: None,
+                    replacement_group_guard_pid: None,
+                    replacement_group_guard_start_identity: None,
+                    gate_released: false,
+                    exit_classification: None,
+                    terminal_at_unix_ms: None,
+                    retention: repobox_process::NativeRetentionCounters::default(),
+                }),
+            }],
+            runtimes: Vec::new(),
+            recorded_at_unix_ms: 2,
+        };
+        super::write_stack_state(&path, &state).expect("seed running state");
+
+        drop(workload.stdin.take());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let observed =
+                super::observed_process_start_identity(workload_pid).expect("observe the workload");
+            let signalable = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(i32::try_from(workload_pid).expect("pid fits in i32")),
+                None,
+            )
+            .is_ok();
+            if observed.is_none() && signalable {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the workload never became an observable zombie"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let view = super::native_journal_view_owned(&path, "api");
+        cleanup(&mut guard);
+        let _ = workload.wait();
+        view.expect("the supervisor still holds this workload, so its pid is its own");
     }
 
     /// The other side of that: a reader owns nothing, so a pid it cannot match
