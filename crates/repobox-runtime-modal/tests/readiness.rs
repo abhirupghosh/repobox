@@ -349,7 +349,6 @@ async fn an_exited_sandbox_fails_the_gate_before_a_second_poll_interval() {
         interval: Duration::from_millis(50),
         ..fast_budget(60_000)
     };
-    let started = std::time::Instant::now();
     let error = wait_until_ready(
         &probe(),
         ReadyLeg::Gateway,
@@ -372,15 +371,20 @@ async fn an_exited_sandbox_fails_the_gate_before_a_second_poll_interval() {
         "the exit code must be reported: {}",
         error.message
     );
-    assert!(
-        started.elapsed() < Duration::from_millis(100),
-        "the gate must fail inside two poll intervals, took {:?}",
-        started.elapsed()
-    );
+    // Counted, not timed. "Before a second poll interval" is a statement about
+    // how many rounds the gate took, and asserting it with a wall clock made it
+    // a statement about how busy the machine was instead — which is what
+    // tripped it under load (platform#260). One HTTP probe and one
+    // control-plane poll *is* the claim, and no scheduler delay can fake it.
     assert_eq!(
         gateway.requests.load(Ordering::SeqCst),
         1,
         "the gate must stop probing a sandbox it knows has exited"
+    );
+    assert_eq!(
+        liveness.asked.load(Ordering::SeqCst),
+        1,
+        "one poll answered `exited`, so the gate must not have begun a second round"
     );
     let suggestion = error.suggestion.as_deref().unwrap_or_default();
     assert!(
