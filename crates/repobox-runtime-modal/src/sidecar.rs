@@ -2334,4 +2334,34 @@ class Sandbox:
             "FAILED: tests/test_api.py::test_login"
         );
     }
+
+    /// The golden-dogfood gate's in-sandbox authed lane reports whether the
+    /// sign-in populated its cookie jar, and it reads that answer back out of
+    /// this redactor's output. Any name carrying `SESSION` or `COOKIE` is
+    /// dropped by [`name_is_secret_ish`], so the obvious spellings make the
+    /// gate unable to observe its own success: `cookie=yes` and
+    /// `session_cookie_present=yes` both come back `[redacted]`, and
+    /// `authed_session_cookie` then fails a sign-in that worked.
+    ///
+    /// This test is here, in the crate that owns the rule, because the gate's
+    /// own fixtures exercise the gate's mirror of these rules rather than this
+    /// function. If a future rule swallows the marker, this fails rather than
+    /// the next hosted run.
+    #[test]
+    fn the_golden_dogfood_authed_marker_survives_redaction() {
+        assert_eq!(
+            redact_streamed_log_line("AUTHED login=200 signed_in_jar=yes data=200 source=pepper"),
+            "AUTHED login=200 signed_in_jar=yes data=200 source=pepper",
+            "scripts/golden-dogfood.sh reads signed_in_jar out of this line"
+        );
+        for swallowed in [
+            "AUTHED login=200 cookie=yes data=200 source=pepper",
+            "AUTHED login=200 session_cookie_present=yes data=200 source=pepper",
+        ] {
+            assert!(
+                redact_streamed_log_line(swallowed).contains("[redacted]"),
+                "a name carrying COOKIE or SESSION is expected to be dropped: {swallowed}"
+            );
+        }
+    }
 }
