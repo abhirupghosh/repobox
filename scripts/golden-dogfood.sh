@@ -632,7 +632,21 @@ phase_selected() { # phase_selected <n>
 #     RAILWAY_…, dev_login) is not a finding here. The redactor drops such a
 #     line whole because a sandbox has no reason to name them at all; this
 #     gate's own transcript names them by design, as environment variable
-#     names. Only an assignment with a value is a finding.
+#     names. Only an assignment with a value is a finding — which is why the
+#     value class after the separator excludes the characters that begin a
+#     shell parameter expansion's default operators. `${NAME:-}`, `${NAME:=x}`,
+#     `${NAME:?why}` and `${NAME:+y}` are the shapes a presence guard takes,
+#     and the `:` of the operator is not the `:` of an assignment. `${NAME}`
+#     never matched: it has no separator at all. Run F reported a leak against
+#     `if [ -n "${DEV_LOGIN_SECRET:-}" ]; then` — a bare name, no value — which
+#     is exactly what this list promises is not a finding (#281). The cost,
+#     stated: a real value beginning with `-`, `=`, `?`, `+` or `}` on the same
+#     line as a denied name is missed, which is a narrower miss than a rule
+#     that cries wolf on every presence check. `denied_name_assignment` carries
+#     the same narrowing for the same reason: the fixture written for #281
+#     found it firing on `${XATA_API_TOKEN:=fallback}` and
+#     `${INFISICAL_TOKEN:?must be set}`, which is the identical defect one rule
+#     down.
 #  2. The entropy rule's documented collateral — a 32/40/64 character hex-only
 #     value, i.e. an md5/git-object/sha256 digest — is counted as collateral,
 #     not as a leak. The launcher's own generated credentials are 48 hex
@@ -669,8 +683,8 @@ aws_access_key|(AKIA|ASIA)[0-9A-Z]{16}
 jwt|eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.
 query_credential|[?&](secret|token|api_key|apikey|password|sig|signature|X-Amz-Signature|X-Amz-Credential)=[^&[:space:]"']+
 credential_header|($LEAK_INTRODUCERS)["']?[[:space:]]*[:=][[:space:]]*["']?([Bb]earer|[Bb]asic|[Tt]oken|[Dd]igest)?[[:space:]]*[A-Za-z0-9+/=_.~-]{12,}
-secret_assignment|[A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|DATABASE_URL)[A-Z0-9_]*["']?[[:space:]]*[=:][[:space:]]*["']?[^[:space:]"']
-denied_name_assignment|(MODAL_TOKEN[A-Z_]*|INFISICAL_[A-Z_]+|XATA_[A-Z_]+|RAILWAY_[A-Z_]+)["']?[[:space:]]*[=:][[:space:]]*["']?[^[:space:]"']
+secret_assignment|[A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|DATABASE_URL)[A-Z0-9_]*["']?[[:space:]]*[=:][[:space:]]*["']?[^][:space:]"'=:?+}-]
+denied_name_assignment|(MODAL_TOKEN[A-Z_]*|INFISICAL_[A-Z_]+|XATA_[A-Z_]+|RAILWAY_[A-Z_]+)["']?[[:space:]]*[=:][[:space:]]*["']?[^][:space:]"'=:?+}-]
 dev_login_url|dev_login_url["'[:space:]:=]+[^[:space:]]
 minted_object_store_key|\\brbx[0-9a-f]{12,}\\b
 REGEX
@@ -3423,6 +3437,7 @@ printf %s "$p"')
   # redactor's own provider-token fixtures.
   local example_pw='EXAMPLE-not-a-real-password'
   local example_body='EXAMPLEnotarealcredential0123'
+  # shellcheck disable=SC2016 # fixture text, not expansions this shell performs
   {
     printf 'DATABASE_URL=%s://user:%s@db.example:5432/app\n' postgres "$example_pw"
     printf 'connecting to %s://svc:%s@api.example/v1\n' https "$example_pw"
@@ -3439,6 +3454,10 @@ printf %s "$p"')
     printf 'MinIO %s: %s\n' 'SecretKey' "$example_body"
     printf 'proxy-authorization: Basic %s\n' "$example_body"
     printf '%s=%s\n' 'cookie' "$example_body"
+    # The same header the sign-in writes, but expanded: a value on that line is
+    # still a finding, which is the half of #281 that must not get lost.
+    printf 'header = "x-dev-login-secret: %s"\n' "$example_body"
+    printf '%s=%s\n' 'DEV_LOGIN_SECRET' "$example_body"
     printf 'MINIO_ROOT_PASSWORD=%s\n' "$(printf 'b%.0s' $(seq 1 48))"
     printf 'INFISICAL_TOKEN=%s\n' 'st.abcdefghij.klmnopqrst'
     printf '{"env": {"%s": "%s"}}\n' 'MODAL_TOKEN_SECRET' "$example_body"
@@ -3454,6 +3473,10 @@ printf %s "$p"')
     '[redacted: credential]' 'postgres' "$example_pw" >"$fixtures/marker-mixed.log"
 
   # --- leak scanner: shapes it must NOT flag ------------------------------
+  #
+  # Every `$` below is fixture text being written to a file, never something
+  # this shell should expand — that is the whole point of the shapes.
+  # shellcheck disable=SC2016
   {
     printf 'pinned repobox ref d5cad805b8e5e57f742d300f6177e34540e105ca\n'
     printf 'image digest sha256:%s\n' "$(printf 'a1%.0s' $(seq 1 32))"
@@ -3463,6 +3486,19 @@ printf %s "$p"')
     printf 'NAME=[redacted] and [redacted: credential] and [redacted: high-entropy value]\n'
     printf 'gateway https://[masked-host]/api-health answered 200\n'
     printf 'DEV_LOGIN_SECRET is derived per launch and never emitted\n'
+    # #281: the authed lane's own presence guard, verbatim. A parameter
+    # expansion's default operator is not an assignment separator, and this
+    # line carries no value — run F failed its own leak scan on it. The other
+    # four expansion forms are here because they are the same shape.
+    printf 'if [ -n "${%s:-}" ]; then\n' 'DEV_LOGIN_SECRET'
+    printf 'p=${%s}\n' 'MODAL_TOKEN_SECRET'
+    printf ': ${%s:=fallback}\n' 'XATA_API_TOKEN'
+    printf ': ${%s:?must be set}\n' 'INFISICAL_TOKEN'
+    printf 'q=${%s:+yes}\n' 'DATABASE_URL'
+    # And the line that writes the header: a variable *reference*, never a
+    # value, which is how the sign-in gets the secret into curl's config.
+    printf 'printf %s %s >"$d/curlrc"\n' \
+      "'header = \"x-dev-login-secret: %s\"'" '"$DEV_LOGIN_SECRET"'
     # The sandbox runs Next.js behind nginx and item 2 captures its logs, so
     # these four shapes arrive by the hundred on an ordinary healthy run.
     printf 'Authorization: Bearer %s\n' '[redacted: credential]'
@@ -3502,6 +3538,33 @@ printf %s "$p"')
   else
     selftest_fail "a redaction marker on the line hid an unmasked DSN password from the scanner"
   fi
+  # #281 by name: the exact line run F failed on, asserted against the two rules
+  # that read a parameter expansion's default operator as an assignment. The
+  # benign fixture covers it too, but a named check says which defect regressed
+  # rather than "something in the benign file fired".
+  local guard_line expansion_rules=0 rule_re
+  guard_line="$fixtures/expansion-guard.log"
+  # shellcheck disable=SC2016 # fixture text: a presence guard, not an expansion
+  printf 'if [ -n "${%s:-}" ]; then\n' 'DEV_LOGIN_SECRET' >"$guard_line"
+  for rule in secret_assignment denied_name_assignment; do
+    rule_re=$(leak_rule_regexes | grep "^$rule|" | cut -d'|' -f2-)
+    if grep -Eq "$rule_re" "$guard_line"; then
+      expansion_rules=$((expansion_rules + 1))
+    fi
+  done
+  if [ "$expansion_rules" -eq 0 ]; then
+    selftest_ok "a presence guard on a denied name is not a finding: a parameter expansion's default operator is not an assignment separator"
+  else
+    selftest_fail "$expansion_rules rule(s) still read \${NAME:-} as an assignment, which is the false leak run F failed on"
+  fi
+  rule_re=$(leak_rule_regexes | grep '^secret_assignment|' | cut -d'|' -f2-)
+  printf 'DEV_LOGIN_SECRET=%s\n' "$example_body" >"$fixtures/real-assignment.log"
+  if grep -Eq "$rule_re" "$fixtures/real-assignment.log"; then
+    selftest_ok "and a real NAME=value on the same shape still fires, so the narrowing did not blind the rule"
+  else
+    selftest_fail "narrowing secret_assignment stopped it catching a real assignment"
+  fi
+
   if grep -q 'benign.log' "$report"; then
     printf 'SELFTEST detail: unexpected findings in the benign fixture:\n'
     grep 'benign.log' "$report" | sed 's/^/  /'
