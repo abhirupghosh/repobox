@@ -106,10 +106,19 @@ AUTH_SESSION_COOKIES='neura-sandbox-session wos-session'
 # `modal_neura_start.sh` in nine places — and both certified callers default
 # to that same port through an override of their own:
 # `${CERTIFY_FE_PORT:-3517}` in certify-stack.sh, `${SMOKE_FE_PORT:-3517}` in
-# branch_smoke.sh. This mirrors them: 3517 by default, `--auth-frontend-port`
-# to override, and `FE_PORT` honoured inside the sandbox if the supervisor ever
-# starts exporting one.
+# branch_smoke.sh. This mirrors them: 3517 by default, and `FE_PORT` honoured
+# inside the sandbox if the supervisor ever starts exporting one.
+#
+# `--auth-frontend-port` beats both. An operator reaching for the flag is
+# correcting something, and a sandbox value that is stale or malformed is
+# exactly what they would be correcting — so the flag wins, and a `FE_PORT`
+# that is not a TCP port is ignored rather than sent, since the gate validates
+# its own flag and would otherwise trust the sandbox's more than the operator's.
 AUTH_FRONTEND_PORT=3517
+# Whether `--auth-frontend-port` was given. An explicit operator override beats
+# whatever the sandbox says, which is the same precedence repobox's own resolver
+# uses: flag, then environment, then a derived default.
+AUTH_FRONTEND_PORT_EXPLICIT=0
 AUTH_DATA_PATH=/api/work-items
 AUTH_EXPECT_SOURCE=pepper
 LAUNCH_IF_NEEDED=0
@@ -256,8 +265,8 @@ parse_args() {
       --auth-data-path=*) AUTH_DATA_PATH=${1#*=}; shift ;;
       --auth-expect-source) need_value "$1" "$#"; AUTH_EXPECT_SOURCE=$2; shift 2 ;;
       --auth-expect-source=*) AUTH_EXPECT_SOURCE=${1#*=}; shift ;;
-      --auth-frontend-port) need_value "$1" "$#"; AUTH_FRONTEND_PORT=$2; shift 2 ;;
-      --auth-frontend-port=*) AUTH_FRONTEND_PORT=${1#*=}; shift ;;
+      --auth-frontend-port) need_value "$1" "$#"; AUTH_FRONTEND_PORT=$2; AUTH_FRONTEND_PORT_EXPLICIT=1; shift 2 ;;
+      --auth-frontend-port=*) AUTH_FRONTEND_PORT=${1#*=}; AUTH_FRONTEND_PORT_EXPLICIT=1; shift ;;
       --launch-if-needed) LAUNCH_IF_NEEDED=1; shift ;;
       --require-pass) REQUIRE_PASS=1; shift ;;
       -h|--help) usage; exit 0 ;;
@@ -1789,7 +1798,15 @@ sandbox_authed_script() {
 command -v curl >/dev/null 2>&1 || { echo "AUTHED unavailable=curl"; exit 0; }
 d=$(mktemp -d); trap "rm -rf $d" EXIT
 umask 077
-p=${FE_PORT:-'"$AUTH_FRONTEND_PORT"'}
+# --- port resolution ---
+p='"$AUTH_FRONTEND_PORT"'
+if [ '"$AUTH_FRONTEND_PORT_EXPLICIT"' -eq 0 ]; then
+  case "${FE_PORT:-}" in
+    "" | *[!0-9]*) ;;
+    *) if [ "$FE_PORT" -ge 1 ] && [ "$FE_PORT" -le 65535 ]; then p=$FE_PORT; fi ;;
+  esac
+fi
+# --- end port resolution ---
 l=$(curl -sS -c "$d/jar" -b "$d/jar" -L -o "$d/login" -w "%{http_code}" --max-time 20 \
   "http://127.0.0.1:$p'"$AUTH_LOGIN_PATH"'?'"$AUTH_LOGIN_QUERY"'" || echo 000)
 c=none
@@ -3088,11 +3105,43 @@ RECORDER
     *) printf 'SELFTEST detail: %s\n' "$data_line"
        selftest_fail "the data round trip moved off the gateway" ;;
   esac
-  case "$sandbox_script" in
-    *"p=\${FE_PORT:-$AUTH_FRONTEND_PORT}"*)
-      selftest_ok "the port is FE_PORT when the sandbox exports one and $AUTH_FRONTEND_PORT otherwise, which is how the certified callers derive it" ;;
-    *) selftest_fail "the frontend port is not resolved the way the certified callers derive theirs" ;;
-  esac
+  # The resolution block is executed rather than read: it is the one piece of
+  # the sandbox script whose behaviour, not just its text, decides which port
+  # the sign-in reaches, and precedence bugs do not show up in a substring.
+  local resolve
+  resolve=$(printf '%s' "$sandbox_script" |
+    sed -n '/^# --- port resolution ---$/,/^# --- end port resolution ---$/p')
+  if [ -z "$resolve" ]; then
+    selftest_fail "the sandbox script carries no port resolution block to exercise"
+  else
+    local got_default got_env got_bad
+    got_default=$(FE_PORT='' sh -c "$resolve"'
+printf %s "$p"')
+    got_env=$(FE_PORT=4001 sh -c "$resolve"'
+printf %s "$p"')
+    got_bad=$(FE_PORT=not-a-port sh -c "$resolve"'
+printf %s "$p"')
+    if [ "$got_default" = "$AUTH_FRONTEND_PORT" ] && [ "$got_env" = 4001 ] &&
+       [ "$got_bad" = "$AUTH_FRONTEND_PORT" ]; then
+      selftest_ok "the port is FE_PORT when the sandbox exports a usable one, $AUTH_FRONTEND_PORT otherwise, and a malformed FE_PORT is ignored rather than sent"
+    else
+      printf 'SELFTEST detail: default=%s env=%s malformed=%s\n' "$got_default" "$got_env" "$got_bad"
+      selftest_fail "the frontend port is not resolved the way the certified callers derive theirs"
+    fi
+    # And an explicit --auth-frontend-port beats whatever the sandbox says.
+    local explicit_script explicit_resolve got_explicit
+    explicit_script=$(AUTH_FRONTEND_PORT=4999 AUTH_FRONTEND_PORT_EXPLICIT=1 sandbox_authed_script)
+    explicit_resolve=$(printf '%s' "$explicit_script" |
+      sed -n '/^# --- port resolution ---$/,/^# --- end port resolution ---$/p')
+    got_explicit=$(FE_PORT=4001 sh -c "$explicit_resolve"'
+printf %s "$p"')
+    if [ "$got_explicit" = 4999 ]; then
+      selftest_ok "an explicit --auth-frontend-port beats a FE_PORT the sandbox exports, because an operator reaching for the flag is correcting something"
+    else
+      printf 'SELFTEST detail: explicit gave %s\n' "$got_explicit"
+      selftest_fail "the sandbox's FE_PORT overrode the operator's --auth-frontend-port"
+    fi
+  fi
   case "$sandbox_script" in
     *"login_port=\$p"*) selftest_ok "the assertion line carries the port it signed in on, so the evidence can name it" ;;
     *) selftest_fail "the assertion line does not report which port answered" ;;

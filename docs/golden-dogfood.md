@@ -351,7 +351,9 @@ request the loopback test has already rejected: run D's `authed_session_cookie` 
 ([#277](https://github.com/abhirupghosh/repobox/issues/277)). The port is resolved the way the
 certified callers resolve theirs — `FE_PORT` if the sandbox exports one, else **3517**, which
 `certify-stack.sh` and `branch_smoke.sh` default to and which the supervisor hard-codes into
-`next start -p 3517`; `--auth-frontend-port` overrides it, and the evidence line names the port that
+`next start -p 3517`. `--auth-frontend-port` beats both, because an operator reaching for the flag is
+correcting something and a stale or malformed sandbox value is exactly what they would be correcting;
+a `FE_PORT` that is not a TCP port is ignored rather than sent. The evidence line names the port that
 answered. The **data** round trip stays on 8080 deliberately: that is the surface the gateway serves,
 and a cookie is scoped to a host, not a port, so the jar the sign-in filled is sent there unchanged.
 
@@ -606,7 +608,7 @@ Verified against `2b941b0` (main at the time of writing) with:
 
 - `bash -n` and `shellcheck scripts/golden-dogfood.sh` clean — the latter is already a CI gate, which
   runs `shellcheck scripts/*.sh`.
-- `--self-test`, 81 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
+- `--self-test`, 82 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
   `command_to_ready_seconds` as `n/a` with its `error.code` beside it, in both the console line and
   metrics.tsv, while only the launch that observed a `200` records a number; a failed launch draining
   the primary's teardown before the next subject touches the worktree and leaving nothing registered
