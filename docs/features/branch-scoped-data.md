@@ -204,7 +204,7 @@ Repobox is deliberately a local control plane in v0.1. The provider and runtime 
 1. Land the Rust workspace, public schemas, documentation, and CI on `main` without publishing a version.
 2. Run all offline tests on Linux and macOS and build the four release targets.
 3. Execute browser login plus service-token automation against a dedicated PlanetScale organization, complete the live-smoke checklist, verify billable resources and cleanup, and record the tested provider behavior.
-4. Tag `v0.1.0`; publish checksummed GitHub artifacts, crates, provenance attestations, and a Homebrew formula.
+4. Tag `v0.1.0`; publish checksummed GitHub artifacts, crates, and a Homebrew formula (provenance attestations only while the repository is public — GitHub does not persist them for a private repository on the organization's plan).
 5. Treat schema or flag removal as a major-version change; additive fields and commands remain backward compatible.
 
 ### Rollback plan
