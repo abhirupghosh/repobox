@@ -12,8 +12,10 @@ stamp and is deliberately not one of its eight-section artifacts.
 **Verification.** Every command block below was executed on 2026-08-27, on Linux, against a
 `--release` source build of `d5cad805b8e5e57f742d300f6177e34540e105ca` (`d5cad80`, `main`) — except
 the one block that deliberately runs the stale `repobox` already on `PATH`, which is the point of
-that block. Anything not executed carries an explicit `UNTESTED` line directly above it, and there
-is no third state. JSON on this page is re-indented and line-wrapped for reading; keys and values
+that block, and the install block in "Get a binary that has `stack`", which was executed on
+2026-09-06 against the published `v0.3.0` tag (`da7a8a02f36641e91ff8e2a6c0daab6f3674e4fb`) as its
+own note states. Anything not executed carries an explicit `UNTESTED` line directly above it, and
+there is no third state. JSON on this page is re-indented and line-wrapped for reading; keys and values
 are as emitted, elisions are marked `…`, and no value is altered. Source citations are `path:line`
 against that same ref; they are relative on purpose, because this file lives in the repobox repo.
 **Do not copy that citation style into another repo** — there, a claim needs the pinned permalink
@@ -55,7 +57,10 @@ The tagged path is the GitHub Release. `stack` first shipped in v0.2.0 and the c
 v0.3.0; see
 [CHANGELOG.md](../CHANGELOG.md) and the [README Install section](../README.md#install).
 
-> UNTESTED against v0.3.0 — GitHub Release assets are produced when the tag is cut.
+Verified 2026-09-06 against the published `v0.3.0` tag (`da7a8a02f36641e91ff8e2a6c0daab6f3674e4fb`),
+Linux x86_64: from a fresh checkout of the tag, the block below installed a binary that printed
+`repobox 0.3.0 (da7a8a02f366)`. This block is verified against the tag it names, not against the
+`d5cad80` build the rest of this page was measured on.
 
 ```sh
 # POSIX sh; no jq. From a clone. Private repo: export GH_TOKEN or GITHUB_TOKEN first (never printed).
