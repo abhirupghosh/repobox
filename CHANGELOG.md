@@ -4,6 +4,21 @@ All notable changes to Repobox will be documented here.
 
 ## Unreleased
 
+### Fixed
+
+- Native restart and journal reads no longer treat a workload that has exited
+  but not been reaped as a stolen pid. The gated-restart commit required the
+  replacement to still be *running*, but a replacement is allowed to exit the
+  moment its gate opens, so the commit was racing it and lost often enough on
+  the slow macOS runner to fail a release run with `stack_state_invalid` /
+  "Native gated replacement identity changed". The same conflation made
+  `verified_native_view` report "Native workload identity is stale or has been
+  reused" for a workload the supervisor had not yet reaped. Both now ask
+  whether the pid still names the recorded process rather than whether that
+  process is still running: an unreaped process holds its pid, so a caller that
+  owns it and has not reaped it cannot be looking at anyone else. A pid that has
+  actually been released is still refused. (#260)
+
 ## [0.3.1] - 2026-09-06
 
 The golden-dogfood fix train. v0.3.0 shipped a hosted Modal launcher that the
