@@ -6,6 +6,22 @@ All notable changes to Repobox will be documented here.
 
 ### Fixed
 
+- `scripts/golden-dogfood.sh` sends `x-dev-login-secret` with item 2's
+  in-sandbox sign-in. The certified posture exports `DEV_LOGIN_LOOPBACK=false`
+  to the frontend, so `loopbackBypassAllowed` is false before it tests anything
+  about the request and the secret is the only thing that clears
+  `if (!loopbackBypassAllowed(req) && !secretOk(provided))` — run E was 7/8 with
+  a 403 on the frontend port, which #278 had already ruled out as an nginx
+  problem. The value is read from the sandbox's own environment into a mode-600
+  curl config inside the sandbox: never argv, never the `?secret=` query form
+  the route would also accept, never the transcript. The evidence carries
+  `signin_header=sent|absent` only, and a missing `DEV_LOGIN_SECRET` fails the
+  sub-check by name rather than as a missing cookie. The field is
+  `signin_header` because the redactor masks any assignment whose name contains
+  `SECRET` — `secret_header` would have come back `[redacted]` and the gate
+  could never have observed its own result — and a unit test beside that rule
+  pins the surviving name. (#279)
+
 - `scripts/golden-dogfood.sh` sends item 2's in-sandbox sign-in to the
   frontend's own port rather than through nginx on 8080. The proxy sets
   `X-Forwarded-Proto https` unconditionally and the route's

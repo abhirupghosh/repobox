@@ -334,10 +334,32 @@ never emits: it is derived per launch and never reaches a record, an event or a 
 this a round trip is `authed_session_cookie`: a session cookie set by the sign-in. Treat a hosted
 sandbox as an unauthenticated environment and put nothing in it you would not publish.
 
-**The sign-in is the certified callers' request, verbatim — including where it is sent.** platform's
+**The sign-in needs the dev-login secret, because loopback alone does not clear the route.** The
+certified posture exports `DEV_LOGIN_LOOPBACK=false` to the frontend
+(`modal_neura_start.sh`, `FRONTEND_ENV`), so `loopbackBypassAllowed` returns false before it tests
+anything about the request, and `if (!loopbackBypassAllowed(req) && !secretOk(provided))` leaves the
+secret as the only thing that can clear it. On a `GET` the route reads `x-dev-login-secret` first and
+`?secret=` second; the gate sends **the header, never the query form**, because a credential in a
+query string is one of the shapes the leak scanner exists to catch.
+
+The value is read from the sandbox's own environment into a **mode-600 curl config inside the
+sandbox** and never crosses to the host: not into argv, which is world-readable in `/proc`; not into
+the transcript; not into any evidence line. What crosses back is `signin_header=sent|absent` —
+whether there was a secret to send, never what it was.
+
+That field is named `signin_header` and not the obvious `secret_header` because the sandbox's own
+redactor masks any assignment whose name *contains* `SECRET`, so the obvious spelling comes back
+`secret_header=[redacted]` and the gate could never observe its own result — the same trap that
+`cookie=yes` fell into. `dev_login_header` is worse: `DEV_LOGIN` drops the **whole line**. The name
+that survives is pinned by a unit test beside that rule in
+`crates/repobox-runtime-modal/src/sidecar.rs`, which asserts the complete assertion line passes
+through untouched and that all four abandoned spellings do not. When `DEV_LOGIN_SECRET` is not in the sandbox
+environment the sub-check fails **naming that variable and the posture that makes it necessary**,
+because "no cookie" would send a reader after the route when the credential was the problem.
+
+**The request is the certified callers' one, verbatim — including where it is sent.** platform's
 supervisor patches `/api/dev/login` into a **GET** that reads `persona` and `to` and answers a
-**redirect** which sets the cookie; from loopback its `loopbackBypassAllowed` is true, so no secret is
-needed, and `x-dev-login-secret` appears nowhere in neura. So the gate signs in the way
+**redirect** which sets the cookie. So the gate signs in the way
 `scripts/certify-stack.sh` does — `curl -c jar -b jar -L
 ".../api/dev/login?persona=default&to=/tickets"` — and asserts the cookie by **name field** in the
 jar, not by grepping the file, because a path or a value carrying the name is not a sign-in.
@@ -608,7 +630,7 @@ Verified against `2b941b0` (main at the time of writing) with:
 
 - `bash -n` and `shellcheck scripts/golden-dogfood.sh` clean — the latter is already a CI gate, which
   runs `shellcheck scripts/*.sh`.
-- `--self-test`, 82 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
+- `--self-test`, 91 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
   `command_to_ready_seconds` as `n/a` with its `error.code` beside it, in both the console line and
   metrics.tsv, while only the launch that observed a `200` records a number; a failed launch draining
   the primary's teardown before the next subject touches the worktree and leaving nothing registered
@@ -636,7 +658,10 @@ Verified against `2b941b0` (main at the time of writing) with:
   recorded assertion lines and again through the real lane against a recorder whose sign-in fails, so
   the body's whole trip — sandbox marker, capture, extraction, verdict — is exercised without a
   sandbox that fails; the sign-in asserted to go to the resolved frontend port and not to nginx while
-  the data read stays on 8080, and the port carried into the evidence; all fourteen
+  the data read stays on 8080, and the port carried into the evidence; the dev-login secret proven to
+  reach a mode-600 curl config and nothing else — not argv, not the query string, not the script text
+  the gate sends — and a missing `DEV_LOGIN_SECRET` failing by name rather than as a missing cookie;
+  all fourteen
   leak rules firing on their
   fixtures; zero findings on the benign fixture (git SHA, sha256 digest, md5, redaction markers, bare
   environment names, header *prose*, an `integrity sha512-` value and a content-hashed webpack asset);
