@@ -1623,8 +1623,20 @@ authed_round_trip() { # authed_round_trip <gateway>
   esac
 }
 
+# The host lane's sign-in request, one argument per line, so the self-test can
+# read exactly what will be sent without a gateway to send it to. The host lane
+# needs a live stack and a DEV_LOGIN_SECRET to run at all, so this is the only
+# place a regression in its request shape — the method, the query string, the
+# redirect follow, the jar, or the kept body — can be caught offline.
+host_login_curl_args() { # host_login_curl_args <config> <jar> <body> <gateway>
+  printf '%s\n' --config "$1" --silent --show-error --max-time 30 \
+    --cookie-jar "$2" --cookie "$2" --location --output "$3" \
+    --write-out '%{http_code}' "${4%/}$AUTH_LOGIN_PATH?$AUTH_LOGIN_QUERY"
+}
+
 authed_round_trip_host() { # authed_round_trip_host <gateway>
   local gateway=$1 config jar body login_body cookie_name login_code data_code source
+  local -a login_args=()
   if [ -z "$gateway" ]; then
     item_check 2 authed_round_trip SKIPPED "no gateway URL to sign in against"
     return 0
@@ -1659,10 +1671,8 @@ authed_round_trip_host() { # authed_round_trip_host <gateway>
   # lands in the results directory with every other child's output, which is
   # where the leak scanner looks; the console line carries the status only.
   login_body="$RESULTS_DIR/capture/authed-login.body"
-  login_code=$(curl --config "$config" --silent --show-error --max-time 30 \
-    --cookie-jar "$jar" --cookie "$jar" --location --output "$login_body" \
-    --write-out '%{http_code}' \
-    "${gateway%/}$AUTH_LOGIN_PATH?$AUTH_LOGIN_QUERY" 2>/dev/null) || true
+  mapfile -t login_args < <(host_login_curl_args "$config" "$jar" "$login_body" "$gateway")
+  login_code=$(curl "${login_args[@]}" 2>/dev/null) || true
   login_code=${login_code:-000}
   rm -f "$config"
 
@@ -2962,6 +2972,36 @@ RECORDER
       selftest_fail "the in-sandbox sign-in still sends the request the route does not answer" ;;
     *)
       selftest_ok "the in-sandbox sign-in sends no POST and no dev-login secret, which loopback does not need and platform never reads" ;;
+  esac
+
+  # --- the host lane sends that same request ------------------------------
+  #
+  # The host lane needs a live stack and a DEV_LOGIN_SECRET to run at all, so
+  # nothing else here or in CI ever sends its request. Reading the argv is the
+  # only offline guard against it drifting back to the POST that runs B and C
+  # reported as `login=400`.
+  local -a host_args=()
+  mapfile -t host_args < <(host_login_curl_args "$fixtures/curlrc" "$jar" "$fixtures/login.body" https://example.invalid/)
+  local host_argv=" ${host_args[*]} "
+  local host_ok=1 host_missing=""
+  for fragment in "--location" "--cookie-jar $jar" "--cookie $jar" \
+    "--output $fixtures/login.body" "https://example.invalid$AUTH_LOGIN_PATH?$AUTH_LOGIN_QUERY"; do
+    case "$host_argv" in
+      *"$fragment"*) ;;
+      *) host_ok=0; host_missing="${host_missing:+$host_missing, }$fragment" ;;
+    esac
+  done
+  if [ "$host_ok" -eq 1 ]; then
+    selftest_ok "the host lane sends the certified request too: GET with persona and to, following the redirect, jar read and written, body kept"
+  else
+    printf 'SELFTEST detail: argv was: %s\n' "$host_argv"
+    selftest_fail "the host lane's sign-in no longer matches the certified caller; missing: $host_missing"
+  fi
+  case "$host_argv" in
+    *" --request "*|*" -X "*)
+      selftest_fail "the host lane's sign-in names a method again; the route answers a GET" ;;
+    *)
+      selftest_ok "the host lane names no method, so it sends the GET the route answers" ;;
   esac
 
   # --- stack url and stack status have to name the same gateway ------------
