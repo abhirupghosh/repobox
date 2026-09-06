@@ -429,7 +429,15 @@ async fn reap_one(paths: &RepoboxPaths, plan: &HostedReapPlan) -> HostedReapOutc
 
 /// Release the checkout lock this record named, through the shared
 /// identity-checked removal path.
-fn release_recorded_lock(paths: &RepoboxPaths, reference: Option<&CheckoutLockRef>) -> String {
+///
+/// Shared with the failed-launch release in [`crate::ModalRuntime`] so the two
+/// can never disagree about what a release token means, and so neither can
+/// drift into releasing "whatever this environment holds now" — a lock a
+/// replacement launch acquired is `superseded`, not this record's to remove.
+pub(crate) fn release_recorded_lock(
+    paths: &RepoboxPaths,
+    reference: Option<&CheckoutLockRef>,
+) -> String {
     let Some(reference) = reference else {
         return "unrecorded".to_owned();
     };

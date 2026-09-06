@@ -1784,9 +1784,18 @@ phase_5() {
     return 0
   fi
 
-  # Read the diagnostic surface while the sandbox is still alive. `stack logs`
-  # runs a process *inside* the sandbox (ADR 0001 A5, "the cost, stated"), so
-  # after the kill the honest outcome is a named failure, not a full log.
+  # Read the diagnostic surface while the sandbox is still alive, so the
+  # post-kill read below has something to be compared against.
+  #
+  # A remote `tail` runs *inside* the sandbox (ADR 0001 A5, "the cost, stated")
+  # and cannot survive it, so this check used to demand a named failure after
+  # the kill. repobox#250 is why it no longer does: the launch that died told
+  # the operator to read `stack logs` for the supervisor output that ended at
+  # the exit, and a failure there makes that suggestion unrunnable. The
+  # sidecar now serves the `supervisor` source from the terminated sandbox's
+  # own stdout and stderr, which outlive the task. What the check has always
+  # actually been guarding is unchanged: an *empty* success is a lie either
+  # way.
   run_repobox fail-logs-before stack logs supervisor --tail 200 --json --no-input \
     --repo "$PRIMARY_WORKTREE" --environment "$PRIMARY_ENV"
 
@@ -1826,10 +1835,14 @@ phase_5() {
   run_repobox fail-logs-after stack logs supervisor --tail 50 --json --no-input \
     --repo "$PRIMARY_WORKTREE" --environment "$PRIMARY_ENV"
   code=$(json_error_code "$LAST_STDERR")
-  if [ "$LAST_EXIT" -ne 0 ] && [ -n "$code" ]; then
-    item_check 5 logs_say_why PASS "post-kill stack logs failed with $code (exit $LAST_EXIT) instead of an empty success"
+  post_kill_lines=$(jq -r 'select(.event == "hosted_log") | .data.line' <"$LAST_STDOUT" 2>/dev/null |
+    wc -l | tr -d ' ')
+  if [ "$LAST_EXIT" -eq 0 ] && [ "${post_kill_lines:-0}" -gt 0 ]; then
+    item_check 5 logs_say_why PASS "post-kill stack logs served $post_kill_lines line(s) of the terminated sandbox's own output"
   elif [ "$LAST_EXIT" -eq 0 ]; then
-    item_check 5 logs_say_why FAIL "post-kill stack logs exited 0; a reader inside a dead sandbox cannot have succeeded"
+    item_check 5 logs_say_why FAIL "post-kill stack logs exited 0 with no lines; an empty success says nothing about why the sandbox died"
+  elif [ -n "$code" ]; then
+    item_check 5 logs_say_why FAIL "post-kill stack logs failed with $code (exit $LAST_EXIT); repobox#250 requires the exited sandbox's supervisor output to be readable"
   else
     item_check 5 logs_say_why FAIL "post-kill stack logs exited $LAST_EXIT with no error code"
   fi
