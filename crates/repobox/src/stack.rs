@@ -10278,7 +10278,9 @@ pub(crate) async fn dispatch_with_workspace_branch(
             output.data("stack status", &data)
         }
         StackCommand::Url(args) => {
-            let environment = selected_environment(repository, None, false).await?;
+            let environment =
+                selected_environment(repository, args.environment.environment.as_deref(), false)
+                    .await?;
             if let Some(record) = hosted_record_for(&context, &environment)? {
                 let urls = hosted_url_map(&record);
                 if let Some(binding) = args.binding.as_deref()

@@ -392,16 +392,29 @@ esac
     /// every record written by 0.2.0 has, and the shape the read surfaces have
     /// to stay honest about.
     fn seed_record(&self, gateway: Option<&str>, minio: Option<&str>) -> HostedRecord {
+        self.seed_record_for(ENVIRONMENT, "sb-seeded", gateway, minio)
+    }
+
+    /// Seed a hosted record for an environment other than the checkout's
+    /// branch, so a test can prove `--environment` selects by name rather than
+    /// by whatever branch happens to be checked out.
+    fn seed_record_for(
+        &self,
+        environment: &str,
+        sandbox_id: &str,
+        gateway: Option<&str>,
+        minio: Option<&str>,
+    ) -> HostedRecord {
         let workspace_id = Uuid::parse_str(WORKSPACE_ID).unwrap();
-        let mut record = HostedRecord::reservation("rbx-seeded", workspace_id, ENVIRONMENT);
-        record.sandbox_id = Some("sb-seeded".to_owned());
+        let mut record = HostedRecord::reservation("rbx-seeded", workspace_id, environment);
+        record.sandbox_id = Some(sandbox_id.to_owned());
         if let Some(gateway) = gateway {
             record.tunnels.insert("8080".to_owned(), gateway.to_owned());
         }
         if let Some(minio) = minio {
             record.tunnels.insert("9000".to_owned(), minio.to_owned());
         }
-        let path = record_path(&self.paths(), workspace_id, ENVIRONMENT, "seeded-launch");
+        let path = record_path(&self.paths(), workspace_id, environment, "seeded-launch");
         write_hosted_record(&path, &record).expect("seed hosted record");
         record
     }
@@ -975,6 +988,206 @@ fn url_returns_the_gateway_and_the_certified_tunnel_map() {
         filtered["urls"],
         serde_json::json!({"api": "https://gateway.example.modal.host/api-backend/"})
     );
+}
+
+/// A second hosted sandbox, launched into an environment that is deliberately
+/// not the checkout's branch. Issue #255: the golden-dogfood gate had just
+/// launched `gd-…-primary` and `stack url` had no way to name it.
+const OTHER_ENVIRONMENT: &str = "feature/hosted-obs-alt";
+const OTHER_GATEWAY: &str = "https://other-gateway.example.modal.host";
+const OTHER_MINIO: &str = "https://other-minio.example.modal.host";
+
+#[test]
+fn url_resolves_the_hosted_record_for_the_named_environment() {
+    let fixture = Fixture::new();
+    fixture.seed_record(
+        Some("https://gateway.example.modal.host"),
+        Some("https://minio.example.modal.host"),
+    );
+    fixture.seed_record_for(
+        OTHER_ENVIRONMENT,
+        "sb-other",
+        Some(OTHER_GATEWAY),
+        Some(OTHER_MINIO),
+    );
+
+    let output = fixture
+        .command()
+        .args([
+            "stack",
+            "url",
+            "--environment",
+            OTHER_ENVIRONMENT,
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let data = json_data(&output);
+    assert_eq!(data["environment"], OTHER_ENVIRONMENT);
+    assert_eq!(data["gateway"], OTHER_GATEWAY);
+    assert_eq!(data["runtime"]["sandbox_id"], "sb-other");
+    assert_eq!(
+        data["urls"]["health"],
+        format!("{OTHER_GATEWAY}/api-health"),
+        "the gate curls this URL, so it must belong to the named environment"
+    );
+    assert_eq!(data["urls"]["minio"], OTHER_MINIO);
+
+    // The `[BINDING]` positional still filters, now scoped to that environment.
+    let filtered = fixture
+        .command()
+        .args([
+            "stack",
+            "url",
+            "api",
+            "--environment",
+            OTHER_ENVIRONMENT,
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        filtered.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&filtered.stderr)
+    );
+    assert_eq!(
+        json_data(&filtered)["urls"],
+        serde_json::json!({"api": format!("{OTHER_GATEWAY}/api-backend/")})
+    );
+
+    // Omitting the flag keeps the pre-existing default: the checkout's branch.
+    let default = fixture
+        .command()
+        .args(["stack", "url", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(default.status.success());
+    let default = json_data(&default);
+    assert_eq!(default["environment"], ENVIRONMENT);
+    assert_eq!(default["gateway"], "https://gateway.example.modal.host");
+}
+
+/// `stack url` and `stack status` must not disagree about which gateway an
+/// environment has: the gate reads the URL from one and the readiness verdict
+/// from the other.
+#[test]
+fn url_and_status_report_the_same_gateway_for_the_same_environment() {
+    let fixture = Fixture::new();
+    fixture.seed_record_for(
+        OTHER_ENVIRONMENT,
+        "sb-other",
+        Some(OTHER_GATEWAY),
+        Some(OTHER_MINIO),
+    );
+
+    let url = fixture
+        .command()
+        .args([
+            "stack",
+            "url",
+            "--environment",
+            OTHER_ENVIRONMENT,
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        url.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&url.stderr)
+    );
+    let status = fixture
+        .command()
+        // The gateway is unreachable here; skip the probe rather than spend a
+        // request timeout proving something this test does not assert.
+        .env("REPOBOX_HOSTED_STATUS_PROBE", "0")
+        .args([
+            "stack",
+            "status",
+            "--environment",
+            OTHER_ENVIRONMENT,
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    let url = json_data(&url);
+    let status = json_data(&status);
+    assert_eq!(url["gateway"], OTHER_GATEWAY);
+    assert_eq!(url["gateway"], status["runtime"]["gateway_url"]);
+    assert_eq!(url["environment"], status["environment"]);
+    assert_eq!(
+        url["runtime"]["sandbox_id"],
+        status["runtime"]["sandbox_id"]
+    );
+}
+
+/// An environment nobody launched is refused the same way by both read
+/// surfaces, so an agent that can branch on `stack status` can branch on
+/// `stack url` with the same code.
+#[test]
+fn url_refuses_an_unknown_environment_with_the_code_status_uses() {
+    const UNKNOWN_ENVIRONMENT: &str = "feature/never-launched";
+    let fixture = Fixture::new();
+    fixture.seed_record(Some(DEAD_GATEWAY), Some(DEAD_MINIO));
+
+    let url = fixture
+        .command()
+        .args([
+            "stack",
+            "url",
+            "--environment",
+            UNKNOWN_ENVIRONMENT,
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    let status = fixture
+        .command()
+        .env("REPOBOX_HOSTED_STATUS_PROBE", "0")
+        .args([
+            "stack",
+            "status",
+            "--environment",
+            UNKNOWN_ENVIRONMENT,
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        !url.status.success(),
+        "an unlaunched environment has no URLs to print"
+    );
+    assert!(!status.status.success());
+    assert_eq!(
+        error_envelope(&url)["error"]["code"],
+        "stack_not_running",
+        "stderr: {}",
+        String::from_utf8_lossy(&url.stderr)
+    );
+    assert_eq!(
+        error_envelope(&url)["error"]["code"],
+        error_envelope(&status)["error"]["code"]
+    );
+    assert_eq!(url.status.code(), status.status.code());
 }
 
 #[test]
