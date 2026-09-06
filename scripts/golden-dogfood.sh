@@ -690,8 +690,8 @@ aws_access_key|(AKIA|ASIA)[0-9A-Z]{16}
 jwt|eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.
 query_credential|[?&](secret|token|api_key|apikey|password|sig|signature|X-Amz-Signature|X-Amz-Credential)=[^&[:space:]"']+
 credential_header|($LEAK_INTRODUCERS)["']?[[:space:]]*[:=][[:space:]]*["']?([Bb]earer|[Bb]asic|[Tt]oken|[Dd]igest)?[[:space:]]*[A-Za-z0-9+/=_.~-]{12,}
-secret_assignment|((^|[^{A-Z0-9_])[A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|DATABASE_URL)[A-Z0-9_]*["']?[[:space:]]*[=:][[:space:]]*["']?([^[:space:]"'$]|[$][0-9]+[A-Za-z])|[{][A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|DATABASE_URL)[A-Z0-9_]*(=|:=|:-)["']?([^[:space:]"'}$]|[$][0-9]+[A-Za-z]))
-denied_name_assignment|((^|[^{A-Z0-9_])(MODAL_TOKEN[A-Z_]*|INFISICAL_[A-Z_]+|XATA_[A-Z_]+|RAILWAY_[A-Z_]+)["']?[[:space:]]*[=:][[:space:]]*["']?([^[:space:]"'$]|[$][0-9]+[A-Za-z])|[{](MODAL_TOKEN[A-Z_]*|INFISICAL_[A-Z_]+|XATA_[A-Z_]+|RAILWAY_[A-Z_]+)(=|:=|:-)["']?([^[:space:]"'}$]|[$][0-9]+[A-Za-z]))
+secret_assignment|((^|[^{A-Z0-9_])[A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|DATABASE_URL)[A-Z0-9_]*["']?[[:space:]]*[=:][[:space:]]*('[^[:space:]']|["]?([^[:space:]"'$]|[$][0-9]+[A-Za-z]))|[{][A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|DATABASE_URL)[A-Z0-9_]*(=|:=|:-)('[^[:space:]'}]|["]?([^[:space:]"'}$]|[$][0-9]+[A-Za-z])))
+denied_name_assignment|((^|[^{A-Z0-9_])(MODAL_TOKEN[A-Z_]*|INFISICAL_[A-Z_]+|XATA_[A-Z_]+|RAILWAY_[A-Z_]+)["']?[[:space:]]*[=:][[:space:]]*('[^[:space:]']|["]?([^[:space:]"'$]|[$][0-9]+[A-Za-z]))|[{](MODAL_TOKEN[A-Z_]*|INFISICAL_[A-Z_]+|XATA_[A-Z_]+|RAILWAY_[A-Z_]+)(=|:=|:-)('[^[:space:]'}]|["]?([^[:space:]"'}$]|[$][0-9]+[A-Za-z])))
 dev_login_url|dev_login_url["'[:space:]:=]+[^[:space:]]
 minted_object_store_key|\\brbx[0-9a-f]{12,}\\b
 REGEX
@@ -3509,6 +3509,7 @@ printf %s "$p"')
     # parameters expose no literal either, and a rule that fired on `$1` or
     # `$?` would fail a run for ordinary shell.
     printf 'y=%s=$OTHER\n' 'DEV_LOGIN_SECRET'
+    printf 'y2=%s="$OTHER"\n' 'DEV_LOGIN_SECRET'
     for reference in '$1' '$12' '$?' '$$' '$@' '$*' '$#' '$!' '$-' '$0' '${OTHER}'; do
       printf 'z=%s=%s\n' 'DEV_LOGIN_SECRET' "$reference"
     done
@@ -3604,14 +3605,19 @@ printf %s "$p"')
     # A `$` that is not a reference is a value: this is the shape of a bcrypt
     # hash, and excluding `$` outright would have stopped catching it.
     printf 'i=PASSWORD=$2y$10$%s\n' "$example_body"
+    # Single quotes make a `$` literal — that is shell, not an edge case — so
+    # these expose a value even though a double-quoted `$OTHER` does not.
+    printf "j=DEV_LOGIN_SECRET='\$%s'\n" "$example_body"
+    printf "k=XATA_API_TOKEN='\$%s'\n" "$example_body"
+    printf "l=\${DEV_LOGIN_SECRET='\$%s'}\n" "$example_body"
   } >"$fixtures/real-assignment.log"
   while IFS= read -r real_line; do
     printf '%s\n' "$real_line" | grep -Eq "$rule_re" && real_assignments=$((real_assignments + 1))
   done <"$fixtures/real-assignment.log"
-  if [ "$real_assignments" -eq 10 ]; then
+  if [ "$real_assignments" -eq 13 ]; then
     selftest_ok "every value-bearing form fires: a plain assignment, values starting with : or -, and the expansions that assign or default a literal"
   else
-    printf 'SELFTEST detail: %s of 10 value-bearing lines matched\n' "$real_assignments"
+    printf 'SELFTEST detail: %s of 13 value-bearing lines matched\n' "$real_assignments"
     selftest_fail "a value-bearing form slipped past secret_assignment"
   fi
 

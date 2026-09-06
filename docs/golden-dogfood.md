@@ -521,7 +521,8 @@ divergence list that claims to be complete and is not is worse than no list at a
    parameters, `$1`, `$?`, `$$`, `$@`, `$*`, `$#`, `$!`, `$-`, `$0`, because ordinary shell should
    not fail a run. A `$` counts as the start of a value only when digits are followed by a letter:
    `PASSWORD=$2y$10$…`, the shape of a bcrypt hash, still fires, which excluding `$` outright would
-   have stopped.
+   have stopped. **Single quotes make a `$` literal** — that is shell, not an edge case — so
+   `NAME='$literalSecret'` is a finding while `NAME="$OTHER"` is not.
 
    **No shape of real literal is excluded**: `NAME=:short` and `NAME=-dash` still fire. Run F reported `LEAKS=1` against
    `if [ -n "${DEV_LOGIN_SECRET:-}" ]; then`, the authed lane's own presence guard, which is
