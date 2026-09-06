@@ -7,6 +7,7 @@ use crate::error::{ErrorKind, RepoboxError};
 pub enum StackErrorCode {
     WorkspaceManifestNotFound,
     WorkspaceManifestInvalid,
+    WorkspaceMemberMissing,
     UnknownBinding,
     IllegalModeForKind,
     ConflictingModeFlags,
@@ -77,6 +78,7 @@ impl StackErrorCode {
     pub const ALL: &'static [Self] = &[
         Self::WorkspaceManifestNotFound,
         Self::WorkspaceManifestInvalid,
+        Self::WorkspaceMemberMissing,
         Self::UnknownBinding,
         Self::IllegalModeForKind,
         Self::ConflictingModeFlags,
@@ -147,6 +149,7 @@ impl StackErrorCode {
         match self {
             Self::WorkspaceManifestNotFound => "workspace_manifest_not_found",
             Self::WorkspaceManifestInvalid => "workspace_manifest_invalid",
+            Self::WorkspaceMemberMissing => "workspace_member_missing",
             Self::UnknownBinding => "unknown_binding",
             Self::IllegalModeForKind => "illegal_mode_for_kind",
             Self::ConflictingModeFlags => "conflicting_mode_flags",
@@ -225,6 +228,7 @@ impl StackErrorCode {
             | Self::RuntimeInstanceNotFound
             | Self::ImageDigestUnresolved => ErrorKind::NotFound,
             Self::WorkspaceManifestInvalid
+            | Self::WorkspaceMemberMissing
             | Self::IllegalModeForKind
             | Self::ConflictingModeFlags
             | Self::SharedFrontendIsShared
@@ -295,6 +299,9 @@ impl StackErrorCode {
             }
             Self::WorkspaceManifestInvalid => {
                 "Read the validation message, run `repobox help stack --json` for manifest rules, fix `repobox.workspace.yml`, and retry."
+            }
+            Self::WorkspaceMemberMissing => {
+                "Clone the member repository the message names into the absolute path it names, or correct that member's `path` in `repobox.workspace.yml`, then retry."
             }
             Self::UnknownBinding => {
                 "Run `repobox agent-context --json` to list workspace bindings, then retry with one of those names."
