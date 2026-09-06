@@ -593,7 +593,7 @@ Verified against `2b941b0` (main at the time of writing) with:
 
 - `bash -n` and `shellcheck scripts/golden-dogfood.sh` clean — the latter is already a CI gate, which
   runs `shellcheck scripts/*.sh`.
-- `--self-test`, 66 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
+- `--self-test`, 70 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
   `command_to_ready_seconds` as `n/a` with its `error.code` beside it, in both the console line and
   metrics.tsv, while only the launch that observed a `200` records a number; a failed launch draining
   the primary's teardown before the next subject touches the worktree and leaving nothing registered
@@ -617,7 +617,9 @@ Verified against `2b941b0` (main at the time of writing) with:
   or value is not a sign-in, and the in-sandbox request asserted to be the certified caller's — a
   parsing `sh -n`, the query string, `-L`, the jar, the kept body, and no `POST` or dev-login secret,
   with the host lane's own argv read the same way — it needs a live stack and a secret to run, so
-  that is the only place its request can be checked offline; all fourteen
+  that is the only place its request can be checked offline — and the cookie verdict driven from
+  recorded assertion lines, so the failure that carries the login body is exercised without a sandbox
+  that fails; all fourteen
   leak rules firing on their
   fixtures; zero findings on the benign fixture (git SHA, sha256 digest, md5, redaction markers, bare
   environment names, header *prose*, an `integrity sha512-` value and a content-hashed webpack asset);
