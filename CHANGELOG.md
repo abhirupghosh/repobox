@@ -4,6 +4,19 @@ All notable changes to Repobox will be documented here.
 
 ## Unreleased
 
+## [0.3.1] - 2026-09-06
+
+The golden-dogfood fix train. v0.3.0 shipped a hosted Modal launcher that the
+2026-09-06 dogfood runs then exercised end to end for the first time, and this
+release is what those runs found: a gate that could not read its own captures
+or address a named environment, a launcher that stranded a worktree when a
+sandbox died during boot, read surfaces that refused a Modal-only credential
+posture, a plan that spent a sandbox before noticing an uncloned member, and a
+contract that described hosted Modal as unable to serve when it had been
+serving for six days. No schema or CLI envelope changed shape; every addition
+is additive at `schema_version` 1. Ships #247, #249, #254, #257, #258, #259,
+#263, #264, #265, #266, and #267.
+
 ### Added
 
 - `repobox stack url` accepts `--environment NAME` (`-e`), matching `stack

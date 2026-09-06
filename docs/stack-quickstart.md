@@ -53,9 +53,10 @@ The one place the split leaks into error messages is registry resolution. `stack
 
 ## Get a binary that has `stack`
 
-The tagged path is the GitHub Release. `stack` first shipped in v0.2.0 and the current tag is
-v0.3.0; see
-[CHANGELOG.md](../CHANGELOG.md) and the [README Install section](../README.md#install).
+The tagged path is the GitHub Release. `stack` first shipped in v0.2.0; for which tag is current,
+see the [Releases page](https://github.com/abhirupghosh/repobox/releases),
+[CHANGELOG.md](../CHANGELOG.md) and the [README Install section](../README.md#install). The block
+below stays pinned to the tag it was executed against, which is not necessarily the newest one.
 
 Verified 2026-09-06 against the published `v0.3.0` tag (`da7a8a02f36641e91ff8e2a6c0daab6f3674e4fb`),
 Linux x86_64: from a fresh checkout of the tag, the block below installed a binary that printed
