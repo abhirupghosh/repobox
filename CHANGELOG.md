@@ -15,6 +15,31 @@ All notable changes to Repobox will be documented here.
   unchanged (schema_version 1). Without the flag an agent could not ask for the
   URLs of the sandbox it had just launched (#255).
 
+### Fixed
+
+- `scripts/golden-dogfood.sh` records `command_to_ready_seconds` as `n/a`, with
+  the failure's `error.code` beside it in the console `DETAIL=` field, in
+  metrics.tsv's third column and in item 1's verdict line, whenever the launch
+  observed no `200` — it failed, or it exited `0` with no `hosted_ready`
+  `http_class=200`. It previously wrote the launch's time to exit, so a run that
+  died with `hosted_sandbox_exited` after 76 s recorded `76`, which reads as a
+  pass to anything checking `value <= budget` off metrics.tsv alone. The budget
+  sub-check is `SKIPPED` rather than `PASS` in the same case. (#251)
+- `scripts/golden-dogfood.sh` drains a failed launch's registered teardown for
+  the primary at the end of that phase, before `--launch-if-needed`, item 6's
+  disposal subject or its reap subject touch the same worktree, and drops the
+  registration so the run-scoped drain does not `stack down` a released stack.
+  The teardown stays unconditional and by `(worktree, environment)` identity;
+  only its timing moves. A `SKIPPED` caused by a checkout an earlier subject of
+  the same run still holds now names that environment and the error code its
+  teardown was refused with, instead of reading as a contract refusal — taking
+  the owning environment from the refusal itself, which the binary writes into
+  the `hosted_checkout_lock_held` message, so a lock held by somebody else is
+  never blamed on one of ours, and forgetting a remembered hold once that
+  `(worktree, environment)` tears down. `stack down` remains the only disposal
+  path the gate uses; when it refuses, the gate says so in a `NOTE` and
+  continues. (#253)
+
 ## [0.3.0] - 2026-08-31
 
 ### Added
