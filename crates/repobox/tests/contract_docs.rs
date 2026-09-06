@@ -1251,9 +1251,38 @@ fn the_hosted_reaps_honesty_rules_are_documented() {
     );
     assert!(
         contract.contains(
-            "a credential refusal runs the machine-wide hosted reap **before** it is raised"
+            "a Xata *credential* that will not load runs the machine-wide hosted reap **before** the refusal is raised"
         ),
         "the credential path must document that the billing backstop still runs"
+    );
+    // Issue #252's per-provider rule. Each pin is a promise an agent branches
+    // on: which key names the absent surface, that a skipped half is `null`
+    // rather than a zero, and that skipping one provider cannot enlarge what
+    // the other one deletes.
+    assert!(
+        contract.contains("**Remote surfaces are reported per provider.**"),
+        "the per-provider credential rule must be documented"
+    );
+    for key in [
+        "`data.providers`",
+        "`data.skipped_providers`",
+        "`modal_credentials_missing`",
+        "`data.hosted.sandboxes`",
+    ] {
+        assert!(
+            contract.contains(key),
+            "the per-provider envelope must document {key}"
+        );
+    }
+    assert!(
+        contract.contains(
+            "Only a posture carrying **neither** credential refuses, with `xata_api_key_missing` and exit 4 exactly as before"
+        ),
+        "the one posture that still refuses must be named, with its code and exit status"
+    );
+    assert!(
+        contract.contains("**A skip on one provider never widens what the other reaps**"),
+        "the guard invariant the per-provider gate must not weaken has to be stated"
     );
     assert!(
         contract.contains("a malformed workspace manifest, a project config that will not parse"),
