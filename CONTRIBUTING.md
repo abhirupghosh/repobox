@@ -112,8 +112,10 @@ Missing crates.io or Homebrew credentials skip those publishers; they do not blo
 Release and they do not count as a successful crates.io or tap publish. The four-target matrix is
 unchanged. GitHub pins every checkout to the validated tag commit and reruns the full Linux and
 macOS quality, contract, dependency, and secret gates instead of trusting earlier branch CI. It
-then builds and verifies the four Linux/macOS archives, emits checksums and provenance
-attestations, and stages the exact asset set in a commit-bound GitHub draft. Only that
+then builds and verifies the four Linux/macOS archives, emits checksums (and, only when the
+repository is public, provenance attestations — GitHub does not persist them for private
+repositories on the organization's plan), and stages the exact asset set in a commit-bound
+GitHub draft. Only that
 workflow-owned draft can be repaired on a rerun. A conflicting draft or incomplete published
 release fails closed before crates.io. When `CARGO_REGISTRY_TOKEN` is present (and OAuth mode is
 valid), Cargo packages all seven exact `.crate` files with the pinned toolchain and publishes
