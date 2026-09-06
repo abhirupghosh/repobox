@@ -2761,6 +2761,75 @@ with a newline	and a tab"
     selftest_fail "the pre-#255 fallback cannot tell a binary that ignored REPOBOX_ENV from one that answered about our own environment"
   fi
 
+  # --- and the fallback really does carry it, end to end -------------------
+  #
+  # Classifying a handcrafted stderr proves the decision, not the invocation.
+  # This runs the gate's own `--phase 2` in a subprocess against a binary that
+  # predates both features and records what it was handed, so a regression that
+  # dropped `REPOBOX_ENV` from the retry, or leaked it onto every other child,
+  # fails here rather than on the next hosted run. The recorder's log path
+  # arrives through the environment because a quoted heredoc interpolates
+  # nothing — which is the point: the script below is data, not code this shell
+  # should expand.
+  mkdir -p "$tmp/fallback/wt/scripts"
+  printf 'version: 1\n' >"$tmp/fallback/wt/repobox.workspace.yml"
+  printf '#!/bin/sh\n' >"$tmp/fallback/wt/scripts/modal_neura_start.sh"
+  local calls="$tmp/fallback/calls.txt"
+  : >"$calls"
+  cat >"$tmp/fallback/recorder" <<'RECORDER'
+#!/bin/sh
+# A binary predating both `--environment` on `stack url` (#255) and REPOBOX_ENV:
+# without the flag it resolves from the git branch, and a detached HEAD leaves
+# it looking for `detached-<sha>`.
+printf '%s|REPOBOX_ENV=%s\n' "$*" "${REPOBOX_ENV:-unset}" >>"$GOLDEN_DOGFOOD_SELFTEST_CALLS"
+case "$1 $2" in
+  "stack --help") printf 'stack\n'; exit 0 ;;
+  "stack prune") printf 'HOSTED MODAL:\n'; exit 0 ;;
+esac
+case "$2" in
+  status)
+    # Pretty-printed on purpose: the one-shot shape, through the slurping parser.
+    printf '{\n  "schema_version": 1,\n  "data": {\n    "bindings": [ { "kind": "code", "health_state": "healthy" } ],\n    "liveness": { "state": "running" },\n    "runtime": { "sandbox_id": "sb-selftest", "gateway_url": "https://example.invalid", "readiness": "ready" }\n  }\n}\n'
+    exit 0 ;;
+  url)
+    case "$*" in
+      *--environment*)
+        printf '{"schema_version":1,"error":{"kind":"usage","code":"cli_usage_error","message":"error: unexpected argument --environment found"}}\n' >&2
+        exit 2 ;;
+      *)
+        printf '{"schema_version":1,"error":{"code":"stack_not_running","message":"no hosted record under workspaces/w-1/detached-97bad7560aa6-9f2c/hosted/modal"}}\n' >&2
+        exit 3 ;;
+    esac ;;
+  logs) printf '{"event":"hosted_log_eof","data":{"reason":"interrupted","stream_errors":0}}\n'; exit 0 ;;
+  *) exit 0 ;;
+esac
+RECORDER
+  chmod 700 "$tmp/fallback/recorder"
+  GOLDEN_DOGFOOD_SELFTEST_CALLS="$calls" "$0" --phase 2 --auth-mode off \
+    --env-prefix gd-selftest --results-dir "$tmp/fallback/results" \
+    --binary "$tmp/fallback/recorder" "$tmp/fallback/wt" \
+    >"$tmp/fallback/out.txt" 2>&1 || true
+  if grep -q 'stack url .*--environment gd-selftest-primary|REPOBOX_ENV=unset' "$calls" &&
+     grep -q 'stack url [^|]*|REPOBOX_ENV=gd-selftest-primary' "$calls"; then
+    selftest_ok "the pre-#255 fallback retries with REPOBOX_ENV naming the environment, which the flagged call does not need"
+  else
+    printf 'SELFTEST detail: stack url calls were:\n'; grep 'stack url' "$calls" | sed 's/^/  /'
+    selftest_fail "the pre-#255 stack url fallback did not carry REPOBOX_ENV to its child"
+  fi
+  if grep -v 'stack url' "$calls" | grep -q 'REPOBOX_ENV=gd-selftest-primary'; then
+    printf 'SELFTEST detail: other calls carrying it:\n'
+    grep -v 'stack url' "$calls" | grep 'REPOBOX_ENV=gd-selftest-primary' | sed 's/^/  /'
+    selftest_fail "REPOBOX_ENV leaked beyond the fallback child"
+  else
+    selftest_ok "REPOBOX_ENV is set for that one child only, not for every command of the run"
+  fi
+  if grep -q 'NAME=url_gateway VERDICT=SKIPPED EVIDENCE=this binary predates both' "$tmp/fallback/out.txt"; then
+    selftest_ok "a binary predating REPOBOX_ENV too is reported SKIPPED, naming why, rather than FAILED"
+  else
+    printf 'SELFTEST detail:\n'; grep 'url_gateway' "$tmp/fallback/out.txt" | sed 's/^/  /'
+    selftest_fail "a binary that cannot be asked about the environment was not reported as SKIPPED"
+  fi
+
   # --- stack url and stack status have to name the same gateway ------------
   #
   # #255 contracts them to be the same value for a hosted environment, so a
