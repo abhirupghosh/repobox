@@ -11,7 +11,8 @@ All notable changes to Repobox will be documented here.
   before it returns and reports it as a `hosted_checkout_lock`
   `{held, release}` pair — releasing by the lock identity the launch's own
   record published, so a lock a replacement launch already holds is reported
-  `superseded` and left alone — so a replacement `stack up` is accepted instead of
+  `superseded` and left alone, and the message then says not to force a
+  teardown that would terminate it — so a replacement `stack up` is accepted instead of
   being refused with `hosted_checkout_lock_held` — whose own suggested recovery
   was a teardown that had nothing left to reach. The launch record is still
   kept, so `stack status`, `stack logs` and `stack down` all resolve to the
