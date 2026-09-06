@@ -8,9 +8,10 @@ All notable changes to Repobox will be documented here.
 
 - `scripts/golden-dogfood.sh`'s leak scanner no longer reads a shell parameter
   expansion as an assignment. `secret_assignment` and `denied_name_assignment`
-  now require a value after `=` or `:` whose first character is not one that
-  begins a default operator, so `${NAME:-}`, `${NAME:=x}`, `${NAME:?why}` and
-  `${NAME:+y}` are the bare mentions the runbook says they are. Run F was
+  now require the character before the name to be neither `{` nor a name
+  character, which excludes every `${NAME…}` form — including `${NAME=default}`,
+  `${NAME:0:4}`, `${NAME#trim}` and `${NAME/a/b}` — without excluding any shape
+  of real value: `NAME=:short` and `NAME=-dash` still fire. Run F was
   otherwise 8/8 but reported `LEAKS=1` against the authed lane's own presence
   guard, `if [ -n "${DEV_LOGIN_SECRET:-}" ]; then`. A real `NAME=value` on the
   same line as a denied name still fires, and the fixtures pin both directions.

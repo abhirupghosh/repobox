@@ -502,15 +502,20 @@ divergence list that claims to be complete and is not is worse than no list at a
    is the only way it is allowed to refer to them. Only an assignment with a value is a finding, and
    the JSON form (`"MODAL_TOKEN_SECRET": "…"`) counts as one.
 
-   A **shell parameter expansion is a mention, not an assignment.** `${NAME:-}`, `${NAME:=x}`,
-   `${NAME:?why}` and `${NAME:+y}` carry the name and no value, and the `:` of a default operator is
-   not the `:` of an assignment — so the value class after the separator excludes the characters those
-   operators begin with. `${NAME}` never matched, having no separator at all. Run F reported
-   `LEAKS=1` against `if [ -n "${DEV_LOGIN_SECRET:-}" ]; then`, the authed lane's own presence guard,
-   which is precisely what this bullet promises is not a finding
-   ([#281](https://github.com/abhirupghosh/repobox/issues/281)). The cost, stated: a real value
-   beginning with `-`, `=`, `?`, `+` or `}` on the same line as a denied name is missed — a narrower
-   miss than a rule that cries wolf on every presence check, and the fixtures pin both directions.
+   A **shell parameter expansion is a mention, not an assignment.** Both assignment rules require the
+   character before the name to be neither `{` nor a name character, which excludes every `${NAME…}`
+   form at once — `${NAME}`, `${NAME:-}`, `${NAME:=x}`, `${NAME:?why}`, `${NAME:+y}`,
+   `${NAME=default}`, `${NAME:0:4}`, `${NAME#trim}`, `${NAME/a/b}` — while `NAME=value`,
+   ` NAME=value` and `"NAME": "value"` all still match. Requiring a *non-name* character before the
+   name is what stops the match sliding into the middle of one to dodge the exclusion.
+
+   This is a test of context, not a guess about what a value looks like, so **no shape of real value
+   is excluded**: a value beginning with `:` or `-` still fires. Run F reported `LEAKS=1` against
+   `if [ -n "${DEV_LOGIN_SECRET:-}" ]; then`, the authed lane's own presence guard, which is
+   precisely what this bullet promises is not a finding
+   ([#281](https://github.com/abhirupghosh/repobox/issues/281)); the fixture written for it then
+   caught `denied_name_assignment` doing the same to `${XATA_API_TOKEN:=fallback}`, so both rules
+   carry the test, in both directions.
 2. **Digests and build artefacts are counted as collateral, not as leaks.** The redactor's entropy
    rule masks any 32+ character alphanumeric value carrying both digits and letters, and its own
    documentation states the cost: "a 32+ character checksum, a git object id, or an opaque request id
