@@ -128,8 +128,9 @@ All notable changes to Repobox will be documented here.
   by line; both are fixed. A binary predating #255 still rejects the flag, so
   the probe falls back to the bare call and names which call it made.
   `stack status`'s `runtime.gateway_url` is kept as a separate
-  `url_matches_status` sub-check, since #255 contracts the two to agree.
-  (Refs #255)
+  `url_matches_status` sub-check, since #255 contracts the two to agree; a
+  status envelope that omits the field while `stack url` names a gateway fails
+  rather than being skipped past. (Refs #255)
 - `scripts/golden-dogfood.sh` passes item 2's `logs_follow` on exit 124 when the
   stream closed with `hosted_log_eof reason: interrupted` and no stream errors —
   GNU `timeout` answers 124 whenever it had to signal, and `--follow` has no call
