@@ -1704,6 +1704,19 @@ authed_round_trip_host() { # authed_round_trip_host <gateway>
   fi
 }
 
+# The in-sandbox cookie verdict, as a function so the self-test can drive it
+# from a recorded assertion line — including the failure that carries the login
+# body, which is the case a live sandbox would be needed to produce.
+check_authed_session_cookie() { # check_authed_session_cookie <assertion line> <body excerpt>
+  local line=$1 body_line=$2 cookie_name
+  cookie_name=$(printf '%s' "$line" | sed -n 's/.*signed_in_jar=\([^ ]*\).*/\1/p')
+  if [ -n "$cookie_name" ] && [ "$cookie_name" != none ]; then
+    item_check 2 authed_session_cookie PASS "the in-sandbox sign-in set a $cookie_name cookie"
+  else
+    item_check 2 authed_session_cookie FAIL "the jar carries none of: $AUTH_SESSION_COOKIES — $line${body_line:+; body: $body_line}"
+  fi
+}
+
 # The in-sandbox sign-in, as text, so the self-test can parse and read the
 # request it will send without needing a sandbox to send it from.
 # Runs entirely inside the sandbox. This is loopback, where the route's
@@ -1769,12 +1782,7 @@ authed_round_trip_sandbox() {
   # Only present when the sign-in did not answer 2xx/3xx.
   body_line=$(grep -o 'AUTHED_BODY [^"]*' "$LAST_STDOUT" 2>/dev/null | tail -1 || true)
   body_line=${body_line#AUTHED_BODY }
-  cookie_name=$(printf '%s' "$line" | sed -n 's/.*signed_in_jar=\([^ ]*\).*/\1/p')
-  if [ -n "$cookie_name" ] && [ "$cookie_name" != none ]; then
-    item_check 2 authed_session_cookie PASS "the in-sandbox sign-in set a $cookie_name cookie"
-  else
-    item_check 2 authed_session_cookie FAIL "the jar carries none of: $AUTH_SESSION_COOKIES — $line${body_line:+; body: $body_line}"
-  fi
+  check_authed_session_cookie "$line" "$body_line"
   if printf '%s' "$line" | grep -q "data=200" && printf '%s' "$line" | grep -q "source=$AUTH_EXPECT_SOURCE"; then
     item_check 2 authed_round_trip PASS "in-sandbox authed read: $line"
   else
@@ -2973,6 +2981,45 @@ RECORDER
     *)
       selftest_ok "the in-sandbox sign-in sends no POST and no dev-login secret, which loopback does not need and platform never reads" ;;
   esac
+
+  # --- and a failed sign-in keeps the body that says why -------------------
+  #
+  # The 400 in runs B and C went to /dev/null, so the one response that could
+  # have explained it was discarded. These drive the verdict from recorded
+  # assertion lines, which is the only way to reach the failure branch without
+  # a sandbox that fails.
+  : >"$VERDICT_FILE"
+  check_authed_session_cookie \
+    "AUTHED login=200 signed_in_jar=neura-sandbox-session data=200 source=pepper" ""
+  check_authed_session_cookie \
+    "AUTHED login=400 signed_in_jar=none data=200 source=pepper" \
+    "Bad Request: dev login is a GET"
+  check_authed_session_cookie \
+    "AUTHED login=000 signed_in_jar=none data=000 source=none" ""
+  if [ "$(grep -c 'NAME=authed_session_cookie VERDICT=PASS' "$VERDICT_FILE")" -eq 1 ] &&
+     [ "$(grep -c 'NAME=authed_session_cookie VERDICT=FAIL' "$VERDICT_FILE")" -eq 2 ]; then
+    selftest_ok "a jar carrying the certified cookie passes, and one carrying none fails"
+  else
+    printf 'SELFTEST detail:\n'; sed 's/^/  /' "$VERDICT_FILE"
+    selftest_fail "the in-sandbox cookie verdict does not follow the assertion line"
+  fi
+  if grep -q 'body: Bad Request: dev login is a GET' "$VERDICT_FILE"; then
+    selftest_ok "a failed sign-in carries the response body into its evidence, which is what -o /dev/null was throwing away"
+  else
+    printf 'SELFTEST detail:\n'; grep 'authed_session_cookie' "$VERDICT_FILE" | sed 's/^/  /'
+    selftest_fail "a failed sign-in dropped the body that says why"
+  fi
+  if [ "$(grep -c 'signed_in_jar=none.*; body:' "$VERDICT_FILE")" -eq 1 ]; then
+    selftest_ok "and a failure with no body says so plainly rather than trailing an empty one"
+  else
+    selftest_fail "the evidence carries an empty body clause when there is no body"
+  fi
+  if grep -q 'NAME=authed_session_cookie VERDICT=PASS EVIDENCE=.*neura-sandbox-session' "$VERDICT_FILE"; then
+    selftest_ok "the passing evidence names which cookie was found, because the two names mean different postures"
+  else
+    selftest_fail "the passing evidence does not name the cookie it found"
+  fi
+  VERDICT_FILE="$tmp/verdicts.txt"
 
   # --- the host lane sends that same request ------------------------------
   #
