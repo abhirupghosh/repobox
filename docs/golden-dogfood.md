@@ -507,7 +507,7 @@ divergence list that claims to be complete and is not is worse than no list at a
 
    | Excluded — value-free | A finding — value-bearing |
    |---|---|
-   | `${NAME}`, `${NAME:-}`, `${NAME:?why}`, `${NAME:+y}`, `${NAME:0:4}`, `${NAME#trim}`, `${NAME/a/b}` | `${NAME=lit}`, `${NAME:=lit}`, `${NAME:-lit}` |
+   | `${NAME}`, `${NAME:-}`, `${NAME:-""}`, `${NAME:?why}`, `${NAME:+y}`, `${NAME:0:4}`, `${NAME#trim}`, `${NAME/a/b}` | `${NAME=lit}`, `${NAME:=lit}`, `${NAME:-lit}`, and the same three quoted: `${NAME="lit"}` |
 
    `${NAME:=lit}` assigns that literal to the name and `${NAME:-lit}` puts it in the text; either
    beside a denied name is exactly what the rule is for, so excluding every `${NAME…}` would have
