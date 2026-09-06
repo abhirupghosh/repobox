@@ -103,13 +103,19 @@ All notable changes to Repobox will be documented here.
 - `scripts/golden-dogfood.sh` passes item 2's `logs_follow` on exit 124 when the
   stream closed with `hosted_log_eof reason: interrupted` and no stream errors —
   GNU `timeout` answers 124 whenever it had to signal, and `--follow` has no call
-  deadline by contract — and fails a 124 with no such event as an ignored SIGINT.
+  deadline by contract. `hosted_log_eof` is required however the stream ended and
+  `stream_errors` must be 0 at either exit; a 124 without the event fails as an
+  ignored SIGINT and an exit 0 without it fails as a stream that never closed.
   Surviving lines are counted inside the event payload, because the whole tail
-  arrives as one `hosted_log` event (Refs #256).
+  arrives as one `hosted_log` event, and blank lines do not count, because an
+  empty payload splits into exactly one of them (Refs #256).
 - `scripts/golden-dogfood.sh` reports the in-sandbox authed lane's cookie result
-  as `session_cookie_present=yes|no`. The previous `cookie=yes` was masked to
+  as `signed_in_jar=yes|no`. The previous `cookie=yes` was masked to
   `cookie=[redacted]` by repobox's redactor, so the check could never observe
-  its own success.
+  its own success; `name_is_secret_ish` drops any name *containing* `COOKIE` or
+  `SESSION`, so the obvious rename would have been masked too. A unit test in
+  `repobox-runtime-modal` pins the marker against the production redactor, since
+  the gate's own fixtures exercise only its mirror of those rules.
 
 ## [0.3.0] - 2026-08-31
 
