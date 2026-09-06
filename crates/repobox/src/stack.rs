@@ -6445,15 +6445,21 @@ fn verified_native_view(path: &Path, binding: &str) -> Result<NativeJournalView>
                 .ok_or_else(|| invalid_stack_state("Native workload start identity is absent"))?,
         )
     };
-    if native.phase != PersistedNativePhase::Exited {
-        match observed_process_start_identity(workload_pid)? {
-            Some(observed) if observed == workload_identity => {}
-            _ => {
-                return Err(invalid_stack_state(
-                    "Native workload identity is stale or has been reused",
-                ));
-            }
-        }
+    // The identity question again, for the same reason as the gated commit: the
+    // workload is the supervisor's own child, so between it exiting and the
+    // supervisor reaping it the pid is a zombie that still belongs to us. The
+    // guard above stays strict — it is long-lived by construction, and a guard
+    // that has exited really does mean the process group is gone — but a
+    // workload is allowed to exit at any moment, and reading its journal is
+    // exactly what an operator does next. Under `RestartGated` this reads the
+    // replacement pid, which is the same process the commit races
+    // (platform#260).
+    if native.phase != PersistedNativePhase::Exited
+        && !recorded_process_identity_still_held(workload_pid, workload_identity)?
+    {
+        return Err(invalid_stack_state(
+            "Native workload identity is stale or has been reused",
+        ));
     }
     let phase = match native.phase {
         PersistedNativePhase::Running => "running",
@@ -6831,15 +6837,22 @@ fn commit_native_restart_inner(
             .ok_or_else(|| {
                 invalid_stack_state("Native replacement group guard identity is absent")
             })?;
-        if require_live_identity {
-            match observed_process_start_identity(replacement_pid)? {
-                Some(observed) if observed == replacement_identity => {}
-                _ => {
-                    return Err(invalid_stack_state(
-                        "Native gated replacement identity changed",
-                    ));
-                }
-            }
+        // The identity question, not the liveness one: this commit's caller
+        // still holds the replacement's `Child`, so an exited-but-unreaped
+        // replacement is provably its own and its pid cannot have been handed
+        // to anyone else. Demanding a *live* identity here raced a workload
+        // that is allowed to exit the moment its gate opens (platform#260).
+        //
+        // The caller that has already reaped the replacement takes the
+        // `require_live_identity = false` path instead, where the reap itself is
+        // the proof of ownership. Between them the two paths cover every state
+        // an owned child can be in, with no window in which neither applies.
+        if require_live_identity
+            && !recorded_process_identity_still_held(replacement_pid, &replacement_identity)?
+        {
+            return Err(invalid_stack_state(
+                "Native gated replacement identity changed",
+            ));
         }
         match observed_process_start_identity(replacement_guard_pid)? {
             Some(observed) if observed == replacement_guard_identity => {}
@@ -7159,11 +7172,62 @@ fn registered_process_state(mut state: PersistedStackState) -> PersistedStackSta
     state
 }
 
-#[cfg(target_os = "linux")]
+/// What a pid refers to right now.
+///
+/// The three states are kept apart because two different questions are asked of
+/// them and they disagree on the middle one. "Is this workload running?" treats
+/// a zombie as gone. "Does this pid still name the process I recorded?" treats a
+/// zombie as *yes*: a process that has exited but not been reaped still holds
+/// its pid, so nothing else can be behind it until someone waits on it.
+#[derive(Debug)]
+enum ObservedProcess {
+    /// Running, with this start identity.
+    Live(String),
+    /// Exited and not yet reaped. Its pid is still allocated to it.
+    Zombie,
+    /// Nothing is behind the pid; it may already have been handed to someone
+    /// else.
+    Absent,
+}
+
+/// The start identity of a pid, or `None` if no process is *running* behind it.
+///
+/// A zombie answers `None`: every caller of this is asking about liveness.
 fn observed_process_start_identity(pid: u32) -> Result<Option<String>> {
+    Ok(match observe_process(pid)? {
+        ObservedProcess::Live(identity) => Some(identity),
+        ObservedProcess::Zombie | ObservedProcess::Absent => None,
+    })
+}
+
+/// Whether `pid` still names the process whose start identity was `recorded`.
+///
+/// This is the identity question, and it differs from
+/// [`observed_process_start_identity`] on exactly one state: a process that has
+/// exited but has not been reaped answers **yes** here. That is only sound for a
+/// caller that owns the process and has not reaped it — which is what makes the
+/// pid unreusable — so it is deliberately not the default.
+///
+/// platform#260: the gated restart commit is such a caller, and a replacement
+/// is allowed to exit the instant its gate opens (the workload in the flaking
+/// test is `printf 'terminal-line'; exit 17`). Requiring a *live* identity there
+/// meant the commit was racing a process designed to die immediately, and it
+/// lost often enough on the slow macOS runner to fail a release.
+fn recorded_process_identity_still_held(pid: u32, recorded: &str) -> Result<bool> {
+    Ok(match observe_process(pid)? {
+        ObservedProcess::Live(identity) => identity == recorded,
+        ObservedProcess::Zombie => true,
+        ObservedProcess::Absent => false,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn observe_process(pid: u32) -> Result<ObservedProcess> {
     let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ObservedProcess::Absent);
+        }
         Err(error) => {
             return Err(invalid_stack_state(format!(
                 "could not read process identity for pid {pid}: {error}"
@@ -7177,7 +7241,7 @@ fn observed_process_start_identity(pid: u32) -> Result<Option<String>> {
     })?;
     let fields = stat[delimiter + 1..].split_whitespace().collect::<Vec<_>>();
     if fields.first() == Some(&"Z") {
-        return Ok(None);
+        return Ok(ObservedProcess::Zombie);
     }
     let start_ticks = fields.get(19).copied().ok_or_else(|| {
         invalid_stack_state(format!("process identity for pid {pid} is truncated"))
@@ -7187,7 +7251,9 @@ fn observed_process_start_identity(pid: u32) -> Result<Option<String>> {
             "process identity for pid {pid} is invalid: {error}"
         ))
     })?;
-    Ok(Some(format!("linux-starttime:{start_ticks}")))
+    Ok(ObservedProcess::Live(format!(
+        "linux-starttime:{start_ticks}"
+    )))
 }
 
 /// Whether a `libproc` failure reports that the pid has no live process.
@@ -7210,19 +7276,21 @@ fn libproc_error_is_no_such_process(error: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn observed_process_start_identity(pid: u32) -> Result<Option<String>> {
+fn observe_process(pid: u32) -> Result<ObservedProcess> {
     let pid = i32::try_from(pid)
         .map_err(|_| invalid_stack_state("process identifier exceeds the macOS pid range"))?;
     let info = match libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid, 0) {
         Ok(info) => info,
         Err(error) => {
-            // Only ESRCH from `pidinfo` itself proves no live process is behind the pid.
-            // Given that, an unreaped zombie still answers `kill(pid, None)` successfully
-            // — the pid stays allocated until it is waited on — so both a successful
-            // probe and ESRCH mean "gone", matching the Linux `Z` branch.
+            // Only ESRCH from `pidinfo` itself proves no *live* process is behind
+            // the pid. Given that, `kill(pid, None)` tells the two remaining
+            // states apart: an unreaped zombie is still signalable, because the
+            // pid stays allocated until it is waited on, while a pid with nothing
+            // behind it answers ESRCH. That is the same distinction the Linux `Z`
+            // branch makes.
             //
-            // Any other `pidinfo` failure leaves the process state unknown, and a live
-            // same-user process is signalable, so accepting a successful probe there
+            // Any other `pidinfo` failure leaves the process state unknown, and a
+            // live same-user process is signalable, so reporting a zombie there
             // would record a running workload as exited. Those stay fatal.
             if !libproc_error_is_no_such_process(&error) {
                 return Err(invalid_stack_state(format!(
@@ -7230,21 +7298,22 @@ fn observed_process_start_identity(pid: u32) -> Result<Option<String>> {
                 )));
             }
             return match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) {
-                Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(None),
+                Ok(()) => Ok(ObservedProcess::Zombie),
+                Err(nix::errno::Errno::ESRCH) => Ok(ObservedProcess::Absent),
                 Err(_) => Err(invalid_stack_state(format!(
                     "could not read process identity for pid {pid}: {error}"
                 ))),
             };
         }
     };
-    Ok(Some(format!(
+    Ok(ObservedProcess::Live(format!(
         "macos-starttime:{}:{}",
         info.pbi_start_tvsec, info.pbi_start_tvusec
     )))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn observed_process_start_identity(pid: u32) -> Result<Option<String>> {
+fn observe_process(pid: u32) -> Result<ObservedProcess> {
     Err(invalid_stack_state(format!(
         "verified process identity is unsupported on this platform for pid {pid}"
     )))
@@ -17178,5 +17247,376 @@ services:
         assert_eq!(error.code, code.code());
         assert_eq!(error.kind, code.kind());
         assert_eq!(error.suggestion.as_deref(), Some(code.suggestion()));
+    }
+
+    /// platform#260: a gated replacement is allowed to exit the instant its
+    /// gate opens, and the commit must still be able to adopt it.
+    ///
+    /// The replacement here becomes a **zombie** — exited, but not reaped,
+    /// which is exactly the state the supervisor's own child is in during the
+    /// window between `try_wait` reporting "not yet reaped" and the commit
+    /// reading the pid back. A zombie holds its pid until it is waited on, so
+    /// the pid provably still names our replacement and nothing else; treating
+    /// that as "identity changed" is what made
+    /// `native_natural_exit_is_terminal_and_reconnectable` flake on the slow
+    /// macOS runner, where a `printf; exit 17` workload reliably won the race.
+    ///
+    /// Deterministic on purpose: it waits for the zombie state to be
+    /// *observed* rather than for a race to land.
+    #[cfg(unix)]
+    #[test]
+    fn a_gated_replacement_that_exits_before_the_commit_is_still_adopted() {
+        let directory = tempfile::tempdir().expect("state directory");
+        let path = directory.path().join("state.json");
+
+        // A guard that outlives the commit, and a replacement that will not.
+        let mut guard = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exec sleep 60")
+            .spawn()
+            .expect("spawn group guard");
+        // Gated on stdin exactly as a real replacement is: it stays alive to be
+        // recorded, and exits the moment the gate closes. That is what makes
+        // this test deterministic instead of a race the fast machine wins.
+        let mut replacement = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("read gate; exit 0")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn replacement");
+        let guard_pid = guard.id();
+        let replacement_pid = replacement.id();
+
+        let cleanup = |guard: &mut std::process::Child| {
+            let _ = guard.kill();
+            let _ = guard.wait();
+        };
+        let guard_identity = match super::process_start_identity(guard_pid) {
+            Ok(identity) => identity,
+            Err(error) => {
+                cleanup(&mut guard);
+                let _ = replacement.wait();
+                panic!("guard identity: {error}");
+            }
+        };
+
+        let state = super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-00000000260a".to_owned(),
+            launch_complete: true,
+            status: super::sanitize_status(stack_status_from_table(
+                &status_table_with_private_metadata(),
+                &BTreeMap::new(),
+            )),
+            processes: vec![super::PersistedProcessState {
+                binding: "api".to_owned(),
+                launch_token_sha256: "0".repeat(64),
+                phase: super::PersistedProcessPhase::Running,
+                supervisor_pid: Some(guard_pid),
+                process_group_id: Some(i32::try_from(guard_pid).expect("pid fits in i32")),
+                supervisor_start_identity: Some(guard_identity.clone()),
+                workload_pid: Some(guard_pid),
+                workload_start_identity: Some(guard_identity.clone()),
+                started_at_unix_ms: Some(1),
+                native_control: Some(super::PersistedNativeControl {
+                    endpoint_name: "api".to_owned(),
+                    socket_device: 1,
+                    socket_inode: 1,
+                    phase: super::PersistedNativePhase::RestartIntent,
+                    restart_generation: 1,
+                    group_guard_pid: guard_pid,
+                    group_guard_start_identity: guard_identity.clone(),
+                    // The outgoing workload. Its identity is irrelevant to this
+                    // test; `RestartIntent` simply requires one to be recorded.
+                    old_pid: Some(guard_pid),
+                    old_start_identity: Some(guard_identity.clone()),
+                    replacement_pid: None,
+                    replacement_start_identity: None,
+                    replacement_group_guard_pid: None,
+                    replacement_group_guard_start_identity: None,
+                    gate_released: false,
+                    exit_classification: None,
+                    terminal_at_unix_ms: None,
+                    retention: repobox_process::NativeRetentionCounters::default(),
+                }),
+            }],
+            runtimes: Vec::new(),
+            recorded_at_unix_ms: 2,
+        };
+        super::write_stack_state(&path, &state).expect("seed gated state");
+
+        // Record the replacement while it is unambiguously alive, exactly as
+        // the supervisor does before it opens the gate.
+        super::record_native_restart_gated(&path, "api", 1, replacement_pid, guard_pid)
+            .expect("record the gated replacement");
+
+        // Open the gate. Nothing reaps the replacement, so it can only become a
+        // zombie — which is precisely the state the supervisor's own child is
+        // in for the width of the window this test is about.
+        drop(replacement.stdin.take());
+
+        // Wait for the replacement to become an unreaped zombie. `kill(pid, 0)`
+        // still succeeds for one — the pid is held until it is waited on —
+        // which is what tells it apart from a pid that is simply gone.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let observed = super::observed_process_start_identity(replacement_pid)
+                .expect("observe the replacement");
+            let signalable = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(
+                    i32::try_from(replacement_pid).expect("pid fits in i32"),
+                ),
+                None,
+            )
+            .is_ok();
+            if observed.is_none() && signalable {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the replacement never became an observable zombie"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let committed = super::commit_native_restart(&path, "api", 1);
+        cleanup(&mut guard);
+        let _ = replacement.wait();
+        committed.expect("a replacement that exited before the commit is still ours to adopt");
+
+        let after = super::read_stack_state(&path).expect("read committed state");
+        let native = after.processes[0]
+            .native_control
+            .as_ref()
+            .expect("native control");
+        assert_eq!(native.phase, super::PersistedNativePhase::Running);
+        assert_eq!(after.processes[0].workload_pid, Some(replacement_pid));
+    }
+
+    /// The other half of the contract: tolerating a zombie must not turn the
+    /// check into a rubber stamp.
+    ///
+    /// Here the replacement is **reaped** before the commit, so its pid is
+    /// released and may already belong to someone else. Ownership no longer
+    /// proves anything, and the strict commit must still refuse. (The
+    /// supervisor never reaches this state by accident: a caller that reaped
+    /// its own replacement takes `commit_owned_exited_native_restart`, where
+    /// the reap is the proof.)
+    #[cfg(unix)]
+    #[test]
+    fn a_released_replacement_pid_is_still_refused() {
+        let directory = tempfile::tempdir().expect("state directory");
+        let path = directory.path().join("state.json");
+
+        let mut guard = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exec sleep 60")
+            .spawn()
+            .expect("spawn group guard");
+        let mut replacement = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("read gate; exit 0")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn replacement");
+        let guard_pid = guard.id();
+        let replacement_pid = replacement.id();
+        let cleanup = |guard: &mut std::process::Child| {
+            let _ = guard.kill();
+            let _ = guard.wait();
+        };
+        let guard_identity = match super::process_start_identity(guard_pid) {
+            Ok(identity) => identity,
+            Err(error) => {
+                cleanup(&mut guard);
+                let _ = replacement.wait();
+                panic!("guard identity: {error}");
+            }
+        };
+
+        let state = super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-00000000260b".to_owned(),
+            launch_complete: true,
+            status: super::sanitize_status(stack_status_from_table(
+                &status_table_with_private_metadata(),
+                &BTreeMap::new(),
+            )),
+            processes: vec![super::PersistedProcessState {
+                binding: "api".to_owned(),
+                launch_token_sha256: "0".repeat(64),
+                phase: super::PersistedProcessPhase::Running,
+                supervisor_pid: Some(guard_pid),
+                process_group_id: Some(i32::try_from(guard_pid).expect("pid fits in i32")),
+                supervisor_start_identity: Some(guard_identity.clone()),
+                workload_pid: Some(guard_pid),
+                workload_start_identity: Some(guard_identity.clone()),
+                started_at_unix_ms: Some(1),
+                native_control: Some(super::PersistedNativeControl {
+                    endpoint_name: "api".to_owned(),
+                    socket_device: 1,
+                    socket_inode: 1,
+                    phase: super::PersistedNativePhase::RestartIntent,
+                    restart_generation: 1,
+                    group_guard_pid: guard_pid,
+                    group_guard_start_identity: guard_identity.clone(),
+                    old_pid: Some(guard_pid),
+                    old_start_identity: Some(guard_identity.clone()),
+                    replacement_pid: None,
+                    replacement_start_identity: None,
+                    replacement_group_guard_pid: None,
+                    replacement_group_guard_start_identity: None,
+                    gate_released: false,
+                    exit_classification: None,
+                    terminal_at_unix_ms: None,
+                    retention: repobox_process::NativeRetentionCounters::default(),
+                }),
+            }],
+            runtimes: Vec::new(),
+            recorded_at_unix_ms: 2,
+        };
+        super::write_stack_state(&path, &state).expect("seed gated state");
+        super::record_native_restart_gated(&path, "api", 1, replacement_pid, guard_pid)
+            .expect("record the gated replacement");
+
+        // Open the gate and reap, which releases the pid.
+        drop(replacement.stdin.take());
+        replacement.wait().expect("reap the replacement");
+
+        let committed = super::commit_native_restart(&path, "api", 1);
+        cleanup(&mut guard);
+        let error = committed.expect_err("a released pid proves nothing about ownership");
+        assert_eq!(error.message, "Native gated replacement identity changed");
+    }
+
+    /// The issue's other symptom, same cause: reading the journal of a workload
+    /// that has exited but not been reaped.
+    ///
+    /// `verified_native_view` re-checks the workload identity for every phase
+    /// but `exited`, and under `restart_gated` the pid it checks is the same
+    /// replacement the commit races. Reading a stack's journal is exactly what
+    /// an operator does right after a workload dies, so answering
+    /// `stack_state_invalid` there turns a normal exit into a broken stack.
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_read_tolerates_a_workload_that_has_exited_but_not_been_reaped() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let directory = tempfile::tempdir().expect("state directory");
+        let path = directory.path().join("state.json");
+
+        let mut guard = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exec sleep 60")
+            .spawn()
+            .expect("spawn group guard");
+        let mut workload = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("read gate; exit 0")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn workload");
+        let guard_pid = guard.id();
+        let workload_pid = workload.id();
+        let cleanup = |guard: &mut std::process::Child| {
+            let _ = guard.kill();
+            let _ = guard.wait();
+        };
+        let guard_identity = match super::process_start_identity(guard_pid) {
+            Ok(identity) => identity,
+            Err(error) => {
+                cleanup(&mut guard);
+                let _ = workload.wait();
+                panic!("guard identity: {error}");
+            }
+        };
+        let workload_identity = match super::process_start_identity(workload_pid) {
+            Ok(identity) => identity,
+            Err(error) => {
+                cleanup(&mut guard);
+                let _ = workload.wait();
+                panic!("workload identity: {error}");
+            }
+        };
+
+        // `verified_native_view` refuses to read a journal unless the state
+        // directory is exactly 0700 and the endpoint really is the private
+        // socket the record names. Build both, so the test reaches the identity
+        // check it is actually about.
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+            .expect("private state directory");
+        let endpoint = directory.path().join("api");
+        let _listener = std::os::unix::net::UnixListener::bind(&endpoint).expect("bind endpoint");
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600))
+            .expect("private endpoint");
+        let endpoint_metadata = fs::symlink_metadata(&endpoint).expect("endpoint metadata");
+
+        let state = super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            invocation_id: "00000000-0000-4000-8000-00000000260c".to_owned(),
+            launch_complete: true,
+            status: super::sanitize_status(stack_status_from_table(
+                &status_table_with_private_metadata(),
+                &BTreeMap::new(),
+            )),
+            processes: vec![super::PersistedProcessState {
+                binding: "api".to_owned(),
+                launch_token_sha256: "0".repeat(64),
+                phase: super::PersistedProcessPhase::Running,
+                supervisor_pid: Some(guard_pid),
+                process_group_id: Some(i32::try_from(guard_pid).expect("pid fits in i32")),
+                supervisor_start_identity: Some(guard_identity.clone()),
+                workload_pid: Some(workload_pid),
+                workload_start_identity: Some(workload_identity),
+                started_at_unix_ms: Some(1),
+                native_control: Some(super::PersistedNativeControl {
+                    endpoint_name: "api".to_owned(),
+                    socket_device: endpoint_metadata.dev(),
+                    socket_inode: endpoint_metadata.ino(),
+                    phase: super::PersistedNativePhase::Running,
+                    restart_generation: 0,
+                    group_guard_pid: guard_pid,
+                    group_guard_start_identity: guard_identity,
+                    old_pid: None,
+                    old_start_identity: None,
+                    replacement_pid: None,
+                    replacement_start_identity: None,
+                    replacement_group_guard_pid: None,
+                    replacement_group_guard_start_identity: None,
+                    gate_released: false,
+                    exit_classification: None,
+                    terminal_at_unix_ms: None,
+                    retention: repobox_process::NativeRetentionCounters::default(),
+                }),
+            }],
+            runtimes: Vec::new(),
+            recorded_at_unix_ms: 2,
+        };
+        super::write_stack_state(&path, &state).expect("seed running state");
+
+        drop(workload.stdin.take());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let observed =
+                super::observed_process_start_identity(workload_pid).expect("observe the workload");
+            let signalable = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(i32::try_from(workload_pid).expect("pid fits in i32")),
+                None,
+            )
+            .is_ok();
+            if observed.is_none() && signalable {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the workload never became an observable zombie"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let view = super::native_journal_view(&path, "api");
+        cleanup(&mut guard);
+        let _ = workload.wait();
+        view.expect("a workload the supervisor has not yet reaped is still its own");
     }
 }
