@@ -927,6 +927,46 @@ checkout_holder() { # checkout_holder <worktree>
   done
 }
 
+# A hold this run recorded is only true until that same (worktree, environment)
+# tears down. Forgetting it then is what keeps a later refusal from being
+# blamed on an environment that has since released.
+release_checkout_hold() { # release_checkout_hold <worktree> <environment>
+  local index entry prefix="$1$HELD_SEP$2$HELD_SEP" kept=()
+  for (( index=0; index < ${#HELD_CHECKOUTS[@]}; index++ )); do
+    entry=${HELD_CHECKOUTS[$index]}
+    if [ "${entry#"$prefix"}" = "$entry" ]; then
+      kept+=("$entry")
+    fi
+  done
+  if [ "${#kept[@]}" -gt 0 ]; then
+    HELD_CHECKOUTS=("${kept[@]}")
+  else
+    HELD_CHECKOUTS=()
+  fi
+}
+
+# The environment a `hosted_checkout_lock_held` refusal names as the lock's
+# current owner. The binary writes it into the message — "another hosted Modal
+# launch for environment `<name>` already holds the checkout lock for this
+# worktree" (crates/repobox-runtime-modal/src/lock.rs) — and deliberately names
+# none when the lock body is unreadable, in which case this prints nothing.
+# This is the authority on who holds the lock now; what this run recorded is
+# only a memory of who held it then.
+lock_owner_environment() { # lock_owner_environment <stderr file>
+  local file=$1 line message owner last="" tick='`' marker
+  marker="for environment ${tick}"
+  [ -f "$file" ] || return 0
+  while IFS= read -r line; do
+    message=$(printf '%s' "$line" | jq -r '.error.message // empty' 2>/dev/null || true)
+    case "$message" in
+      *"$marker"*) owner=${message#*"$marker"}; owner=${owner%%"$tick"*} ;;
+      *) continue ;;
+    esac
+    [ -n "$owner" ] && last=$owner
+  done <"$file"
+  printf '%s' "$last"
+}
+
 # Unconditional teardown, run from a cleanup trap. Tries the clean path first,
 # then --force, and says which one it needed. Identity is (worktree,
 # environment) — never a pathname guess at a record file.
@@ -949,6 +989,9 @@ teardown_stack() { # teardown_stack <slug> <worktree> <environment>
       HELD_CHECKOUTS+=("$worktree$HELD_SEP$environment$HELD_SEP${code:-unknown}")
     fi
   fi
+  if [ "$LAST_EXIT" -eq 0 ]; then
+    release_checkout_hold "$worktree" "$environment"
+  fi
 }
 
 # The reason a launch on <worktree> did not happen, told apart correctly: a
@@ -956,14 +999,27 @@ teardown_stack() { # teardown_stack <slug> <worktree> <environment>
 # worktree is this run's own doing, and saying "the contract refused me" there
 # sends a reader after the wrong defect.
 launch_refusal_reason() { # launch_refusal_reason <what> <worktree> <stderr file>
-  local what=$1 worktree=$2 stderr=$3 code holder
+  local what=$1 worktree=$2 stderr=$3 code holder held_env held_code owner
   code=$(json_error_code "$stderr")
-  holder=$(checkout_holder "$worktree")
-  if [ "$code" = hosted_checkout_lock_held ] && [ -n "$holder" ]; then
-    printf '%s: %s, and an earlier subject of this run still holds the checkout — environment %s, whose teardown was refused with %s' \
-      "$what" "$code" "${holder%%"$HELD_SEP"*}" "${holder#*"$HELD_SEP"}"
-  else
+  if [ "$code" != hosted_checkout_lock_held ]; then
     printf '%s: the contract refused it with %s' "$what" "${code:-no parsable error code}"
+    return 0
+  fi
+  holder=$(checkout_holder "$worktree")
+  held_env=${holder%%"$HELD_SEP"*}
+  held_code=${holder#*"$HELD_SEP"}
+  owner=$(lock_owner_environment "$stderr")
+  if [ -n "$owner" ] && [ "$owner" = "$held_env" ]; then
+    printf '%s: %s, and the lock names environment %s — an earlier subject of this run, whose own teardown was refused with %s' \
+      "$what" "$code" "$owner" "$held_code"
+  elif [ -n "$owner" ]; then
+    printf '%s: %s; the lock names environment %s, which is not an environment this run failed to tear down' \
+      "$what" "$code" "$owner"
+  elif [ -n "$holder" ]; then
+    printf '%s: %s naming no owning environment (an unreadable lock body); the last teardown of ours refused on this worktree was %s, with %s, so it may be the holder' \
+      "$what" "$code" "$held_env" "$held_code"
+  else
+    printf '%s: the contract refused it with %s' "$what" "$code"
   fi
 }
 
@@ -2282,26 +2338,69 @@ with a newline	and a tab"
   fi
 
   # --- a SKIPPED reason names who holds the checkout ----------------------
-  printf '{"ok":false,"error":{"code":"hosted_checkout_lock_held","message":"another stack holds this checkout","suggestion":"repobox stack down"}}\n' \
-    >"$fixtures/lock-held.stderr"
-  local contract_refusal own_refusal
+  #
+  # The refusal itself is the authority on who holds the lock now: the binary
+  # writes the owning environment into the message, and what this run recorded
+  # is only a memory of who held it a moment ago. So the fixtures below cover
+  # three shapes — the lock naming a subject of ours whose teardown was refused,
+  # the lock naming somebody else entirely, and a lock body too damaged to name
+  # anyone — plus the memory being dropped once that environment does tear down.
+  local tick='`'
+  printf '{"ok":false,"error":{"code":"hosted_checkout_lock_held","message":"another hosted Modal launch for environment %sgd-selftest-primary%s already holds the checkout lock for this worktree (/tmp/example.lock). Run %srepobox stack down --environment gd-selftest-primary --force%s to release it.","suggestion":"repobox stack down --force"}}\n' \
+    "$tick" "$tick" "$tick" "$tick" >"$fixtures/lock-held.stderr"
+  printf '{"ok":false,"error":{"code":"hosted_checkout_lock_held","message":"another hosted Modal launch for environment %ssomebody-else%s already holds the checkout lock for this worktree (/tmp/example.lock).","suggestion":"repobox stack down --force"}}\n' \
+    "$tick" "$tick" >"$fixtures/lock-held-other.stderr"
+  printf '{"ok":false,"error":{"code":"hosted_checkout_lock_held","message":"another hosted Modal launch whose owning environment could not be read already holds the checkout lock for this worktree (/tmp/example.lock).","suggestion":"repobox stack down --force"}}\n' \
+    >"$fixtures/lock-held-anonymous.stderr"
+  if [ "$(lock_owner_environment "$fixtures/lock-held.stderr")" = gd-selftest-primary ] &&
+     [ -z "$(lock_owner_environment "$fixtures/lock-held-anonymous.stderr")" ]; then
+    selftest_ok "the owning environment is read out of the refusal the binary writes, and an unreadable lock body names nobody"
+  else
+    selftest_fail "the owning environment was not read correctly out of a hosted_checkout_lock_held refusal"
+  fi
+  local contract_refusal own_refusal other_refusal anonymous_refusal released_refusal
   HELD_CHECKOUTS=()
-  contract_refusal=$(launch_refusal_reason 'could not launch a disposal subject' "$tmp/wt" "$fixtures/lock-held.stderr")
+  contract_refusal=$(launch_refusal_reason 'could not launch a disposal subject' "$tmp/wt" "$fixtures/failed-launch.stderr")
   HELD_CHECKOUTS+=("$tmp/wt${HELD_SEP}gd-selftest-primary${HELD_SEP}stack_not_running")
   own_refusal=$(launch_refusal_reason 'could not launch a disposal subject' "$tmp/wt" "$fixtures/lock-held.stderr")
+  other_refusal=$(launch_refusal_reason 'could not launch a disposal subject' "$tmp/wt" "$fixtures/lock-held-other.stderr")
+  anonymous_refusal=$(launch_refusal_reason 'could not launch a disposal subject' "$tmp/wt" "$fixtures/lock-held-anonymous.stderr")
+  release_checkout_hold "$tmp/wt" gd-selftest-primary
+  released_refusal=$(launch_refusal_reason 'could not launch a disposal subject' "$tmp/wt" "$fixtures/lock-held.stderr")
   HELD_CHECKOUTS=()
+  case "$other_refusal" in
+    *somebody-else*'not an environment this run failed to tear down'*)
+      case "$other_refusal" in
+        *gd-selftest-primary*) selftest_fail "a lock held by another environment was blamed on one of ours" ;;
+        *) selftest_ok "a lock naming an environment this run did not fail to tear down is reported as the lock names it" ;;
+      esac ;;
+    *) printf 'SELFTEST detail: %s\n' "$other_refusal"
+       selftest_fail "a lock held by another environment was not reported as such" ;;
+  esac
+  case "$anonymous_refusal" in
+    *'naming no owning environment'*gd-selftest-primary*'may be the holder'*)
+      selftest_ok "an unreadable lock body is reported as a hedge naming our last refused teardown, not as a fact" ;;
+    *) printf 'SELFTEST detail: %s\n' "$anonymous_refusal"
+       selftest_fail "an unreadable lock body was not reported honestly" ;;
+  esac
+  case "$released_refusal" in
+    *gd-selftest-primary*'earlier subject of this run'*)
+      printf 'SELFTEST detail: %s\n' "$released_refusal"
+      selftest_fail "a hold survived the teardown that released it, so a later refusal was blamed on an environment that had let go" ;;
+    *) selftest_ok "a recorded hold is forgotten once that environment tears down, so a later refusal is not blamed on it" ;;
+  esac
   case "$contract_refusal" in
-    *'the contract refused it with hosted_checkout_lock_held'*)
+    *'the contract refused it with hosted_sandbox_exited'*)
       case "$contract_refusal" in
-        *gd-selftest-primary*) selftest_fail "a refusal with no teardown of ours outstanding blamed one of our own environments" ;;
-        *) selftest_ok "a refusal with no teardown of ours outstanding reads as a contract refusal" ;;
+        *checkout*) selftest_fail "a refusal that was not a lock refusal was reported as one" ;;
+        *) selftest_ok "a refusal that is not about the checkout lock reads as a plain contract refusal naming its code" ;;
       esac ;;
     *) printf 'SELFTEST detail: %s\n' "$contract_refusal"
        selftest_fail "a contract refusal did not name the error code the contract returned" ;;
   esac
   case "$own_refusal" in
-    *'still holds the checkout'*gd-selftest-primary*stack_not_running*)
-      selftest_ok "a refusal after a teardown of ours was refused names the environment that still holds the checkout" ;;
+    *gd-selftest-primary*'earlier subject of this run'*stack_not_running*)
+      selftest_ok "a lock naming a subject of this run whose teardown was refused says so, with both environments' codes" ;;
     *) printf 'SELFTEST detail: %s\n' "$own_refusal"
        selftest_fail "a refusal this run created for itself was reported as a contract refusal" ;;
   esac

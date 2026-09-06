@@ -125,11 +125,17 @@ does that stops being able to tell you the contract is broken. A failed launch l
 refusing with `stack_not_running` is [#250](https://github.com/abhirupghosh/repobox/issues/250), and
 belongs there.
 
-That `NOTE` is also what lets a later `SKIPPED` tell two different failures apart. A launch refused
-with `hosted_checkout_lock_held` while a teardown of ours on the same worktree was refused reads *an
-earlier subject of this run still holds the checkout — environment `<name>`, whose teardown was
-refused with `<code>`*, naming the environment. Every other refusal reads *the contract refused it
-with `<code>`*. The two have different fixes, and the 2026-09-06 run reported the second as the first.
+That `NOTE` is also what lets a later `SKIPPED` tell these failures apart, and the refusal itself is
+the authority on who holds the lock: the binary writes the owning environment into the
+`hosted_checkout_lock_held` message, and what the run remembers is only who held it a moment ago. So
+a lock refusal reads one of three ways — *the lock names environment `<name>` — an earlier subject of
+this run, whose own teardown was refused with `<code>`* when the two agree; *the lock names
+environment `<name>`, which is not an environment this run failed to tear down* when they do not; and
+a hedge naming the run's last refused teardown when the lock body was too damaged to name anyone,
+which the binary reports as such rather than guessing. Anything that is not a lock refusal reads *the
+contract refused it with `<code>`*. A remembered hold is forgotten the moment that same
+`(worktree, environment)` does tear down, so a later refusal is never blamed on an environment that
+has since let go. These have different fixes, and the 2026-09-06 run reported one as another.
 
 Item 6 is the one place a phase performs its own teardown as the thing under test, so it drops the
 registered net once that `stack down` succeeds. Leaving it registered ran `stack down` twice on the
@@ -479,12 +485,14 @@ Verified against `2b941b0` (main at the time of writing) with:
 
 - `bash -n` and `shellcheck scripts/golden-dogfood.sh` clean — the latter is already a CI gate, which
   runs `shellcheck scripts/*.sh`.
-- `--self-test`, 40 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
+- `--self-test`, 44 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
   `command_to_ready_seconds` as `n/a` with its `error.code` beside it, in both the console line and
   metrics.tsv, while only the launch that observed a `200` records a number; a failed launch draining
   the primary's teardown before the next subject touches the worktree and leaving nothing registered
   to run it twice; a `SKIPPED` reason naming the environment that still holds the checkout when a
-  teardown of ours was refused, and reading as a plain contract refusal when none was; all fourteen
+  teardown of ours was refused, reading as the lock names it when the holder is somebody else, hedging
+  when the lock body names nobody, reading as a plain contract refusal when the code is not a lock
+  refusal, and forgetting a remembered hold once that environment tears down; all fourteen
   leak rules firing on their
   fixtures; zero findings on the benign fixture (git SHA, sha256 digest, md5, redaction markers, bare
   environment names, header *prose*, an `integrity sha512-` value and a content-hashed webpack asset);
