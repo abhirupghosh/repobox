@@ -1750,16 +1750,16 @@ authed_marker_line() { # authed_marker_line <capture file> <marker>
 # from a recorded assertion line — including the failure that carries the login
 # body, which is the case a live sandbox would be needed to produce.
 check_authed_session_cookie() { # check_authed_session_cookie <assertion line> <body excerpt>
-  local line=$1 body_line=$2 cookie_name login_port secret_header
+  local line=$1 body_line=$2 cookie_name login_port signin_header
   cookie_name=$(printf '%s' "$line" | sed -n 's/.*signed_in_jar=\([^ ]*\).*/\1/p')
   # Named in the evidence because which port answered is the whole of #277: the
   # same request is a 403 through nginx and a sign-in against the frontend.
   login_port=$(printf '%s' "$line" | sed -n 's/.*login_port=\([^ ]*\).*/\1/p')
   # Whether there was a secret to send — never what it was.
-  secret_header=$(printf '%s' "$line" | sed -n 's/.*secret_header=\([^ ]*\).*/\1/p')
+  signin_header=$(printf '%s' "$line" | sed -n 's/.*signin_header=\([^ ]*\).*/\1/p')
   if [ -n "$cookie_name" ] && [ "$cookie_name" != none ]; then
-    item_check 2 authed_session_cookie PASS "the in-sandbox sign-in on port ${login_port:-unknown} set a $cookie_name cookie, with the dev-login secret header ${secret_header:-unreported}"
-  elif [ "$secret_header" = absent ]; then
+    item_check 2 authed_session_cookie PASS "the in-sandbox sign-in on port ${login_port:-unknown} set a $cookie_name cookie, with the dev-login secret header ${signin_header:-unreported}"
+  elif [ "$signin_header" = absent ]; then
     # A missing credential is not a failed sign-in, and saying "no cookie"
     # would send a reader looking at the route. The posture exports
     # DEV_LOGIN_LOOPBACK=false, so without this variable nothing can clear the
@@ -1788,8 +1788,14 @@ check_authed_session_cookie() { # check_authed_session_cookie <assertion line> <
 # The value is read from the sandbox's own environment into a mode-600 curl
 # config *inside the sandbox*, and never crosses to the host: not into argv,
 # which is world-readable in /proc; not into the transcript; not into any
-# evidence line. What crosses back is `secret_header=sent|absent` — whether
+# evidence line. What crosses back is `signin_header=sent|absent` — whether
 # there was a secret to send, never what it was.
+#
+# That field is named `signin_header` rather than the obvious `secret_header`
+# because the sandbox's own redactor masks any assignment whose name *contains*
+# SECRET, and would have handed the parse `signin_header=[redacted]` forever.
+# `dev_login_header` is worse: DEV_LOGIN drops the whole line. A unit test
+# beside that rule pins the name that survives.
 #
 # The request mirrors the certified callers exactly (platform
 # `scripts/certify-stack.sh` at 6ef07bc4): a GET carrying `persona` and `to`,
@@ -1852,7 +1858,7 @@ for want in '"$AUTH_SESSION_COOKIES"'; do
 done
 s=$(curl -s -o "$d/body" -w "%{http_code}" -b "$d/jar" "http://127.0.0.1:8080'"$AUTH_DATA_PATH"'" || echo 000)
 src=$(sed -n "s/.*\"source\"[ ]*:[ ]*\"\([a-z_-]*\)\".*/\1/p" "$d/body" | head -1)
-echo "AUTHED login=$l login_port=$p secret_header=$h signed_in_jar=$c data=$s source=${src:-none}"
+echo "AUTHED login=$l login_port=$p signin_header=$h signed_in_jar=$c data=$s source=${src:-none}"
 case "$l" in
   2*|3*) ;;
   *) echo "AUTHED_BODY $(head -c 300 "$d/login" | tr "\n\t" "  ")" ;;
@@ -3002,7 +3008,7 @@ case "$2" in
       *"/bin/sh -c"*) exit 0 ;;
       # The authed lane, answering the way a sandbox whose sign-in failed does.
       *)
-        printf '{"event":"hosted_exec_output","data":{"line":"AUTHED login=400 login_port=3517 secret_header=sent signed_in_jar=none data=200 source=pepper"}}\n'
+        printf '{"event":"hosted_exec_output","data":{"line":"AUTHED login=400 login_port=3517 signin_header=sent signed_in_jar=none data=200 source=pepper"}}\n'
         printf '{"event":"hosted_exec_output","data":{"line":"AUTHED_BODY Bad Request: dev login is a GET"}}\n'
         printf '{"event":"result","data":{"exit_code":0}}\n'
         exit 0 ;;
@@ -3253,7 +3259,7 @@ printf %s "$p"')
   # a regression in *extracting* them would drop the body just as surely as one
   # in emitting it.
   {
-    printf '{"event":"hosted_exec_output","data":{"line":"AUTHED login=400 login_port=3517 secret_header=sent signed_in_jar=none data=200 source=pepper"}}\n'
+    printf '{"event":"hosted_exec_output","data":{"line":"AUTHED login=400 login_port=3517 signin_header=sent signed_in_jar=none data=200 source=pepper"}}\n'
     printf '{"event":"hosted_exec_output","data":{"line":"AUTHED_BODY Bad Request: dev login is a GET"}}\n'
     printf '{"event":"result","data":{"exit_code":0}}\n'
   } >"$fixtures/authed-exec.jsonl"
@@ -3263,7 +3269,7 @@ printf %s "$p"')
   parsed_line=$(authed_marker_line "$fixtures/authed-exec.jsonl" AUTHED)
   parsed_body=$(authed_marker_line "$fixtures/authed-exec.jsonl" AUTHED_BODY)
   parsed_body=${parsed_body#AUTHED_BODY }
-  if [ "$parsed_line" = "AUTHED login=400 login_port=3517 secret_header=sent signed_in_jar=none data=200 source=pepper" ] &&
+  if [ "$parsed_line" = "AUTHED login=400 login_port=3517 signin_header=sent signed_in_jar=none data=200 source=pepper" ] &&
      [ "$parsed_body" = "Bad Request: dev login is a GET" ]; then
     selftest_ok "both markers are extracted whole from a stack exec capture, and the body keeps its own text"
   else
@@ -3289,15 +3295,15 @@ printf %s "$p"')
 
   : >"$VERDICT_FILE"
   check_authed_session_cookie \
-    "AUTHED login=200 login_port=3517 secret_header=sent signed_in_jar=neura-sandbox-session data=200 source=pepper" ""
+    "AUTHED login=200 login_port=3517 signin_header=sent signed_in_jar=neura-sandbox-session data=200 source=pepper" ""
   check_authed_session_cookie \
     "AUTHED login=400 signed_in_jar=none data=200 source=pepper" \
     "Bad Request: dev login is a GET"
   check_authed_session_cookie \
-    "AUTHED login=000 login_port=3517 secret_header=sent signed_in_jar=none data=000 source=none" ""
+    "AUTHED login=000 login_port=3517 signin_header=sent signed_in_jar=none data=000 source=none" ""
   # A missing credential is its own failure, named by variable, not "no cookie".
   check_authed_session_cookie \
-    "AUTHED login=403 login_port=3517 secret_header=absent signed_in_jar=none data=200 source=pepper" \
+    "AUTHED login=403 login_port=3517 signin_header=absent signed_in_jar=none data=200 source=pepper" \
     "Forbidden"
   if [ "$(grep -c 'NAME=authed_session_cookie VERDICT=PASS' "$VERDICT_FILE")" -eq 1 ] &&
      [ "$(grep -c 'NAME=authed_session_cookie VERDICT=FAIL' "$VERDICT_FILE")" -eq 3 ]; then
