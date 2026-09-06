@@ -352,17 +352,24 @@ that answered for some other environment cannot aim the request at the wrong san
 `stack logs --follow` has no call deadline by contract, so the interrupt is the gate's to send, and
 GNU `timeout` answers **124** whenever it had to signal at all — not only when the child ignored the
 signal. 124 is therefore the ordinary exit for a clean shutdown, and the closing event is what tells
-the two apart: the sub-check passes on 124 when the stream ends with `hosted_log_eof`,
-`reason: interrupted` and `stream_errors: 0`, and fails on a 124 with no such event, which is the
-real ignored-SIGINT defect. Surviving lines are counted *inside* the event payload, because the whole
-tail arrives as a single `hosted_log` whose `line` carries every line at once, so one event is not
-one line ([#256](https://github.com/abhirupghosh/repobox/issues/256)).
+the two apart. `hosted_log_eof` is required **however the stream ended**: missing at 124 it is the
+real ignored-SIGINT defect, missing at 0 it is a stream that stopped without saying it had, and
+`stream_errors` must be `0` at either exit, because a stream that lost data did not deliver what it
+claims to have delivered. Only then are surviving lines counted, *inside* the event payload — the
+whole tail arrives as a single `hosted_log` whose `line` carries every line at once, so one event is
+not one line ([#256](https://github.com/abhirupghosh/repobox/issues/256)) — and blank lines do not
+count, since an empty payload splits into exactly one of them and would otherwise pass this check on
+a stream that said nothing at all.
 
-The in-sandbox authed lane reports its result as `session_cookie_present=yes|no`. The obvious
-spelling, `cookie=yes`, is masked to `cookie=[redacted]` by repobox's own redactor — `cookie` is one
-of its credential introducers — so the check could never observe its own success, and run B failed
-`authed_session_cookie` on a sign-in that had worked. The benign leak fixture carries the new marker,
-so a future rule that would mask it fails the self-test rather than the run.
+The in-sandbox authed lane reports its result as `signed_in_jar=yes|no`. The obvious spelling,
+`cookie=yes`, is masked to `cookie=[redacted]` by repobox's own redactor, so the check could never
+observe its own success and run B failed `authed_session_cookie` on a sign-in that had worked — and
+so is `session_cookie_present=yes`, because `name_is_secret_ish` drops any name *containing* `COOKIE`
+or `SESSION`, not only the exact introducer names. `signed_in_jar` carries neither. The binding proof
+is a unit test beside that rule in `crates/repobox-runtime-modal/src/sidecar.rs`
+(`the_golden_dogfood_authed_marker_survives_redaction`), because the gate's own fixtures exercise the
+gate's *mirror* of those rules and cannot see a change in the production redactor; the benign leak
+fixture carries the marker too, which keeps the gate's own scanner honest about it.
 
 ---
 
@@ -546,7 +553,7 @@ Verified against `2b941b0` (main at the time of writing) with:
 
 - `bash -n` and `shellcheck scripts/golden-dogfood.sh` clean — the latter is already a CI gate, which
   runs `shellcheck scripts/*.sh`.
-- `--self-test`, 52 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
+- `--self-test`, 54 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
   `command_to_ready_seconds` as `n/a` with its `error.code` beside it, in both the console line and
   metrics.tsv, while only the launch that observed a `200` records a number; a failed launch draining
   the primary's teardown before the next subject touches the worktree and leaving nothing registered
@@ -558,8 +565,9 @@ Verified against `2b941b0` (main at the time of writing) with:
   one-shot envelope and a JSONL stream both parsed, and an error code read out of either shape; an
   unreadable sandbox id classified as unreadable rather than as a match or as crosstalk; a `--follow`
   that exited 124 having closed with `hosted_log_eof reason: interrupted` passing while one that
-  exited 124 with no such event fails as an ignored SIGINT, and the surviving-line count read inside
-  the event payload; all fourteen
+  exited 124 with no such event fails as an ignored SIGINT; an exit 0 with no closing event, a closing
+  event reporting `stream_errors`, and a payload carrying no diagnostic line at all each failing
+  distinguishably; and the surviving-line count read inside the event payload; all fourteen
   leak rules firing on their
   fixtures; zero findings on the benign fixture (git SHA, sha256 digest, md5, redaction markers, bare
   environment names, header *prose*, an `integrity sha512-` value and a content-hashed webpack asset);
