@@ -99,6 +99,26 @@ AUTH_LOGIN_QUERY='persona=default&to=/tickets'
 # describes. Either name proves a sign-in happened; the evidence says which one
 # was found, because they mean different postures.
 AUTH_SESSION_COOKIES='neura-sandbox-session wos-session'
+# The frontend's own port inside the sandbox, which is where the sign-in goes.
+#
+# The certified supervisor starts Next with `next start -p 3517 --hostname
+# 127.0.0.1` and exports no port variable — 3517 is written into
+# `modal_neura_start.sh` in nine places — and both certified callers default
+# to that same port through an override of their own:
+# `${CERTIFY_FE_PORT:-3517}` in certify-stack.sh, `${SMOKE_FE_PORT:-3517}` in
+# branch_smoke.sh. This mirrors them: 3517 by default, and `FE_PORT` honoured
+# inside the sandbox if the supervisor ever starts exporting one.
+#
+# `--auth-frontend-port` beats both. An operator reaching for the flag is
+# correcting something, and a sandbox value that is stale or malformed is
+# exactly what they would be correcting — so the flag wins, and a `FE_PORT`
+# that is not a TCP port is ignored rather than sent, since the gate validates
+# its own flag and would otherwise trust the sandbox's more than the operator's.
+AUTH_FRONTEND_PORT=3517
+# Whether `--auth-frontend-port` was given. An explicit operator override beats
+# whatever the sandbox says, which is the same precedence repobox's own resolver
+# uses: flag, then environment, then a derived default.
+AUTH_FRONTEND_PORT_EXPLICIT=0
 AUTH_DATA_PATH=/api/work-items
 AUTH_EXPECT_SOURCE=pepper
 LAUNCH_IF_NEEDED=0
@@ -156,6 +176,11 @@ OPTIONS:
   --auth-expect-source NAME  Default pepper
   --launch-if-needed         Let a phase that requires a live primary stack
                              launch one when run alone.
+  --auth-frontend-port N     The frontend's own port inside the sandbox, where
+                             the sign-in goes; nginx on 8080 sets
+                             X-Forwarded-Proto https, which the route's loopback
+                             bypass refuses (default 3517, as the certified
+                             callers use).
   --require-pass             Treat a SKIPPED item as a failed run (exit 1). A
                              skip is an unproven claim, so an orchestrator that
                              wants "green means proven" passes this.
@@ -240,6 +265,8 @@ parse_args() {
       --auth-data-path=*) AUTH_DATA_PATH=${1#*=}; shift ;;
       --auth-expect-source) need_value "$1" "$#"; AUTH_EXPECT_SOURCE=$2; shift 2 ;;
       --auth-expect-source=*) AUTH_EXPECT_SOURCE=${1#*=}; shift ;;
+      --auth-frontend-port) need_value "$1" "$#"; AUTH_FRONTEND_PORT=$2; AUTH_FRONTEND_PORT_EXPLICIT=1; shift 2 ;;
+      --auth-frontend-port=*) AUTH_FRONTEND_PORT=${1#*=}; AUTH_FRONTEND_PORT_EXPLICIT=1; shift ;;
       --launch-if-needed) LAUNCH_IF_NEEDED=1; shift ;;
       --require-pass) REQUIRE_PASS=1; shift ;;
       -h|--help) usage; exit 0 ;;
@@ -881,6 +908,11 @@ preflight_common() {
     auto|host|sandbox|off) ;;
     *) die "--auth-mode must be auto, host, sandbox or off" ;;
   esac
+
+  if ! printf '%s' "$AUTH_FRONTEND_PORT" | grep -Eq '^[0-9]{1,5}$' ||
+    [ "$AUTH_FRONTEND_PORT" -lt 1 ] || [ "$AUTH_FRONTEND_PORT" -gt 65535 ]; then
+    die "--auth-frontend-port must be a TCP port between 1 and 65535 (got: $AUTH_FRONTEND_PORT)"
+  fi
 
   if [ -z "$RESULTS_DIR" ]; then
     RESULTS_DIR="$PWD/golden-dogfood-$(utc_stamp)"
@@ -1718,10 +1750,13 @@ authed_marker_line() { # authed_marker_line <capture file> <marker>
 # from a recorded assertion line — including the failure that carries the login
 # body, which is the case a live sandbox would be needed to produce.
 check_authed_session_cookie() { # check_authed_session_cookie <assertion line> <body excerpt>
-  local line=$1 body_line=$2 cookie_name
+  local line=$1 body_line=$2 cookie_name login_port
   cookie_name=$(printf '%s' "$line" | sed -n 's/.*signed_in_jar=\([^ ]*\).*/\1/p')
+  # Named in the evidence because which port answered is the whole of #277: the
+  # same request is a 403 through nginx and a sign-in against the frontend.
+  login_port=$(printf '%s' "$line" | sed -n 's/.*login_port=\([^ ]*\).*/\1/p')
   if [ -n "$cookie_name" ] && [ "$cookie_name" != none ]; then
-    item_check 2 authed_session_cookie PASS "the in-sandbox sign-in set a $cookie_name cookie"
+    item_check 2 authed_session_cookie PASS "the in-sandbox sign-in on port ${login_port:-unknown} set a $cookie_name cookie"
   else
     item_check 2 authed_session_cookie FAIL "the jar carries none of: $AUTH_SESSION_COOKIES — $line${body_line:+; body: $body_line}"
   fi
@@ -1736,7 +1771,20 @@ check_authed_session_cookie() { # check_authed_session_cookie <assertion line> <
 # The request mirrors the certified callers exactly (platform
 # `scripts/certify-stack.sh` at 6ef07bc4): a GET carrying `persona` and `to`,
 # `-L` to follow the redirect that sets the cookie, and the jar both read and
-# written. What this used to send — a POST, no query string, no redirect
+# written — *to the frontend's own port*, which is what they target and what
+# this used to get wrong.
+#
+# Through nginx on 8080 the sign-in is refused 403 and the E2E branch never
+# runs. The proxy sets `X-Forwarded-Proto https` unconditionally
+# (modal_neura_start.sh), and the route's `loopbackBypassAllowed` returns
+# false the moment that header says https — before it ever looks at the host
+# (neura-frontend src/app/api/dev/login/route.ts). The
+# `NEURA_SANDBOX_E2E_AUTH` branch sits *after* that check, so no posture can
+# rescue a request the loopback test has already rejected (#277).
+#
+# The data round trip stays on 8080 on purpose: that is the surface the gateway
+# actually serves, and a cookie is scoped to a host, not a port, so the jar the
+# sign-in filled is sent there unchanged. What this used to send — a POST, no query string, no redirect
 # follow, one secret header the route does not read — is not a request that
 # route answers, and it reported `login=400 signed_in_jar=no` on every run
 # while the read that followed passed (#270).
@@ -1750,8 +1798,17 @@ sandbox_authed_script() {
 command -v curl >/dev/null 2>&1 || { echo "AUTHED unavailable=curl"; exit 0; }
 d=$(mktemp -d); trap "rm -rf $d" EXIT
 umask 077
+# --- port resolution ---
+p='"$AUTH_FRONTEND_PORT"'
+if [ '"$AUTH_FRONTEND_PORT_EXPLICIT"' -eq 0 ]; then
+  case "${FE_PORT:-}" in
+    "" | *[!0-9]*) ;;
+    *) if [ "$FE_PORT" -ge 1 ] && [ "$FE_PORT" -le 65535 ]; then p=$FE_PORT; fi ;;
+  esac
+fi
+# --- end port resolution ---
 l=$(curl -sS -c "$d/jar" -b "$d/jar" -L -o "$d/login" -w "%{http_code}" --max-time 20 \
-  "http://127.0.0.1:8080'"$AUTH_LOGIN_PATH"'?'"$AUTH_LOGIN_QUERY"'" || echo 000)
+  "http://127.0.0.1:$p'"$AUTH_LOGIN_PATH"'?'"$AUTH_LOGIN_QUERY"'" || echo 000)
 c=none
 for want in '"$AUTH_SESSION_COOKIES"'; do
   if awk -F"\t" -v want="$want" \
@@ -1762,7 +1819,7 @@ for want in '"$AUTH_SESSION_COOKIES"'; do
 done
 s=$(curl -s -o "$d/body" -w "%{http_code}" -b "$d/jar" "http://127.0.0.1:8080'"$AUTH_DATA_PATH"'" || echo 000)
 src=$(sed -n "s/.*\"source\"[ ]*:[ ]*\"\([a-z_-]*\)\".*/\1/p" "$d/body" | head -1)
-echo "AUTHED login=$l signed_in_jar=$c data=$s source=${src:-none}"
+echo "AUTHED login=$l login_port=$p signed_in_jar=$c data=$s source=${src:-none}"
 case "$l" in
   2*|3*) ;;
   *) echo "AUTHED_BODY $(head -c 300 "$d/login" | tr "\n\t" "  ")" ;;
@@ -2912,7 +2969,7 @@ case "$2" in
       *"/bin/sh -c"*) exit 0 ;;
       # The authed lane, answering the way a sandbox whose sign-in failed does.
       *)
-        printf '{"event":"hosted_exec_output","data":{"line":"AUTHED login=400 signed_in_jar=none data=200 source=pepper"}}\n'
+        printf '{"event":"hosted_exec_output","data":{"line":"AUTHED login=400 login_port=3517 signed_in_jar=none data=200 source=pepper"}}\n'
         printf '{"event":"hosted_exec_output","data":{"line":"AUTHED_BODY Bad Request: dev login is a GET"}}\n'
         printf '{"event":"result","data":{"exit_code":0}}\n'
         exit 0 ;;
@@ -2955,9 +3012,9 @@ RECORDER
     --env-prefix gd-selftest --results-dir "$tmp/fallback/authed" \
     --binary "$tmp/fallback/recorder" "$tmp/fallback/wt" \
     >"$tmp/fallback/authed.txt" 2>&1 || true
-  if grep -q 'NAME=authed_session_cookie VERDICT=FAIL EVIDENCE=.*body: Bad Request: dev login is a GET' \
+  if grep -q 'NAME=authed_session_cookie VERDICT=FAIL EVIDENCE=.*login_port=3517.*body: Bad Request: dev login is a GET' \
     "$tmp/fallback/authed.txt"; then
-    selftest_ok "a failed in-sandbox sign-in carries its response body from the exec capture into the verdict, end to end"
+    selftest_ok "a failed in-sandbox sign-in carries its port and its response body from the exec capture into the verdict, end to end"
   else
     printf 'SELFTEST detail:\n'; grep 'authed_' "$tmp/fallback/authed.txt" | sed 's/^/  /'
     selftest_fail "the failed sign-in's body did not reach the verdict through the real lane"
@@ -3020,6 +3077,76 @@ RECORDER
       selftest_ok "the in-sandbox sign-in sends no POST and no dev-login secret, which loopback does not need and platform never reads" ;;
   esac
 
+  # --- and it signs in on the frontend's port, not through nginx -----------
+  #
+  # #277: the same request is a 403 through nginx on 8080 and a sign-in against
+  # the frontend. The proxy sets `X-Forwarded-Proto https` unconditionally and
+  # the route's loopback bypass refuses on that header alone, before it looks at
+  # the host — so the E2E branch, which sits after that check, never runs. The
+  # data round trip stays on 8080 deliberately: that is the surface the gateway
+  # serves, and a cookie is scoped to a host, not a port.
+  local login_line data_line
+  login_line=$(printf '%s' "$sandbox_script" | grep -n "$AUTH_LOGIN_PATH" | head -1)
+  data_line=$(printf '%s' "$sandbox_script" | grep -n "$AUTH_DATA_PATH" | head -1)
+  # The pattern names the sandbox script's own variable; this shell must not
+  # expand it, because it is text being searched for.
+  # shellcheck disable=SC2016
+  case "$login_line" in
+    *':$p'*) selftest_ok "the sign-in goes to the frontend port the script resolved, not to a literal" ;;
+    *) printf 'SELFTEST detail: %s\n' "$login_line"
+       selftest_fail "the sign-in does not use the resolved frontend port" ;;
+  esac
+  case "$login_line" in
+    *:8080*) selftest_fail "the sign-in still goes through nginx on 8080, which answers it 403" ;;
+    *) selftest_ok "the sign-in does not go through nginx, whose X-Forwarded-Proto the loopback bypass refuses" ;;
+  esac
+  case "$data_line" in
+    *:8080*) selftest_ok "the data round trip still goes through the gateway on 8080, which is the surface it proves" ;;
+    *) printf 'SELFTEST detail: %s\n' "$data_line"
+       selftest_fail "the data round trip moved off the gateway" ;;
+  esac
+  # The resolution block is executed rather than read: it is the one piece of
+  # the sandbox script whose behaviour, not just its text, decides which port
+  # the sign-in reaches, and precedence bugs do not show up in a substring.
+  local resolve
+  resolve=$(printf '%s' "$sandbox_script" |
+    sed -n '/^# --- port resolution ---$/,/^# --- end port resolution ---$/p')
+  if [ -z "$resolve" ]; then
+    selftest_fail "the sandbox script carries no port resolution block to exercise"
+  else
+    local got_default got_env got_bad
+    got_default=$(FE_PORT='' sh -c "$resolve"'
+printf %s "$p"')
+    got_env=$(FE_PORT=4001 sh -c "$resolve"'
+printf %s "$p"')
+    got_bad=$(FE_PORT=not-a-port sh -c "$resolve"'
+printf %s "$p"')
+    if [ "$got_default" = "$AUTH_FRONTEND_PORT" ] && [ "$got_env" = 4001 ] &&
+       [ "$got_bad" = "$AUTH_FRONTEND_PORT" ]; then
+      selftest_ok "the port is FE_PORT when the sandbox exports a usable one, $AUTH_FRONTEND_PORT otherwise, and a malformed FE_PORT is ignored rather than sent"
+    else
+      printf 'SELFTEST detail: default=%s env=%s malformed=%s\n' "$got_default" "$got_env" "$got_bad"
+      selftest_fail "the frontend port is not resolved the way the certified callers derive theirs"
+    fi
+    # And an explicit --auth-frontend-port beats whatever the sandbox says.
+    local explicit_script explicit_resolve got_explicit
+    explicit_script=$(AUTH_FRONTEND_PORT=4999 AUTH_FRONTEND_PORT_EXPLICIT=1 sandbox_authed_script)
+    explicit_resolve=$(printf '%s' "$explicit_script" |
+      sed -n '/^# --- port resolution ---$/,/^# --- end port resolution ---$/p')
+    got_explicit=$(FE_PORT=4001 sh -c "$explicit_resolve"'
+printf %s "$p"')
+    if [ "$got_explicit" = 4999 ]; then
+      selftest_ok "an explicit --auth-frontend-port beats a FE_PORT the sandbox exports, because an operator reaching for the flag is correcting something"
+    else
+      printf 'SELFTEST detail: explicit gave %s\n' "$got_explicit"
+      selftest_fail "the sandbox's FE_PORT overrode the operator's --auth-frontend-port"
+    fi
+  fi
+  case "$sandbox_script" in
+    *"login_port=\$p"*) selftest_ok "the assertion line carries the port it signed in on, so the evidence can name it" ;;
+    *) selftest_fail "the assertion line does not report which port answered" ;;
+  esac
+
   # --- and a failed sign-in keeps the body that says why -------------------
   #
   # The 400 in runs B and C went to /dev/null, so the one response that could
@@ -3031,7 +3158,7 @@ RECORDER
   # a regression in *extracting* them would drop the body just as surely as one
   # in emitting it.
   {
-    printf '{"event":"hosted_exec_output","data":{"line":"AUTHED login=400 signed_in_jar=none data=200 source=pepper"}}\n'
+    printf '{"event":"hosted_exec_output","data":{"line":"AUTHED login=400 login_port=3517 signed_in_jar=none data=200 source=pepper"}}\n'
     printf '{"event":"hosted_exec_output","data":{"line":"AUTHED_BODY Bad Request: dev login is a GET"}}\n'
     printf '{"event":"result","data":{"exit_code":0}}\n'
   } >"$fixtures/authed-exec.jsonl"
@@ -3041,7 +3168,7 @@ RECORDER
   parsed_line=$(authed_marker_line "$fixtures/authed-exec.jsonl" AUTHED)
   parsed_body=$(authed_marker_line "$fixtures/authed-exec.jsonl" AUTHED_BODY)
   parsed_body=${parsed_body#AUTHED_BODY }
-  if [ "$parsed_line" = "AUTHED login=400 signed_in_jar=none data=200 source=pepper" ] &&
+  if [ "$parsed_line" = "AUTHED login=400 login_port=3517 signed_in_jar=none data=200 source=pepper" ] &&
      [ "$parsed_body" = "Bad Request: dev login is a GET" ]; then
     selftest_ok "both markers are extracted whole from a stack exec capture, and the body keeps its own text"
   else
@@ -3067,12 +3194,12 @@ RECORDER
 
   : >"$VERDICT_FILE"
   check_authed_session_cookie \
-    "AUTHED login=200 signed_in_jar=neura-sandbox-session data=200 source=pepper" ""
+    "AUTHED login=200 login_port=3517 signed_in_jar=neura-sandbox-session data=200 source=pepper" ""
   check_authed_session_cookie \
     "AUTHED login=400 signed_in_jar=none data=200 source=pepper" \
     "Bad Request: dev login is a GET"
   check_authed_session_cookie \
-    "AUTHED login=000 signed_in_jar=none data=000 source=none" ""
+    "AUTHED login=000 login_port=3517 signed_in_jar=none data=000 source=none" ""
   if [ "$(grep -c 'NAME=authed_session_cookie VERDICT=PASS' "$VERDICT_FILE")" -eq 1 ] &&
      [ "$(grep -c 'NAME=authed_session_cookie VERDICT=FAIL' "$VERDICT_FILE")" -eq 2 ]; then
     selftest_ok "a jar carrying the certified cookie passes, and one carrying none fails"
@@ -3091,8 +3218,8 @@ RECORDER
   else
     selftest_fail "the evidence carries an empty body clause when there is no body"
   fi
-  if grep -q 'NAME=authed_session_cookie VERDICT=PASS EVIDENCE=.*neura-sandbox-session' "$VERDICT_FILE"; then
-    selftest_ok "the passing evidence names which cookie was found, because the two names mean different postures"
+  if grep -q 'NAME=authed_session_cookie VERDICT=PASS EVIDENCE=.*on port 3517.*neura-sandbox-session' "$VERDICT_FILE"; then
+    selftest_ok "the passing evidence names the port it signed in on and which cookie it found, because both decide what the run proved"
   else
     selftest_fail "the passing evidence does not name the cookie it found"
   fi
@@ -3326,6 +3453,8 @@ RECORDER
 --env-prefix gd-selftest --phase 99 %WT%|an unknown --phase token
 --env-prefix gd-selftest --phase|a --phase with no value
 --env-prefix gd-selftest --prune-older-than always %WT%|a --prune-older-than that is not a duration
+--env-prefix gd-selftest --auth-frontend-port 0 %WT%|a --auth-frontend-port outside the TCP range
+--env-prefix gd-selftest --auth-frontend-port nginx %WT%|a --auth-frontend-port that is not a number
 --env-prefix gd-selftest --binary /tmp %WT%|a --binary that is a directory, not a file
 --env-prefix gd-selftest %WT% %WT%|the same worktree named twice
 --env-prefix gd-selftest %TMP%|a worktree with no repobox.workspace.yml

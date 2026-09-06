@@ -6,6 +6,20 @@ All notable changes to Repobox will be documented here.
 
 ### Fixed
 
+- `scripts/golden-dogfood.sh` sends item 2's in-sandbox sign-in to the
+  frontend's own port rather than through nginx on 8080. The proxy sets
+  `X-Forwarded-Proto https` unconditionally and the route's
+  `loopbackBypassAllowed` returns false on that header alone, before it looks at
+  the host, so the `NEURA_SANDBOX_E2E_AUTH` branch — which sits after that
+  check — never ran: run D recorded `login=403 signed_in_jar=none`, body
+  `Forbidden`, as the only failing sub-check of eight. The port is resolved the
+  way the certified callers resolve theirs (`FE_PORT` if the sandbox exports
+  one, else 3517, which `certify-stack.sh` and `branch_smoke.sh` default to and
+  the supervisor hard-codes into `next start -p 3517`), `--auth-frontend-port`
+  overrides it, and the evidence names the port that answered. The data round
+  trip stays on 8080, which is the surface the gateway serves.
+  `--auth-frontend-port` takes precedence over both, and a `FE_PORT` that is not
+  a TCP port is ignored rather than sent. (#277)
 - `scripts/golden-dogfood.sh` signs in the way platform's certified callers do:
   a GET of `/api/dev/login?persona=default&to=/tickets`, following the redirect
   that sets the cookie, with the jar read and written. The supervisor patches
