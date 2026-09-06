@@ -29,6 +29,26 @@ All notable changes to Repobox will be documented here.
   path the gate uses; when it refuses, the gate says so in a `NOTE` and
   continues. (#253)
 
+- `stack list --remote` and `stack prune` are gated per provider. With Modal
+  credentials present by name and no Xata key, the listing reports the hosted
+  Modal sandboxes recorded on this machine and `stack prune` performs the
+  hosted TTL reap; each names the absent surface — and the variables that
+  would have reached it — in the additive `providers` / `skipped_providers`
+  keys, and exits 0. The reverse posture runs the Xata half alone. Only a
+  posture carrying **neither** credential refuses, with `xata_api_key_missing`
+  and exit 4 as before. Previously either command refused outright on a
+  Modal-only posture and reported nothing at all, which made the
+  golden-dogfood teardown proof unexecutable under the posture the same
+  runbook prescribes ([#252]).
+
+  A per-provider skip never widens what the other provider reaps: `stack
+  prune`'s Xata half selects from the same `--older-than` over the same
+  targets under every posture, and every blast-radius guard on it is
+  unchanged. A skipped half is reported `null` with `xata_unavailable`, never
+  as a zero.
+
+[#252]: https://github.com/abhirupghosh/repobox/issues/252
+
 ## [0.3.0] - 2026-08-31
 
 ### Added
