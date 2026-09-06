@@ -88,6 +88,17 @@ STATE_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/repobox"
 ADOPTION_DOC=""
 AUTH_MODE=auto
 AUTH_LOGIN_PATH=/api/dev/login
+# The certified callers' query string, verbatim: platform
+# `scripts/certify-stack.sh` signs in with
+# `curl -c jar -b jar -L ".../api/dev/login?persona=default&to=/tickets"`. The
+# route reads both parameters, and `to` is where the redirect that sets the
+# cookie points.
+AUTH_LOGIN_QUERY='persona=default&to=/tickets'
+# The cookie the sign-in must set, in the certified sandbox posture
+# (`NEURA_SANDBOX_E2E_AUTH=1`) and in the non-E2E posture the runbook also
+# describes. Either name proves a sign-in happened; the evidence says which one
+# was found, because they mean different postures.
+AUTH_SESSION_COOKIES='neura-sandbox-session wos-session'
 AUTH_DATA_PATH=/api/work-items
 AUTH_EXPECT_SOURCE=pepper
 LAUNCH_IF_NEEDED=0
@@ -1562,6 +1573,28 @@ follow_supervisor_log() { # follow_supervisor_log <slug>
 
 AUTH_TMP=""
 
+# The session cookie a jar carries, or nothing. A Netscape cookie jar puts the
+# name in the sixth tab-separated field, so a substring match over the whole
+# file would also fire on a *path*, a domain or a value that happened to
+# contain the name — this reads the field.
+#
+# Both names are accepted because they mean different postures, and the caller
+# reports which one it got: `neura-sandbox-session` is what the certified
+# sandbox sets under NEURA_SANDBOX_E2E_AUTH=1, `wos-session` is the real
+# WorkOS session of a non-E2E posture.
+session_cookie_in_jar() { # session_cookie_in_jar <jar file>
+  local jar=$1 want found
+  [ -f "$jar" ] || return 0
+  for want in $AUTH_SESSION_COOKIES; do
+    found=$(awk -F'\t' -v want="$want" '$6 == want { print $6; exit }' "$jar" 2>/dev/null || true)
+    if [ -n "$found" ]; then
+      printf '%s' "$found"
+      return 0
+    fi
+  done
+}
+
+
 authed_round_trip() { # authed_round_trip <gateway>
   local gateway=$1 lane=$AUTH_MODE
 
@@ -1591,7 +1624,7 @@ authed_round_trip() { # authed_round_trip <gateway>
 }
 
 authed_round_trip_host() { # authed_round_trip_host <gateway>
-  local gateway=$1 config jar body login_code data_code source
+  local gateway=$1 config jar body login_body cookie_name login_code data_code source
   if [ -z "$gateway" ]; then
     item_check 2 authed_round_trip SKIPPED "no gateway URL to sign in against"
     return 0
@@ -1615,25 +1648,38 @@ authed_round_trip_host() { # authed_round_trip_host <gateway>
   # tool call is a fresh shell and argv is world-readable in /proc.
   ( umask 077; printf 'header = "x-dev-login-secret: %s"\n' "$DEV_LOGIN_SECRET" >"$config" )
 
+  # The certified callers' request, with the secret header kept because this
+  # lane is not loopback: a GET carrying `persona` and `to`, following the
+  # redirect that sets the cookie, with the jar both read and written. A POST
+  # with no query string — what this used to send — is not the request the
+  # route answers (#270).
+  #
+  # The login body is captured rather than discarded: a non-2xx here is the one
+  # response whose body says why, and `--output /dev/null` threw it away. It
+  # lands in the results directory with every other child's output, which is
+  # where the leak scanner looks; the console line carries the status only.
+  login_body="$RESULTS_DIR/capture/authed-login.body"
   login_code=$(curl --config "$config" --silent --show-error --max-time 30 \
-    --request POST --cookie-jar "$jar" --output /dev/null \
-    --write-out '%{http_code}' "${gateway%/}$AUTH_LOGIN_PATH" 2>/dev/null) || true
+    --cookie-jar "$jar" --cookie "$jar" --location --output "$login_body" \
+    --write-out '%{http_code}' \
+    "${gateway%/}$AUTH_LOGIN_PATH?$AUTH_LOGIN_QUERY" 2>/dev/null) || true
   login_code=${login_code:-000}
   rm -f "$config"
 
   # Exactly three digits, compared as a number. A prefix glob on a status that
   # curl may have written twice reads `200000` as a 2xx.
   if printf '%s' "$login_code" | grep -Eq '^[23][0-9]{2}$'; then
-    item_check 2 authed_signin PASS "POST $AUTH_LOGIN_PATH answered $login_code"
+    item_check 2 authed_signin PASS "GET $AUTH_LOGIN_PATH?$AUTH_LOGIN_QUERY answered $login_code"
   else
-    item_check 2 authed_signin FAIL "POST $AUTH_LOGIN_PATH answered $login_code"
+    item_check 2 authed_signin FAIL "GET $AUTH_LOGIN_PATH?$AUTH_LOGIN_QUERY answered $login_code; the response body is in capture/authed-login.body"
     return 0
   fi
 
-  if [ -f "$jar" ] && grep -q 'wos-session' "$jar"; then
-    item_check 2 authed_session_cookie PASS "the sign-in set a wos-session cookie"
+  cookie_name=$(session_cookie_in_jar "$jar")
+  if [ -n "$cookie_name" ]; then
+    item_check 2 authed_session_cookie PASS "the sign-in set a $cookie_name cookie"
   else
-    item_check 2 authed_session_cookie FAIL "no wos-session cookie in the jar; the read below would prove only the E2E auth bypass"
+    item_check 2 authed_session_cookie FAIL "the jar carries none of: $AUTH_SESSION_COOKIES; the read below would prove only the E2E auth bypass"
   fi
 
   data_code=$(curl --silent --show-error --max-time 30 --cookie "$jar" \
@@ -1648,29 +1694,56 @@ authed_round_trip_host() { # authed_round_trip_host <gateway>
   fi
 }
 
+# The in-sandbox sign-in, as text, so the self-test can parse and read the
+# request it will send without needing a sandbox to send it from.
+# Runs entirely inside the sandbox. This is loopback, where the route's
+# `loopbackBypassAllowed` is true and no secret is needed — `x-dev-login-secret`
+# appears nowhere in platform — so nothing secret is written here at all.
+#
+# The request mirrors the certified callers exactly (platform
+# `scripts/certify-stack.sh` at 6ef07bc4): a GET carrying `persona` and `to`,
+# `-L` to follow the redirect that sets the cookie, and the jar both read and
+# written. What this used to send — a POST, no query string, no redirect
+# follow, one secret header the route does not read — is not a request that
+# route answers, and it reported `login=400 signed_in_jar=no` on every run
+# while the read that followed passed (#270).
+#
+# On a non-2xx/3xx the first line of the body crosses back, truncated: that is
+# the diagnostic `-o /dev/null` was throwing away, and the sandbox's own
+# redactor masks it on the way out.
+# shellcheck disable=SC2016 # every $ below must expand inside the sandbox, never here
+sandbox_authed_script() {
+  printf '%s' 'set -eu
+command -v curl >/dev/null 2>&1 || { echo "AUTHED unavailable=curl"; exit 0; }
+d=$(mktemp -d); trap "rm -rf $d" EXIT
+umask 077
+l=$(curl -sS -c "$d/jar" -b "$d/jar" -L -o "$d/login" -w "%{http_code}" --max-time 20 \
+  "http://127.0.0.1:8080'"$AUTH_LOGIN_PATH"'?'"$AUTH_LOGIN_QUERY"'" || echo 000)
+c=none
+for want in '"$AUTH_SESSION_COOKIES"'; do
+  if awk -F"\t" -v want="$want" \
+    "\$6 == want { found = 1 } END { exit found ? 0 : 1 }" "$d/jar" 2>/dev/null; then
+    c=$want
+    break
+  fi
+done
+s=$(curl -s -o "$d/body" -w "%{http_code}" -b "$d/jar" "http://127.0.0.1:8080'"$AUTH_DATA_PATH"'" || echo 000)
+src=$(sed -n "s/.*\"source\"[ ]*:[ ]*\"\([a-z_-]*\)\".*/\1/p" "$d/body" | head -1)
+echo "AUTHED login=$l signed_in_jar=$c data=$s source=${src:-none}"
+case "$l" in
+  2*|3*) ;;
+  *) echo "AUTHED_BODY $(head -c 300 "$d/login" | tr "\n\t" "  ")" ;;
+esac'
+}
+
 authed_round_trip_sandbox() {
-  local script line
+  local script line body_line cookie_name
   ensure_hosted_exec_probed
   if [ "$FEATURE_HOSTED_EXEC" != present ]; then
     item_check 2 authed_round_trip SKIPPED "in-sandbox exec is not available: $FEATURE_HOSTED_EXEC_WHY"
     return 0
   fi
-  # Runs entirely inside the sandbox, where DEV_LOGIN_SECRET already lives. The
-  # value goes into a 0600 curl config there and never into argv or stdout; the
-  # only thing that crosses back is the assertion line.
-  # shellcheck disable=SC2016 # $DEV_LOGIN_SECRET must expand inside the sandbox, never here
-  script='set -eu
-command -v curl >/dev/null 2>&1 || { echo "AUTHED unavailable=curl"; exit 0; }
-d=$(mktemp -d); trap "rm -rf $d" EXIT
-umask 077
-printf "header = \"x-dev-login-secret: %s\"\n" "$DEV_LOGIN_SECRET" > "$d/curlrc"
-l=$(curl --config "$d/curlrc" -s -o /dev/null -w "%{http_code}" -X POST -c "$d/jar" "http://127.0.0.1:8080'"$AUTH_LOGIN_PATH"'" || echo 000)
-rm -f "$d/curlrc"
-c=no; grep -q wos-session "$d/jar" 2>/dev/null && c=yes
-s=$(curl -s -o "$d/body" -w "%{http_code}" -b "$d/jar" "http://127.0.0.1:8080'"$AUTH_DATA_PATH"'" || echo 000)
-src=$(sed -n "s/.*\"source\"[ ]*:[ ]*\"\([a-z_-]*\)\".*/\1/p" "$d/body" | head -1)
-echo "AUTHED login=$l signed_in_jar=$c data=$s source=${src:-none}"'
-
+  script=$(sandbox_authed_script)
   run_repobox obs-authed-exec stack exec --json --no-input \
     --repo "$PRIMARY_WORKTREE" --environment "$PRIMARY_ENV" -- bash -lc "$script"
   line=$(grep -o 'AUTHED [^"]*' "$LAST_STDOUT" 2>/dev/null | tail -1 || true)
@@ -1683,10 +1756,14 @@ echo "AUTHED login=$l signed_in_jar=$c data=$s source=${src:-none}"'
       item_check 2 authed_round_trip SKIPPED "the sandbox has no curl to sign in with"
       return 0 ;;
   esac
-  if printf '%s' "$line" | grep -q 'signed_in_jar=yes'; then
-    item_check 2 authed_session_cookie PASS "the in-sandbox sign-in set a wos-session cookie"
+  # Only present when the sign-in did not answer 2xx/3xx.
+  body_line=$(grep -o 'AUTHED_BODY [^"]*' "$LAST_STDOUT" 2>/dev/null | tail -1 || true)
+  body_line=${body_line#AUTHED_BODY }
+  cookie_name=$(printf '%s' "$line" | sed -n 's/.*signed_in_jar=\([^ ]*\).*/\1/p')
+  if [ -n "$cookie_name" ] && [ "$cookie_name" != none ]; then
+    item_check 2 authed_session_cookie PASS "the in-sandbox sign-in set a $cookie_name cookie"
   else
-    item_check 2 authed_session_cookie FAIL "no wos-session cookie: $line"
+    item_check 2 authed_session_cookie FAIL "the jar carries none of: $AUTH_SESSION_COOKIES — $line${body_line:+; body: $body_line}"
   fi
   if printf '%s' "$line" | grep -q "data=200" && printf '%s' "$line" | grep -q "source=$AUTH_EXPECT_SOURCE"; then
     item_check 2 authed_round_trip PASS "in-sandbox authed read: $line"
@@ -2829,6 +2906,63 @@ RECORDER
     printf 'SELFTEST detail:\n'; grep 'url_gateway' "$tmp/fallback/out.txt" | sed 's/^/  /'
     selftest_fail "a binary that cannot be asked about the environment was not reported as SKIPPED"
   fi
+
+  # --- the sign-in reads a cookie jar, not a substring ---------------------
+  #
+  # #270: the sandbox lane reported `login=400 signed_in_jar=no` on every run
+  # while the read that followed passed. Four things were wrong with the
+  # request and one with the assertion — it grepped the whole jar for
+  # `wos-session`, which is both the wrong name for the certified posture and a
+  # match that a path or a domain could satisfy. A Netscape jar keeps the name
+  # in the sixth tab-separated field, so that is the field this reads.
+  local jar="$fixtures/jar"
+  printf '# Netscape HTTP Cookie File\n' >"$jar"
+  printf '127.0.0.1\tFALSE\t/\tFALSE\t0\tneura-sandbox-session\t1\n' >>"$jar"
+  printf '# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t0\twos-session\tabc\n' \
+    >"$fixtures/jar-wos"
+  # The trap: the name present only as a path and as a value, never as a name.
+  printf '# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/wos-session\tFALSE\t0\tcsrf\twos-session\n' \
+    >"$fixtures/jar-decoy"
+  printf '# Netscape HTTP Cookie File\n' >"$fixtures/jar-empty"
+  if [ "$(session_cookie_in_jar "$jar")" = neura-sandbox-session ] &&
+     [ "$(session_cookie_in_jar "$fixtures/jar-wos")" = wos-session ] &&
+     [ -z "$(session_cookie_in_jar "$fixtures/jar-decoy")" ] &&
+     [ -z "$(session_cookie_in_jar "$fixtures/jar-empty")" ] &&
+     [ -z "$(session_cookie_in_jar "$fixtures/does-not-exist")" ]; then
+    selftest_ok "the session cookie is read out of the jar's name field, so a path or a value carrying the name is not a sign-in"
+  else
+    selftest_fail "the cookie jar check does not read the name field: a decoy path or value passes for a session"
+  fi
+
+  # --- and the in-sandbox request is the certified one ---------------------
+  local sandbox_script
+  sandbox_script=$(sandbox_authed_script)
+  if printf '%s' "$sandbox_script" | sh -n 2>/dev/null; then
+    selftest_ok "the in-sandbox sign-in script parses as POSIX sh, which is what stack exec will run it with"
+  else
+    selftest_fail "the in-sandbox sign-in script is not valid POSIX sh"
+  fi
+  local shape_ok=1 missing="" fragment
+  # The jar fragment names the sandbox script's own variable, which this shell
+  # must not expand — it is text being searched for, not a path being read.
+  # shellcheck disable=SC2016
+  for fragment in '?persona=default&to=/tickets' ' -L ' '-c "$d/jar" -b "$d/jar"' 'AUTHED_BODY'; do
+    case "$sandbox_script" in
+      *"$fragment"*) ;;
+      *) shape_ok=0; missing="${missing:+$missing, }$fragment" ;;
+    esac
+  done
+  if [ "$shape_ok" -eq 1 ]; then
+    selftest_ok "the in-sandbox sign-in mirrors the certified caller: GET with persona and to, following the redirect, jar read and written, body kept on failure"
+  else
+    selftest_fail "the in-sandbox sign-in no longer matches the certified caller; missing: $missing"
+  fi
+  case "$sandbox_script" in
+    *"-X POST"*|*x-dev-login-secret*)
+      selftest_fail "the in-sandbox sign-in still sends the request the route does not answer" ;;
+    *)
+      selftest_ok "the in-sandbox sign-in sends no POST and no dev-login secret, which loopback does not need and platform never reads" ;;
+  esac
 
   # --- stack url and stack status have to name the same gateway ------------
   #
