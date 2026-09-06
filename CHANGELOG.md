@@ -82,6 +82,35 @@ All notable changes to Repobox will be documented here.
 
 [#252]: https://github.com/abhirupghosh/repobox/issues/252
 
+- `scripts/golden-dogfood.sh` parses a capture as a stream of JSON values
+  rather than line by line. `stack up` streams JSONL, but the one-shot reads
+  (`stack status`, `stack list`, `stack url`) pretty-print a single envelope
+  across many lines, from which a line-by-line reader extracted nothing at all
+  — so every field downstream read `absent`. That manufactured item 2's
+  `status_health_state`, all three of item 5's assertions and item 4's
+  `no_crosstalk` in the 2026-09-06 run B, whose captures in fact say `healthy`,
+  `exited`, `unhealthy` and `not_checked`. Item 4 now reports an unreadable
+  sandbox id as a failure of the extraction rather than comparing two empty
+  strings as agreement.
+- `scripts/golden-dogfood.sh` reads item 2's gateway from `stack status`, and
+  asks `stack url` the same question as its own `url_command` sub-check,
+  requiring the two to agree — the contract #255 added. A binary predating #255
+  rejects `--environment` with `cli_usage_error`, which is how run B recorded
+  "stack url returned no gateway" for a live gateway; the probe falls back to
+  the bare call and names which call it made. The health GET takes only the
+  path from `stack url`, so a URL for another environment cannot aim it at the
+  wrong sandbox. (Refs #255)
+- `scripts/golden-dogfood.sh` passes item 2's `logs_follow` on exit 124 when the
+  stream closed with `hosted_log_eof reason: interrupted` and no stream errors —
+  GNU `timeout` answers 124 whenever it had to signal, and `--follow` has no call
+  deadline by contract — and fails a 124 with no such event as an ignored SIGINT.
+  Surviving lines are counted inside the event payload, because the whole tail
+  arrives as one `hosted_log` event (Refs #256).
+- `scripts/golden-dogfood.sh` reports the in-sandbox authed lane's cookie result
+  as `session_cookie_present=yes|no`. The previous `cookie=yes` was masked to
+  `cookie=[redacted]` by repobox's redactor, so the check could never observe
+  its own success.
+
 ## [0.3.0] - 2026-08-31
 
 ### Added
