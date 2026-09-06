@@ -15,8 +15,12 @@ All notable changes to Repobox will be documented here.
   problem. The value is read from the sandbox's own environment into a mode-600
   curl config inside the sandbox: never argv, never the `?secret=` query form
   the route would also accept, never the transcript. The evidence carries
-  `secret_header=sent|absent` only, and a missing `DEV_LOGIN_SECRET` fails the
-  sub-check by name rather than as a missing cookie. (#279)
+  `signin_header=sent|absent` only, and a missing `DEV_LOGIN_SECRET` fails the
+  sub-check by name rather than as a missing cookie. The field is
+  `signin_header` because the redactor masks any assignment whose name contains
+  `SECRET` — `secret_header` would have come back `[redacted]` and the gate
+  could never have observed its own result — and a unit test beside that rule
+  pins the surviving name. (#279)
 
 - `scripts/golden-dogfood.sh` sends item 2's in-sandbox sign-in to the
   frontend's own port rather than through nginx on 8080. The proxy sets
