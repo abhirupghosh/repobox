@@ -35,13 +35,13 @@ It is not the definition of green above, so an orchestrator branching on `$?` mu
 | # | The claim | What the script does | Contracted by |
 |---:|---|---|---|
 | 1 | Cold-agent boot: one command exits 0 **only** at genuine readiness, within budget | `stack up --hosted modal --local postgres`, then asserts `hosted_ready` `http_class: 200`, result `runtime.readiness: ready`, a `seed_role_verified` supervisor phase stamp, and wall-clock ≤ the warm budget. The wall clock is a time to *ready*, so when no `200` was observed the budget sub-check is `SKIPPED` and `command_to_ready_seconds` is `n/a` beside the failure's `error.code`, never a number | [`agent-contract.md`](agent-contract.md) "After the tunnels exist… `000` and `502` are not ready, only `200` is ready"; `hosted_not_ready_timeout` (exit 1) never exits 0 for a stack that never served; supervisor `phase()` writes `/tmp/neura-logs/phases.tsv` and echoes each stamp into `supervisor.log` |
-| 2 | Observability is true: status, url, logs and an authed read all answer from the running sandbox | `stack status` code-binding `health_state: healthy` plus the additive `liveness` object; `stack url` gateway with no query string, then a host GET of `urls.health` = 200; `stack logs supervisor --follow` interrupted after a window, asserting at least one line survived the redactor whole; sign-in then data read `200 source:pepper` | [`agent-contract.md`](agent-contract.md) "Hosted stacks on the read surfaces" and "Hosted stack logs"; the `source:pepper` assertion mirrors the certified `scripts/modal_neura_verify.py` endpoint table |
+| 2 | Observability is true: status, url, logs and an authed read all answer from the running sandbox | `stack status` code-binding `health_state: healthy` plus the additive `liveness` object; the gateway read from that same environment-scoped status, asserted to carry no query string, then a host GET of the health path = 200, with a bare `stack url` reported separately as its own sub-check; `stack logs supervisor --follow` interrupted after a window, asserting the stream closed with `hosted_log_eof reason: interrupted` and that lines survived the redactor whole; sign-in then data read `200 source:pepper` | [`agent-contract.md`](agent-contract.md) "Hosted stacks on the read surfaces" and "Hosted stack logs"; the `source:pepper` assertion mirrors the certified `scripts/modal_neura_verify.py` endpoint table |
 | 3 | `stack exec -- <cmd>` returns the child's real exit code, both directions | Feature-probes exec, then asserts exit 0, exit 42, and `128+SIGTERM` = 143 — and asserts, not merely reports, that the `hosted_exec` `returncode` equals the process exit each time. The sidecar's `normalized_returncode` already maps a negative wait status to `128 + signal`, so the two are one number in all three directions | [`agent-contract.md`](agent-contract.md) Exit codes: "a `result` event means the process exit is the child's code… including Unix signal death mapped as `128+signal`"; [ADR 0001](decisions/0001-runtime-modal.md) §11, PR7 |
 | 4 | ≥3 concurrent stacks from distinct worktrees, zero cross-interference, zero collisions | Launches one stack per extra worktree in parallel with the primary; asserts every launch exited 0, no `hosted_checkout_lock_held`, distinct `sandbox_id`s, and that each worktree's `stack status` reports its own sandbox | [`agent-contract.md`](agent-contract.md) `hosted_checkout_lock` — "per-worktree but records its owning environment *and* a per-acquire nonce" |
 | 5 | Failure honesty: kill the sandbox → status flips to exited, logs say why, no surface asserts unchecked liveness | Terminates the recorded sandbox through the Modal SDK, polls `stack status` until `liveness.state: exited`, asserts `health_state: unhealthy`, asserts post-kill `stack logs` fails with a **named** error rather than an empty success, and asserts bare `stack list` still reports `readiness: not_checked` | [`agent-contract.md`](agent-contract.md) "Readiness is not liveness" and "a corpse is not a stack that is still starting"; [ADR 0001](decisions/0001-runtime-modal.md) §17 (A5) records the live P0 this item exists to prevent recurring |
 | 6 | Disposal: `down` releases cleanly with zero orphans by audit, **and** an abandoned stack is provably reaped | Clean `stack down` (no `--force` permitted) asserting `release: released`, `hosted_record_deleted`, no `hosted_sandbox_unreaped`, and no record left on disk; then a control-plane audit of every sandbox this run created; then a reap proof | [`agent-contract.md`](agent-contract.md) `hosted_checkout_lock` `release` vocabulary and `hosted_sandbox_unreaped`; [ADR 0001](decisions/0001-runtime-modal.md) §8 "Delete both record files on successful down", §9 TTL + reap |
 | 7 | Docs truthfulness at the current `.repobox-pin` | Runs the adoption standard's **own** smoke (extracted from [`adoption-standard.md`](adoption-standard.md) at run time), checks doc stamp = `.repobox-pin` = the binary's compile-time SHA, counts `UNTESTED` markers inside §3, and executes §3's designated first command | [`adoption-standard.md`](adoption-standard.md) §1 pinned-ref policy, §3, §7 staleness, T1 |
-| 8 | The gate itself is committed and repeatable | Offline self-test of the verdict grammar, the `command_to_ready_seconds` contract on a failed-launch capture, the failed-phase teardown ordering and its `SKIPPED` reasons, the leak scanner (against fixtures it builds and destroys), the `--dry-run` path and the documented usage-error exits; plus `git ls-files` on the script and the runbook, because `[ -f ]` on the file currently executing is true by construction and proves nothing. A self-test that skipped a leg reports `SKIPPED`, not `PASS` | this document and `scripts/golden-dogfood.sh` |
+| 8 | The gate itself is committed and repeatable | Offline self-test of the verdict grammar, the `command_to_ready_seconds` contract on a failed-launch capture, the failed-phase teardown ordering and its `SKIPPED` reasons, capture parsing across both envelope shapes, the sandbox-id comparison and the `--follow` interrupt semantics, the leak scanner (against fixtures it builds and destroys), the `--dry-run` path and the documented usage-error exits; plus `git ls-files` on the script and the runbook, because `[ -f ]` on the file currently executing is true by construction and proves nothing. A self-test that skipped a leg reports `SKIPPED`, not `PASS` | this document and `scripts/golden-dogfood.sh` |
 
 ### What item 7 proves, and what it delegates
 
@@ -336,6 +336,43 @@ hosted sandbox as an unauthenticated environment and put nothing in it you would
 
 ---
 
+## Two things item 2 is careful about, and says so
+
+The gateway assertion reads `runtime.gateway_url` from `stack status`, which has always taken
+`--environment` and so answers for the environment the item is about. `stack url` is then asked the
+same question and the two are required to agree — which is the contract
+[#255](https://github.com/abhirupghosh/repobox/issues/255) added: a hosted environment's `gateway` is
+the same value its `stack status` reports as `runtime.gateway_url`. A binary that *predates* #255
+rejects `--environment` with `cli_usage_error`, which is how run B recorded "stack url returned no
+gateway" for a stack whose gateway was live; the probe falls back to the bare call and its evidence
+says which call it made, because the gate runs against whatever `--binary` it is given, including a
+pin older than the flag. The health GET borrows only the *path* from `stack url`, so a `stack url`
+that answered for some other environment cannot aim the request at the wrong sandbox.
+
+`stack logs --follow` has no call deadline by contract, so the interrupt is the gate's to send, and
+GNU `timeout` answers **124** whenever it had to signal at all — not only when the child ignored the
+signal. 124 is therefore the ordinary exit for a clean shutdown, and the closing event is what tells
+the two apart. `hosted_log_eof` is required **however the stream ended**: missing at 124 it is the
+real ignored-SIGINT defect, missing at 0 it is a stream that stopped without saying it had, and
+`stream_errors` must be `0` at either exit, because a stream that lost data did not deliver what it
+claims to have delivered. Only then are surviving lines counted, *inside* the event payload — the
+whole tail arrives as a single `hosted_log` whose `line` carries every line at once, so one event is
+not one line ([#256](https://github.com/abhirupghosh/repobox/issues/256)) — and blank lines do not
+count, since an empty payload splits into exactly one of them and would otherwise pass this check on
+a stream that said nothing at all.
+
+The in-sandbox authed lane reports its result as `signed_in_jar=yes|no`. The obvious spelling,
+`cookie=yes`, is masked to `cookie=[redacted]` by repobox's own redactor, so the check could never
+observe its own success and run B failed `authed_session_cookie` on a sign-in that had worked — and
+so is `session_cookie_present=yes`, because `name_is_secret_ish` drops any name *containing* `COOKIE`
+or `SESSION`, not only the exact introducer names. `signed_in_jar` carries neither. The binding proof
+is a unit test beside that rule in `crates/repobox-runtime-modal/src/sidecar.rs`
+(`the_golden_dogfood_authed_marker_survives_redaction`), because the gate's own fixtures exercise the
+gate's *mirror* of those rules and cannot see a change in the production redactor; the benign leak
+fixture carries the marker too, which keeps the gate's own scanner honest about it.
+
+---
+
 ## The three metrics
 
 Every run records these, on stdout as `METRIC` lines and in `<results>/metrics.tsv`.
@@ -453,6 +490,20 @@ way, because it is the assembled string that is scanned.
     <slug>.exit             its exit code
 ```
 
+### Reading a capture
+
+Captures come in two shapes and both are JSON, but only one of them is JSONL. `stack up` streams one
+object per line; the one-shot reads — `stack status`, `stack list`, `stack url` — pretty-print a
+single envelope across many lines. The gate parses a capture as a *stream of JSON values* rather than
+line by line, because a line-by-line reader extracts nothing at all from the second shape and every
+field downstream then reads `absent`. Run B on 2026-09-06 failed item 2's `status_health_state`, all
+three of item 5's assertions and item 4's `no_crosstalk` that way, against a stack whose captures
+say `healthy`, `exited`, `unhealthy` and `not_checked` when they are parsed. Two consequences are
+load-bearing: an extraction that yielded nothing is never compared as if it were a value — item 4
+reports an unreadable sandbox id as a failure of the extraction, named as such, never as a match —
+and a `SKIPPED` or `FAIL` whose evidence reads `absent` should be suspected of being a parsing
+failure before it is believed about the stack.
+
 Start at `verdicts.txt`. Every non-`PASS` verdict names the sub-check that produced it, and every
 sub-check's evidence names the capture slug or the error code you need. Then read
 `capture/<slug>.stderr` for the `error.code` and its `suggestion` — the contract guarantees a
@@ -502,7 +553,7 @@ Verified against `2b941b0` (main at the time of writing) with:
 
 - `bash -n` and `shellcheck scripts/golden-dogfood.sh` clean — the latter is already a CI gate, which
   runs `shellcheck scripts/*.sh`.
-- `--self-test`, 45 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
+- `--self-test`, 54 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
   `command_to_ready_seconds` as `n/a` with its `error.code` beside it, in both the console line and
   metrics.tsv, while only the launch that observed a `200` records a number; a failed launch draining
   the primary's teardown before the next subject touches the worktree and leaving nothing registered
@@ -510,7 +561,13 @@ Verified against `2b941b0` (main at the time of writing) with:
   teardown of ours was refused — including when a later subject of the run was refused after that
   one — reading as the lock names it when the holder is somebody else, hedging
   when the lock body names nobody, reading as a plain contract refusal when the code is not a lock
-  refusal, and forgetting a remembered hold once that environment tears down; all fourteen
+  refusal, and forgetting a remembered hold once that environment tears down; a pretty-printed
+  one-shot envelope and a JSONL stream both parsed, and an error code read out of either shape; an
+  unreadable sandbox id classified as unreadable rather than as a match or as crosstalk; a `--follow`
+  that exited 124 having closed with `hosted_log_eof reason: interrupted` passing while one that
+  exited 124 with no such event fails as an ignored SIGINT; an exit 0 with no closing event, a closing
+  event reporting `stream_errors`, and a payload carrying no diagnostic line at all each failing
+  distinguishably; and the surviving-line count read inside the event payload; all fourteen
   leak rules firing on their
   fixtures; zero findings on the benign fixture (git SHA, sha256 digest, md5, redaction markers, bare
   environment names, header *prose*, an `integrity sha512-` value and a content-hashed webpack asset);
