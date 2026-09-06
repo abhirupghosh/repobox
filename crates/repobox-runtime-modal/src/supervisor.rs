@@ -112,14 +112,18 @@ impl SupervisorContract {
 /// `hosted_seed_mode_superuser_role` warning — which fired for every hosted
 /// plan, including the one consumer whose supervisor demonstrably mints the
 /// role — is the false claim this classification exists to remove.
+/// Every variant is a statement about the **script**, not a proven statement
+/// about the role the running application ends up holding — which only the
+/// sandbox can settle, and which the app's own fail-closed guard enforces.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SeedRole {
-    /// The script provisions a role that is subject to RLS.
+    /// The script's executable text provisions a role subject to RLS.
     Minted,
-    /// The script asks for a role that can bypass RLS. The app's fail-closed
-    /// guard will refuse it, and this is the only case worth warning about.
+    /// The script's executable text asks for a role that can bypass RLS. The
+    /// app's fail-closed guard will refuse it, and this is the only case worth
+    /// warning about.
     Superuser,
-    /// The checkout does not say, or could not be read. Not a verdict.
+    /// The checkout says neither, or could not be read. Not a verdict.
     Unknown,
 }
 
@@ -150,18 +154,33 @@ const SEED_ROLE_MINTED_MARKERS: [&str; 2] = ["NOBYPASSRLS", "seed_role_verified"
 /// enforcement is the app's own guard either way.
 const SEED_ROLE_SUPERUSER_MARKER: &str = "BYPASSRLS";
 
-/// Classify a supervisor script's text.
+/// Read the seed-role evidence out of a supervisor script's text.
 ///
-/// Case-sensitive: both markers are SQL keywords or a phase name that the
-/// certified script writes in exactly this case, and a case-insensitive scan
-/// would match English prose in a comment.
+/// This is a **read of the script's text**, not an execution of it: the host
+/// cannot run the supervisor, so a marker in a line the script would really
+/// execute is the strongest evidence available. Two deliberate narrowings keep
+/// that from becoming a guess:
+///
+/// * **Comment lines are not evidence.** `# never grant BYPASSRLS` is a note to
+///   a human, and reading it as the composition the API refuses would invent
+///   exactly the false warning this module exists to remove. Whole-line
+///   comments are dropped; a trailing `#` is left alone, because in shell it
+///   may sit inside a quoted string and stripping it would corrupt the line.
+/// * **Case-sensitive.** Both markers are SQL keywords or a phase name the
+///   certified script writes in exactly this case, and a case-insensitive scan
+///   would match English prose.
 pub fn classify_seed_role(script: &str) -> SeedRole {
+    let executable = script
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
     if SEED_ROLE_MINTED_MARKERS
         .iter()
-        .any(|marker| script.contains(marker))
+        .any(|marker| executable.contains(marker))
     {
         SeedRole::Minted
-    } else if script.contains(SEED_ROLE_SUPERUSER_MARKER) {
+    } else if executable.contains(SEED_ROLE_SUPERUSER_MARKER) {
         SeedRole::Superuser
     } else {
         SeedRole::Unknown
@@ -291,6 +310,28 @@ mod tests {
         assert_eq!(
             classify_seed_role("CREATE ROLE app NOBYPASSRLS; ALTER ROLE other BYPASSRLS;"),
             SeedRole::Minted
+        );
+    }
+
+    /// A comment is a note to a human, not the composition the script runs.
+    /// Reading `# never grant BYPASSRLS` as evidence of a bypass role would
+    /// invent the same false warning this module exists to remove.
+    #[test]
+    fn a_comment_is_not_evidence_about_the_role() {
+        assert_eq!(
+            classify_seed_role("#!/bin/bash\n# never grant BYPASSRLS to the app\nexec start\n"),
+            SeedRole::Unknown
+        );
+        assert_eq!(
+            classify_seed_role("  # NOBYPASSRLS is what we should mint one day\nexec start\n"),
+            SeedRole::Unknown
+        );
+        // A commented-out marker does not cancel a real statement elsewhere.
+        assert_eq!(
+            classify_seed_role(
+                "# seed_role_verified is not stamped yet\nALTER ROLE app BYPASSRLS\n"
+            ),
+            SeedRole::Superuser
         );
     }
 
