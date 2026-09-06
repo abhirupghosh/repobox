@@ -467,14 +467,41 @@ json_error_code() {
     code=$(printf '%s' "$line" | jq -r '.error.code // empty' 2>/dev/null || true)
     [ -n "$code" ] && last=$code
   done <"$file"
+  if [ -z "$last" ]; then
+    # Nothing parsed a line at a time, so try the whole capture as a stream of
+    # JSON values: an envelope pretty-printed across several lines is invisible
+    # to the scan above, exactly as it was to `json_last_data`.
+    last=$(jq -s -r '[.[] | select(type == "object") | .error.code? // empty]
+                     | if length == 0 then empty else .[-1] end' <"$file" 2>/dev/null || true)
+  fi
   printf '%s' "$last"
 }
 
-# The last one-shot success envelope in a captured stdout, as JSON. A stream
-# ends with its `result` event; a one-shot is a single envelope.
+# The last `data` payload in a captured stdout, as compact JSON. A stream ends
+# with its `result` event; a one-shot is a single envelope.
+#
+# The capture is parsed as a *stream of JSON values*, not line by line. Both
+# shapes reach this helper and only one of them is JSONL: `stack up` streams one
+# object per line, while the one-shot reads — `stack status`, `stack list`,
+# `stack url` — pretty-print a single envelope across many lines. A line-by-line
+# reader extracts nothing at all from those, and every field downstream then
+# reads `absent`: that is what manufactured item 2's `status_health_state`, all
+# three of item 5's failures and item 4's `no_crosstalk` in the 2026-09-06 run B,
+# against a stack that was in fact healthy. jq's own parser reads a concatenated
+# stream of values, so it reads both shapes identically.
 json_last_data() {
   local file=$1 line parsed last=""
   [ -f "$file" ] || return 0
+  last=$(jq -s -c '[.[] | select(type == "object" and has("data"))]
+                   | if length == 0 then empty else .[-1].data end' <"$file" 2>/dev/null || true)
+  if [ -n "$last" ]; then
+    printf '%s' "$last"
+    return 0
+  fi
+  # Salvage: a capture that is not a clean stream of JSON values — a diagnostic
+  # line wedged into stdout, a truncated tail — still yields whatever whole
+  # lines can be parsed on their own, which is what this helper used to do for
+  # every capture.
   while IFS= read -r line; do
     parsed=$(printf '%s' "$line" | jq -c 'select(has("data")) | .data' 2>/dev/null || true)
     [ -n "$parsed" ] && last=$parsed
@@ -1041,6 +1068,19 @@ launch_refusal_reason() { # launch_refusal_reason <what> <worktree> <stderr file
   fi
 }
 
+# Whether a worktree's status probe named the sandbox its launch reported.
+# `unreadable` is deliberately its own answer: an id that could not be read is
+# not an id that matched, and two empty strings are not agreement.
+sandbox_match_class() { # sandbox_match_class <launch id> <status id>
+  if [ -z "$1" ] || [ -z "$2" ] || [ "$1" = null ] || [ "$2" = null ]; then
+    printf unreadable
+  elif [ "$1" = "$2" ]; then
+    printf match
+  else
+    printf mismatch
+  fi
+}
+
 # Sets SANDBOX_ID rather than printing it, for the same reason
 # `require_primary_stack` sets REQUIRE_REASON: this runs a captured command, and
 # `count_interventions` inside a `$( )` increments a counter in a shell that is
@@ -1278,8 +1318,47 @@ require_primary_stack() {
   return 1
 }
 
+# The `logs --follow` verdict, as a function so the self-test can drive both
+# exits without a live stack.
+check_logs_follow() { # check_logs_follow <exit> <stdout file> <stderr file>
+  local follow_exit=$1 stdout=$2 stderr=$3 eof_reason eof_errors lines
+  eof_reason=$(event_field "$stdout" hosted_log_eof '.reason')
+  eof_errors=$(event_field "$stdout" hosted_log_eof '.stream_errors')
+  if [ "$follow_exit" -ne 0 ] && [ "$follow_exit" -ne 124 ]; then
+    item_check 2 logs_follow FAIL "stack logs --follow exited $follow_exit with $(json_error_code "$stderr")"
+  elif [ -z "$eof_reason" ]; then
+    # The closing event is mandatory however the stream ended, so its absence
+    # is a failure at either exit — at 124 it is the ignored-SIGINT defect, and
+    # at 0 it is a stream that stopped without saying it had.
+    if [ "$follow_exit" -eq 124 ]; then
+      item_check 2 logs_follow FAIL "did not exit on SIGINT within ${FOLLOW_SECONDS}s (exit 124): no hosted_log_eof, so the stream never acknowledged the interrupt"
+    else
+      item_check 2 logs_follow FAIL "stack logs --follow exited 0 with no hosted_log_eof; the stream ended without closing"
+    fi
+  elif [ "$follow_exit" -eq 124 ] && [ "$eof_reason" != interrupted ]; then
+    item_check 2 logs_follow FAIL "did not exit on SIGINT within ${FOLLOW_SECONDS}s (exit 124): hosted_log_eof reason=$eof_reason, not interrupted"
+  elif [ "${eof_errors:-absent}" != 0 ]; then
+    item_check 2 logs_follow FAIL "hosted_log_eof reported stream_errors=${eof_errors:-absent}, so the stream lost data it did not deliver"
+  else
+    # Counted inside the payload, not by counting events: the whole tail
+    # arrives as a single `hosted_log` whose `line` carries every line at once,
+    # so one event is not one line (Refs #256). Blank lines are not diagnostic
+    # content and an empty payload splits into exactly one of them, which would
+    # otherwise pass this check on a stream that said nothing at all.
+    lines=$(jq -r 'select(.event == "hosted_log") | .data.line | split("\n")[] | select(test("\\S"))' <"$stdout" 2>/dev/null |
+      grep -cv '^\[redacted' || true)
+    [ -n "$lines" ] || lines=0
+    if [ "$lines" -gt 0 ]; then
+      item_check 2 logs_follow PASS "$lines diagnostic supervisor lines survived the redactor over ${FOLLOW_SECONDS}s, and the stream closed with hosted_log_eof reason=${eof_reason:-none} stream_errors=${eof_errors:-none}"
+    else
+      item_check 2 logs_follow FAIL "every followed line was dropped whole; the stream is redacted but not diagnostic"
+    fi
+  fi
+}
+
 phase_2() {
-  local gateway health_url code source status_json health liveness lines
+  local gateway health_url health_path code source status_json health liveness
+  local url_exit url_json url_gateway url_scope
   item_begin
   if ! require_primary_stack; then
     item_check 2 prerequisite SKIPPED "$REQUIRE_REASON"
@@ -1300,38 +1379,79 @@ phase_2() {
     item_check 2 status_health_state FAIL "code binding health_state=${health:-absent}, liveness=$liveness"
   fi
 
-  # url: returns a working gateway
+  # url: the gateway for the primary environment, and a working health GET
+  #
+  # The gateway is read from `stack status`, which has always taken
+  # `--environment` and so answers for the environment this item is about.
+  # `stack url` is then asked the same question and the two are required to
+  # agree, which is the contract #255 added: "a hosted environment's `gateway`
+  # is the same value its `stack status` reports as `runtime.gateway_url`".
+  #
+  # A binary that predates #255 rejects the flag with `cli_usage_error` — that
+  # is how run B recorded "stack url returned no gateway" against a stack whose
+  # gateway was live — so the probe falls back to the bare call and says which
+  # call it made. The gate runs against whatever `--binary` it is given,
+  # including the pin, so both binaries have to be readable here.
+  gateway=$(printf '%s' "$status_json" | jq -r '.runtime.gateway_url // empty' 2>/dev/null || true)
+
+  url_scope="asked for $PRIMARY_ENV"
   run_repobox obs-url stack url --json --no-input \
     --repo "$PRIMARY_WORKTREE" --environment "$PRIMARY_ENV"
-  gateway=$(json_last_data "$LAST_STDOUT" | jq -r '.gateway // empty' 2>/dev/null || true)
-  health_url=$(json_last_data "$LAST_STDOUT" | jq -r '.urls.health // empty' 2>/dev/null || true)
+  if [ "$LAST_EXIT" -ne 0 ] && [ "$(json_error_code "$LAST_STDERR")" = cli_usage_error ]; then
+    url_scope="asked without --environment, which this binary predates (#255)"
+    run_repobox obs-url-bare stack url --json --no-input --repo "$PRIMARY_WORKTREE"
+  fi
+  url_exit=$LAST_EXIT
+  url_json=$(json_last_data "$LAST_STDOUT")
+  url_gateway=$(printf '%s' "$url_json" | jq -r '.gateway // empty' 2>/dev/null || true)
+  # Only the path is borrowed from `stack url`: the host comes from the
+  # environment-scoped status read, so a `stack url` that answered for some
+  # other environment cannot redirect this GET at the wrong sandbox.
+  health_path=$(printf '%s' "$url_json" | jq -r '.urls.health // empty' 2>/dev/null |
+    sed -E 's#^https?://[^/]*##' || true)
+  if [ -z "$health_path" ]; then
+    health_path=$(event_field "$RESULTS_DIR/capture/boot-up.stdout" hosted_ready '.path')
+  fi
+
+  if [ "$url_exit" -ne 0 ]; then
+    item_check 2 url_command FAIL "stack url ($url_scope) exited $url_exit with $(json_error_code "$LAST_STDERR")"
+  elif [ -z "$url_gateway" ]; then
+    item_check 2 url_command FAIL "stack url ($url_scope) exited 0 but named no gateway"
+  elif [ -z "$gateway" ]; then
+    item_check 2 url_command SKIPPED "stack url ($url_scope) named a gateway, but stack status named none for $PRIMARY_ENV to check it against"
+  elif [ "$url_gateway" != "$gateway" ]; then
+    item_check 2 url_command FAIL "stack url ($url_scope) answered a different gateway from the one stack status reports for $PRIMARY_ENV; #255 contracts them to be the same value"
+  else
+    item_check 2 url_command PASS "stack url ($url_scope) answered the same gateway stack status reports for $PRIMARY_ENV"
+  fi
+
   if [ -z "$gateway" ]; then
-    item_check 2 url_gateway FAIL "stack url returned no gateway"
+    item_check 2 url_gateway FAIL "stack status for $PRIMARY_ENV carried no runtime.gateway_url"
   elif printf '%s' "$gateway" | grep -q '?'; then
     item_check 2 url_gateway FAIL "gateway URL carries a query string, which the contract forbids"
+  elif [ -z "$health_path" ]; then
+    item_check 2 url_gateway SKIPPED "stack status named a gateway for $PRIMARY_ENV, but neither stack url nor the launch capture yielded a health path to GET, so the host request was not made up"
   else
+    health_url="${gateway%/}$health_path"
     code=$(curl_status "$health_url")
     if [ "$code" = 200 ]; then
-      item_check 2 url_gateway PASS "GET $(mask_url "$health_url") answered 200"
+      item_check 2 url_gateway PASS "GET $(mask_url "$health_url") answered 200, against the gateway stack status reports for $PRIMARY_ENV"
     else
       item_check 2 url_gateway FAIL "GET $(mask_url "$health_url") answered ${code:-000}"
     fi
   fi
 
   # logs --follow: streams redacted-but-diagnostic supervisor lines
+  #
+  # `--follow` has no call deadline by contract, so the interrupt is ours to
+  # send — and GNU `timeout` reports 124 whenever it had to signal at all, not
+  # only when the child ignored the signal. 124 is therefore the ordinary exit
+  # for a stream that shut down cleanly on SIGINT, and what tells the two apart
+  # is the contract's own closing event: `hosted_log_eof` with
+  # `reason: interrupted` and no stream errors. A 124 with no such event is the
+  # real "ignored SIGINT" defect, and only that fails here.
   follow_supervisor_log obs-follow
-  if [ "$LAST_EXIT" -ne 0 ]; then
-    item_check 2 logs_follow FAIL "stack logs --follow exited $LAST_EXIT with $(json_error_code "$LAST_STDERR")"
-  else
-    lines=$(jq -r 'select(.event == "hosted_log") | .data.line' <"$LAST_STDOUT" 2>/dev/null |
-      grep -cv '^\[redacted' || true)
-    [ -n "$lines" ] || lines=0
-    if [ "$lines" -gt 0 ]; then
-      item_check 2 logs_follow PASS "$lines diagnostic supervisor lines survived the redactor over ${FOLLOW_SECONDS}s"
-    else
-      item_check 2 logs_follow FAIL "every followed line was dropped whole; the stream is redacted but not diagnostic"
-    fi
-  fi
+  check_logs_follow "$LAST_EXIT" "$LAST_STDOUT" "$LAST_STDERR"
 
   # authed round-trip
   authed_round_trip "$gateway"
@@ -1496,7 +1616,7 @@ rm -f "$d/curlrc"
 c=no; grep -q wos-session "$d/jar" 2>/dev/null && c=yes
 s=$(curl -s -o "$d/body" -w "%{http_code}" -b "$d/jar" "http://127.0.0.1:8080'"$AUTH_DATA_PATH"'" || echo 000)
 src=$(sed -n "s/.*\"source\"[ ]*:[ ]*\"\([a-z_-]*\)\".*/\1/p" "$d/body" | head -1)
-echo "AUTHED login=$l cookie=$c data=$s source=${src:-none}"'
+echo "AUTHED login=$l signed_in_jar=$c data=$s source=${src:-none}"'
 
   run_repobox obs-authed-exec stack exec --json --no-input \
     --repo "$PRIMARY_WORKTREE" --environment "$PRIMARY_ENV" -- bash -lc "$script"
@@ -1510,7 +1630,7 @@ echo "AUTHED login=$l cookie=$c data=$s source=${src:-none}"'
       item_check 2 authed_round_trip SKIPPED "the sandbox has no curl to sign in with"
       return 0 ;;
   esac
-  if printf '%s' "$line" | grep -q 'cookie=yes'; then
+  if printf '%s' "$line" | grep -q 'signed_in_jar=yes'; then
     item_check 2 authed_session_cookie PASS "the in-sandbox sign-in set a wos-session cookie"
   else
     item_check 2 authed_session_cookie FAIL "no wos-session cookie: $line"
@@ -1654,7 +1774,7 @@ phase_3() {
 phase_4() {
   local extras=$((${#WORKTREES[@]} - 1))
   local concurrent index worktree environment slug pids=() ids="" duplicate=0 failures=0
-  local collisions=0 crosstalk=0 sandbox
+  local collisions=0 crosstalk=0 unreadable=0 sandbox
   item_begin
 
   concurrent=$extras
@@ -1709,9 +1829,15 @@ phase_4() {
     esac
     ids="$ids $sandbox"
     sandbox_id_of "$worktree" "$environment"
-    if [ "$SANDBOX_ID" != "$sandbox" ]; then
-      crosstalk=$((crosstalk + 1))
-    fi
+    # An id that could not be read is not an id that matched, and two empty
+    # strings are not agreement. Comparing extractions without checking that
+    # they extracted anything is how run B reported cross-interference between
+    # worktrees whose probes had in fact each named their own sandbox
+    # correctly — the status envelope simply had not been parsed.
+    case "$(sandbox_match_class "$sandbox" "$SANDBOX_ID")" in
+      unreadable) unreadable=$((unreadable + 1)) ;;
+      mismatch) crosstalk=$((crosstalk + 1)) ;;
+    esac
   done
 
   if [ "$failures" -eq 0 ]; then
@@ -1729,7 +1855,9 @@ phase_4() {
   else
     item_check 4 distinct_sandboxes FAIL "$duplicate concurrent stacks reported an id another stack already had"
   fi
-  if [ "$crosstalk" -eq 0 ]; then
+  if [ "$unreadable" -ne 0 ]; then
+    item_check 4 no_crosstalk FAIL "could not read a sandbox id for $unreadable of $extras worktrees (the launch event or the status envelope yielded nothing), so cross-interference is unproven here, not disproven"
+  elif [ "$crosstalk" -eq 0 ]; then
     item_check 4 no_crosstalk PASS "each worktree's stack status reported that worktree's own sandbox"
   else
     item_check 4 no_crosstalk FAIL "$crosstalk worktrees reported another worktree's sandbox"
@@ -2449,6 +2577,116 @@ with a newline	and a tab"
        selftest_fail "a refusal this run created for itself was reported as a contract refusal" ;;
   esac
 
+  # --- a capture is parsed as JSON, whatever shape the command printed ------
+  #
+  # `stack up` streams one object per line; the one-shot reads pretty-print a
+  # single envelope across many lines. A line-by-line reader extracts nothing
+  # from the second shape, and run B's item 2, item 4 and item 5 failures were
+  # all that emptiness reported as fact. Both shapes carry the same values here.
+  printf '{"event":"hosted_runtime","data":{"sandbox_id":"sb-jsonl"}}\n' >"$fixtures/stream.jsonl"
+  printf '{"schema_version":1,"command":"stack up","data":{"runtime":{"readiness":"ready","sandbox_id":"sb-jsonl"}}}\n' \
+    >>"$fixtures/stream.jsonl"
+  printf '{\n  "schema_version": 1,\n  "command": "stack status",\n  "data": {\n    "bindings": [\n      {\n        "kind": "code",\n        "health_state": "healthy"\n      }\n    ],\n    "liveness": {\n      "state": "exited"\n    },\n    "runtime": {\n      "readiness": "not_checked",\n      "sandbox_id": "sb-pretty",\n      "gateway_url": "https://example.invalid"\n    }\n  }\n}\n' \
+    >"$fixtures/pretty.json"
+  local pretty_state stream_readiness pretty_health
+  pretty_state=$(json_last_data "$fixtures/pretty.json" | jq -r '.liveness.state // "absent"' 2>/dev/null || true)
+  pretty_health=$(json_last_data "$fixtures/pretty.json" |
+    jq -r '[.bindings[]? | select(.kind == "code") | .health_state] | unique | join(",")' 2>/dev/null || true)
+  stream_readiness=$(json_last_data "$fixtures/stream.jsonl" | jq -r '.runtime.readiness // "absent"' 2>/dev/null || true)
+  if [ "$pretty_state" = exited ] && [ "$pretty_health" = healthy ]; then
+    selftest_ok "a pretty-printed one-shot envelope is parsed, so its fields do not read as absent"
+  else
+    selftest_fail "a pretty-printed envelope yielded liveness=${pretty_state:-nothing} health=${pretty_health:-nothing}"
+  fi
+  if [ "$stream_readiness" = ready ]; then
+    selftest_ok "a JSONL stream still yields its last data envelope"
+  else
+    selftest_fail "a JSONL stream yielded readiness=${stream_readiness:-nothing}"
+  fi
+  printf '{\n  "schema_version": 1,\n  "error": {\n    "kind": "usage",\n    "code": "cli_usage_error"\n  }\n}\n' >"$fixtures/pretty-error.stderr"
+  if [ "$(json_error_code "$fixtures/pretty-error.stderr")" = cli_usage_error ] &&
+     [ "$(json_error_code "$fixtures/failed-launch.stderr")" = hosted_sandbox_exited ]; then
+    selftest_ok "an error code is read out of both a pretty-printed envelope and a compact one alongside diagnostics"
+  else
+    selftest_fail "an error code was not read out of both envelope shapes"
+  fi
+
+  # --- an unreadable id is not a match, and not crosstalk either -----------
+  if [ "$(sandbox_match_class '' '')" = unreadable ] &&
+     [ "$(sandbox_match_class sb-1 '')" = unreadable ] &&
+     [ "$(sandbox_match_class sb-1 null)" = unreadable ] &&
+     [ "$(sandbox_match_class sb-1 sb-1)" = match ] &&
+     [ "$(sandbox_match_class sb-1 sb-2)" = mismatch ]; then
+    selftest_ok "two ids that could not be read are reported as unreadable, never as a match and never as crosstalk"
+  else
+    selftest_fail "the sandbox id comparison treats an unreadable extraction as an answer"
+  fi
+
+  # --- a follow that honoured SIGINT is not a follow that ignored it -------
+  #
+  # `--follow` has no call deadline, so the interrupt is ours and GNU timeout
+  # answers 124 whenever it had to signal. The closing event is what separates
+  # a clean shutdown from an ignored signal.
+  printf '{"event":"hosted_log","data":{"line":"[supervisor] one\\n[redacted: credential]\\n[supervisor] two","source":"supervisor"}}\n' \
+    >"$fixtures/follow-clean.jsonl"
+  printf '{"event":"hosted_log_eof","data":{"reason":"interrupted","lines":1,"stream_errors":0}}\n' \
+    >>"$fixtures/follow-clean.jsonl"
+  head -1 "$fixtures/follow-clean.jsonl" >"$fixtures/follow-ignored.jsonl"
+  # A stream that closed, but lost data on the way.
+  printf '{"event":"hosted_log","data":{"line":"[supervisor] one","source":"supervisor"}}\n' \
+    >"$fixtures/follow-errors.jsonl"
+  printf '{"event":"hosted_log_eof","data":{"reason":"interrupted","lines":1,"stream_errors":2}}\n' \
+    >>"$fixtures/follow-errors.jsonl"
+  # A stream that said nothing: one hosted_log carrying an empty payload, which
+  # splits into exactly one blank line.
+  printf '{"event":"hosted_log","data":{"line":"","source":"supervisor"}}\n' \
+    >"$fixtures/follow-empty.jsonl"
+  printf '{"event":"hosted_log_eof","data":{"reason":"interrupted","lines":1,"stream_errors":0}}\n' \
+    >>"$fixtures/follow-empty.jsonl"
+  : >"$fixtures/follow.stderr"
+  VERDICT_FILE="$tmp/follow-verdicts.txt"
+  : >"$VERDICT_FILE"
+  check_logs_follow 124 "$fixtures/follow-clean.jsonl" "$fixtures/follow.stderr"
+  check_logs_follow 124 "$fixtures/follow-ignored.jsonl" "$fixtures/follow.stderr"
+  if [ "$(grep -c '^CHECK ITEM=2 NAME=logs_follow VERDICT=PASS' "$VERDICT_FILE")" -eq 1 ]; then
+    selftest_ok "exit 124 with hosted_log_eof reason=interrupted and no stream errors is a clean interrupt, not a failure"
+  else
+    printf 'SELFTEST detail:\n'; sed 's/^/  /' "$VERDICT_FILE"
+    selftest_fail "a follow that shut down cleanly on SIGINT was failed for timeout's 124"
+  fi
+  if [ "$(grep -c 'did not exit on SIGINT' "$VERDICT_FILE")" -eq 1 ]; then
+    selftest_ok "exit 124 with no hosted_log_eof is failed as an ignored SIGINT, in those words"
+  else
+    selftest_fail "a follow that ignored SIGINT was not failed as such"
+  fi
+  if grep -q 'NAME=logs_follow VERDICT=PASS EVIDENCE=2 diagnostic' "$VERDICT_FILE"; then
+    selftest_ok "surviving lines are counted inside the event payload, so one hosted_log carrying three lines is not one line"
+  else
+    printf 'SELFTEST detail:\n'; grep 'logs_follow' "$VERDICT_FILE" | sed 's/^/  /'
+    selftest_fail "the surviving-line count counted events instead of lines"
+  fi
+  # The closing event is mandatory however the stream ended, and a stream that
+  # lost data did not deliver what it claims to have delivered.
+  : >"$VERDICT_FILE"
+  check_logs_follow 0 "$fixtures/follow-ignored.jsonl" "$fixtures/follow.stderr"
+  check_logs_follow 124 "$fixtures/follow-errors.jsonl" "$fixtures/follow.stderr"
+  check_logs_follow 124 "$fixtures/follow-empty.jsonl" "$fixtures/follow.stderr"
+  if [ "$(grep -c 'NAME=logs_follow VERDICT=FAIL' "$VERDICT_FILE")" -eq 3 ]; then
+    selftest_ok "a stream that exited 0 without closing, one that reported stream errors, and one that carried no diagnostic line all fail"
+  else
+    printf 'SELFTEST detail:\n'; sed 's/^/  /' "$VERDICT_FILE"
+    selftest_fail "a follow that closed badly, lost data or said nothing was allowed to pass"
+  fi
+  if grep -q 'exited 0 with no hosted_log_eof' "$VERDICT_FILE" &&
+     grep -q 'stream_errors=2' "$VERDICT_FILE" &&
+     grep -q 'redacted but not diagnostic' "$VERDICT_FILE"; then
+    selftest_ok "each of those three failures says which one it was"
+  else
+    printf 'SELFTEST detail:\n'; sed 's/^/  /' "$VERDICT_FILE"
+    selftest_fail "the three follow failures are not distinguishable from their evidence"
+  fi
+  VERDICT_FILE="$tmp/verdicts.txt"
+
   PASSED_ITEMS=0; SKIPPED_ITEMS=0; FAILED_ITEMS=0
 
   # --- leak scanner: shapes it must catch --------------------------------
@@ -2485,6 +2723,7 @@ with a newline	and a tab"
     printf '{"db": {"%s": "%s"}}\n' 'password' "$example_pw"
     printf 'MinIO %s: %s\n' 'SecretKey' "$example_body"
     printf 'proxy-authorization: Basic %s\n' "$example_body"
+    printf '%s=%s\n' 'cookie' "$example_body"
     printf 'MINIO_ROOT_PASSWORD=%s\n' "$(printf 'b%.0s' $(seq 1 48))"
     printf 'INFISICAL_TOKEN=%s\n' 'st.abcdefghij.klmnopqrst'
     printf '{"env": {"%s": "%s"}}\n' 'MODAL_TOKEN_SECRET' "$example_body"
@@ -2513,6 +2752,15 @@ with a newline	and a tab"
     # these four shapes arrive by the hundred on an ordinary healthy run.
     printf 'Authorization: Bearer %s\n' '[redacted: credential]'
     printf 'set-cookie: header name is WORKOS_COOKIE_NAME\n'
+    # The in-sandbox authed lane's own result marker. `cookie=yes` was masked
+    # to `cookie=[redacted]` by repobox's redactor, so the check could never
+    # observe its own success — and so was `session_cookie_present=yes`, because
+    # `name_is_secret_ish` drops any name *containing* COOKIE or SESSION. This
+    # name carries neither. The binding proof is a unit test beside that rule
+    # (`the_golden_dogfood_authed_marker_survives_redaction`), because these
+    # fixtures only exercise the gate's mirror of the rules; this line keeps the
+    # gate's own scanner honest about it too.
+    printf 'AUTHED login=200 %s=yes data=200 source=pepper\n' 'signed_in_jar'
     printf 'the Cookie: header is masked by the redactor\n'
     printf 'integrity sha512-%s\n' 'Kk8vLKlPuBHDMTIni6MRr4wGuMk2mFaBGMLnotarealintegrityvalue0123456789'
     printf 'webpack asset main.%s.js\n' '9c2e4f8a1b7d60359c2e4f8a1b7d6035ab'
