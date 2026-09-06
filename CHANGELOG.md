@@ -17,10 +17,9 @@ All notable changes to Repobox will be documented here.
   one, else 3517, which `certify-stack.sh` and `branch_smoke.sh` default to and
   the supervisor hard-codes into `next start -p 3517`), `--auth-frontend-port`
   overrides it, and the evidence names the port that answered. The data round
-  trip stays on 8080, which is the surface the gateway serves. (#277)
-
-### Fixed
-
+  trip stays on 8080, which is the surface the gateway serves.
+  `--auth-frontend-port` takes precedence over both, and a `FE_PORT` that is not
+  a TCP port is ignored rather than sent. (#277)
 - `scripts/golden-dogfood.sh` signs in the way platform's certified callers do:
   a GET of `/api/dev/login?persona=default&to=/tickets`, following the redirect
   that sets the cookie, with the jar read and written. The supervisor patches
