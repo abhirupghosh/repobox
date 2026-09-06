@@ -516,10 +516,12 @@ divergence list that claims to be complete and is not is worse than no list at a
    name to dodge the exclusion — and `NAME=value`, ` NAME=value` and `"NAME": "value"` all still
    match.
 
-   A value that is **another variable reference** exposes no literal, so `${NAME:-"$OTHER"}`,
-   `${NAME="$OTHER"}` and `NAME=$OTHER` are excluded too — but only when the `$` actually introduces
-   a reference. A `$` followed by anything else is a value: `PASSWORD=$2y$10$…`, the shape of a
-   bcrypt hash, still fires, which excluding `$` outright would have stopped.
+   A value that is **another shell reference** exposes no literal, so `${NAME:-"$OTHER"}`,
+   `${NAME="$OTHER"}` and `NAME=$OTHER` are excluded — and so are the positional and special
+   parameters, `$1`, `$?`, `$$`, `$@`, `$*`, `$#`, `$!`, `$-`, `$0`, because ordinary shell should
+   not fail a run. A `$` counts as the start of a value only when digits are followed by a letter:
+   `PASSWORD=$2y$10$…`, the shape of a bcrypt hash, still fires, which excluding `$` outright would
+   have stopped.
 
    **No shape of real literal is excluded**: `NAME=:short` and `NAME=-dash` still fire. Run F reported `LEAKS=1` against
    `if [ -n "${DEV_LOGIN_SECRET:-}" ]; then`, the authed lane's own presence guard, which is
