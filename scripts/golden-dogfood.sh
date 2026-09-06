@@ -690,8 +690,8 @@ aws_access_key|(AKIA|ASIA)[0-9A-Z]{16}
 jwt|eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.
 query_credential|[?&](secret|token|api_key|apikey|password|sig|signature|X-Amz-Signature|X-Amz-Credential)=[^&[:space:]"']+
 credential_header|($LEAK_INTRODUCERS)["']?[[:space:]]*[:=][[:space:]]*["']?([Bb]earer|[Bb]asic|[Tt]oken|[Dd]igest)?[[:space:]]*[A-Za-z0-9+/=_.~-]{12,}
-secret_assignment|((^|[^{A-Z0-9_])[A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|DATABASE_URL)[A-Z0-9_]*["']?[[:space:]]*[=:][[:space:]]*["']?([^[:space:]"'$]|[$][^A-Za-z_{])|[{][A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|DATABASE_URL)[A-Z0-9_]*(=|:=|:-)["']?([^[:space:]"'}$]|[$][^A-Za-z_{]))
-denied_name_assignment|((^|[^{A-Z0-9_])(MODAL_TOKEN[A-Z_]*|INFISICAL_[A-Z_]+|XATA_[A-Z_]+|RAILWAY_[A-Z_]+)["']?[[:space:]]*[=:][[:space:]]*["']?([^[:space:]"'$]|[$][^A-Za-z_{])|[{](MODAL_TOKEN[A-Z_]*|INFISICAL_[A-Z_]+|XATA_[A-Z_]+|RAILWAY_[A-Z_]+)(=|:=|:-)["']?([^[:space:]"'}$]|[$][^A-Za-z_{]))
+secret_assignment|((^|[^{A-Z0-9_])[A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|DATABASE_URL)[A-Z0-9_]*["']?[[:space:]]*[=:][[:space:]]*["']?([^[:space:]"'$]|[$][0-9]+[A-Za-z])|[{][A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|DATABASE_URL)[A-Z0-9_]*(=|:=|:-)["']?([^[:space:]"'}$]|[$][0-9]+[A-Za-z]))
+denied_name_assignment|((^|[^{A-Z0-9_])(MODAL_TOKEN[A-Z_]*|INFISICAL_[A-Z_]+|XATA_[A-Z_]+|RAILWAY_[A-Z_]+)["']?[[:space:]]*[=:][[:space:]]*["']?([^[:space:]"'$]|[$][0-9]+[A-Za-z])|[{](MODAL_TOKEN[A-Z_]*|INFISICAL_[A-Z_]+|XATA_[A-Z_]+|RAILWAY_[A-Z_]+)(=|:=|:-)["']?([^[:space:]"'}$]|[$][0-9]+[A-Za-z]))
 dev_login_url|dev_login_url["'[:space:]:=]+[^[:space:]]
 minted_object_store_key|\\brbx[0-9a-f]{12,}\\b
 REGEX
@@ -3442,7 +3442,7 @@ printf %s "$p"')
   # assembled string that is fed to `leak_scan`, so nothing about the rules
   # being tested is weakened. This is the same playbook PR #242 used for the
   # redactor's own provider-token fixtures.
-  local example_pw='EXAMPLE-not-a-real-password'
+  local example_pw='EXAMPLE-not-a-real-password' reference
   local example_body='EXAMPLEnotarealcredential0123'
   # shellcheck disable=SC2016 # fixture text, not expansions this shell performs
   {
@@ -3505,7 +3505,14 @@ printf %s "$p"')
     # A default that is another *reference* exposes no literal, quoted or not.
     printf 'w=${%s:-"$DEFAULT_SECRET"}\n' 'DEV_LOGIN_SECRET'
     printf 'x=${%s="$TOKEN_FILE"}\n' 'XATA_API_TOKEN'
+    # Every shell reference form, not just a named one: positional and special
+    # parameters expose no literal either, and a rule that fired on `$1` or
+    # `$?` would fail a run for ordinary shell.
     printf 'y=%s=$OTHER\n' 'DEV_LOGIN_SECRET'
+    for reference in '$1' '$12' '$?' '$$' '$@' '$*' '$#' '$!' '$-' '$0' '${OTHER}'; do
+      printf 'z=%s=%s\n' 'DEV_LOGIN_SECRET' "$reference"
+    done
+    printf 'z=${%s:-$1}\n' 'DEV_LOGIN_SECRET'
     # A substring, a trim and a replacement: operators over the value, never a
     # value of their own. The assigning forms are NOT here — they carry a
     # literal, and they belong in the fixture that must fire.
