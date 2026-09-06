@@ -320,10 +320,40 @@ fn normalized_plan(repository: &Path, modes: &[&str]) -> Value {
     normalize(first_jsonl_object(&output.stdout), repository)
 }
 
-fn golden_repository() -> tempfile::TempDir {
-    let repository = tempfile::tempdir().expect("create golden repository");
-    copy_fixture_workspace(repository.path());
-    repository
+/// A golden workspace, with the sibling checkouts its manifest declares.
+///
+/// The workspace is a *subdirectory* of the tempdir rather than the tempdir
+/// itself, because the committed manifest is the real Neura one and puts
+/// `frontend` at `../neura-frontend`. Rooted at the tempdir that sibling
+/// would be `/tmp/neura-frontend` — a path shared by every test on the
+/// machine, which none of them may create. One level down, `..` stays inside
+/// the tempdir, so the manifest can be copied byte for byte and the
+/// `agent_context` golden stays a faithful record of the shipped file.
+///
+/// The member has to exist at all because `stack up` refuses a manifest whose
+/// member `path` is not a directory (`workspace_member_missing`).
+struct GoldenRepository {
+    /// Held so the tree outlives the test; the workspace root is `root`.
+    _directory: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl GoldenRepository {
+    fn path(&self) -> &Path {
+        &self.root
+    }
+}
+
+fn golden_repository() -> GoldenRepository {
+    let directory = tempfile::tempdir().expect("create golden repository");
+    let root = directory.path().join("platform");
+    copy_fixture_workspace(&root);
+    fs::create_dir_all(directory.path().join("neura-frontend"))
+        .expect("create the frontend member the manifest declares");
+    GoldenRepository {
+        _directory: directory,
+        root,
+    }
 }
 
 fn seed_url_state(repository: &Path) {

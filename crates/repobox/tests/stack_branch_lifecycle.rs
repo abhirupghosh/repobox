@@ -21,7 +21,20 @@ fn fixture() -> PathBuf {
 
 fn repository() -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
-    fs::copy(fixture(), temp.path().join("repobox.workspace.yml")).unwrap();
+    // The committed manifest is the real Neura one and declares `frontend`
+    // at `../neura-frontend`, a sibling of the workspace. With the workspace
+    // at the tempdir root that sibling would be `/tmp/neura-frontend`, a
+    // path shared by every test on the machine, so the member is re-pointed
+    // inside the tempdir and given a checkout — `stack up` refuses a member
+    // whose `path` is not a directory. The `..` form is covered by
+    // `tests/workspace_member_paths.rs`.
+    let manifest = fs::read_to_string(fixture()).unwrap();
+    fs::create_dir_all(temp.path().join("neura-frontend")).unwrap();
+    fs::write(
+        temp.path().join("repobox.workspace.yml"),
+        manifest.replace("path: ../neura-frontend", "path: neura-frontend"),
+    )
+    .unwrap();
     temp
 }
 

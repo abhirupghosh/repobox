@@ -15,10 +15,21 @@ const SECRET_SENTINEL: &str = "p1b10-secret-sentinel-must-not-leak";
 
 fn workspace() -> tempfile::TempDir {
     let directory = tempfile::tempdir().expect("create workspace");
-    fs::copy(
+    // The committed manifest is the real Neura one and declares `frontend`
+    // at `../neura-frontend`, a sibling of the workspace. At the tempdir
+    // root that sibling would be `/tmp/neura-frontend`, shared by every test
+    // on the machine, so the member is re-pointed inside the tempdir and given
+    // a checkout — `stack up` refuses a member whose `path` is not a directory.
+    // The `..` form is covered by `tests/workspace_member_paths.rs`.
+    let manifest = fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/neura-workspace/repobox.workspace.yml"),
+    )
+    .expect("read workspace manifest");
+    fs::create_dir_all(directory.path().join("neura-frontend")).expect("frontend member");
+    fs::write(
         directory.path().join("repobox.workspace.yml"),
+        manifest.replace("path: ../neura-frontend", "path: neura-frontend"),
     )
     .expect("copy workspace manifest");
     directory
