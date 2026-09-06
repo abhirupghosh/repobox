@@ -1750,13 +1750,21 @@ authed_marker_line() { # authed_marker_line <capture file> <marker>
 # from a recorded assertion line — including the failure that carries the login
 # body, which is the case a live sandbox would be needed to produce.
 check_authed_session_cookie() { # check_authed_session_cookie <assertion line> <body excerpt>
-  local line=$1 body_line=$2 cookie_name login_port
+  local line=$1 body_line=$2 cookie_name login_port secret_header
   cookie_name=$(printf '%s' "$line" | sed -n 's/.*signed_in_jar=\([^ ]*\).*/\1/p')
   # Named in the evidence because which port answered is the whole of #277: the
   # same request is a 403 through nginx and a sign-in against the frontend.
   login_port=$(printf '%s' "$line" | sed -n 's/.*login_port=\([^ ]*\).*/\1/p')
+  # Whether there was a secret to send — never what it was.
+  secret_header=$(printf '%s' "$line" | sed -n 's/.*secret_header=\([^ ]*\).*/\1/p')
   if [ -n "$cookie_name" ] && [ "$cookie_name" != none ]; then
-    item_check 2 authed_session_cookie PASS "the in-sandbox sign-in on port ${login_port:-unknown} set a $cookie_name cookie"
+    item_check 2 authed_session_cookie PASS "the in-sandbox sign-in on port ${login_port:-unknown} set a $cookie_name cookie, with the dev-login secret header ${secret_header:-unreported}"
+  elif [ "$secret_header" = absent ]; then
+    # A missing credential is not a failed sign-in, and saying "no cookie"
+    # would send a reader looking at the route. The posture exports
+    # DEV_LOGIN_LOOPBACK=false, so without this variable nothing can clear the
+    # route's check and the sign-in was never going to succeed.
+    item_check 2 authed_session_cookie FAIL "DEV_LOGIN_SECRET is not in the sandbox environment, so no dev-login header could be sent; the certified posture sets DEV_LOGIN_LOOPBACK=false, which leaves the secret the only thing that clears the route — $line${body_line:+; body: $body_line}"
   else
     item_check 2 authed_session_cookie FAIL "the jar carries none of: $AUTH_SESSION_COOKIES — $line${body_line:+; body: $body_line}"
   fi
@@ -1764,9 +1772,24 @@ check_authed_session_cookie() { # check_authed_session_cookie <assertion line> <
 
 # The in-sandbox sign-in, as text, so the self-test can parse and read the
 # request it will send without needing a sandbox to send it from.
-# Runs entirely inside the sandbox. This is loopback, where the route's
-# `loopbackBypassAllowed` is true and no secret is needed — `x-dev-login-secret`
-# appears nowhere in platform — so nothing secret is written here at all.
+# Runs entirely inside the sandbox, and does need the dev-login secret.
+#
+# Loopback alone does not clear the route: the certified posture exports
+# `DEV_LOGIN_LOOPBACK=false` to the frontend
+# (modal_neura_start.sh, FRONTEND_ENV), so `loopbackBypassAllowed` returns
+# false before it tests anything about the request, and
+# `if (!loopbackBypassAllowed(req) && !secretOk(provided))` leaves the secret as
+# the only thing that can clear it. On a GET the route reads
+# `x-dev-login-secret` first and `?secret=` second (neura-frontend
+# src/app/api/dev/login/route.ts) — this sends the header and never the query
+# form, because a credential in a query string is one of the shapes the leak
+# scanner exists to catch.
+#
+# The value is read from the sandbox's own environment into a mode-600 curl
+# config *inside the sandbox*, and never crosses to the host: not into argv,
+# which is world-readable in /proc; not into the transcript; not into any
+# evidence line. What crosses back is `secret_header=sent|absent` — whether
+# there was a secret to send, never what it was.
 #
 # The request mirrors the certified callers exactly (platform
 # `scripts/certify-stack.sh` at 6ef07bc4): a GET carrying `persona` and `to`,
@@ -1807,8 +1830,18 @@ if [ '"$AUTH_FRONTEND_PORT_EXPLICIT"' -eq 0 ]; then
   esac
 fi
 # --- end port resolution ---
-l=$(curl -sS -c "$d/jar" -b "$d/jar" -L -o "$d/login" -w "%{http_code}" --max-time 20 \
+# --- secret header ---
+h=absent
+: >"$d/curlrc"
+chmod 600 "$d/curlrc"
+if [ -n "${DEV_LOGIN_SECRET:-}" ]; then
+  printf '"'"'header = "x-dev-login-secret: %s"\n'"'"' "$DEV_LOGIN_SECRET" >"$d/curlrc"
+  h=sent
+fi
+# --- end secret header ---
+l=$(curl --config "$d/curlrc" -sS -c "$d/jar" -b "$d/jar" -L -o "$d/login" -w "%{http_code}" --max-time 20 \
   "http://127.0.0.1:$p'"$AUTH_LOGIN_PATH"'?'"$AUTH_LOGIN_QUERY"'" || echo 000)
+rm -f "$d/curlrc"
 c=none
 for want in '"$AUTH_SESSION_COOKIES"'; do
   if awk -F"\t" -v want="$want" \
@@ -1819,7 +1852,7 @@ for want in '"$AUTH_SESSION_COOKIES"'; do
 done
 s=$(curl -s -o "$d/body" -w "%{http_code}" -b "$d/jar" "http://127.0.0.1:8080'"$AUTH_DATA_PATH"'" || echo 000)
 src=$(sed -n "s/.*\"source\"[ ]*:[ ]*\"\([a-z_-]*\)\".*/\1/p" "$d/body" | head -1)
-echo "AUTHED login=$l login_port=$p signed_in_jar=$c data=$s source=${src:-none}"
+echo "AUTHED login=$l login_port=$p secret_header=$h signed_in_jar=$c data=$s source=${src:-none}"
 case "$l" in
   2*|3*) ;;
   *) echo "AUTHED_BODY $(head -c 300 "$d/login" | tr "\n\t" "  ")" ;;
@@ -2969,7 +3002,7 @@ case "$2" in
       *"/bin/sh -c"*) exit 0 ;;
       # The authed lane, answering the way a sandbox whose sign-in failed does.
       *)
-        printf '{"event":"hosted_exec_output","data":{"line":"AUTHED login=400 login_port=3517 signed_in_jar=none data=200 source=pepper"}}\n'
+        printf '{"event":"hosted_exec_output","data":{"line":"AUTHED login=400 login_port=3517 secret_header=sent signed_in_jar=none data=200 source=pepper"}}\n'
         printf '{"event":"hosted_exec_output","data":{"line":"AUTHED_BODY Bad Request: dev login is a GET"}}\n'
         printf '{"event":"result","data":{"exit_code":0}}\n'
         exit 0 ;;
@@ -3071,10 +3104,72 @@ RECORDER
     selftest_fail "the in-sandbox sign-in no longer matches the certified caller; missing: $missing"
   fi
   case "$sandbox_script" in
-    *"-X POST"*|*x-dev-login-secret*)
-      selftest_fail "the in-sandbox sign-in still sends the request the route does not answer" ;;
+    *"-X POST"*)
+      selftest_fail "the in-sandbox sign-in still sends the POST the route does not answer" ;;
     *)
-      selftest_ok "the in-sandbox sign-in sends no POST and no dev-login secret, which loopback does not need and platform never reads" ;;
+      selftest_ok "the in-sandbox sign-in sends no POST, because the route answers a GET" ;;
+  esac
+
+  # --- the dev-login secret rides in a config file, never anywhere else -----
+  #
+  # The certified posture exports DEV_LOGIN_LOOPBACK=false, so the secret is the
+  # only thing that clears the route — but a credential has exactly one safe
+  # path out of this gate. Not argv, which is world-readable in /proc; not the
+  # query string, which is a shape the leak scanner hunts; not any evidence
+  # line. These assert the shape, and the block below asserts the behaviour.
+  # The patterns name the sandbox script's own variables; this shell must not
+  # expand them, because they are text being searched for.
+  # shellcheck disable=SC2016
+  case "$sandbox_script" in
+    *'--config "$d/curlrc"'*) selftest_ok "the sign-in reads its header from a curl config file" ;;
+    *) selftest_fail "the sign-in does not take its dev-login header from a config file" ;;
+  esac
+  case "$sandbox_script" in
+    *"-H "*x-dev-login-secret*|*"--header "*x-dev-login-secret*)
+      selftest_fail "the dev-login secret is passed on argv, which is world-readable in /proc" ;;
+    *) selftest_ok "the dev-login secret never appears as a curl argument" ;;
+  esac
+  case "$sandbox_script" in
+    *"secret="*"$AUTH_LOGIN_PATH"*|*"$AUTH_LOGIN_QUERY"*"secret="*|*"?secret="*|*"&secret="*)
+      selftest_fail "the sign-in uses the ?secret= query form, which the leak scanner hunts for good reason" ;;
+    *) selftest_ok "the sign-in never puts the secret in the query string, though the route would accept it there" ;;
+  esac
+
+  # Behaviour: run the block with a canary, and prove the canary reaches the
+  # 0600 config file and nothing else.
+  local secret_block canary='EXAMPLE-not-a-real-dev-login-secret'
+  secret_block=$(printf '%s' "$sandbox_script" |
+    sed -n '/^# --- secret header ---$/,/^# --- end secret header ---$/p')
+  if [ -z "$secret_block" ]; then
+    selftest_fail "the sandbox script carries no secret-header block to exercise"
+  else
+    local sdir sent_h absent_h
+    sdir=$(mktemp -d)
+    sent_h=$(cd "$sdir" && DEV_LOGIN_SECRET="$canary" d=. sh -c "$secret_block"'
+printf %s "$h"')
+    if [ "$sent_h" = sent ] && grep -q "x-dev-login-secret: $canary" "$sdir/curlrc"; then
+      selftest_ok "the secret reaches the curl config file, which is where curl reads it from"
+    else
+      selftest_fail "the secret did not reach the config file the sign-in reads"
+    fi
+    if [ "$(stat -c '%a' "$sdir/curlrc" 2>/dev/null || printf '?')" = 600 ]; then
+      selftest_ok "that config file is mode 600, so nothing else on the box can read the secret out of it"
+    else
+      selftest_fail "the curl config carrying the secret is not mode 600"
+    fi
+    # shellcheck disable=SC2016 # $h is read by the inner sh, not by this one
+    absent_h=$(cd "$sdir" && env -u DEV_LOGIN_SECRET d=. sh -c "$secret_block"'
+printf %s "$h"')
+    if [ "$absent_h" = absent ] && [ ! -s "$sdir/curlrc" ]; then
+      selftest_ok "with no DEV_LOGIN_SECRET the header is reported absent and no config is written, rather than an empty header sent"
+    else
+      selftest_fail "a missing DEV_LOGIN_SECRET did not report itself as absent"
+    fi
+    rm -rf "$sdir"
+  fi
+  case "$sandbox_script" in
+    *"$canary"*) selftest_fail "the gate interpolated a secret into the script text it sends" ;;
+    *) selftest_ok "the script carries the variable name, never a value: the expansion happens inside the sandbox" ;;
   esac
 
   # --- and it signs in on the frontend's port, not through nginx -----------
@@ -3158,7 +3253,7 @@ printf %s "$p"')
   # a regression in *extracting* them would drop the body just as surely as one
   # in emitting it.
   {
-    printf '{"event":"hosted_exec_output","data":{"line":"AUTHED login=400 login_port=3517 signed_in_jar=none data=200 source=pepper"}}\n'
+    printf '{"event":"hosted_exec_output","data":{"line":"AUTHED login=400 login_port=3517 secret_header=sent signed_in_jar=none data=200 source=pepper"}}\n'
     printf '{"event":"hosted_exec_output","data":{"line":"AUTHED_BODY Bad Request: dev login is a GET"}}\n'
     printf '{"event":"result","data":{"exit_code":0}}\n'
   } >"$fixtures/authed-exec.jsonl"
@@ -3168,7 +3263,7 @@ printf %s "$p"')
   parsed_line=$(authed_marker_line "$fixtures/authed-exec.jsonl" AUTHED)
   parsed_body=$(authed_marker_line "$fixtures/authed-exec.jsonl" AUTHED_BODY)
   parsed_body=${parsed_body#AUTHED_BODY }
-  if [ "$parsed_line" = "AUTHED login=400 login_port=3517 signed_in_jar=none data=200 source=pepper" ] &&
+  if [ "$parsed_line" = "AUTHED login=400 login_port=3517 secret_header=sent signed_in_jar=none data=200 source=pepper" ] &&
      [ "$parsed_body" = "Bad Request: dev login is a GET" ]; then
     selftest_ok "both markers are extracted whole from a stack exec capture, and the body keeps its own text"
   else
@@ -3194,14 +3289,18 @@ printf %s "$p"')
 
   : >"$VERDICT_FILE"
   check_authed_session_cookie \
-    "AUTHED login=200 login_port=3517 signed_in_jar=neura-sandbox-session data=200 source=pepper" ""
+    "AUTHED login=200 login_port=3517 secret_header=sent signed_in_jar=neura-sandbox-session data=200 source=pepper" ""
   check_authed_session_cookie \
     "AUTHED login=400 signed_in_jar=none data=200 source=pepper" \
     "Bad Request: dev login is a GET"
   check_authed_session_cookie \
-    "AUTHED login=000 login_port=3517 signed_in_jar=none data=000 source=none" ""
+    "AUTHED login=000 login_port=3517 secret_header=sent signed_in_jar=none data=000 source=none" ""
+  # A missing credential is its own failure, named by variable, not "no cookie".
+  check_authed_session_cookie \
+    "AUTHED login=403 login_port=3517 secret_header=absent signed_in_jar=none data=200 source=pepper" \
+    "Forbidden"
   if [ "$(grep -c 'NAME=authed_session_cookie VERDICT=PASS' "$VERDICT_FILE")" -eq 1 ] &&
-     [ "$(grep -c 'NAME=authed_session_cookie VERDICT=FAIL' "$VERDICT_FILE")" -eq 2 ]; then
+     [ "$(grep -c 'NAME=authed_session_cookie VERDICT=FAIL' "$VERDICT_FILE")" -eq 3 ]; then
     selftest_ok "a jar carrying the certified cookie passes, and one carrying none fails"
   else
     printf 'SELFTEST detail:\n'; sed 's/^/  /' "$VERDICT_FILE"
@@ -3213,10 +3312,22 @@ printf %s "$p"')
     printf 'SELFTEST detail:\n'; grep 'authed_session_cookie' "$VERDICT_FILE" | sed 's/^/  /'
     selftest_fail "a failed sign-in dropped the body that says why"
   fi
-  if [ "$(grep -c 'signed_in_jar=none.*; body:' "$VERDICT_FILE")" -eq 1 ]; then
+  if [ "$(grep -c 'signed_in_jar=none.*; body:' "$VERDICT_FILE")" -eq 2 ]; then
     selftest_ok "and a failure with no body says so plainly rather than trailing an empty one"
   else
     selftest_fail "the evidence carries an empty body clause when there is no body"
+  fi
+  if grep -q 'DEV_LOGIN_SECRET is not in the sandbox environment' "$VERDICT_FILE" &&
+     grep -q 'DEV_LOGIN_LOOPBACK=false' "$VERDICT_FILE"; then
+    selftest_ok "a sign-in with no secret to send is failed by naming DEV_LOGIN_SECRET and the posture that makes it necessary, not as a missing cookie"
+  else
+    printf 'SELFTEST detail:\n'; grep 'authed_session_cookie' "$VERDICT_FILE" | sed 's/^/  /'
+    selftest_fail "a missing DEV_LOGIN_SECRET is reported as though the route refused a well-formed sign-in"
+  fi
+  if grep -q 'VERDICT=PASS EVIDENCE=.*dev-login secret header sent' "$VERDICT_FILE"; then
+    selftest_ok "a passing sign-in records that the header was sent, without recording what it was"
+  else
+    selftest_fail "the passing evidence does not say whether the secret header was sent"
   fi
   if grep -q 'NAME=authed_session_cookie VERDICT=PASS EVIDENCE=.*on port 3517.*neura-sandbox-session' "$VERDICT_FILE"; then
     selftest_ok "the passing evidence names the port it signed in on and which cookie it found, because both decide what the run proved"
