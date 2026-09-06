@@ -338,16 +338,25 @@ hosted sandbox as an unauthenticated environment and put nothing in it you would
 
 ## Two things item 2 is careful about, and says so
 
-The gateway assertion reads `runtime.gateway_url` from `stack status`, which has always taken
-`--environment` and so answers for the environment the item is about. `stack url` is then asked the
-same question and the two are required to agree — which is the contract
-[#255](https://github.com/abhirupghosh/repobox/issues/255) added: a hosted environment's `gateway` is
-the same value its `stack status` reports as `runtime.gateway_url`. A binary that *predates* #255
-rejects `--environment` with `cli_usage_error`, which is how run B recorded "stack url returned no
-gateway" for a stack whose gateway was live; the probe falls back to the bare call and its evidence
-says which call it made, because the gate runs against whatever `--binary` it is given, including a
-pin older than the flag. The health GET borrows only the *path* from `stack url`, so a `stack url`
-that answered for some other environment cannot aim the request at the wrong sandbox.
+`stack url --environment` is the primary read, now that
+[#255](https://github.com/abhirupghosh/repobox/issues/255) has landed and the flag resolves the
+environment exactly as `stack status` does; the health GET goes to the `urls.health` it returns. Run
+B recorded "stack url returned no gateway" against a live gateway for two reasons at once: the flag
+did not exist yet, and the envelope the command printed was pretty-printed JSON that the gate then
+parsed line by line. Both are fixed, so the assertion now reads what the command actually said.
+
+A binary that *predates* #255 still rejects the flag with `cli_usage_error`, and the gate runs
+against whatever `--binary` it is given — including a pin older than the flag — so the probe falls
+back to the bare call and its evidence names which call it made, rather than reporting a gateway that
+is missing only because the flag is.
+
+`stack status`'s own `runtime.gateway_url` is kept as a separate `url_matches_status` sub-check,
+because #255 contracts the two to be the same value for a hosted environment. A disagreement is a
+real defect, and neither read substitutes for the other: one is the command under test, the other is
+the second source that would catch it answering for the wrong environment. A status envelope that
+omits `runtime.gateway_url` while `stack url` names one **fails** — that is the same disagreement at
+its starkest, and the contract names the field on a hosted stack. The one case this sub-check skips
+is `stack url` naming nothing at all, because `url_gateway` has already failed for exactly that.
 
 `stack logs --follow` has no call deadline by contract, so the interrupt is the gate's to send, and
 GNU `timeout` answers **124** whenever it had to signal at all — not only when the child ignored the
@@ -553,7 +562,7 @@ Verified against `2b941b0` (main at the time of writing) with:
 
 - `bash -n` and `shellcheck scripts/golden-dogfood.sh` clean — the latter is already a CI gate, which
   runs `shellcheck scripts/*.sh`.
-- `--self-test`, 54 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
+- `--self-test`, 56 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
   `command_to_ready_seconds` as `n/a` with its `error.code` beside it, in both the console line and
   metrics.tsv, while only the launch that observed a `200` records a number; a failed launch draining
   the primary's teardown before the next subject touches the worktree and leaving nothing registered
@@ -567,7 +576,9 @@ Verified against `2b941b0` (main at the time of writing) with:
   that exited 124 having closed with `hosted_log_eof reason: interrupted` passing while one that
   exited 124 with no such event fails as an ignored SIGINT; an exit 0 with no closing event, a closing
   event reporting `stream_errors`, and a payload carrying no diagnostic line at all each failing
-  distinguishably; and the surviving-line count read inside the event payload; all fourteen
+  distinguishably; the surviving-line count read inside the event payload; a `stack url` and `stack
+  status` that name different gateways, and a status envelope that names none at all, both failing
+  while only an absent `stack url` gateway is skipped; all fourteen
   leak rules firing on their
   fixtures; zero findings on the benign fixture (git SHA, sha256 digest, md5, redaction markers, bare
   environment names, header *prose*, an `integrity sha512-` value and a content-hashed webpack asset);
