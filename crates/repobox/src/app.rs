@@ -2437,37 +2437,13 @@ async fn agent_context(output: &Output, repository: &Path, schemas: bool) -> Res
                 repobox_core::stack::BindingMode::Local,
                 repobox_core::stack::BindingMode::Off,
             ];
-            let safe_repository = |repository: &str| {
-                let component_end = repository.find(['?', '#']).unwrap_or(repository.len());
-                let repository = &repository[..component_end];
-                match repository.split_once("://") {
-                    Some((scheme, remainder)) => {
-                        let authority_end = remainder.find('/').unwrap_or(remainder.len());
-                        match remainder[..authority_end].rfind('@') {
-                            Some(at) => format!("{scheme}://{}", &remainder[at + 1..]),
-                            None => repository.to_owned(),
-                        }
-                    }
-                    None => repository.rfind('@').map_or_else(
-                        || repository.to_owned(),
-                        |at| {
-                            if repository[..at].contains(':') {
-                                repository[at + 1..].to_owned()
-                            } else {
-                                repository.to_owned()
-                            }
-                        },
-                    ),
-                }
-            };
-
             let members = config
                 .members
                 .iter()
                 .map(|member| {
                     serde_json::json!({
                         "name": member.name,
-                        "repo": safe_repository(&member.repo),
+                        "repo": crate::git::redact_repository(&member.repo),
                         "path": member.path,
                         "base_branch": member.git.base_branch,
                     })

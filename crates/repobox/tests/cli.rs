@@ -789,11 +789,27 @@ fn skip_hosted_readiness_gate(command: &mut Command) {
     command.env("REPOBOX_HOSTED_SKIP_READY", "1");
 }
 
+/// Give the fixture's `frontend` member a checkout that exists.
+///
+/// The committed manifest is a copy of the real Neura one, so it declares
+/// `frontend` at `../neura-frontend` — a *sibling* of the workspace. Copied
+/// into a bare tempdir that sibling would be `/tmp/neura-frontend`, a shared
+/// path no test may create, so the member is re-pointed inside the tempdir
+/// instead. `stack up` refuses a member whose path is not a directory
+/// (`workspace_member_missing`), and these tests are about other things.
+///
+/// The `..` shape itself is covered by `tests/workspace_member_paths.rs`.
+fn with_local_frontend_member(manifest: &str, directory: &Path) -> String {
+    fs::create_dir_all(directory.join("neura-frontend")).unwrap();
+    manifest.replace("path: ../neura-frontend", "path: neura-frontend")
+}
+
 fn hosted_workspace() -> tempfile::TempDir {
     let directory = tempfile::tempdir().unwrap();
-    fs::copy(
-        workspace_fixture().join("repobox.workspace.yml"),
+    let manifest = fs::read_to_string(workspace_fixture().join("repobox.workspace.yml")).unwrap();
+    fs::write(
         directory.path().join("repobox.workspace.yml"),
+        with_local_frontend_member(&manifest, directory.path()),
     )
     .unwrap();
     let scripts = directory.path().join("scripts");
@@ -944,9 +960,13 @@ fn live_hosted_modal_up_launches_stub_without_compose() {
 #[test]
 fn live_hosted_modal_up_fails_when_start_script_is_missing() {
     let directory = tempfile::tempdir().unwrap();
-    fs::copy(
-        workspace_fixture().join("repobox.workspace.yml"),
+    // Same workspace as `hosted_workspace()` minus the start script — the
+    // member checkouts still have to be there, or the launch is refused a step
+    // earlier and this test proves nothing about the entrypoint.
+    let manifest = fs::read_to_string(workspace_fixture().join("repobox.workspace.yml")).unwrap();
+    fs::write(
         directory.path().join("repobox.workspace.yml"),
+        with_local_frontend_member(&manifest, directory.path()),
     )
     .unwrap();
     let sidecar = fake_modal_sidecar(directory.path());
@@ -3571,7 +3591,11 @@ fn image_workspace() -> tempfile::TempDir {
         "      health: /health\n    image:\n      registry: ghcr.io\n      repository: platform/api\n      digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n    publishes:\n",
         1,
     );
-    fs::write(directory.path().join("repobox.workspace.yml"), manifest).unwrap();
+    fs::write(
+        directory.path().join("repobox.workspace.yml"),
+        with_local_frontend_member(&manifest, directory.path()),
+    )
+    .unwrap();
     directory
 }
 

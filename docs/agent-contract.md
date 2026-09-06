@@ -766,11 +766,13 @@ failed start does.
 
 Every stack error carries a non-empty `suggestion` with a concrete recovery command or flag.
 A guard-forced mode is reported non-fatally in `stack_plan` as `binding.guard.code` using the same identifier, so an agent sees one string whether the guard was applied or the refusal was fatal.
+The `Agent action` column is each code's catalogue suggestion. Two codes specialise it at the point of failure and the emitted `suggestion` is then longer than the row: `workspace_member_missing` substitutes the repository and the absolute path of every member checkout that is missing, and the hosted `stack exec` failures (`hosted_sidecar_timeout`, `hosted_sidecar_failed`, `hosted_sdk_unavailable`) substitute text that says the sandbox survived its command. In both cases the row's action remains true; the emitted one is the same advice with the specifics filled in.
 
 | Error code | Exit | Meaning | Agent action |
 |---|---:|---|---|
 | `workspace_manifest_not_found` | 3 | No `repobox.workspace.yml` could be discovered. | Add `repobox.workspace.yml` at the workspace root, or re-run with `--repo PATH` pointing to a workspace. |
 | `workspace_manifest_invalid` | 2 | The workspace manifest does not satisfy the versioned contract. | Read the validation message, run `repobox help stack --json` for manifest rules, fix `repobox.workspace.yml`, and retry. |
+| `workspace_member_missing` | 2 | The manifest declares a member whose `path` is not a directory. `stack up` refuses before it resolves the environment, so this fires on `--dry-run` as well as on a real launch, and on the hosted path before any sandbox is created. | Clone the member repository the message names into the absolute path it names, or correct that member's `path` in `repobox.workspace.yml`, then retry. |
 | `unknown_binding` | 3 | A mode flag or command named no workspace binding. | Run `repobox agent-context --json` to list workspace bindings, then retry with one of those names. |
 | `illegal_mode_for_kind` | 2 | The selected mode is not legal for the binding's code or state kind. | Run `repobox agent-context --json` to inspect the binding's legal modes, then choose a listed mode flag. |
 | `conflicting_mode_flags` | 2 | More than one explicit mode was selected for a binding. | Choose only one of `--shared`, `--local`, `--branch`, `--hosted`, or `--off` for the binding and retry. |

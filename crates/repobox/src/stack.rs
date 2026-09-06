@@ -3,7 +3,7 @@ use std::env;
 use std::fs;
 use std::future::Future;
 use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use repobox_core::identity::{namespace_prefix, provider_branch_name, validate_environment_name};
@@ -685,6 +685,113 @@ pub(crate) struct GeneratedServiceConfigPlan {
 struct ModeSelections {
     flags: BTreeMap<String, BindingMode>,
     env: BTreeMap<String, BindingMode>,
+}
+
+/// The absolute directory a manifest member's `path` names.
+///
+/// An absolute `path` is taken as written; anything else is relative to the
+/// workspace root, and a leading `..` is ordinary rather than suspect — the
+/// Neura manifest puts its `frontend` member at `../neura-frontend`, a
+/// sibling of the checkout. So this deliberately does **not** confine the
+/// result to the workspace root the way `preflight.rs` and `stamp.rs` do:
+/// those guard a directory repobox is about to run a command in, while this
+/// only reports where a checkout is expected to be.
+///
+/// The root is canonicalized first so the `..` segments can be resolved
+/// lexically without lying. With no symlinks left in the prefix, dropping a
+/// `..` against the component before it names the same directory the OS would
+/// reach — and the member path itself cannot be canonicalized, because the
+/// whole question is whether it exists. A root that will not canonicalize is
+/// used as written: a longer path in a message beats no path at all.
+fn member_checkout_path(workspace_root: &Path, member_path: &Path) -> PathBuf {
+    if member_path.is_absolute() {
+        return member_path.to_path_buf();
+    }
+    let mut resolved =
+        fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    for component in member_path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            other => resolved.push(other),
+        }
+    }
+    resolved
+}
+
+/// Refuse a launch whose manifest declares a member that was never cloned.
+///
+/// platform#262: the Neura manifest declares its `frontend` member at
+/// `../neura-frontend`, and with that sibling absent `stack up --hosted
+/// modal --dry-run --json` exited 0 with no warning at all, while the real
+/// launch died at `hosted_sidecar_failed` (`FileNotFoundError: local dir
+/// .../neura-frontend does not exist`) **after** the sandbox had been
+/// created and billed. A dry run that says nothing cannot be the preflight the
+/// adoption doc sends agents to.
+///
+/// This reads the manifest and stats a directory, so it is cheap enough to run
+/// before the environment is even resolved — which is what makes it fire
+/// identically for `--dry-run`, for the hosted launch (before `hosted_runtime`
+/// and before any sandbox exists) and for the local one (before any Docker
+/// work).
+///
+/// Every declared member is checked, not only the ones the selected modes
+/// happen to use, and every missing one is reported at once. The manifest
+/// declares members as the shape of the workspace; an agent that has to
+/// re-launch to discover the second missing checkout has been told half the
+/// truth.
+fn refuse_missing_workspace_members(context: &WorkspaceContext) -> Result<()> {
+    let missing = context
+        .config
+        .members
+        .iter()
+        .map(|member| {
+            (
+                member,
+                member_checkout_path(&context.workspace_root, &member.path),
+            )
+        })
+        .filter(|(_, expected)| !expected.is_dir())
+        .collect::<Vec<_>>();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let described = missing
+        .iter()
+        .map(|(member, expected)| {
+            format!(
+                "`{}` declares path `{}`, which is not a directory at {}",
+                member.name,
+                member.path.display(),
+                expected.display()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    // Every `repo` goes through the redactor: a manifest may name an https
+    // remote, and a global `url.insteadOf` rule that embeds a token in one is a
+    // real configuration on these machines.
+    let clones = missing
+        .iter()
+        .map(|(member, expected)| {
+            format!(
+                "`{}` to {}",
+                crate::git::redact_repository(&member.repo),
+                expected.display()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(StackErrorCode::WorkspaceMemberMissing
+        .error(format!(
+            "the workspace manifest declares {} member checkout(s) that do not exist: {described}",
+            missing.len()
+        ))
+        .with_suggestion(format!(
+            "Clone {clones}, or correct the `path` of each in `repobox.workspace.yml`, then retry."
+        )))
 }
 
 impl WorkspaceContext {
@@ -9523,6 +9630,11 @@ pub(crate) async fn dispatch_with_workspace_branch(
             let mut args = args;
             let hosted_runtime = take_hosted_runtime(&context.config, &mut args)?;
             validate_explicit_mode_flags(&context.config, &args)?;
+            // Before the environment is resolved, and so before `--dry-run`
+            // returns its plan or either launch path spends anything: a plan
+            // that previews a launch which cannot succeed is worse than no
+            // plan (platform#262).
+            refuse_missing_workspace_members(&context)?;
             let environment = selected_environment(
                 repository,
                 args.environment.environment.as_deref(),
