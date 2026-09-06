@@ -485,12 +485,13 @@ Verified against `2b941b0` (main at the time of writing) with:
 
 - `bash -n` and `shellcheck scripts/golden-dogfood.sh` clean — the latter is already a CI gate, which
   runs `shellcheck scripts/*.sh`.
-- `--self-test`, 44 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
+- `--self-test`, 45 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
   `command_to_ready_seconds` as `n/a` with its `error.code` beside it, in both the console line and
   metrics.tsv, while only the launch that observed a `200` records a number; a failed launch draining
   the primary's teardown before the next subject touches the worktree and leaving nothing registered
   to run it twice; a `SKIPPED` reason naming the environment that still holds the checkout when a
-  teardown of ours was refused, reading as the lock names it when the holder is somebody else, hedging
+  teardown of ours was refused — including when a later subject of the run was refused after that
+  one — reading as the lock names it when the holder is somebody else, hedging
   when the lock body names nobody, reading as a plain contract refusal when the code is not a lock
   refusal, and forgetting a remembered hold once that environment tears down; all fourteen
   leak rules firing on their
