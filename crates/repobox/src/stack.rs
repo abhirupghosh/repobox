@@ -6445,21 +6445,21 @@ fn verified_native_view(path: &Path, binding: &str) -> Result<NativeJournalView>
                 .ok_or_else(|| invalid_stack_state("Native workload start identity is absent"))?,
         )
     };
-    // The identity question again, for the same reason as the gated commit: the
-    // workload is the supervisor's own child, so between it exiting and the
-    // supervisor reaping it the pid is a zombie that still belongs to us. The
-    // guard above stays strict — it is long-lived by construction, and a guard
-    // that has exited really does mean the process group is gone — but a
-    // workload is allowed to exit at any moment, and reading its journal is
-    // exactly what an operator does next. Under `RestartGated` this reads the
-    // replacement pid, which is the same process the commit races
-    // (platform#260).
-    if native.phase != PersistedNativePhase::Exited
-        && !recorded_process_identity_still_held(workload_pid, workload_identity)?
-    {
-        return Err(invalid_stack_state(
-            "Native workload identity is stale or has been reused",
-        ));
+    // Deliberately the strict liveness check, not the ownership-scoped one the
+    // restart commit uses. This runs in whichever process typed the command —
+    // `stack status` and `stack logs` reach it — and such a caller holds no
+    // handle on the workload, so it cannot rule out that the supervisor reaped
+    // the pid and something unrelated now sits behind it. Accepting a zombie
+    // here would accept that stranger.
+    if native.phase != PersistedNativePhase::Exited {
+        match observed_process_start_identity(workload_pid)? {
+            Some(observed) if observed == workload_identity => {}
+            _ => {
+                return Err(invalid_stack_state(
+                    "Native workload identity is stale or has been reused",
+                ));
+            }
+        }
     }
     let phase = match native.phase {
         PersistedNativePhase::Running => "running",
@@ -6848,7 +6848,7 @@ fn commit_native_restart_inner(
         // the proof of ownership. Between them the two paths cover every state
         // an owned child can be in, with no window in which neither applies.
         if require_live_identity
-            && !recorded_process_identity_still_held(replacement_pid, &replacement_identity)?
+            && !owned_process_identity_still_held(replacement_pid, &replacement_identity)?
         {
             return Err(invalid_stack_state(
                 "Native gated replacement identity changed",
@@ -7200,20 +7200,25 @@ fn observed_process_start_identity(pid: u32) -> Result<Option<String>> {
     })
 }
 
-/// Whether `pid` still names the process whose start identity was `recorded`.
+/// Whether `pid` still names the process whose start identity was `recorded`,
+/// **for a caller that owns that process and has not reaped it**.
 ///
-/// This is the identity question, and it differs from
-/// [`observed_process_start_identity`] on exactly one state: a process that has
-/// exited but has not been reaped answers **yes** here. That is only sound for a
-/// caller that owns the process and has not reaped it — which is what makes the
-/// pid unreusable — so it is deliberately not the default.
+/// The precondition is in the name because it is what makes this sound. This
+/// differs from [`observed_process_start_identity`] on exactly one state — a
+/// process that has exited but not been reaped answers *yes* here — and that is
+/// only safe because an unreaped process holds its pid, so an owner who has not
+/// waited on it cannot be looking at anyone else. A caller without a handle on
+/// the process, such as any CLI reading durable state, has no such guarantee: it
+/// cannot tell its recorded pid from a recycled one that happens to be a zombie
+/// now. Those callers must keep using `observed_process_start_identity`.
 ///
-/// platform#260: the gated restart commit is such a caller, and a replacement
-/// is allowed to exit the instant its gate opens (the workload in the flaking
-/// test is `printf 'terminal-line'; exit 17`). Requiring a *live* identity there
-/// meant the commit was racing a process designed to die immediately, and it
-/// lost often enough on the slow macOS runner to fail a release.
-fn recorded_process_identity_still_held(pid: u32, recorded: &str) -> Result<bool> {
+/// platform#260: `commit_native_restart` is an owning caller, and a gated
+/// replacement is allowed to exit the instant its gate opens (the workload in
+/// the flaking test is `printf 'terminal-line'; exit 17`). Requiring a *live*
+/// identity there meant the commit was racing a process designed to die
+/// immediately, and it lost often enough on the slow macOS runner to fail a
+/// release run.
+fn owned_process_identity_still_held(pid: u32, recorded: &str) -> Result<bool> {
     Ok(match observe_process(pid)? {
         ObservedProcess::Live(identity) => identity == recorded,
         ObservedProcess::Zombie => true,
@@ -17489,17 +17494,18 @@ services:
         assert_eq!(error.message, "Native gated replacement identity changed");
     }
 
-    /// The issue's other symptom, same cause: reading the journal of a workload
-    /// that has exited but not been reaped.
+    /// The boundary of the fix: zombie tolerance stops where ownership does.
     ///
-    /// `verified_native_view` re-checks the workload identity for every phase
-    /// but `exited`, and under `restart_gated` the pid it checks is the same
-    /// replacement the commit races. Reading a stack's journal is exactly what
-    /// an operator does right after a workload dies, so answering
-    /// `stack_state_invalid` there turns a normal exit into a broken stack.
+    /// `verified_native_view` runs in whichever process typed the command, and
+    /// such a caller holds no handle on the workload — so it cannot tell its
+    /// recorded pid from a recycled one that happens to be a zombie now.
+    /// Accepting a zombie here would let a stranger's pid pass as the recorded
+    /// workload, which is a worse bug than the flake this PR fixes. This pins
+    /// that the read surface kept the strict check while the restart commit
+    /// gained the ownership-scoped one.
     #[cfg(unix)]
     #[test]
-    fn a_journal_read_tolerates_a_workload_that_has_exited_but_not_been_reaped() {
+    fn a_journal_read_still_refuses_a_workload_it_cannot_prove_it_owns() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
         let directory = tempfile::tempdir().expect("state directory");
@@ -17617,6 +17623,10 @@ services:
         let view = super::native_journal_view(&path, "api");
         cleanup(&mut guard);
         let _ = workload.wait();
-        view.expect("a workload the supervisor has not yet reaped is still its own");
+        let error = view.expect_err("a reader that owns nothing must not trust a zombie");
+        assert_eq!(
+            error.message,
+            "Native workload identity is stale or has been reused"
+        );
     }
 }
