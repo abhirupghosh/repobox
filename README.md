@@ -152,7 +152,10 @@ repobox job resume EXACT_UUID --yes --json --no-input
 
 The offline v0.1 implementation and test suite are complete. v0.2.0 was the
 first tagged GitHub Release (private while this repository is private), with
-linux/mac x86_64 and arm64 archives; **v0.3.0 is the current cut**. crates.io
+linux/mac x86_64 and arm64 archives. **v0.3.1 is the cut this branch prepares**;
+until its tag is published, v0.3.0 remains the newest tag an install command can
+name, and the [Releases page](https://github.com/abhirupghosh/repobox/releases)
+is the source of truth for which that is. crates.io
 and Homebrew stay optional until publication credentials exist. A public
 crates.io cut remains gated on rerunning the complete
 [live PlanetScale smoke](docs/live-smoke.md), resolving the OAuth-client
