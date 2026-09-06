@@ -574,7 +574,7 @@ Verified against `2b941b0` (main at the time of writing) with:
 
 - `bash -n` and `shellcheck scripts/golden-dogfood.sh` clean — the latter is already a CI gate, which
   runs `shellcheck scripts/*.sh`.
-- `--self-test`, 57 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
+- `--self-test`, 60 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
   `command_to_ready_seconds` as `n/a` with its `error.code` beside it, in both the console line and
   metrics.tsv, while only the launch that observed a `200` records a number; a failed launch draining
   the primary's teardown before the next subject touches the worktree and leaving nothing registered
@@ -591,7 +591,9 @@ Verified against `2b941b0` (main at the time of writing) with:
   distinguishably; the surviving-line count read inside the event payload; a `stack url` and `stack
   status` that name different gateways, and a status envelope that names none at all, both failing
   while only an absent `stack url` gateway is skipped; a pre-#255 fallback refused about a
-  detached-HEAD environment told apart from one refused about the environment the gate named; all
+  detached-HEAD environment told apart from one refused about the environment the gate named, and the
+  fallback itself driven end to end against a recorder binary that predates both features — asserting
+  the retry carries `REPOBOX_ENV`, that no other child does, and that the verdict is `SKIPPED`; all
   fourteen
   leak rules firing on their
   fixtures; zero findings on the benign fixture (git SHA, sha256 digest, md5, redaction markers, bare
