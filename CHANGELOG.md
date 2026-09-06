@@ -6,6 +6,21 @@ All notable changes to Repobox will be documented here.
 
 ### Fixed
 
+- `scripts/golden-dogfood.sh`'s leak scanner no longer reads a shell parameter
+  expansion as an assignment. `secret_assignment` and `denied_name_assignment`
+  now exclude a `${NAME…}` expansion only when it carries no value — `${NAME}`,
+  `${NAME:-}`, `${NAME:?why}`, `${NAME:+y}`, `${NAME:0:4}`, `${NAME#trim}`,
+  `${NAME/a/b}` — while `${NAME=lit}`, `${NAME:=lit}` and `${NAME:-lit}` remain
+  findings, quoted or not, because each puts a literal beside a denied name. A
+  value that is another variable reference (`${NAME:-"$OTHER"}`, `NAME=$OTHER`)
+  exposes no literal and is excluded, while a `$` that introduces no reference
+  is a value — `PASSWORD=$2y$10$…`, a bcrypt hash, still fires. No shape of real
+  value is excluded: `NAME=:short` and `NAME=-dash` still fire. Run F was
+  otherwise 8/8 but reported `LEAKS=1` against the authed lane's own presence
+  guard, `if [ -n "${DEV_LOGIN_SECRET:-}" ]; then`. A real `NAME=value` on the
+  same line as a denied name still fires, and the fixtures pin both directions.
+  (#281)
+
 - `scripts/golden-dogfood.sh` sends `x-dev-login-secret` with item 2's
   in-sandbox sign-in. The certified posture exports `DEV_LOGIN_LOOPBACK=false`
   to the frontend, so `loopbackBypassAllowed` is false before it tests anything

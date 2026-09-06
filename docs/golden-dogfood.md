@@ -501,6 +501,35 @@ divergence list that claims to be complete and is not is worse than no list at a
    name them at all. This gate's transcript names them by design — as environment variable names, which
    is the only way it is allowed to refer to them. Only an assignment with a value is a finding, and
    the JSON form (`"MODAL_TOKEN_SECRET": "…"`) counts as one.
+
+   A **shell parameter expansion is a mention when it carries no value.** The distinction is the
+   operator, not the braces:
+
+   | Excluded — value-free | A finding — value-bearing |
+   |---|---|
+   | `${NAME}`, `${NAME:-}`, `${NAME:-""}`, `${NAME:?why}`, `${NAME:+y}`, `${NAME:0:4}`, `${NAME#trim}`, `${NAME/a/b}` | `${NAME=lit}`, `${NAME:=lit}`, `${NAME:-lit}`, and the same three quoted: `${NAME="lit"}` |
+
+   `${NAME:=lit}` assigns that literal to the name and `${NAME:-lit}` puts it in the text; either
+   beside a denied name is exactly what the rule is for, so excluding every `${NAME…}` would have
+   been a hole rather than a fix. Outside braces the rules require the character before the name to
+   be neither `{` nor a name character — which is what stops a match sliding into the middle of a
+   name to dodge the exclusion — and `NAME=value`, ` NAME=value` and `"NAME": "value"` all still
+   match.
+
+   A value that is **another shell reference** exposes no literal, so `${NAME:-"$OTHER"}`,
+   `${NAME="$OTHER"}` and `NAME=$OTHER` are excluded — and so are the positional and special
+   parameters, `$1`, `$?`, `$$`, `$@`, `$*`, `$#`, `$!`, `$-`, `$0`, because ordinary shell should
+   not fail a run. A `$` counts as the start of a value only when digits are followed by a letter:
+   `PASSWORD=$2y$10$…`, the shape of a bcrypt hash, still fires, which excluding `$` outright would
+   have stopped. **Single quotes make a `$` literal** — that is shell, not an edge case — so
+   `NAME='$literalSecret'` is a finding while `NAME="$OTHER"` is not.
+
+   **No shape of real literal is excluded**: `NAME=:short` and `NAME=-dash` still fire. Run F reported `LEAKS=1` against
+   `if [ -n "${DEV_LOGIN_SECRET:-}" ]; then`, the authed lane's own presence guard, which is
+   precisely what this bullet promises is not a finding
+   ([#281](https://github.com/abhirupghosh/repobox/issues/281)); the fixture written for it then
+   caught `denied_name_assignment` doing the same thing, so both rules carry the test, in both
+   directions.
 2. **Digests and build artefacts are counted as collateral, not as leaks.** The redactor's entropy
    rule masks any 32+ character alphanumeric value carrying both digits and letters, and its own
    documentation states the cost: "a 32+ character checksum, a git object id, or an opaque request id
@@ -630,7 +659,7 @@ Verified against `2b941b0` (main at the time of writing) with:
 
 - `bash -n` and `shellcheck scripts/golden-dogfood.sh` clean — the latter is already a CI gate, which
   runs `shellcheck scripts/*.sh`.
-- `--self-test`, 91 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
+- `--self-test`, 93 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
   `command_to_ready_seconds` as `n/a` with its `error.code` beside it, in both the console line and
   metrics.tsv, while only the launch that observed a `200` records a number; a failed launch draining
   the primary's teardown before the next subject touches the worktree and leaving nothing registered
@@ -661,7 +690,8 @@ Verified against `2b941b0` (main at the time of writing) with:
   the data read stays on 8080, and the port carried into the evidence; the dev-login secret proven to
   reach a mode-600 curl config and nothing else — not argv, not the query string, not the script text
   the gate sends — and a missing `DEV_LOGIN_SECRET` failing by name rather than as a missing cookie;
-  all fourteen
+  a presence guard on a denied name producing no finding while a real `NAME=value` still fires; all
+  fourteen
   leak rules firing on their
   fixtures; zero findings on the benign fixture (git SHA, sha256 digest, md5, redaction markers, bare
   environment names, header *prose*, an `integrity sha512-` value and a content-hashed webpack asset);
