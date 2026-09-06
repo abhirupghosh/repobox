@@ -1318,6 +1318,27 @@ require_primary_stack() {
   return 1
 }
 
+# The `stack url` / `stack status` agreement check, as a function so the
+# self-test can drive every branch of it without a live stack.
+#
+# A missing `runtime.gateway_url` is a FAIL, not a SKIP: the contract names it
+# on a hosted stack, so a status envelope that omits it while `stack url` names
+# one is the disagreement this check exists to catch, in its starkest form.
+# Only the case where `stack url` itself named nothing is unanswerable here —
+# and `url_gateway` above has already failed for exactly that.
+check_url_matches_status() { # check_url_matches_status <url gateway> <status gateway> <scope>
+  local gateway=$1 status_gateway=$2 scope=$3
+  if [ -z "$gateway" ]; then
+    item_check 2 url_matches_status SKIPPED "stack url ($scope) named no gateway to compare; url_gateway carries that failure"
+  elif [ -z "$status_gateway" ]; then
+    item_check 2 url_matches_status FAIL "stack url ($scope) named a gateway for $PRIMARY_ENV but stack status carried no runtime.gateway_url, which the contract names on a hosted stack"
+  elif [ "$gateway" != "$status_gateway" ]; then
+    item_check 2 url_matches_status FAIL "stack url ($scope) and stack status name different gateways for $PRIMARY_ENV; #255 contracts them to be the same value"
+  else
+    item_check 2 url_matches_status PASS "stack url ($scope) and stack status name the same gateway for $PRIMARY_ENV"
+  fi
+}
+
 # The `logs --follow` verdict, as a function so the self-test can drive both
 # exits without a live stack.
 check_logs_follow() { # check_logs_follow <exit> <stdout file> <stderr file>
@@ -1428,13 +1449,7 @@ phase_2() {
     fi
   fi
 
-  if [ -z "$gateway" ] || [ -z "$status_gateway" ]; then
-    item_check 2 url_matches_status SKIPPED "only one of stack url and stack status named a gateway for $PRIMARY_ENV, so the two cannot be compared"
-  elif [ "$gateway" != "$status_gateway" ]; then
-    item_check 2 url_matches_status FAIL "stack url ($url_scope) and stack status name different gateways for $PRIMARY_ENV; #255 contracts them to be the same value"
-  else
-    item_check 2 url_matches_status PASS "stack url and stack status name the same gateway for $PRIMARY_ENV"
-  fi
+  check_url_matches_status "$gateway" "$status_gateway" "$url_scope"
 
   # logs --follow: streams redacted-but-diagnostic supervisor lines
   #
@@ -2679,6 +2694,35 @@ with a newline	and a tab"
   else
     printf 'SELFTEST detail:\n'; sed 's/^/  /' "$VERDICT_FILE"
     selftest_fail "the three follow failures are not distinguishable from their evidence"
+  fi
+
+  # --- stack url and stack status have to name the same gateway ------------
+  #
+  # #255 contracts them to be the same value for a hosted environment, so a
+  # status envelope that omits `runtime.gateway_url` while `stack url` names one
+  # is that disagreement at its starkest — a FAIL, not something to skip past.
+  # The one unanswerable case is `stack url` naming nothing, and `url_gateway`
+  # has already failed for that.
+  : >"$VERDICT_FILE"
+  local saved_primary_env=$PRIMARY_ENV
+  PRIMARY_ENV=gd-selftest-primary
+  check_url_matches_status https://example.invalid https://example.invalid "asked for gd-selftest-primary"
+  check_url_matches_status https://example.invalid https://other.invalid "asked for gd-selftest-primary"
+  check_url_matches_status https://example.invalid "" "asked for gd-selftest-primary"
+  check_url_matches_status "" https://example.invalid "asked for gd-selftest-primary"
+  PRIMARY_ENV=$saved_primary_env
+  if [ "$(grep -c 'NAME=url_matches_status VERDICT=PASS' "$VERDICT_FILE")" -eq 1 ] &&
+     [ "$(grep -c 'NAME=url_matches_status VERDICT=FAIL' "$VERDICT_FILE")" -eq 2 ] &&
+     [ "$(grep -c 'NAME=url_matches_status VERDICT=SKIPPED' "$VERDICT_FILE")" -eq 1 ]; then
+    selftest_ok "two gateways that disagree, and a status envelope missing the gateway the contract names, both fail; only stack url naming nothing is skipped"
+  else
+    printf 'SELFTEST detail:\n'; sed 's/^/  /' "$VERDICT_FILE"
+    selftest_fail "the stack url / stack status agreement check does not fail a broken contract"
+  fi
+  if grep -q 'stack status carried no runtime.gateway_url' "$VERDICT_FILE"; then
+    selftest_ok "a status envelope with no gateway is named as that, not as a mismatch"
+  else
+    selftest_fail "a missing status gateway is not distinguishable from a mismatch"
   fi
   VERDICT_FILE="$tmp/verdicts.txt"
 

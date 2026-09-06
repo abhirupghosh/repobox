@@ -353,7 +353,10 @@ is missing only because the flag is.
 `stack status`'s own `runtime.gateway_url` is kept as a separate `url_matches_status` sub-check,
 because #255 contracts the two to be the same value for a hosted environment. A disagreement is a
 real defect, and neither read substitutes for the other: one is the command under test, the other is
-the second source that would catch it answering for the wrong environment.
+the second source that would catch it answering for the wrong environment. A status envelope that
+omits `runtime.gateway_url` while `stack url` names one **fails** — that is the same disagreement at
+its starkest, and the contract names the field on a hosted stack. The one case this sub-check skips
+is `stack url` naming nothing at all, because `url_gateway` has already failed for exactly that.
 
 `stack logs --follow` has no call deadline by contract, so the interrupt is the gate's to send, and
 GNU `timeout` answers **124** whenever it had to signal at all — not only when the child ignored the
@@ -559,7 +562,7 @@ Verified against `2b941b0` (main at the time of writing) with:
 
 - `bash -n` and `shellcheck scripts/golden-dogfood.sh` clean — the latter is already a CI gate, which
   runs `shellcheck scripts/*.sh`.
-- `--self-test`, 54 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
+- `--self-test`, 56 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
   `command_to_ready_seconds` as `n/a` with its `error.code` beside it, in both the console line and
   metrics.tsv, while only the launch that observed a `200` records a number; a failed launch draining
   the primary's teardown before the next subject touches the worktree and leaving nothing registered
@@ -573,7 +576,9 @@ Verified against `2b941b0` (main at the time of writing) with:
   that exited 124 having closed with `hosted_log_eof reason: interrupted` passing while one that
   exited 124 with no such event fails as an ignored SIGINT; an exit 0 with no closing event, a closing
   event reporting `stream_errors`, and a payload carrying no diagnostic line at all each failing
-  distinguishably; and the surviving-line count read inside the event payload; all fourteen
+  distinguishably; the surviving-line count read inside the event payload; a `stack url` and `stack
+  status` that name different gateways, and a status envelope that names none at all, both failing
+  while only an absent `stack url` gateway is skipped; all fourteen
   leak rules firing on their
   fixtures; zero findings on the benign fixture (git SHA, sha256 digest, md5, redaction markers, bare
   environment names, header *prose*, an `integrity sha512-` value and a content-hashed webpack asset);
