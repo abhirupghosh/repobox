@@ -1326,15 +1326,26 @@ check_logs_follow() { # check_logs_follow <exit> <stdout file> <stderr file>
   eof_errors=$(event_field "$stdout" hosted_log_eof '.stream_errors')
   if [ "$follow_exit" -ne 0 ] && [ "$follow_exit" -ne 124 ]; then
     item_check 2 logs_follow FAIL "stack logs --follow exited $follow_exit with $(json_error_code "$stderr")"
+  elif [ -z "$eof_reason" ]; then
+    # The closing event is mandatory however the stream ended, so its absence
+    # is a failure at either exit — at 124 it is the ignored-SIGINT defect, and
+    # at 0 it is a stream that stopped without saying it had.
+    if [ "$follow_exit" -eq 124 ]; then
+      item_check 2 logs_follow FAIL "did not exit on SIGINT within ${FOLLOW_SECONDS}s (exit 124): no hosted_log_eof, so the stream never acknowledged the interrupt"
+    else
+      item_check 2 logs_follow FAIL "stack logs --follow exited 0 with no hosted_log_eof; the stream ended without closing"
+    fi
   elif [ "$follow_exit" -eq 124 ] && [ "$eof_reason" != interrupted ]; then
-    item_check 2 logs_follow FAIL "did not exit on SIGINT within ${FOLLOW_SECONDS}s (exit 124): hosted_log_eof reason=${eof_reason:-absent}, so the stream never acknowledged the interrupt"
-  elif [ "$follow_exit" -eq 124 ] && [ "${eof_errors:-1}" != 0 ]; then
-    item_check 2 logs_follow FAIL "the follow was interrupted within ${FOLLOW_SECONDS}s (exit 124) but hosted_log_eof reported stream_errors=${eof_errors:-absent}"
+    item_check 2 logs_follow FAIL "did not exit on SIGINT within ${FOLLOW_SECONDS}s (exit 124): hosted_log_eof reason=$eof_reason, not interrupted"
+  elif [ "${eof_errors:-absent}" != 0 ]; then
+    item_check 2 logs_follow FAIL "hosted_log_eof reported stream_errors=${eof_errors:-absent}, so the stream lost data it did not deliver"
   else
     # Counted inside the payload, not by counting events: the whole tail
     # arrives as a single `hosted_log` whose `line` carries every line at once,
-    # so one event is not one line (Refs #256).
-    lines=$(jq -r 'select(.event == "hosted_log") | .data.line | split("\n")[]' <"$stdout" 2>/dev/null |
+    # so one event is not one line (Refs #256). Blank lines are not diagnostic
+    # content and an empty payload splits into exactly one of them, which would
+    # otherwise pass this check on a stream that said nothing at all.
+    lines=$(jq -r 'select(.event == "hosted_log") | .data.line | split("\n")[] | select(test("\\S"))' <"$stdout" 2>/dev/null |
       grep -cv '^\[redacted' || true)
     [ -n "$lines" ] || lines=0
     if [ "$lines" -gt 0 ]; then
@@ -1605,7 +1616,7 @@ rm -f "$d/curlrc"
 c=no; grep -q wos-session "$d/jar" 2>/dev/null && c=yes
 s=$(curl -s -o "$d/body" -w "%{http_code}" -b "$d/jar" "http://127.0.0.1:8080'"$AUTH_DATA_PATH"'" || echo 000)
 src=$(sed -n "s/.*\"source\"[ ]*:[ ]*\"\([a-z_-]*\)\".*/\1/p" "$d/body" | head -1)
-echo "AUTHED login=$l session_cookie_present=$c data=$s source=${src:-none}"'
+echo "AUTHED login=$l signed_in_jar=$c data=$s source=${src:-none}"'
 
   run_repobox obs-authed-exec stack exec --json --no-input \
     --repo "$PRIMARY_WORKTREE" --environment "$PRIMARY_ENV" -- bash -lc "$script"
@@ -1619,7 +1630,7 @@ echo "AUTHED login=$l session_cookie_present=$c data=$s source=${src:-none}"'
       item_check 2 authed_round_trip SKIPPED "the sandbox has no curl to sign in with"
       return 0 ;;
   esac
-  if printf '%s' "$line" | grep -q 'session_cookie_present=yes'; then
+  if printf '%s' "$line" | grep -q 'signed_in_jar=yes'; then
     item_check 2 authed_session_cookie PASS "the in-sandbox sign-in set a wos-session cookie"
   else
     item_check 2 authed_session_cookie FAIL "no wos-session cookie: $line"
@@ -2621,6 +2632,17 @@ with a newline	and a tab"
   printf '{"event":"hosted_log_eof","data":{"reason":"interrupted","lines":1,"stream_errors":0}}\n' \
     >>"$fixtures/follow-clean.jsonl"
   head -1 "$fixtures/follow-clean.jsonl" >"$fixtures/follow-ignored.jsonl"
+  # A stream that closed, but lost data on the way.
+  printf '{"event":"hosted_log","data":{"line":"[supervisor] one","source":"supervisor"}}\n' \
+    >"$fixtures/follow-errors.jsonl"
+  printf '{"event":"hosted_log_eof","data":{"reason":"interrupted","lines":1,"stream_errors":2}}\n' \
+    >>"$fixtures/follow-errors.jsonl"
+  # A stream that said nothing: one hosted_log carrying an empty payload, which
+  # splits into exactly one blank line.
+  printf '{"event":"hosted_log","data":{"line":"","source":"supervisor"}}\n' \
+    >"$fixtures/follow-empty.jsonl"
+  printf '{"event":"hosted_log_eof","data":{"reason":"interrupted","lines":1,"stream_errors":0}}\n' \
+    >>"$fixtures/follow-empty.jsonl"
   : >"$fixtures/follow.stderr"
   VERDICT_FILE="$tmp/follow-verdicts.txt"
   : >"$VERDICT_FILE"
@@ -2642,6 +2664,26 @@ with a newline	and a tab"
   else
     printf 'SELFTEST detail:\n'; grep 'logs_follow' "$VERDICT_FILE" | sed 's/^/  /'
     selftest_fail "the surviving-line count counted events instead of lines"
+  fi
+  # The closing event is mandatory however the stream ended, and a stream that
+  # lost data did not deliver what it claims to have delivered.
+  : >"$VERDICT_FILE"
+  check_logs_follow 0 "$fixtures/follow-ignored.jsonl" "$fixtures/follow.stderr"
+  check_logs_follow 124 "$fixtures/follow-errors.jsonl" "$fixtures/follow.stderr"
+  check_logs_follow 124 "$fixtures/follow-empty.jsonl" "$fixtures/follow.stderr"
+  if [ "$(grep -c 'NAME=logs_follow VERDICT=FAIL' "$VERDICT_FILE")" -eq 3 ]; then
+    selftest_ok "a stream that exited 0 without closing, one that reported stream errors, and one that carried no diagnostic line all fail"
+  else
+    printf 'SELFTEST detail:\n'; sed 's/^/  /' "$VERDICT_FILE"
+    selftest_fail "a follow that closed badly, lost data or said nothing was allowed to pass"
+  fi
+  if grep -q 'exited 0 with no hosted_log_eof' "$VERDICT_FILE" &&
+     grep -q 'stream_errors=2' "$VERDICT_FILE" &&
+     grep -q 'redacted but not diagnostic' "$VERDICT_FILE"; then
+    selftest_ok "each of those three failures says which one it was"
+  else
+    printf 'SELFTEST detail:\n'; sed 's/^/  /' "$VERDICT_FILE"
+    selftest_fail "the three follow failures are not distinguishable from their evidence"
   fi
   VERDICT_FILE="$tmp/verdicts.txt"
 
@@ -2711,11 +2753,14 @@ with a newline	and a tab"
     printf 'Authorization: Bearer %s\n' '[redacted: credential]'
     printf 'set-cookie: header name is WORKOS_COOKIE_NAME\n'
     # The in-sandbox authed lane's own result marker. `cookie=yes` was masked
-    # to `cookie=[redacted]` by repobox's redactor — `cookie` is one of its
-    # credential introducers — so the check could never observe its own
-    # success. This name is not an introducer in the rules the gate mirrors,
-    # and must survive.
-    printf 'AUTHED login=200 %s=yes data=200 source=pepper\n' 'session_cookie_present'
+    # to `cookie=[redacted]` by repobox's redactor, so the check could never
+    # observe its own success — and so was `session_cookie_present=yes`, because
+    # `name_is_secret_ish` drops any name *containing* COOKIE or SESSION. This
+    # name carries neither. The binding proof is a unit test beside that rule
+    # (`the_golden_dogfood_authed_marker_survives_redaction`), because these
+    # fixtures only exercise the gate's mirror of the rules; this line keeps the
+    # gate's own scanner honest about it too.
+    printf 'AUTHED login=200 %s=yes data=200 source=pepper\n' 'signed_in_jar'
     printf 'the Cookie: header is masked by the redactor\n'
     printf 'integrity sha512-%s\n' 'Kk8vLKlPuBHDMTIni6MRr4wGuMk2mFaBGMLnotarealintegrityvalue0123456789'
     printf 'webpack asset main.%s.js\n' '9c2e4f8a1b7d60359c2e4f8a1b7d6035ab'
