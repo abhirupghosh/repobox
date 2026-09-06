@@ -484,7 +484,8 @@ Observed 2026-08-27 against `d5cad80`, `--release`, Linux, against the manifest 
 | `stack up --local api --branch postgres --dry-run` | 0 | 4 JSONL events | 5 `provider_calls`, 4 `environment_variables`, 2 runtime instances; < 0.02 s |
 | `stack up --local api --branch postgres` (no `--yes`) | 2 | error, `workspace_branch_confirmation_required` | refuses before any provider call |
 | `stack list` | 0 | one envelope, `running: false` when nothing is up | this branch (`16ec1eb`); workspace + environment + running |
-| `stack list --remote`, no Xata key | 4 | error, `xata_api_key_missing` | — |
+| `stack list --remote`, no Xata key and no Modal credential | 4 | error, `xata_api_key_missing` | — |
+| `stack list --remote`, no Xata key, Modal credentials present | 0 | the hosted Modal surface under `hosted.sandboxes`; the Xata half `null` and named in `skipped_providers` | — |
 | `stack down` / `url` / `logs` / `restart`, nothing up | 3 | error, `stack_not_running` | — |
 
 **The caveat worth internalizing:** an empty `provider_calls` and an empty `instances` list are the
@@ -512,7 +513,7 @@ or flag. Never invent a recovery, and never retry a `2` unchanged.
 | `write_escalation_invalid_mode` | 2 | `--write` is available only when postgres resolves to shared *and reachable*, so it fails on an all-shared default with no local consumer. | Add a local code binding, e.g. `--write --local api`, or drop `--write`. |
 | `image_reference_incomplete` | 2 | `--image api` against a binding with no `image:` block. This is a **configuration** error, not a missing feature — the flag ships and works. | Add `registry`, `repository`, and `digest` (preferred) or `tag`. |
 | `unknown_template_reference` | 2 | `--hosted api` cannot resolve `{url}`, because there is no hosted runtime to resolve it from. | Do not use `--hosted`; see below. |
-| `xata_api_key_missing` | 4 | A remote verb ran with no Xata credential in the credential store. | See [Credentials](#credentials). Do not blind-retry a `4`. |
+| `xata_api_key_missing` | 4 | A remote verb ran with **no** provider credential at all: no Xata credential in the credential store, and no Modal credential to carry the hosted half. With a Modal credential the same posture exits 0 and reports the Xata surface in `skipped_providers`. | See [Credentials](#credentials). Do not blind-retry a `4`. |
 | `cli_usage_error` | 2 | Flag or argument shape — observed here for a binding name passed to `stack exec`. `stack prune` also requires `--older-than DURATION`, accepting only non-negative whole-hour `NNNh` values (`crates/repobox/src/stack.rs:6694`); that refusal was *not* reproducible here, because with no Xata key `stack prune` answered `xata_api_key_missing` before it validated the flag. | Fix the invocation. Expect refusals in the order the binary checks them, not the order you typed them. |
 
 ---

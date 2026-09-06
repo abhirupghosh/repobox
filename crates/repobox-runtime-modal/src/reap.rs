@@ -213,6 +213,77 @@ pub fn plan_hosted_reap(
     }
 }
 
+/// One hosted Modal sandbox this machine holds a record for, as a read surface
+/// reports it.
+///
+/// Deliberately not a [`HostedReapPlan`]: a listing selects nothing and applies
+/// no floor, so it has no `selected` and no `--older-than` to report, and
+/// saying "expired" about a record it would not have reaped would be a lie a
+/// reader cannot check.
+#[derive(Clone, Debug, Serialize)]
+pub struct HostedSandboxRow {
+    pub launch_id: String,
+    /// `None` for a reservation whose `Sandbox.create` never returned an id.
+    pub sandbox_id: Option<String>,
+    pub sandbox_name: Option<String>,
+    pub workspace_id: Option<String>,
+    pub environment: Option<String>,
+    /// The expiry the record names, recorded or derived from
+    /// `launched_at + ttl_seconds`. `None` when it names no readable expiry.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// What the record's own expiry says about it, against `now`: `live`,
+    /// `expired`, `undated` when no expiry could be read or derived, and
+    /// `unreadable` when the record could not be decoded at all. A record with
+    /// no readable expiry is `undated` whatever its `launched_at` says, because
+    /// a listing has no floor to judge one against.
+    pub state: &'static str,
+    /// Whether this launch ever proved a sandbox id.
+    pub proven: bool,
+}
+
+/// Every hosted Modal sandbox recorded on this machine, classified against each
+/// record's own expiry.
+///
+/// A pure read: it opens records and nothing else, so no Modal control-plane
+/// call is made and no state is touched. `None` — never an empty list — when
+/// the state tree could not be enumerated, because an unreadable directory is
+/// not a machine with no sandboxes on it.
+pub fn list_hosted_sandboxes(
+    paths: &RepoboxPaths,
+    now: DateTime<Utc>,
+) -> Option<Vec<HostedSandboxRow>> {
+    let mut rows = walk_hosted_records(paths)?
+        .into_iter()
+        // `state` is read off the expiry the classification resolved, never off
+        // the floor branch it took. A listing applies no floor, and the floor
+        // branch's own verdict depends on the clock: a record with no expiry
+        // and a `launched_at` in the future — which a clock that moved backward
+        // produces — classifies `Live` at any floor, and reporting that as
+        // `live` would claim a TTL nothing on disk can name. The floor passed
+        // in is therefore arbitrary and its result unused.
+        .map(|file| {
+            let plan = classify(&file.launch_id, file.path, Duration::zero(), now);
+            HostedSandboxRow {
+                state: match plan.reason {
+                    HostedReapSelection::Unreadable => "unreadable",
+                    _ if plan.expires_at.is_none() => "undated",
+                    HostedReapSelection::Expired => "expired",
+                    _ => "live",
+                },
+                launch_id: plan.launch_id,
+                sandbox_id: plan.sandbox_id,
+                sandbox_name: plan.sandbox_name,
+                workspace_id: plan.workspace_id,
+                environment: plan.environment,
+                expires_at: plan.expires_at,
+                proven: plan.proven,
+            }
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by(|left, right| left.launch_id.cmp(&right.launch_id));
+    Some(rows)
+}
+
 /// The driver's hooks into the reap loop.
 ///
 /// A reap terminates billed sandboxes and deletes the only local record of
@@ -550,7 +621,10 @@ fn timestamp(body: &serde_json::Value, field: &str) -> Option<DateTime<Utc>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HostedReapSelection, plan_hosted_reap, release_recorded_lock, terminate_request};
+    use super::{
+        HostedReapSelection, list_hosted_sandboxes, plan_hosted_reap, release_recorded_lock,
+        terminate_request,
+    };
     use crate::lock::{CheckoutLock, CheckoutLockRef};
     use crate::record::{HostedRecord, record_path, write_hosted_record};
     use chrono::{Duration, Utc};
@@ -628,6 +702,98 @@ mod tests {
             .into_iter()
             .map(|plan| (plan.launch_id, plan.reason))
             .collect()
+    }
+
+    /// A listing selects nothing and applies no floor, so a record that names
+    /// no readable expiry is `undated` at every `--older-than` a prune could
+    /// have been given — never `expired`, which would invite a reader to
+    /// believe a reap would end it.
+    #[test]
+    fn a_listing_classifies_by_each_record_s_own_expiry_and_never_by_a_floor() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = paths(temp.path());
+        seed_record(&paths, "live", Duration::hours(5));
+        seed_record(&paths, "expired", -Duration::hours(1));
+        seed_raw(
+            &paths,
+            "undated",
+            br#"{"sandbox_name":"rbx-undated","launched_at":"2020-01-01T00:00:00Z"}"#,
+        );
+        seed_raw(&paths, "unreadable", b"{not json");
+
+        let before = state_tree(temp.path());
+        let listed = list_hosted_sandboxes(&paths, Utc::now())
+            .expect("an enumerable tree lists")
+            .into_iter()
+            .map(|row| (row.launch_id, row.state, row.proven))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            before,
+            state_tree(temp.path()),
+            "a listing must not change one byte of state"
+        );
+
+        assert_eq!(
+            listed,
+            vec![
+                ("expired".to_owned(), "expired", true),
+                ("live".to_owned(), "live", true),
+                ("undated".to_owned(), "undated", false),
+                ("unreadable".to_owned(), "unreadable", false),
+            ],
+            "sorted by launch id, classified by each record's own expiry"
+        );
+    }
+
+    /// A clock that moved backward leaves an expiry-less record with a
+    /// `launched_at` in the future, which the reap's floor branch classifies
+    /// `Live` at every floor. A listing has no floor, so it must not read that
+    /// verdict as a TTL: a record naming no expiry is `undated`, whatever its
+    /// launch time says.
+    #[test]
+    fn a_record_with_no_readable_expiry_is_undated_even_with_a_future_launch_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = paths(temp.path());
+        let ahead = (Utc::now() + Duration::hours(4)).to_rfc3339();
+        seed_raw(
+            &paths,
+            "rolled-back",
+            format!(r#"{{"sandbox_name":"rbx-rolled-back","launched_at":"{ahead}"}}"#).as_bytes(),
+        );
+
+        let listed = list_hosted_sandboxes(&paths, Utc::now()).expect("an enumerable tree lists");
+        assert_eq!(listed[0].state, "undated");
+        assert!(listed[0].expires_at.is_none());
+        assert_eq!(
+            plan_reasons(&paths, Duration::zero())["rolled-back"],
+            HostedReapSelection::Live,
+            "the reap's own floor verdict is unchanged; only the listing refuses to read it"
+        );
+    }
+
+    /// An unreadable state tree is *nothing to say*, never *nothing there*: the
+    /// teardown proof reads this listing to conclude a sandbox is gone.
+    #[test]
+    fn an_unenumerable_state_tree_lists_null_rather_than_an_empty_list() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = paths(temp.path());
+        fs::create_dir_all(paths.state_dir.join("workspaces")).unwrap();
+        let mut permissions = fs::metadata(paths.state_dir.join("workspaces"))
+            .unwrap()
+            .permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            permissions.set_mode(0o000);
+            fs::set_permissions(paths.state_dir.join("workspaces"), permissions.clone()).unwrap();
+            let listed = list_hosted_sandboxes(&paths, Utc::now());
+            permissions.set_mode(0o755);
+            fs::set_permissions(paths.state_dir.join("workspaces"), permissions).unwrap();
+            assert!(
+                listed.is_none(),
+                "an unreadable tree must not be reported as a clean machine"
+            );
+        }
     }
 
     /// The precedence the contract documents: a record that can name its own

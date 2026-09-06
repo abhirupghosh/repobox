@@ -35,8 +35,8 @@ use repobox_runtime_modal::{
     SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES,
     SUPERVISOR_DB_XATA, SupervisorContract, compose_sandbox_env, extract_hosted_runtime,
     hosted_frontend_root, hosted_log_path, hosted_log_unavailable, is_supervisor_control,
-    is_supervisor_generated, mark_hosted_record_ready, observe_readiness, plan_hosted_reap,
-    reap_hosted_records, resolve_hosted_log_source, supervisor_control_env,
+    is_supervisor_generated, list_hosted_sandboxes, mark_hosted_record_ready, observe_readiness,
+    plan_hosted_reap, reap_hosted_records, resolve_hosted_log_source, supervisor_control_env,
     sweep_orphaned_hosted_secret_files, wait_until_ready,
 };
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,7 @@ use crate::cli::{Cli, EnvironmentSelector, StackCommand, StackUpArgs};
 use crate::credentials::{CredentialStore, derive_stable_secret};
 use crate::environment::OperationCancellation;
 use crate::output::Output;
+use crate::remote_credentials::{MODAL, SkippedProvider, XATA};
 use crate::secrets::{
     HostedSecretBundle, INFISICAL_WRAPPER_PASSPHRASE, InfisicalSource, RailwaySource,
     SharedAppRoleInfisicalSource, materialize_bundle_cancellable,
@@ -8027,6 +8028,12 @@ pub(crate) struct RemoteStackDependencies<'a> {
     pub provider: &'a dyn DatabaseProvider,
     pub stamp_runner: &'a dyn StampRunner,
     pub targets: Vec<RemoteStackTarget>,
+    /// Whether a Modal credential is resolvable for this run, as
+    /// [`crate::remote_credentials::modal_credentials_present`] decides it.
+    /// Resolved once by the caller and carried, so every half of one command
+    /// reports the same posture and a test can pin one without touching the
+    /// process environment.
+    pub modal: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -8124,6 +8131,11 @@ pub(crate) async fn dispatch_remote(
                     .await?,
                 );
             }
+            // The Xata credential loaded, so this surface is reported per
+            // provider with Xata reachable; the Modal half answers from this
+            // machine's own records and is reported skipped by name when no
+            // Modal credential could be resolved to claim it with.
+            let modal = dependencies.modal;
             output.data(
                 "stack list",
                 &serde_json::json!({
@@ -8131,6 +8143,9 @@ pub(crate) async fn dispatch_remote(
                     "namespace": "rbx-",
                     "provider": "xata",
                     "targets": dependencies.targets,
+                    "hosted": hosted_listing(dependencies.paths, modal),
+                    "providers": reachable_providers(modal, true),
+                    "skipped_providers": skipped_providers(modal, true),
                 }),
             )
         }
@@ -8140,8 +8155,23 @@ pub(crate) async fn dispatch_remote(
             // everything below this line talks to a control plane that may be
             // slow or down, and the sandbox this reap is chasing bills by the
             // hour. The Xata half is untouched by it.
-            let hosted =
-                drive_hosted_reap(cli, output, dependencies.paths, ttl, cancellation).await?;
+            //
+            // It is skipped only when no Modal credential is resolvable at all,
+            // and skipping there reaps nothing that would otherwise have been
+            // reaped: the sidecar would fail to authenticate every terminate,
+            // and an unproven terminate keeps its record and its lock. Naming
+            // the variables beats a report full of `unproven` notes. The skip
+            // is on the hosted half alone — the Xata half below selects from
+            // exactly the same `--older-than` and the same targets either way.
+            let modal = dependencies.modal;
+            let hosted = if modal {
+                serde_json::to_value(
+                    drive_hosted_reap(cli, output, dependencies.paths, ttl, cancellation).await?,
+                )
+                .map_err(hosted_report_encode_failed)?
+            } else {
+                serde_json::Value::Null
+            };
             let mut selections = Vec::new();
             let mut progress = PruneProgress::default();
             for target in &dependencies.targets {
@@ -8189,6 +8219,8 @@ pub(crate) async fn dispatch_remote(
                         "branches": rows,
                         "delete_calls": 0,
                         "hosted": hosted,
+                        "providers": reachable_providers(modal, true),
+                        "skipped_providers": skipped_providers(modal, true),
                     }),
                 );
             }
@@ -8218,6 +8250,8 @@ pub(crate) async fn dispatch_remote(
                     "reconciled_absent": progress.reconciled_absent,
                     "targets": dependencies.targets,
                     "hosted": hosted,
+                    "providers": reachable_providers(modal, true),
+                    "skipped_providers": skipped_providers(modal, true),
                 }),
                 "expired, identity-verified Xata sandbox branches were pruned",
                 Some("No automatic restore is available for deleted provider branches.".to_owned()),
@@ -8227,6 +8261,89 @@ pub(crate) async fn dispatch_remote(
         _ => Err(StackErrorCode::ProviderOperationUnsupported
             .error("remote registry dispatch received an unsupported stack command")),
     }
+}
+
+/// The hosted read surface, as a `{sandboxes}` block.
+///
+/// `null` when this posture carries no Modal credential: the records are on
+/// disk either way, but a listing that claimed to describe Modal without a
+/// credential to reach Modal with would be describing only what this machine
+/// happens to remember. `sandboxes` is itself `null` — never an empty list —
+/// when the state tree could not be enumerated.
+fn hosted_listing(paths: &RepoboxPaths, modal: bool) -> serde_json::Value {
+    if !modal {
+        return serde_json::Value::Null;
+    }
+    serde_json::json!({ "sandboxes": list_hosted_sandboxes(paths, chrono::Utc::now()) })
+}
+
+/// The provider tokens this run actually consulted, in a stable order.
+fn reachable_providers(modal: bool, xata: bool) -> Vec<&'static str> {
+    let mut providers = Vec::new();
+    if modal {
+        providers.push(MODAL);
+    }
+    if xata {
+        providers.push(XATA);
+    }
+    providers
+}
+
+/// The surfaces this run did not consult, each naming what would have reached
+/// it. Empty — never absent — when both providers answered.
+fn skipped_providers(modal: bool, xata: bool) -> Vec<SkippedProvider> {
+    let mut skipped = Vec::new();
+    if !modal {
+        skipped.push(SkippedProvider::modal());
+    }
+    if !xata {
+        skipped.push(SkippedProvider::xata());
+    }
+    skipped
+}
+
+fn hosted_report_encode_failed(error: serde_json::Error) -> RepoboxError {
+    RepoboxError::new(
+        ErrorKind::Runtime,
+        "hosted_report_encode_failed",
+        format!("the hosted reap report could not be encoded: {error}"),
+    )
+}
+
+/// `stack list --remote` when the Xata credential is absent by name.
+///
+/// Issue #252: the two remote surfaces shared one credential gate, so a
+/// Modal-only posture — the one the golden-dogfood teardown proof and the
+/// runbook both prescribe — exited 4 with `xata_api_key_missing` and listed
+/// nothing at all, including the hosted sandboxes it needed no Xata key to
+/// list. The hosted half now answers on its own and the Xata half is reported
+/// skipped by the variables that would have reached it. `skipped` says which
+/// of the two the caller is reporting — an absent credential, or a registry
+/// this checkout does not configure — because the reader's next move differs.
+///
+/// The key set mirrors the unified listing's exactly, with the Xata-side values
+/// `null`: a reader diffing the two receipts should find the Xata half reported
+/// as unknown, not a different shape. An absent key is not a `null`, so the
+/// keys stay (ADR 0001 §9).
+pub(crate) fn dispatch_modal_only_remote_list(
+    output: &Output,
+    paths: &RepoboxPaths,
+    refusal: &RepoboxError,
+    skipped: SkippedProvider,
+) -> Result<()> {
+    output.data(
+        "stack list",
+        &serde_json::json!({
+            "branches": serde_json::Value::Null,
+            "namespace": "rbx-",
+            "provider": serde_json::Value::Null,
+            "targets": serde_json::Value::Null,
+            "xata_unavailable": refusal.code,
+            "hosted": hosted_listing(paths, true),
+            "providers": reachable_providers(true, false),
+            "skipped_providers": vec![skipped],
+        }),
+    )
 }
 
 pub(crate) fn remote_xata_targets(
@@ -8393,6 +8510,7 @@ pub(crate) async fn dispatch_hosted_only_prune(
     paths: &RepoboxPaths,
     older_than: Option<&str>,
     refusal: RepoboxError,
+    skipped: SkippedProvider,
     cancellation: &OperationCancellation,
 ) -> Result<()> {
     let ttl = parse_prune_ttl(older_than)?;
@@ -8408,6 +8526,8 @@ pub(crate) async fn dispatch_hosted_only_prune(
                 "delete_calls": serde_json::Value::Null,
                 "xata_unavailable": refusal.code,
                 "hosted": report,
+                "providers": reachable_providers(true, false),
+                "skipped_providers": vec![skipped],
             }),
         );
     }
@@ -8420,8 +8540,10 @@ pub(crate) async fn dispatch_hosted_only_prune(
             "targets": serde_json::Value::Null,
             "xata_unavailable": refusal.code,
             "hosted": report,
+            "providers": reachable_providers(true, false),
+            "skipped_providers": vec![skipped],
         }),
-        "expired hosted Modal sandboxes were reaped; no Xata registry was reachable from here",
+        "expired hosted Modal sandboxes were reaped; the Xata branch half was skipped and is reported by name",
         Some("No automatic restore is available for terminated sandboxes.".to_owned()),
         Some("Prune is irreversible; run `repobox stack up --hosted modal` to launch a new sandbox if one is still needed.".to_owned()),
     )
@@ -11454,6 +11576,78 @@ services:
         }
     }
 
+    /// What every posture puts on the envelope. The keys are the contract an
+    /// agent branches on, and the reporting is the whole of the per-provider
+    /// behaviour: a surface that answered is in `providers`, and one that was
+    /// not consulted is in `skipped_providers` with the names that would have
+    /// reached it.
+    #[test]
+    fn every_credential_posture_reports_which_surfaces_answered_and_which_did_not() {
+        for (modal, xata, providers, skipped) in [
+            (true, true, vec!["modal", "xata"], vec![]),
+            (true, false, vec!["modal"], vec!["xata"]),
+            (false, true, vec!["xata"], vec!["modal"]),
+            (false, false, vec![], vec!["modal", "xata"]),
+        ] {
+            assert_eq!(
+                super::reachable_providers(modal, xata),
+                providers,
+                "modal {modal}, xata {xata}"
+            );
+            assert_eq!(
+                super::skipped_providers(modal, xata)
+                    .iter()
+                    .map(|entry| entry.provider)
+                    .collect::<Vec<_>>(),
+                skipped,
+                "modal {modal}, xata {xata}"
+            );
+        }
+
+        let names = super::skipped_providers(false, false)
+            .into_iter()
+            .map(|entry| (entry.provider, entry.code, entry.missing))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec![
+                (
+                    "modal",
+                    "modal_credentials_missing".to_owned(),
+                    vec!["MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "~/.modal.toml"]
+                ),
+                (
+                    "xata",
+                    "xata_api_key_missing".to_owned(),
+                    vec!["REPOBOX_XATA_API_KEY", "XATA_API_KEY"]
+                ),
+            ],
+            "an operator has to be able to read which name to set from the envelope alone"
+        );
+    }
+
+    /// A posture with no Modal credential claims no hosted surface at all —
+    /// `null`, not an empty list, which would say "this machine has no
+    /// sandboxes" on the strength of a question never asked.
+    #[test]
+    fn a_modal_less_posture_reports_no_hosted_surface_rather_than_an_empty_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RepoboxPaths {
+            config_dir: temp.path().join("config"),
+            state_dir: temp.path().join("state"),
+            cache_dir: temp.path().join("cache"),
+        };
+        assert_eq!(
+            super::hosted_listing(&paths, false),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            super::hosted_listing(&paths, true),
+            serde_json::json!({ "sandboxes": [] }),
+            "a readable, empty state tree is an empty list"
+        );
+    }
+
     #[tokio::test]
     async fn prune_guard_matrix_is_fail_closed() {
         let temp = tempdir().unwrap();
@@ -11473,6 +11667,8 @@ services:
                 provider: &valid_provider,
                 stamp_runner: &stamp,
                 targets: vec![],
+
+                modal: true,
             },
             "acme",
             "prj_demo",
@@ -11536,6 +11732,8 @@ services:
                     provider: &provider,
                     stamp_runner: &runner,
                     targets: vec![],
+
+                    modal: true,
                 },
                 "acme",
                 "prj_demo",
@@ -11573,6 +11771,8 @@ services:
                     provider: &provider,
                     stamp_runner: &runner,
                     targets: vec![],
+
+                    modal: true,
                 },
                 "acme",
                 "prj_demo",
@@ -11603,6 +11803,8 @@ services:
                     provider: &provider,
                     stamp_runner: &stamp,
                     targets: vec![],
+
+                    modal: true,
                 },
                 "acme",
                 "prj_demo",
@@ -11630,6 +11832,8 @@ services:
                 provider: &base_provider,
                 stamp_runner: &base_stamp,
                 targets: vec![],
+
+                modal: true,
             },
             "acme",
             "prj_demo",
@@ -11670,6 +11874,8 @@ services:
                 provider: &provider,
                 stamp_runner: &stamp,
                 targets: super::remote_xata_targets(&config).unwrap(),
+
+                modal: true,
             },
         )
         .await;
@@ -11705,6 +11911,8 @@ services:
                 provider: &provider,
                 stamp_runner: &stamp,
                 targets: super::remote_xata_targets(&config).unwrap(),
+
+                modal: true,
             },
         )
         .await
@@ -11743,6 +11951,8 @@ services:
                 provider: &provider,
                 stamp_runner: &stamp,
                 targets: super::remote_xata_targets(&config).unwrap(),
+
+                modal: true,
             },
         )
         .await
@@ -11804,6 +12014,8 @@ services:
                 provider: &provider,
                 stamp_runner: &stamp,
                 targets: super::remote_xata_targets(&config).unwrap(),
+
+                modal: true,
             },
         )
         .await
@@ -11870,6 +12082,8 @@ services:
                 provider: &provider,
                 stamp_runner: &stamp,
                 targets: super::remote_xata_targets(&config).unwrap(),
+
+                modal: true,
             },
         )
         .await
@@ -11919,6 +12133,8 @@ services:
             provider: &provider,
             stamp_runner: &stamp,
             targets: vec![target.clone()],
+
+            modal: true,
         };
 
         let mut deleting = repobox_core::jobs::JobRecord::new(
@@ -12201,6 +12417,8 @@ services:
                 provider: &provider,
                 stamp_runner: &stamp,
                 targets: vec![target.clone()],
+
+                modal: true,
             },
             &target,
             chrono::Duration::hours(72),
@@ -12334,6 +12552,8 @@ services:
                 provider: &provider,
                 stamp_runner: &stamp,
                 targets: vec![target.clone()],
+
+                modal: true,
             },
             &target,
             chrono::Duration::hours(72),

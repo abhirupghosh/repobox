@@ -8,6 +8,7 @@ mod git;
 mod initialize;
 mod output;
 mod preflight;
+mod remote_credentials;
 mod secrets;
 mod stack;
 mod stack_branch_lifecycle;
