@@ -517,9 +517,7 @@ fn sandbox_exited(
     exit_code: Option<i64>,
     sandbox_id: Option<&str>,
 ) -> repobox_core::RepoboxError {
-    let named = sandbox_id
-        .map(|id| format!(" `{id}`"))
-        .unwrap_or_default();
+    let named = sandbox_id.map(|id| format!(" `{id}`")).unwrap_or_default();
     StackErrorCode::HostedSandboxExited.error(format!(
         "the hosted Modal sandbox{named} exited ({}) while the host-side readiness gate was waiting for HTTP 200 on {} ({} probe(s), last class {last_class}); its launch record was kept so `repobox stack logs`, `repobox stack status` and `repobox stack down` can still reach it",
         describe_exit_code(exit_code),
