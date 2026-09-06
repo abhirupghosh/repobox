@@ -501,6 +501,16 @@ divergence list that claims to be complete and is not is worse than no list at a
    name them at all. This gate's transcript names them by design — as environment variable names, which
    is the only way it is allowed to refer to them. Only an assignment with a value is a finding, and
    the JSON form (`"MODAL_TOKEN_SECRET": "…"`) counts as one.
+
+   A **shell parameter expansion is a mention, not an assignment.** `${NAME:-}`, `${NAME:=x}`,
+   `${NAME:?why}` and `${NAME:+y}` carry the name and no value, and the `:` of a default operator is
+   not the `:` of an assignment — so the value class after the separator excludes the characters those
+   operators begin with. `${NAME}` never matched, having no separator at all. Run F reported
+   `LEAKS=1` against `if [ -n "${DEV_LOGIN_SECRET:-}" ]; then`, the authed lane's own presence guard,
+   which is precisely what this bullet promises is not a finding
+   ([#281](https://github.com/abhirupghosh/repobox/issues/281)). The cost, stated: a real value
+   beginning with `-`, `=`, `?`, `+` or `}` on the same line as a denied name is missed — a narrower
+   miss than a rule that cries wolf on every presence check, and the fixtures pin both directions.
 2. **Digests and build artefacts are counted as collateral, not as leaks.** The redactor's entropy
    rule masks any 32+ character alphanumeric value carrying both digits and letters, and its own
    documentation states the cost: "a 32+ character checksum, a git object id, or an opaque request id
@@ -630,7 +640,7 @@ Verified against `2b941b0` (main at the time of writing) with:
 
 - `bash -n` and `shellcheck scripts/golden-dogfood.sh` clean — the latter is already a CI gate, which
   runs `shellcheck scripts/*.sh`.
-- `--self-test`, 91 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
+- `--self-test`, 93 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
   `command_to_ready_seconds` as `n/a` with its `error.code` beside it, in both the console line and
   metrics.tsv, while only the launch that observed a `200` records a number; a failed launch draining
   the primary's teardown before the next subject touches the worktree and leaving nothing registered
@@ -661,7 +671,8 @@ Verified against `2b941b0` (main at the time of writing) with:
   the data read stays on 8080, and the port carried into the evidence; the dev-login secret proven to
   reach a mode-600 curl config and nothing else — not argv, not the query string, not the script text
   the gate sends — and a missing `DEV_LOGIN_SECRET` failing by name rather than as a missing cookie;
-  all fourteen
+  a presence guard on a denied name producing no finding while a real `NAME=value` still fires; all
+  fourteen
   leak rules firing on their
   fixtures; zero findings on the benign fixture (git SHA, sha256 digest, md5, redaction markers, bare
   environment names, header *prose*, an `integrity sha512-` value and a content-hashed webpack asset);
