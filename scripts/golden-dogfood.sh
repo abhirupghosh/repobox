@@ -277,10 +277,23 @@ check() { # check <item> <name> <verdict> <evidence>
   emit "CHECK ITEM=$1 NAME=$2 VERDICT=$3 EVIDENCE=$(oneline "$4")"
 }
 
-metric() { # metric <name> <value>
-  emit "METRIC NAME=$1 VALUE=$(oneline "$2")"
+# A metric may carry a detail: the reason its value is not a measurement. The
+# detail is a third tab-separated column in metrics.tsv and a `DETAIL=` suffix
+# on the console line, so a reader that only knows the two-column form still
+# reads name and value correctly.
+metric() { # metric <name> <value> [detail]
+  local line
+  line="METRIC NAME=$1 VALUE=$(oneline "$2")"
+  if [ -n "${3:-}" ]; then
+    line="$line DETAIL=$(oneline "$3")"
+  fi
+  emit "$line"
   if [ -n "${METRIC_FILE:-}" ]; then
-    printf '%s\t%s\n' "$1" "$(oneline "$2")" >>"$METRIC_FILE"
+    if [ -n "${3:-}" ]; then
+      printf '%s\t%s\t%s\n' "$1" "$(oneline "$2")" "$(oneline "$3")" >>"$METRIC_FILE"
+    else
+      printf '%s\t%s\n' "$1" "$(oneline "$2")" >>"$METRIC_FILE"
+    fi
   fi
 }
 
@@ -350,6 +363,24 @@ pop_phase_cleanup() {
   if [ "$last" -ge 0 ]; then
     unset 'PHASE_CLEANUP[last]'
     PHASE_CLEANUP=("${PHASE_CLEANUP[@]}")
+  fi
+}
+
+# Drop a registered run cleanup by its exact command, for the case where the
+# phase that registered it has already run it — see `drain_primary_teardown`.
+# This matches the command rather than popping the top of the stack, because
+# anything may have registered in between and popping blind would disarm it.
+forget_run_cleanup() { # forget_run_cleanup <command>
+  local index kept=()
+  for (( index=0; index < ${#RUN_CLEANUP[@]}; index++ )); do
+    if [ "${RUN_CLEANUP[$index]}" != "$1" ]; then
+      kept+=("${RUN_CLEANUP[$index]}")
+    fi
+  done
+  if [ "${#kept[@]}" -gt 0 ]; then
+    RUN_CLEANUP=("${kept[@]}")
+  else
+    RUN_CLEANUP=()
   fi
 }
 
@@ -874,18 +905,65 @@ stack_down() { # stack_down <slug> <worktree> <environment> [--force]
   run_repobox "$slug" stack down --json --no-input --repo "$worktree" --environment "$environment" "$@"
 }
 
+# Subjects of this run whose teardown was refused, and which may therefore
+# still hold their worktree's checkout. One entry per refusal, as
+# `<worktree><TAB><environment><TAB><error code>`. This exists so a later
+# `SKIPPED` can tell "the contract refused me" apart from "an earlier subject
+# of this run still holds the checkout" — the 2026-09-06 run reported the
+# second as the first, and the two have different fixes.
+HELD_CHECKOUTS=()
+HELD_SEP=$'\t'
+
+# The environment and error code of the last subject of this run whose teardown
+# was refused on this worktree, or nothing when every teardown released.
+checkout_holder() { # checkout_holder <worktree>
+  local index entry
+  for (( index=${#HELD_CHECKOUTS[@]} - 1; index >= 0; index-- )); do
+    entry=${HELD_CHECKOUTS[$index]}
+    if [ "${entry%%"$HELD_SEP"*}" = "$1" ]; then
+      printf '%s' "${entry#*"$HELD_SEP"}"
+      return 0
+    fi
+  done
+}
+
 # Unconditional teardown, run from a cleanup trap. Tries the clean path first,
 # then --force, and says which one it needed. Identity is (worktree,
 # environment) — never a pathname guess at a record file.
+#
+# `stack down` is the only disposal path this gate is permitted to use. When
+# even --force is refused the honest report is a NOTE naming the error code and
+# the environment that may still hold the checkout; reaching around the
+# contract to delete a lock file by hand would make the gate lie about the
+# thing it exists to check. A failed launch leaving `stack down` refusing with
+# `stack_not_running` is repobox#250, fixed there, not worked around here.
 teardown_stack() { # teardown_stack <slug> <worktree> <environment>
-  local slug=$1 worktree=$2 environment=$3
+  local slug=$1 worktree=$2 environment=$3 code
   stack_down "$slug-teardown" "$worktree" "$environment" || true
   if [ "$LAST_EXIT" -ne 0 ]; then
     note "teardown of $environment needed --force (first attempt: $(json_error_code "$LAST_STDERR"))"
     stack_down "$slug-teardown-force" "$worktree" "$environment" --force || true
     if [ "$LAST_EXIT" -ne 0 ]; then
-      note "teardown of $environment FAILED even with --force: $(json_error_code "$LAST_STDERR")"
+      code=$(json_error_code "$LAST_STDERR")
+      note "teardown of $environment FAILED even with --force: ${code:-no parsable error code}; stack down is the only disposal path this gate uses, so $environment may still hold this worktree's checkout"
+      HELD_CHECKOUTS+=("$worktree$HELD_SEP$environment$HELD_SEP${code:-unknown}")
     fi
+  fi
+}
+
+# The reason a launch on <worktree> did not happen, told apart correctly: a
+# checkout lock refusal after a teardown of ours was refused on the same
+# worktree is this run's own doing, and saying "the contract refused me" there
+# sends a reader after the wrong defect.
+launch_refusal_reason() { # launch_refusal_reason <what> <worktree> <stderr file>
+  local what=$1 worktree=$2 stderr=$3 code holder
+  code=$(json_error_code "$stderr")
+  holder=$(checkout_holder "$worktree")
+  if [ "$code" = hosted_checkout_lock_held ] && [ -n "$holder" ]; then
+    printf '%s: %s, and an earlier subject of this run still holds the checkout — environment %s, whose teardown was refused with %s' \
+      "$what" "$code" "${holder%%"$HELD_SEP"*}" "${holder#*"$HELD_SEP"}"
+  else
+    printf '%s: the contract refused it with %s' "$what" "${code:-no parsable error code}"
   fi
 }
 
@@ -934,6 +1012,56 @@ PRIMARY_ENV=""
 PRIMARY_SANDBOX=""
 PRIMARY_LIVE=0
 
+# The exact command registered for the primary's teardown, so it can be dropped
+# once it has been run rather than popped blind off the top of the stack.
+PRIMARY_TEARDOWN_CMD=""
+
+register_primary_teardown() {
+  PRIMARY_TEARDOWN_CMD="teardown_stack primary '$PRIMARY_WORKTREE' '$PRIMARY_ENV'"
+  push_run_cleanup "$PRIMARY_TEARDOWN_CMD"
+}
+
+# Run the primary's registered teardown now, at the end of the phase that
+# registered it, and drop the registration so the run-scoped drain does not run
+# `stack down` a second time against a released stack.
+#
+# A failed launch may still hold this worktree's checkout, and every later
+# subject of the run — `--launch-if-needed`, item 6's disposal subject, item 6's
+# reap subject — targets that same worktree. Leaving the teardown to the exit
+# trap is what made items 2, 3, 5 and 6 SKIP on `hosted_checkout_lock_held`
+# refusals this script itself created (#253). The teardown stays unconditional
+# and by (worktree, environment) identity; only its timing moves.
+drain_primary_teardown() {
+  [ -n "$PRIMARY_ENV" ] || return 0
+  teardown_stack primary "$PRIMARY_WORKTREE" "$PRIMARY_ENV"
+  if [ -n "$PRIMARY_TEARDOWN_CMD" ]; then
+    forget_run_cleanup "$PRIMARY_TEARDOWN_CMD"
+    PRIMARY_TEARDOWN_CMD=""
+  fi
+  PRIMARY_LIVE=0
+}
+
+# `command_to_ready_seconds` is a claim about readiness, not about how long a
+# command took to fail. A launch that observed no `200` records `n/a` with the
+# failure's error code beside it: the 2026-09-06 run wrote `76` for a launch
+# that died with `hosted_sandbox_exited`, and an orchestrator reading
+# `76 <= 300` off metrics.tsv alone would conclude the stack came up fast (#251).
+record_command_to_ready() { # record_command_to_ready <elapsed> <launch exit> <ready class> <stderr file>
+  local elapsed=$1 launch_exit=$2 ready_class=$3 stderr=$4 why code
+  if [ "$launch_exit" -eq 0 ] && [ "$ready_class" = 200 ]; then
+    metric command_to_ready_seconds "$elapsed"
+    return 0
+  fi
+  if [ "$launch_exit" -ne 0 ]; then
+    code=$(json_error_code "$stderr")
+    why="the launch exited $launch_exit with ${code:-no parsable error code}"
+  else
+    why="the launch exited 0 but emitted no hosted_ready http_class=200 (saw: ${ready_class:-none})"
+  fi
+  metric command_to_ready_seconds n/a \
+    "$why, so no 200 was observed; ${elapsed}s is this launch's time to exit, which is not a time to ready"
+}
+
 phase_1_preflight() {
   env_present MODAL_TOKEN_ID || { printf 'MODAL_TOKEN_ID is not present in the environment'; return 1; }
   env_present MODAL_TOKEN_SECRET || { printf 'MODAL_TOKEN_SECRET is not present in the environment'; return 1; }
@@ -944,7 +1072,7 @@ phase_1_preflight() {
 }
 
 phase_1() {
-  local reason started finished elapsed readiness ready_class phases_seen=""
+  local reason started finished elapsed readiness ready_class failure_code phases_seen=""
   item_begin
   PRIMARY_ENV=$(env_name primary)
   if ! reason=$(phase_1_preflight); then
@@ -954,15 +1082,19 @@ phase_1() {
   fi
   item_check 1 preflight PASS "modal credentials present by name, uv on PATH, start script in the checkout"
 
-  push_run_cleanup "teardown_stack primary '$PRIMARY_WORKTREE' '$PRIMARY_ENV'"
+  register_primary_teardown
   started=$(now_seconds)
   stack_up boot-up "$PRIMARY_WORKTREE" "$PRIMARY_ENV"
   finished=$(now_seconds)
   elapsed=$((finished - started))
-  metric command_to_ready_seconds "$elapsed"
 
   if [ "$LAST_EXIT" -ne 0 ]; then
-    item_check 1 exit_zero FAIL "stack up exited $LAST_EXIT with $(json_error_code "$LAST_STDERR")"
+    failure_code=$(json_error_code "$LAST_STDERR")
+    record_command_to_ready "$elapsed" "$LAST_EXIT" "" "$LAST_STDERR"
+    item_check 1 exit_zero FAIL "stack up exited $LAST_EXIT with ${failure_code:-no parsable error code}"
+    item_check 1 command_to_ready SKIPPED "command_to_ready_seconds=n/a beside ${failure_code:-no parsable error code}: no 200 was observed, so this launch has no time to ready"
+    # Before anything else in this run touches this worktree.
+    drain_primary_teardown
     item_end 1 ""
     return 0
   fi
@@ -970,6 +1102,7 @@ phase_1() {
   PRIMARY_LIVE=1
 
   ready_class=$(event_field "$LAST_STDOUT" hosted_ready '.http_class')
+  record_command_to_ready "$elapsed" 0 "$ready_class" "$LAST_STDERR"
   if [ "$ready_class" = "200" ]; then
     item_check 1 api_health_200 PASS "hosted_ready http_class=200 path=$(event_field "$LAST_STDOUT" hosted_ready '.path')"
   else
@@ -1012,7 +1145,12 @@ phase_1() {
     item_check 1 seed_role_verified FAIL "no seed_role_verified stamp in the supervisor log or phases.tsv"
   fi
 
-  if [ "$elapsed" -le "$READY_BUDGET_SECONDS" ]; then
+  # A budget is a statement about time to ready, so it is only answerable when
+  # a 200 was observed; measuring an unready launch against it is the same
+  # mistake as recording its elapsed time as the metric (#251).
+  if [ "$ready_class" != "200" ]; then
+    item_check 1 within_budget SKIPPED "no observed 200, so there is no command-to-ready to measure against ${READY_BUDGET_SECONDS}s"
+  elif [ "$elapsed" -le "$READY_BUDGET_SECONDS" ]; then
     item_check 1 within_budget PASS "command-to-ready ${elapsed}s <= ${READY_BUDGET_SECONDS}s"
   else
     item_check 1 within_budget FAIL "command-to-ready ${elapsed}s > ${READY_BUDGET_SECONDS}s"
@@ -1050,7 +1188,7 @@ require_primary_stack() {
     return 0
   fi
   if [ "$LAUNCH_IF_NEEDED" -eq 1 ]; then
-    push_run_cleanup "teardown_stack primary '$PRIMARY_WORKTREE' '$PRIMARY_ENV'"
+    register_primary_teardown
     stack_up launch-if-needed "$PRIMARY_WORKTREE" "$PRIMARY_ENV"
     if [ "$LAST_EXIT" -eq 0 ]; then
       PRIMARY_SANDBOX=$(event_field "$LAST_STDOUT" hosted_runtime '.sandbox_id')
@@ -1058,7 +1196,8 @@ require_primary_stack() {
       PRIMARY_LIVE=1
       return 0
     fi
-    REQUIRE_REASON="no live primary stack and --launch-if-needed launch failed with $(json_error_code "$LAST_STDERR")"
+    REQUIRE_REASON="no live primary stack, and $(launch_refusal_reason '--launch-if-needed could not launch one' "$PRIMARY_WORKTREE" "$LAST_STDERR")"
+    drain_primary_teardown
     return 1
   fi
   REQUIRE_REASON="no live primary stack for $PRIMARY_ENV; run --phase 1 first or pass --launch-if-needed"
@@ -1696,7 +1835,7 @@ phase_6a() {
   push_phase_cleanup "teardown_stack disp '$PRIMARY_WORKTREE' '$environment'"
   stack_up disp-up "$PRIMARY_WORKTREE" "$environment"
   if [ "$LAST_EXIT" -ne 0 ]; then
-    item_check 6 clean_teardown SKIPPED "could not launch a disposal subject: $(json_error_code "$LAST_STDERR")"
+    item_check 6 clean_teardown SKIPPED "$(launch_refusal_reason 'could not launch a disposal subject' "$PRIMARY_WORKTREE" "$LAST_STDERR")"
     return 0
   fi
   sandbox=$(event_field "$LAST_STDOUT" hosted_runtime '.sandbox_id')
@@ -1784,7 +1923,7 @@ phase_6_reap() {
   push_phase_cleanup "teardown_stack reap '$PRIMARY_WORKTREE' '$environment'"
   stack_up reap-up "$PRIMARY_WORKTREE" "$environment"
   if [ "$LAST_EXIT" -ne 0 ]; then
-    item_check 6 reap SKIPPED "could not launch a reap subject: $(json_error_code "$LAST_STDERR")"
+    item_check 6 reap SKIPPED "$(launch_refusal_reason 'could not launch a reap subject' "$PRIMARY_WORKTREE" "$LAST_STDERR")"
     return 0
   fi
   sandbox=$(event_field "$LAST_STDOUT" hosted_runtime '.sandbox_id')
@@ -1868,8 +2007,7 @@ phase_6() {
     if [ "$PRIMARY_KILLED" -eq 1 ]; then
       note "tearing down the primary, which item 5 killed out of band; --force here is expected, not a defect"
     fi
-    teardown_stack primary "$PRIMARY_WORKTREE" "$PRIMARY_ENV"
-    PRIMARY_LIVE=0
+    drain_primary_teardown
   fi
   phase_6a
   drain_phase_cleanup
@@ -2044,7 +2182,7 @@ self_test() {
   verdict 1 PASS "one line
 with a newline	and a tab"
   check 2 authed_round_trip SKIPPED "no secret"
-  metric command_to_ready_seconds 187
+  record_command_to_ready 187 0 200 /dev/null
   if [ "$(grep -c '^ITEM=[1-8] VERDICT=\(PASS\|FAIL\|SKIPPED\) EVIDENCE=' "$VERDICT_FILE")" -eq 1 ]; then
     selftest_ok "verdict line matches the documented grammar"
   else
@@ -2065,6 +2203,109 @@ with a newline	and a tab"
   else
     selftest_fail "evidence flattening did not hold the line count at 3"
   fi
+
+  # --- a launch that never observed a 200 records no number ---------------
+  #
+  # #251: item 1's launch died with `hosted_sandbox_exited` after 76 s and no
+  # observed 200, and metrics.tsv recorded `command_to_ready_seconds = 76`. An
+  # orchestrator reading `76 <= 300` off the file alone concludes the stack came
+  # up fast. This feeds the real capture shape — a JSON error envelope on
+  # stderr, exactly what `stack up` writes — through the same function phase 1
+  # calls, and asserts the recorded value is not a number.
+  printf 'launching hosted sandbox\n' >"$fixtures/failed-launch.stderr"
+  printf '{"ok":false,"error":{"code":"hosted_sandbox_exited","message":"the sandbox exited before readiness","suggestion":"repobox stack logs supervisor"}}\n' \
+    >>"$fixtures/failed-launch.stderr"
+  record_command_to_ready 76 1 "" "$fixtures/failed-launch.stderr"
+  record_command_to_ready 76 0 000 "$fixtures/failed-launch.stderr"
+  local ready_values
+  ready_values=$(awk -F'\t' '$1 == "command_to_ready_seconds" { print $2 }' "$METRIC_FILE")
+  if [ "$(printf '%s\n' "$ready_values" | grep -c '^n/a$')" -eq 2 ]; then
+    selftest_ok "a launch that observed no 200 records command_to_ready_seconds as n/a, both when the launch failed and when it exited 0 without a 200"
+  else
+    printf 'SELFTEST detail: recorded values were:\n'; printf '%s\n' "$ready_values" | sed 's/^/  /'
+    selftest_fail "a launch that observed no 200 did not record command_to_ready_seconds as n/a"
+  fi
+  if [ "$(printf '%s\n' "$ready_values" | grep -c '^[0-9][0-9]*$')" -eq 1 ]; then
+    selftest_ok "only the launch that observed a 200 recorded a numeric command_to_ready_seconds"
+  else
+    selftest_fail "an unready launch wrote a numeric command_to_ready_seconds into metrics.tsv"
+  fi
+  if [ "$(grep -c '^METRIC NAME=command_to_ready_seconds VALUE=n/a DETAIL=.*hosted_sandbox_exited' "$VERDICT_FILE")" -eq 1 ]; then
+    selftest_ok "the n/a metric carries the launch's error code beside it"
+  else
+    selftest_fail "the n/a metric did not name the failure's error code"
+  fi
+  if [ "$(awk -F'\t' '$1 == "command_to_ready_seconds" && $2 == "n/a" && $3 ~ /hosted_sandbox_exited/' "$METRIC_FILE" | grep -c .)" -eq 1 ]; then
+    selftest_ok "metrics.tsv carries the failure code in a third column beside the n/a value"
+  else
+    selftest_fail "metrics.tsv lost the failure code beside the n/a value"
+  fi
+
+  # --- a failed phase drains its own teardown before the next subject ------
+  #
+  # #253: after item 1's launch failed, this script ran `--launch-if-needed`,
+  # item 6's disposal subject and item 6's reap subject against the same
+  # worktree, and only then the primary's registered teardown — so four items
+  # were SKIPPED on `hosted_checkout_lock_held` refusals the run created for
+  # itself. The binary is swapped for a recorder here rather than the functions
+  # being stubbed, so the real `teardown_stack` path runs and the argv it sends
+  # is part of what this asserts.
+  local calls="$tmp/contract-calls.txt"
+  : >"$calls"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s"\nexit 0\n' "$calls" >"$tmp/recorder"
+  chmod 700 "$tmp/recorder"
+  local saved_binary=${BINARY:-} saved_env=$PRIMARY_ENV saved_cmd=$PRIMARY_TEARDOWN_CMD saved_live=$PRIMARY_LIVE
+  local registrations_before=${#RUN_CLEANUP[@]}
+  BINARY=$tmp/recorder
+  PRIMARY_ENV=gd-selftest-primary
+  PRIMARY_TEARDOWN_CMD=""
+  register_primary_teardown
+  printf 'launch-failed\n' >>"$calls"
+  drain_primary_teardown
+  printf 'next-subject\n' >>"$calls"
+  local registrations_after=${#RUN_CLEANUP[@]}
+  BINARY=$saved_binary
+  PRIMARY_ENV=$saved_env
+  PRIMARY_TEARDOWN_CMD=$saved_cmd
+  PRIMARY_LIVE=$saved_live
+  if [ "$(awk 'NR == 1 { print } NR == 2 && /^stack down .*--environment gd-selftest-primary$/ { print "teardown" } NR == 3 { print }' "$calls" | tr '\n' ' ')" \
+     = 'launch-failed teardown next-subject ' ]; then
+    selftest_ok "a failed launch drains the primary's teardown, by (worktree, environment) identity, before the next subject touches the worktree"
+  else
+    printf 'SELFTEST detail: recorded calls were:\n'; sed 's/^/  /' "$calls"
+    selftest_fail "the primary's teardown did not run between the failed launch and the next subject"
+  fi
+  if [ "$registrations_after" -eq "$registrations_before" ]; then
+    selftest_ok "the drained teardown is no longer registered, so the run-scoped drain will not run stack down against a released stack"
+  else
+    selftest_fail "the drained teardown is still registered and would run a second time at exit"
+  fi
+
+  # --- a SKIPPED reason names who holds the checkout ----------------------
+  printf '{"ok":false,"error":{"code":"hosted_checkout_lock_held","message":"another stack holds this checkout","suggestion":"repobox stack down"}}\n' \
+    >"$fixtures/lock-held.stderr"
+  local contract_refusal own_refusal
+  HELD_CHECKOUTS=()
+  contract_refusal=$(launch_refusal_reason 'could not launch a disposal subject' "$tmp/wt" "$fixtures/lock-held.stderr")
+  HELD_CHECKOUTS+=("$tmp/wt${HELD_SEP}gd-selftest-primary${HELD_SEP}stack_not_running")
+  own_refusal=$(launch_refusal_reason 'could not launch a disposal subject' "$tmp/wt" "$fixtures/lock-held.stderr")
+  HELD_CHECKOUTS=()
+  case "$contract_refusal" in
+    *'the contract refused it with hosted_checkout_lock_held'*)
+      case "$contract_refusal" in
+        *gd-selftest-primary*) selftest_fail "a refusal with no teardown of ours outstanding blamed one of our own environments" ;;
+        *) selftest_ok "a refusal with no teardown of ours outstanding reads as a contract refusal" ;;
+      esac ;;
+    *) printf 'SELFTEST detail: %s\n' "$contract_refusal"
+       selftest_fail "a contract refusal did not name the error code the contract returned" ;;
+  esac
+  case "$own_refusal" in
+    *'still holds the checkout'*gd-selftest-primary*stack_not_running*)
+      selftest_ok "a refusal after a teardown of ours was refused names the environment that still holds the checkout" ;;
+    *) printf 'SELFTEST detail: %s\n' "$own_refusal"
+       selftest_fail "a refusal this run created for itself was reported as a contract refusal" ;;
+  esac
+
   PASSED_ITEMS=0; SKIPPED_ITEMS=0; FAILED_ITEMS=0
 
   # --- leak scanner: shapes it must catch --------------------------------

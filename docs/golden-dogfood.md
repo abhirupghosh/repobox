@@ -41,7 +41,7 @@ It is not the definition of green above, so an orchestrator branching on `$?` mu
 | 5 | Failure honesty: kill the sandbox → status flips to exited, logs say why, no surface asserts unchecked liveness | Terminates the recorded sandbox through the Modal SDK, polls `stack status` until `liveness.state: exited`, asserts `health_state: unhealthy`, asserts post-kill `stack logs` fails with a **named** error rather than an empty success, and asserts bare `stack list` still reports `readiness: not_checked` | [`agent-contract.md`](agent-contract.md) "Readiness is not liveness" and "a corpse is not a stack that is still starting"; [ADR 0001](decisions/0001-runtime-modal.md) §17 (A5) records the live P0 this item exists to prevent recurring |
 | 6 | Disposal: `down` releases cleanly with zero orphans by audit, **and** an abandoned stack is provably reaped | Clean `stack down` (no `--force` permitted) asserting `release: released`, `hosted_record_deleted`, no `hosted_sandbox_unreaped`, and no record left on disk; then a control-plane audit of every sandbox this run created; then a reap proof | [`agent-contract.md`](agent-contract.md) `hosted_checkout_lock` `release` vocabulary and `hosted_sandbox_unreaped`; [ADR 0001](decisions/0001-runtime-modal.md) §8 "Delete both record files on successful down", §9 TTL + reap |
 | 7 | Docs truthfulness at the current `.repobox-pin` | Runs the adoption standard's **own** smoke (extracted from [`adoption-standard.md`](adoption-standard.md) at run time), checks doc stamp = `.repobox-pin` = the binary's compile-time SHA, counts `UNTESTED` markers inside §3, and executes §3's designated first command | [`adoption-standard.md`](adoption-standard.md) §1 pinned-ref policy, §3, §7 staleness, T1 |
-| 8 | The gate itself is committed and repeatable | Offline self-test of the verdict grammar, the leak scanner (against fixtures it builds and destroys), the `--dry-run` path and the documented usage-error exits; plus `git ls-files` on the script and the runbook, because `[ -f ]` on the file currently executing is true by construction and proves nothing. A self-test that skipped a leg reports `SKIPPED`, not `PASS` | this document and `scripts/golden-dogfood.sh` |
+| 8 | The gate itself is committed and repeatable | Offline self-test of the verdict grammar, the `command_to_ready_seconds` contract on a failed-launch capture, the failed-phase teardown ordering and its `SKIPPED` reasons, the leak scanner (against fixtures it builds and destroys), the `--dry-run` path and the documented usage-error exits; plus `git ls-files` on the script and the runbook, because `[ -f ]` on the file currently executing is true by construction and proves nothing. A self-test that skipped a leg reports `SKIPPED`, not `PASS` | this document and `scripts/golden-dogfood.sh` |
 
 ### What item 7 proves, and what it delegates
 
@@ -108,6 +108,28 @@ record file is never located by constructing its path, only by matching its `san
 `environment` fields, because a constructed path is a guess and a guess is how a cleanup races the
 wrong file. When `stack down` cannot prove the sandbox died, teardown retries with `--force` and
 says in a `NOTE` line that it had to.
+
+A phase whose launch **failed** drains the primary's teardown at the end of that phase, before
+anything else in the run touches the worktree — before `--launch-if-needed`, before item 6's disposal
+subject, before its reap subject. The teardown itself is unchanged: still unconditional, still by
+`(worktree, environment)` identity, still drained however the phase ends. Only its timing moves, and
+it drops its registration once it has run so the run-scoped drain does not `stack down` a released
+stack. Leaving it to the exit trap is what made items 2, 3, 5 and 6 report `SKIPPED` against
+`hosted_checkout_lock_held` refusals the run had created for itself
+([#253](https://github.com/abhirupghosh/repobox/issues/253)).
+
+`stack down` is the only disposal path this gate uses. When even `--force` is refused, the gate says
+so in a `NOTE` line naming the error code and the environment that may still hold the checkout, and
+carries on honestly — it never reaches around the contract to delete a lock file, because a gate that
+does that stops being able to tell you the contract is broken. A failed launch leaving `stack down`
+refusing with `stack_not_running` is [#250](https://github.com/abhirupghosh/repobox/issues/250), and
+belongs there.
+
+That `NOTE` is also what lets a later `SKIPPED` tell two different failures apart. A launch refused
+with `hosted_checkout_lock_held` while a teardown of ours on the same worktree was refused reads *an
+earlier subject of this run still holds the checkout — environment `<name>`, whose teardown was
+refused with `<code>`*, naming the environment. Every other refusal reads *the contract refused it
+with `<code>`*. The two have different fixes, and the 2026-09-06 run reported the second as the first.
 
 Item 6 is the one place a phase performs its own teardown as the thing under test, so it drops the
 registered net once that `stack down` succeeds. Leaving it registered ran `stack down` twice on the
@@ -297,7 +319,7 @@ Every run records these, on stdout as `METRIC` lines and in `<results>/metrics.t
 
 | Metric | Meaning | Bound |
 |---|---|---|
-| `command_to_ready_seconds` | Wall clock from the launch command to its exit, which by contract cannot come before an observed `200`. | ≤ `--ready-budget-seconds`, default **300** (warm). A cold image bake is a different measurement: [ADR 0001](decisions/0001-runtime-modal.md) §5 budgets 45 minutes for one, and `REPOBOX_HOSTED_READY_TIMEOUT_SECONDS` is what moves the binary's own gate. |
+| `command_to_ready_seconds` | Wall clock from the launch command to its exit **on a launch that observed a `200`**, which by contract cannot come before that `200`. A launch that observed no `200` — it failed, or it exited `0` without a `hosted_ready` `http_class=200` — records the value **`n/a`**, never a number, with the failure's `error.code` beside it in the `DETAIL=` field and in metrics.tsv's third column; item 1's verdict line says the same. Time-to-exit on a launch that never came up is not a time to ready, and a number there reads as a pass to anything checking `value ≤ budget` off the file alone. For the same reason the budget sub-check is `SKIPPED`, not `PASS`, when no `200` was observed. | ≤ `--ready-budget-seconds`, default **300** (warm). A cold image bake is a different measurement: [ADR 0001](decisions/0001-runtime-modal.md) §5 budgets 45 minutes for one, and `REPOBOX_HOSTED_READY_TIMEOUT_SECONDS` is what moves the binary's own gate. |
 | `intervention_count` | Places the tooling stopped and asked a human. Counted mechanically: occurrences of `confirmation_required` or `auth_pending` in captured stderr. Every child also gets stdin from `/dev/null`, so a command that would have prompted cannot silently succeed. | **0**, or the run fails. Item 5's out-of-band kill is a scripted fault injection, not an intervention. |
 | `credential_shaped_strings` | Findings from the leak scan over this run's own captured output. | **0**, or the run fails. |
 
@@ -395,7 +417,7 @@ way, because it is the assembled string that is scanned.
 ```
 <results>/
   verdicts.txt              every ITEM=, CHECK, METRIC, PLAN, NOTE and SUMMARY line, in order
-  metrics.tsv               name<TAB>value, one per metric
+  metrics.tsv               name<TAB>value[<TAB>detail], one per metric; the detail says why a value is not a measurement
   run.tsv                   the run's own parameters: binary, env prefix, phases, budgets, host id
   launched-sandboxes.txt    every sandbox id this run created — the input to item 6's orphan audit
   leak-scan.txt             RULE=<rule> FILE=<path>:<line>, one per finding; empty is the good case
@@ -418,7 +440,7 @@ Grammar, stable and grep-able:
 ```
 ITEM=<n> VERDICT=PASS|FAIL|SKIPPED EVIDENCE=<one line>
 CHECK ITEM=<n> NAME=<slug> VERDICT=PASS|FAIL|SKIPPED EVIDENCE=<one line>
-METRIC NAME=<slug> VALUE=<value>
+METRIC NAME=<slug> VALUE=<value> [DETAIL=<one line>]
 PLAN ITEM=<n> WOULD=RUN|SKIPPED REASON=<one line>
 SUMMARY PASS=<n> FAIL=<n> SKIPPED=<n> LEAKS=<n> INTERVENTIONS=<n> RESULTS=<dir>
 ```
@@ -457,7 +479,13 @@ Verified against `2b941b0` (main at the time of writing) with:
 
 - `bash -n` and `shellcheck scripts/golden-dogfood.sh` clean — the latter is already a CI gate, which
   runs `shellcheck scripts/*.sh`.
-- `--self-test`, 32 checks, exit 0: the verdict grammar; all fourteen leak rules firing on their
+- `--self-test`, 40 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
+  `command_to_ready_seconds` as `n/a` with its `error.code` beside it, in both the console line and
+  metrics.tsv, while only the launch that observed a `200` records a number; a failed launch draining
+  the primary's teardown before the next subject touches the worktree and leaving nothing registered
+  to run it twice; a `SKIPPED` reason naming the environment that still holds the checkout when a
+  teardown of ours was refused, and reading as a plain contract refusal when none was; all fourteen
+  leak rules firing on their
   fixtures; zero findings on the benign fixture (git SHA, sha256 digest, md5, redaction markers, bare
   environment names, header *prose*, an `integrity sha512-` value and a content-hashed webpack asset);
   a redaction marker on a line failing to hide an unmasked DSN password elsewhere on it; entropy
