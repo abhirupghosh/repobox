@@ -11,8 +11,8 @@ homepage.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-repobox-core = { path = "../repobox-core", version = "0.3.0" }
-repobox-process = { path = "../repobox-process", version = "0.3.0" }
+repobox-core = { path = "../repobox-core", version = "0.3.1" }
+repobox-process = { path = "../repobox-process", version = "0.3.1" }
 tokio.workspace = true
 
 [dev-dependencies]

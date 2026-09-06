@@ -53,9 +53,10 @@ The one place the split leaks into error messages is registry resolution. `stack
 
 ## Get a binary that has `stack`
 
-The tagged path is the GitHub Release. `stack` first shipped in v0.2.0 and the current tag is
-v0.3.0; see
-[CHANGELOG.md](../CHANGELOG.md) and the [README Install section](../README.md#install).
+The tagged path is the GitHub Release. `stack` first shipped in v0.2.0; for which tag is current,
+see the [Releases page](https://github.com/abhirupghosh/repobox/releases),
+[CHANGELOG.md](../CHANGELOG.md) and the [README Install section](../README.md#install). The block
+below stays pinned to the tag it was executed against, which is not necessarily the newest one.
 
 Verified 2026-09-06 against the published `v0.3.0` tag (`da7a8a02f36641e91ff8e2a6c0daab6f3674e4fb`),
 Linux x86_64: from a fresh checkout of the tag, the block below installed a binary that printed
@@ -74,8 +75,9 @@ repobox --version
 repobox --json --version
 ```
 
-A current binary prints `repobox 0.3.0 (<12-char git sha>)`, and JSON `data.version` is the same
-string. A stale 0.1.0 on PATH still answers `unrecognized subcommand 'stack'` and still prints
+The binary the block above installs prints `repobox 0.3.0 (<12-char git sha>)`, and JSON
+`data.version` is the same string; a binary from a later tag prints that tag's version in the same
+shape. A stale 0.1.0 on PATH still answers `unrecognized subcommand 'stack'` and still prints
 `repobox 0.1.0` with no SHA — **`--version` now tells them apart.**
 
 ```sh
@@ -125,7 +127,10 @@ repobox 0.1.0
 ```
 
 Exit 0. That d5cad80 source build predates the compile-time SHA embed, so it still prints the
-bare package version. A v0.3.0 binary prints `repobox 0.3.0 (<sha>)` instead.
+bare package version. A release artifact from v0.3.0 onwards prints `<version> (<sha>)` instead —
+the SHA is embedded at compile time from the build's own Git metadata, so a build with none
+reachable (a crates.io install, an unpacked tarball) falls back to the bare version whatever its
+version number, and no SHA is not by itself evidence of a stale binary.
 `REPOBOX_NO_UPDATE_CHECK=1` suppresses the release check.
 
 ### Pinning the ref
