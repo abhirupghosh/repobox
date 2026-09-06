@@ -338,16 +338,22 @@ hosted sandbox as an unauthenticated environment and put nothing in it you would
 
 ## Two things item 2 is careful about, and says so
 
-The gateway assertion reads `runtime.gateway_url` from `stack status`, which has always taken
-`--environment` and so answers for the environment the item is about. `stack url` is then asked the
-same question and the two are required to agree — which is the contract
-[#255](https://github.com/abhirupghosh/repobox/issues/255) added: a hosted environment's `gateway` is
-the same value its `stack status` reports as `runtime.gateway_url`. A binary that *predates* #255
-rejects `--environment` with `cli_usage_error`, which is how run B recorded "stack url returned no
-gateway" for a stack whose gateway was live; the probe falls back to the bare call and its evidence
-says which call it made, because the gate runs against whatever `--binary` it is given, including a
-pin older than the flag. The health GET borrows only the *path* from `stack url`, so a `stack url`
-that answered for some other environment cannot aim the request at the wrong sandbox.
+`stack url --environment` is the primary read, now that
+[#255](https://github.com/abhirupghosh/repobox/issues/255) has landed and the flag resolves the
+environment exactly as `stack status` does; the health GET goes to the `urls.health` it returns. Run
+B recorded "stack url returned no gateway" against a live gateway for two reasons at once: the flag
+did not exist yet, and the envelope the command printed was pretty-printed JSON that the gate then
+parsed line by line. Both are fixed, so the assertion now reads what the command actually said.
+
+A binary that *predates* #255 still rejects the flag with `cli_usage_error`, and the gate runs
+against whatever `--binary` it is given — including a pin older than the flag — so the probe falls
+back to the bare call and its evidence names which call it made, rather than reporting a gateway that
+is missing only because the flag is.
+
+`stack status`'s own `runtime.gateway_url` is kept as a separate `url_matches_status` sub-check,
+because #255 contracts the two to be the same value for a hosted environment. A disagreement is a
+real defect, and neither read substitutes for the other: one is the command under test, the other is
+the second source that would catch it answering for the wrong environment.
 
 `stack logs --follow` has no call deadline by contract, so the interrupt is the gate's to send, and
 GNU `timeout` answers **124** whenever it had to signal at all — not only when the child ignored the
