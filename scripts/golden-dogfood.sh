@@ -690,8 +690,8 @@ aws_access_key|(AKIA|ASIA)[0-9A-Z]{16}
 jwt|eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.
 query_credential|[?&](secret|token|api_key|apikey|password|sig|signature|X-Amz-Signature|X-Amz-Credential)=[^&[:space:]"']+
 credential_header|($LEAK_INTRODUCERS)["']?[[:space:]]*[:=][[:space:]]*["']?([Bb]earer|[Bb]asic|[Tt]oken|[Dd]igest)?[[:space:]]*[A-Za-z0-9+/=_.~-]{12,}
-secret_assignment|((^|[^{A-Z0-9_])[A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|DATABASE_URL)[A-Z0-9_]*["']?[[:space:]]*[=:][[:space:]]*["']?[^[:space:]"']|[{][A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|DATABASE_URL)[A-Z0-9_]*(=|:=|:-)["']?[^[:space:]"'}])
-denied_name_assignment|((^|[^{A-Z0-9_])(MODAL_TOKEN[A-Z_]*|INFISICAL_[A-Z_]+|XATA_[A-Z_]+|RAILWAY_[A-Z_]+)["']?[[:space:]]*[=:][[:space:]]*["']?[^[:space:]"']|[{](MODAL_TOKEN[A-Z_]*|INFISICAL_[A-Z_]+|XATA_[A-Z_]+|RAILWAY_[A-Z_]+)(=|:=|:-)["']?[^[:space:]"'}])
+secret_assignment|((^|[^{A-Z0-9_])[A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|DATABASE_URL)[A-Z0-9_]*["']?[[:space:]]*[=:][[:space:]]*["']?([^[:space:]"'$]|[$][^A-Za-z_{])|[{][A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|DATABASE_URL)[A-Z0-9_]*(=|:=|:-)["']?([^[:space:]"'}$]|[$][^A-Za-z_{]))
+denied_name_assignment|((^|[^{A-Z0-9_])(MODAL_TOKEN[A-Z_]*|INFISICAL_[A-Z_]+|XATA_[A-Z_]+|RAILWAY_[A-Z_]+)["']?[[:space:]]*[=:][[:space:]]*["']?([^[:space:]"'$]|[$][^A-Za-z_{])|[{](MODAL_TOKEN[A-Z_]*|INFISICAL_[A-Z_]+|XATA_[A-Z_]+|RAILWAY_[A-Z_]+)(=|:=|:-)["']?([^[:space:]"'}$]|[$][^A-Za-z_{]))
 dev_login_url|dev_login_url["'[:space:]:=]+[^[:space:]]
 minted_object_store_key|\\brbx[0-9a-f]{12,}\\b
 REGEX
@@ -3502,6 +3502,10 @@ printf %s "$p"')
     printf ': ${%s:?must be set}\n' 'INFISICAL_TOKEN'
     printf 'q=${%s:+yes}\n' 'DATABASE_URL'
     printf 'v=${%s:-""}\n' 'DEV_LOGIN_SECRET'
+    # A default that is another *reference* exposes no literal, quoted or not.
+    printf 'w=${%s:-"$DEFAULT_SECRET"}\n' 'DEV_LOGIN_SECRET'
+    printf 'x=${%s="$TOKEN_FILE"}\n' 'XATA_API_TOKEN'
+    printf 'y=%s=$OTHER\n' 'DEV_LOGIN_SECRET'
     # A substring, a trim and a replacement: operators over the value, never a
     # value of their own. The assigning forms are NOT here — they carry a
     # literal, and they belong in the fixture that must fire.
@@ -3590,14 +3594,17 @@ printf %s "$p"')
     # Quoted, which is how anyone would actually write a literal there.
     printf 'g=${DEV_LOGIN_SECRET="%s"}\n' "$example_body"
     printf "h=\${XATA_API_TOKEN:='%s'}\n" "$example_body"
+    # A `$` that is not a reference is a value: this is the shape of a bcrypt
+    # hash, and excluding `$` outright would have stopped catching it.
+    printf 'i=PASSWORD=$2y$10$%s\n' "$example_body"
   } >"$fixtures/real-assignment.log"
   while IFS= read -r real_line; do
     printf '%s\n' "$real_line" | grep -Eq "$rule_re" && real_assignments=$((real_assignments + 1))
   done <"$fixtures/real-assignment.log"
-  if [ "$real_assignments" -eq 9 ]; then
+  if [ "$real_assignments" -eq 10 ]; then
     selftest_ok "every value-bearing form fires: a plain assignment, values starting with : or -, and the expansions that assign or default a literal"
   else
-    printf 'SELFTEST detail: %s of 9 value-bearing lines matched\n' "$real_assignments"
+    printf 'SELFTEST detail: %s of 10 value-bearing lines matched\n' "$real_assignments"
     selftest_fail "a value-bearing form slipped past secret_assignment"
   fi
 
