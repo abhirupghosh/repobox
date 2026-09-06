@@ -121,14 +121,15 @@ All notable changes to Repobox will be documented here.
   `exited`, `unhealthy` and `not_checked`. Item 4 now reports an unreadable
   sandbox id as a failure of the extraction rather than comparing two empty
   strings as agreement.
-- `scripts/golden-dogfood.sh` reads item 2's gateway from `stack status`, and
-  asks `stack url` the same question as its own `url_command` sub-check,
-  requiring the two to agree — the contract #255 added. A binary predating #255
-  rejects `--environment` with `cli_usage_error`, which is how run B recorded
-  "stack url returned no gateway" for a live gateway; the probe falls back to
-  the bare call and names which call it made. The health GET takes only the
-  path from `stack url`, so a URL for another environment cannot aim it at the
-  wrong sandbox. (Refs #255)
+- `scripts/golden-dogfood.sh` reads item 2's gateway from `stack url
+  --environment`, the flag #255 added, and GETs the `urls.health` it returns.
+  Run B recorded "stack url returned no gateway" for a live gateway because the
+  flag did not exist yet *and* the envelope was pretty-printed JSON parsed line
+  by line; both are fixed. A binary predating #255 still rejects the flag, so
+  the probe falls back to the bare call and names which call it made.
+  `stack status`'s `runtime.gateway_url` is kept as a separate
+  `url_matches_status` sub-check, since #255 contracts the two to agree.
+  (Refs #255)
 - `scripts/golden-dogfood.sh` passes item 2's `logs_follow` on exit 124 when the
   stream closed with `hosted_log_eof reason: interrupted` and no stream errors —
   GNU `timeout` answers 124 whenever it had to signal, and `--follow` has no call
