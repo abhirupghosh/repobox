@@ -927,6 +927,22 @@ checkout_holder() { # checkout_holder <worktree>
   done
 }
 
+# The error code a named environment's own teardown was refused with, or
+# nothing when this run never failed to tear that environment down. Asking
+# about the environment the lock names — rather than about the most recent
+# refusal on the worktree — is the difference between recognising a subject of
+# ours and blaming whichever of ours happened to fail last.
+checkout_hold_code() { # checkout_hold_code <worktree> <environment>
+  local index entry prefix="$1$HELD_SEP$2$HELD_SEP"
+  for (( index=${#HELD_CHECKOUTS[@]} - 1; index >= 0; index-- )); do
+    entry=${HELD_CHECKOUTS[$index]}
+    if [ "${entry#"$prefix"}" != "$entry" ]; then
+      printf '%s' "${entry#"$prefix"}"
+      return 0
+    fi
+  done
+}
+
 # A hold this run recorded is only true until that same (worktree, environment)
 # tears down. Forgetting it then is what keeps a later refusal from being
 # blamed on an environment that has since released.
@@ -999,7 +1015,7 @@ teardown_stack() { # teardown_stack <slug> <worktree> <environment>
 # worktree is this run's own doing, and saying "the contract refused me" there
 # sends a reader after the wrong defect.
 launch_refusal_reason() { # launch_refusal_reason <what> <worktree> <stderr file>
-  local what=$1 worktree=$2 stderr=$3 code holder held_env held_code owner
+  local what=$1 worktree=$2 stderr=$3 code holder held_env held_code owner owner_code
   code=$(json_error_code "$stderr")
   if [ "$code" != hosted_checkout_lock_held ]; then
     printf '%s: the contract refused it with %s' "$what" "${code:-no parsable error code}"
@@ -1009,9 +1025,11 @@ launch_refusal_reason() { # launch_refusal_reason <what> <worktree> <stderr file
   held_env=${holder%%"$HELD_SEP"*}
   held_code=${holder#*"$HELD_SEP"}
   owner=$(lock_owner_environment "$stderr")
-  if [ -n "$owner" ] && [ "$owner" = "$held_env" ]; then
+  owner_code=""
+  [ -n "$owner" ] && owner_code=$(checkout_hold_code "$worktree" "$owner")
+  if [ -n "$owner_code" ]; then
     printf '%s: %s, and the lock names environment %s — an earlier subject of this run, whose own teardown was refused with %s' \
-      "$what" "$code" "$owner" "$held_code"
+      "$what" "$code" "$owner" "$owner_code"
   elif [ -n "$owner" ]; then
     printf '%s: %s; the lock names environment %s, which is not an environment this run failed to tear down' \
       "$what" "$code" "$owner"
@@ -2365,6 +2383,13 @@ with a newline	and a tab"
   own_refusal=$(launch_refusal_reason 'could not launch a disposal subject' "$tmp/wt" "$fixtures/lock-held.stderr")
   other_refusal=$(launch_refusal_reason 'could not launch a disposal subject' "$tmp/wt" "$fixtures/lock-held-other.stderr")
   anonymous_refusal=$(launch_refusal_reason 'could not launch a disposal subject' "$tmp/wt" "$fixtures/lock-held-anonymous.stderr")
+  # The lock names the environment whose teardown was refused *first*, while a
+  # later one of ours has since been refused too. Looking up the most recent
+  # refusal instead of the one the lock names reported this as somebody else's
+  # lock — which is exactly what item 6's reap subject saw end to end.
+  HELD_CHECKOUTS+=("$tmp/wt${HELD_SEP}gd-selftest-disp${HELD_SEP}stack_not_running")
+  local older_refusal
+  older_refusal=$(launch_refusal_reason 'could not launch a reap subject' "$tmp/wt" "$fixtures/lock-held.stderr")
   release_checkout_hold "$tmp/wt" gd-selftest-primary
   released_refusal=$(launch_refusal_reason 'could not launch a disposal subject' "$tmp/wt" "$fixtures/lock-held.stderr")
   HELD_CHECKOUTS=()
@@ -2376,6 +2401,12 @@ with a newline	and a tab"
       esac ;;
     *) printf 'SELFTEST detail: %s\n' "$other_refusal"
        selftest_fail "a lock held by another environment was not reported as such" ;;
+  esac
+  case "$older_refusal" in
+    *gd-selftest-primary*'earlier subject of this run'*stack_not_running*)
+      selftest_ok "the lock's named owner is recognised as ours even when a later subject of the run was refused after it" ;;
+    *) printf 'SELFTEST detail: %s\n' "$older_refusal"
+       selftest_fail "the lock's named owner was checked against the most recent refusal instead of against itself" ;;
   esac
   case "$anonymous_refusal" in
     *'naming no owning environment'*gd-selftest-primary*'may be the holder'*)
