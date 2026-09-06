@@ -1318,6 +1318,27 @@ require_primary_stack() {
   return 1
 }
 
+# The `stack url` / `stack status` agreement check, as a function so the
+# self-test can drive every branch of it without a live stack.
+#
+# A missing `runtime.gateway_url` is a FAIL, not a SKIP: the contract names it
+# on a hosted stack, so a status envelope that omits it while `stack url` names
+# one is the disagreement this check exists to catch, in its starkest form.
+# Only the case where `stack url` itself named nothing is unanswerable here —
+# and `url_gateway` above has already failed for exactly that.
+check_url_matches_status() { # check_url_matches_status <url gateway> <status gateway> <scope>
+  local gateway=$1 status_gateway=$2 scope=$3
+  if [ -z "$gateway" ]; then
+    item_check 2 url_matches_status SKIPPED "stack url ($scope) named no gateway to compare; url_gateway carries that failure"
+  elif [ -z "$status_gateway" ]; then
+    item_check 2 url_matches_status FAIL "stack url ($scope) named a gateway for $PRIMARY_ENV but stack status carried no runtime.gateway_url, which the contract names on a hosted stack"
+  elif [ "$gateway" != "$status_gateway" ]; then
+    item_check 2 url_matches_status FAIL "stack url ($scope) and stack status name different gateways for $PRIMARY_ENV; #255 contracts them to be the same value"
+  else
+    item_check 2 url_matches_status PASS "stack url ($scope) and stack status name the same gateway for $PRIMARY_ENV"
+  fi
+}
+
 # The `logs --follow` verdict, as a function so the self-test can drive both
 # exits without a live stack.
 check_logs_follow() { # check_logs_follow <exit> <stdout file> <stderr file>
@@ -1357,8 +1378,8 @@ check_logs_follow() { # check_logs_follow <exit> <stdout file> <stderr file>
 }
 
 phase_2() {
-  local gateway health_url health_path code source status_json health liveness
-  local url_exit url_json url_gateway url_scope
+  local gateway health_url code source status_json health liveness
+  local url_exit url_json status_gateway url_scope
   item_begin
   if ! require_primary_stack; then
     item_check 2 prerequisite SKIPPED "$REQUIRE_REASON"
@@ -1381,18 +1402,23 @@ phase_2() {
 
   # url: the gateway for the primary environment, and a working health GET
   #
-  # The gateway is read from `stack status`, which has always taken
-  # `--environment` and so answers for the environment this item is about.
-  # `stack url` is then asked the same question and the two are required to
-  # agree, which is the contract #255 added: "a hosted environment's `gateway`
-  # is the same value its `stack status` reports as `runtime.gateway_url`".
+  # `stack url --environment` is the primary read, now that #255 has landed and
+  # the flag resolves the environment exactly as `stack status` does. Run B
+  # recorded "stack url returned no gateway" against a live gateway for two
+  # reasons at once: the flag did not exist yet, and the envelope it printed was
+  # pretty-printed JSON the gate then parsed line by line. The parser is fixed,
+  # so this reads what the command actually said.
   #
-  # A binary that predates #255 rejects the flag with `cli_usage_error` — that
-  # is how run B recorded "stack url returned no gateway" against a stack whose
-  # gateway was live — so the probe falls back to the bare call and says which
-  # call it made. The gate runs against whatever `--binary` it is given,
-  # including the pin, so both binaries have to be readable here.
-  gateway=$(printf '%s' "$status_json" | jq -r '.runtime.gateway_url // empty' 2>/dev/null || true)
+  # A binary that predates #255 still rejects the flag with `cli_usage_error`,
+  # and the gate runs against whatever `--binary` it is given, including a pin
+  # older than the flag — so the probe falls back to the bare call and its
+  # evidence says which call it made rather than reporting a missing gateway.
+  #
+  # `stack status`'s own `runtime.gateway_url` is kept as a separate agreement
+  # check, because #255 contracts the two to be the same value for a hosted
+  # environment: a disagreement is a real defect and neither read is a
+  # substitute for the other.
+  status_gateway=$(printf '%s' "$status_json" | jq -r '.runtime.gateway_url // empty' 2>/dev/null || true)
 
   url_scope="asked for $PRIMARY_ENV"
   run_repobox obs-url stack url --json --no-input \
@@ -1403,43 +1429,27 @@ phase_2() {
   fi
   url_exit=$LAST_EXIT
   url_json=$(json_last_data "$LAST_STDOUT")
-  url_gateway=$(printf '%s' "$url_json" | jq -r '.gateway // empty' 2>/dev/null || true)
-  # Only the path is borrowed from `stack url`: the host comes from the
-  # environment-scoped status read, so a `stack url` that answered for some
-  # other environment cannot redirect this GET at the wrong sandbox.
-  health_path=$(printf '%s' "$url_json" | jq -r '.urls.health // empty' 2>/dev/null |
-    sed -E 's#^https?://[^/]*##' || true)
-  if [ -z "$health_path" ]; then
-    health_path=$(event_field "$RESULTS_DIR/capture/boot-up.stdout" hosted_ready '.path')
-  fi
+  gateway=$(printf '%s' "$url_json" | jq -r '.gateway // empty' 2>/dev/null || true)
+  health_url=$(printf '%s' "$url_json" | jq -r '.urls.health // empty' 2>/dev/null || true)
 
   if [ "$url_exit" -ne 0 ]; then
-    item_check 2 url_command FAIL "stack url ($url_scope) exited $url_exit with $(json_error_code "$LAST_STDERR")"
-  elif [ -z "$url_gateway" ]; then
-    item_check 2 url_command FAIL "stack url ($url_scope) exited 0 but named no gateway"
+    item_check 2 url_gateway FAIL "stack url ($url_scope) exited $url_exit with $(json_error_code "$LAST_STDERR")"
   elif [ -z "$gateway" ]; then
-    item_check 2 url_command SKIPPED "stack url ($url_scope) named a gateway, but stack status named none for $PRIMARY_ENV to check it against"
-  elif [ "$url_gateway" != "$gateway" ]; then
-    item_check 2 url_command FAIL "stack url ($url_scope) answered a different gateway from the one stack status reports for $PRIMARY_ENV; #255 contracts them to be the same value"
-  else
-    item_check 2 url_command PASS "stack url ($url_scope) answered the same gateway stack status reports for $PRIMARY_ENV"
-  fi
-
-  if [ -z "$gateway" ]; then
-    item_check 2 url_gateway FAIL "stack status for $PRIMARY_ENV carried no runtime.gateway_url"
+    item_check 2 url_gateway FAIL "stack url ($url_scope) exited 0 but named no gateway"
   elif printf '%s' "$gateway" | grep -q '?'; then
     item_check 2 url_gateway FAIL "gateway URL carries a query string, which the contract forbids"
-  elif [ -z "$health_path" ]; then
-    item_check 2 url_gateway SKIPPED "stack status named a gateway for $PRIMARY_ENV, but neither stack url nor the launch capture yielded a health path to GET, so the host request was not made up"
+  elif [ -z "$health_url" ]; then
+    item_check 2 url_gateway FAIL "stack url ($url_scope) named a gateway but no urls.health to GET"
   else
-    health_url="${gateway%/}$health_path"
     code=$(curl_status "$health_url")
     if [ "$code" = 200 ]; then
-      item_check 2 url_gateway PASS "GET $(mask_url "$health_url") answered 200, against the gateway stack status reports for $PRIMARY_ENV"
+      item_check 2 url_gateway PASS "GET $(mask_url "$health_url") answered 200, from stack url ($url_scope)"
     else
       item_check 2 url_gateway FAIL "GET $(mask_url "$health_url") answered ${code:-000}"
     fi
   fi
+
+  check_url_matches_status "$gateway" "$status_gateway" "$url_scope"
 
   # logs --follow: streams redacted-but-diagnostic supervisor lines
   #
@@ -2684,6 +2694,35 @@ with a newline	and a tab"
   else
     printf 'SELFTEST detail:\n'; sed 's/^/  /' "$VERDICT_FILE"
     selftest_fail "the three follow failures are not distinguishable from their evidence"
+  fi
+
+  # --- stack url and stack status have to name the same gateway ------------
+  #
+  # #255 contracts them to be the same value for a hosted environment, so a
+  # status envelope that omits `runtime.gateway_url` while `stack url` names one
+  # is that disagreement at its starkest — a FAIL, not something to skip past.
+  # The one unanswerable case is `stack url` naming nothing, and `url_gateway`
+  # has already failed for that.
+  : >"$VERDICT_FILE"
+  local saved_primary_env=$PRIMARY_ENV
+  PRIMARY_ENV=gd-selftest-primary
+  check_url_matches_status https://example.invalid https://example.invalid "asked for gd-selftest-primary"
+  check_url_matches_status https://example.invalid https://other.invalid "asked for gd-selftest-primary"
+  check_url_matches_status https://example.invalid "" "asked for gd-selftest-primary"
+  check_url_matches_status "" https://example.invalid "asked for gd-selftest-primary"
+  PRIMARY_ENV=$saved_primary_env
+  if [ "$(grep -c 'NAME=url_matches_status VERDICT=PASS' "$VERDICT_FILE")" -eq 1 ] &&
+     [ "$(grep -c 'NAME=url_matches_status VERDICT=FAIL' "$VERDICT_FILE")" -eq 2 ] &&
+     [ "$(grep -c 'NAME=url_matches_status VERDICT=SKIPPED' "$VERDICT_FILE")" -eq 1 ]; then
+    selftest_ok "two gateways that disagree, and a status envelope missing the gateway the contract names, both fail; only stack url naming nothing is skipped"
+  else
+    printf 'SELFTEST detail:\n'; sed 's/^/  /' "$VERDICT_FILE"
+    selftest_fail "the stack url / stack status agreement check does not fail a broken contract"
+  fi
+  if grep -q 'stack status carried no runtime.gateway_url' "$VERDICT_FILE"; then
+    selftest_ok "a status envelope with no gateway is named as that, not as a mismatch"
+  else
+    selftest_fail "a missing status gateway is not distinguishable from a mismatch"
   fi
   VERDICT_FILE="$tmp/verdicts.txt"
 
