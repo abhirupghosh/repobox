@@ -75,8 +75,9 @@ repobox --version
 repobox --json --version
 ```
 
-A current binary prints `repobox 0.3.0 (<12-char git sha>)`, and JSON `data.version` is the same
-string. A stale 0.1.0 on PATH still answers `unrecognized subcommand 'stack'` and still prints
+The binary the block above installs prints `repobox 0.3.0 (<12-char git sha>)`, and JSON
+`data.version` is the same string; a binary from a later tag prints that tag's version in the same
+shape. A stale 0.1.0 on PATH still answers `unrecognized subcommand 'stack'` and still prints
 `repobox 0.1.0` with no SHA — **`--version` now tells them apart.**
 
 ```sh
@@ -126,7 +127,7 @@ repobox 0.1.0
 ```
 
 Exit 0. That d5cad80 source build predates the compile-time SHA embed, so it still prints the
-bare package version. A v0.3.0 binary prints `repobox 0.3.0 (<sha>)` instead.
+bare package version. Any binary from v0.3.0 onwards prints `<version> (<sha>)` instead.
 `REPOBOX_NO_UPDATE_CHECK=1` suppresses the release check.
 
 ### Pinning the ref
