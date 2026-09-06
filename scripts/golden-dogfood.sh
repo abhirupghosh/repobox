@@ -1704,6 +1704,16 @@ authed_round_trip_host() { # authed_round_trip_host <gateway>
   fi
 }
 
+# One `AUTHED`-family marker line out of a `stack exec` capture, whole. The
+# markers travel inside JSON strings in the JSONL the exec streams, which is
+# why the match stops at a quote, and the last one wins because a retry would
+# append rather than replace.
+authed_marker_line() { # authed_marker_line <capture file> <marker>
+  local file=$1 marker=$2
+  [ -f "$file" ] || return 0
+  grep -o "$marker [^\"]*" "$file" 2>/dev/null | tail -1 || true
+}
+
 # The in-sandbox cookie verdict, as a function so the self-test can drive it
 # from a recorded assertion line — including the failure that carries the login
 # body, which is the case a live sandbox would be needed to produce.
@@ -1769,7 +1779,7 @@ authed_round_trip_sandbox() {
   script=$(sandbox_authed_script)
   run_repobox obs-authed-exec stack exec --json --no-input \
     --repo "$PRIMARY_WORKTREE" --environment "$PRIMARY_ENV" -- bash -lc "$script"
-  line=$(grep -o 'AUTHED [^"]*' "$LAST_STDOUT" 2>/dev/null | tail -1 || true)
+  line=$(authed_marker_line "$LAST_STDOUT" AUTHED)
   if [ -z "$line" ]; then
     item_check 2 authed_round_trip FAIL "in-sandbox sign-in produced no assertion line (exec exit $LAST_EXIT, $(json_error_code "$LAST_STDERR"))"
     return 0
@@ -1780,7 +1790,7 @@ authed_round_trip_sandbox() {
       return 0 ;;
   esac
   # Only present when the sign-in did not answer 2xx/3xx.
-  body_line=$(grep -o 'AUTHED_BODY [^"]*' "$LAST_STDOUT" 2>/dev/null | tail -1 || true)
+  body_line=$(authed_marker_line "$LAST_STDOUT" AUTHED_BODY)
   body_line=${body_line#AUTHED_BODY }
   check_authed_session_cookie "$line" "$body_line"
   if printf '%s' "$line" | grep -q "data=200" && printf '%s' "$line" | grep -q "source=$AUTH_EXPECT_SOURCE"; then
@@ -2896,6 +2906,17 @@ case "$2" in
         exit 3 ;;
     esac ;;
   logs) printf '{"event":"hosted_log_eof","data":{"reason":"interrupted","stream_errors":0}}\n'; exit 0 ;;
+  exec)
+    case "$*" in
+      # The capability probe.
+      *"/bin/sh -c"*) exit 0 ;;
+      # The authed lane, answering the way a sandbox whose sign-in failed does.
+      *)
+        printf '{"event":"hosted_exec_output","data":{"line":"AUTHED login=400 signed_in_jar=none data=200 source=pepper"}}\n'
+        printf '{"event":"hosted_exec_output","data":{"line":"AUTHED_BODY Bad Request: dev login is a GET"}}\n'
+        printf '{"event":"result","data":{"exit_code":0}}\n'
+        exit 0 ;;
+    esac ;;
   *) exit 0 ;;
 esac
 RECORDER
@@ -2923,6 +2944,23 @@ RECORDER
   else
     printf 'SELFTEST detail:\n'; grep 'url_gateway' "$tmp/fallback/out.txt" | sed 's/^/  /'
     selftest_fail "a binary that cannot be asked about the environment was not reported as SKIPPED"
+  fi
+
+  # The same run with the sandbox authed lane on, against a recorder whose
+  # sign-in fails: this is the whole failure-capture path — the sandbox emits
+  # the markers, the gate extracts them from the exec capture, and the verdict
+  # carries the body. Driving the parser alone would miss a caller that stopped
+  # asking for the body at all.
+  GOLDEN_DOGFOOD_SELFTEST_CALLS="$calls" "$0" --phase 2 --auth-mode sandbox \
+    --env-prefix gd-selftest --results-dir "$tmp/fallback/authed" \
+    --binary "$tmp/fallback/recorder" "$tmp/fallback/wt" \
+    >"$tmp/fallback/authed.txt" 2>&1 || true
+  if grep -q 'NAME=authed_session_cookie VERDICT=FAIL EVIDENCE=.*body: Bad Request: dev login is a GET' \
+    "$tmp/fallback/authed.txt"; then
+    selftest_ok "a failed in-sandbox sign-in carries its response body from the exec capture into the verdict, end to end"
+  else
+    printf 'SELFTEST detail:\n'; grep 'authed_' "$tmp/fallback/authed.txt" | sed 's/^/  /'
+    selftest_fail "the failed sign-in's body did not reach the verdict through the real lane"
   fi
 
   # --- the sign-in reads a cookie jar, not a substring ---------------------
@@ -2988,6 +3026,45 @@ RECORDER
   # have explained it was discarded. These drive the verdict from recorded
   # assertion lines, which is the only way to reach the failure branch without
   # a sandbox that fails.
+  # Driven through the same parser production uses, from a capture shaped like
+  # the JSONL `stack exec` streams: the markers travel inside JSON strings, and
+  # a regression in *extracting* them would drop the body just as surely as one
+  # in emitting it.
+  {
+    printf '{"event":"hosted_exec_output","data":{"line":"AUTHED login=400 signed_in_jar=none data=200 source=pepper"}}\n'
+    printf '{"event":"hosted_exec_output","data":{"line":"AUTHED_BODY Bad Request: dev login is a GET"}}\n'
+    printf '{"event":"result","data":{"exit_code":0}}\n'
+  } >"$fixtures/authed-exec.jsonl"
+  printf '{"event":"hosted_exec_output","data":{"line":"AUTHED login=200 signed_in_jar=neura-sandbox-session data=200 source=pepper"}}\n' \
+    >"$fixtures/authed-exec-ok.jsonl"
+  local parsed_line parsed_body
+  parsed_line=$(authed_marker_line "$fixtures/authed-exec.jsonl" AUTHED)
+  parsed_body=$(authed_marker_line "$fixtures/authed-exec.jsonl" AUTHED_BODY)
+  parsed_body=${parsed_body#AUTHED_BODY }
+  if [ "$parsed_line" = "AUTHED login=400 signed_in_jar=none data=200 source=pepper" ] &&
+     [ "$parsed_body" = "Bad Request: dev login is a GET" ]; then
+    selftest_ok "both markers are extracted whole from a stack exec capture, and the body keeps its own text"
+  else
+    printf 'SELFTEST detail: line=[%s] body=[%s]\n' "$parsed_line" "$parsed_body"
+    selftest_fail "the AUTHED markers are not extracted from the capture the exec streams"
+  fi
+  if [ -z "$(authed_marker_line "$fixtures/authed-exec-ok.jsonl" AUTHED_BODY)" ] &&
+     [ -z "$(authed_marker_line "$fixtures/does-not-exist" AUTHED)" ]; then
+    selftest_ok "a sign-in that answered 2xx carries no body marker, and a missing capture yields nothing rather than erroring"
+  else
+    selftest_fail "a capture with no body marker, or no capture at all, did not yield an empty body"
+  fi
+
+  : >"$VERDICT_FILE"
+  # The complete failure path: capture in, verdict out.
+  check_authed_session_cookie "$parsed_line" "$parsed_body"
+  if grep -q 'VERDICT=FAIL EVIDENCE=.*signed_in_jar=none.*; body: Bad Request: dev login is a GET' "$VERDICT_FILE"; then
+    selftest_ok "a failed sign-in carries its body from the exec capture all the way into the verdict line"
+  else
+    printf 'SELFTEST detail:\n'; sed 's/^/  /' "$VERDICT_FILE"
+    selftest_fail "the login body did not survive the trip from capture to verdict"
+  fi
+
   : >"$VERDICT_FILE"
   check_authed_session_cookie \
     "AUTHED login=200 signed_in_jar=neura-sandbox-session data=200 source=pepper" ""
