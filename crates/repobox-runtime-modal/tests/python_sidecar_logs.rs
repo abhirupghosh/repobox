@@ -9,10 +9,10 @@
 //! only by reading the terminated sandbox's stdout through the SDK by hand,
 //! which bypasses the launcher's redactor entirely.
 
+use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::fs;
 
 use serde_json::{Value, json};
 
@@ -125,9 +125,7 @@ impl Harness {
         // The verb reads exactly one line and keeps the rest of the pipe as its
         // follow-cancel channel, so the newline is load-bearing.
         let mut stdin = child.stdin.take().unwrap();
-        stdin
-            .write_all(format!("{request}\n").as_bytes())
-            .unwrap();
+        stdin.write_all(format!("{request}\n").as_bytes()).unwrap();
         drop(stdin);
         let output = child.wait_with_output().expect("run the sidecar");
         String::from_utf8_lossy(&output.stdout)
@@ -213,10 +211,7 @@ fn the_terminated_read_keeps_the_last_lines_not_the_first() {
         .collect::<Vec<_>>()
         .join("|");
     let lines = harness.logs(
-        &[
-            ("FAKE_RETURNCODE", "1"),
-            ("FAKE_SANDBOX_STDOUT", &produced),
-        ],
+        &[("FAKE_RETURNCODE", "1"), ("FAKE_SANDBOX_STDOUT", &produced)],
         "supervisor",
         3,
     );

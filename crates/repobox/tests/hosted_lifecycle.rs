@@ -20,9 +20,7 @@ use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 use repobox_core::paths::RepoboxPaths;
-use repobox_runtime_modal::{
-    HostedCheckoutLock, HostedRecord, record_path, write_hosted_record,
-};
+use repobox_runtime_modal::{HostedCheckoutLock, HostedRecord, record_path, write_hosted_record};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -623,7 +621,10 @@ fn a_sandbox_that_exits_during_boot_releases_the_checkout_lock_and_reports_it() 
     let fixture = Fixture::new();
     let output = fixture.launch_dead_sandbox();
 
-    assert_eq!(error_envelope(&output)["error"]["code"], "hosted_sandbox_exited");
+    assert_eq!(
+        error_envelope(&output)["error"]["code"],
+        "hosted_sandbox_exited"
+    );
     let stream = stream(&output);
     let locks = events(&stream, "hosted_checkout_lock");
     assert_eq!(
@@ -632,7 +633,10 @@ fn a_sandbox_that_exits_during_boot_releases_the_checkout_lock_and_reports_it() 
         "the contract is a `held` on acquire and a `{{held, release}}` after it \
          is let go; the issue's run emitted only the first: {locks:?}"
     );
-    assert_eq!(locks[0]["held"], true, "the launch took the lock: {locks:?}");
+    assert_eq!(
+        locks[0]["held"], true,
+        "the launch took the lock: {locks:?}"
+    );
     assert_eq!(
         locks[1]["held"], false,
         "a dead sandbox has nothing left to protect: {locks:?}"
@@ -708,7 +712,10 @@ fn every_command_the_exited_sandbox_error_suggests_actually_runs() {
     for verb in &verbs {
         let output = fixture
             .command()
-            .env("REPOBOX_MODAL_SIDECAR", fixture.sidecar(DEAD_GATEWAY, DEAD_MINIO))
+            .env(
+                "REPOBOX_MODAL_SIDECAR",
+                fixture.sidecar(DEAD_GATEWAY, DEAD_MINIO),
+            )
             .env("STUB_SANDBOX_RUNNING", "false")
             .env("STUB_SANDBOX_RETURNCODE", "1")
             .args(["stack", verb, "--yes", "--json", "--no-input"])
@@ -805,7 +812,10 @@ fn a_readiness_timeout_keeps_the_lock_because_its_sandbox_may_still_be_running()
     // And the documented recovery still works: the teardown clears both.
     let down = fixture
         .command()
-        .env("REPOBOX_MODAL_SIDECAR", fixture.sidecar(DEAD_GATEWAY, DEAD_MINIO))
+        .env(
+            "REPOBOX_MODAL_SIDECAR",
+            fixture.sidecar(DEAD_GATEWAY, DEAD_MINIO),
+        )
         .args(["stack", "down", "--yes", "--json", "--no-input"])
         .output()
         .unwrap();

@@ -663,7 +663,9 @@ async fn the_exited_error_names_the_sandbox_when_the_probe_knows_it() {
     .expect_err("a corpse must not be waited on");
 
     assert!(
-        error.message.contains("sandbox `sb-NbH1UABhsHMUQlEN6AWTI8`"),
+        error
+            .message
+            .contains("sandbox `sb-NbH1UABhsHMUQlEN6AWTI8`"),
         "the error must name the sandbox: {}",
         error.message
     );
