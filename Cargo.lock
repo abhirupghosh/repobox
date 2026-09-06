@@ -2802,7 +2802,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "repobox"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "assert_cmd",
  "async-trait",
@@ -2841,7 +2841,7 @@ dependencies = [
 
 [[package]]
 name = "repobox-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2862,7 +2862,7 @@ dependencies = [
 
 [[package]]
 name = "repobox-process"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "nix 0.31.3",
@@ -2875,7 +2875,7 @@ dependencies = [
 
 [[package]]
 name = "repobox-provider-planetscale"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2891,7 +2891,7 @@ dependencies = [
 
 [[package]]
 name = "repobox-provider-xata"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2907,7 +2907,7 @@ dependencies = [
 
 [[package]]
 name = "repobox-runtime-compose"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "repobox-core",
@@ -2922,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "repobox-runtime-modal"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2940,7 +2940,7 @@ dependencies = [
 
 [[package]]
 name = "repobox-runtime-native"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "repobox-core",
