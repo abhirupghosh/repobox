@@ -39,7 +39,10 @@ All notable changes to Repobox will be documented here.
   and exit 4 as before. Previously either command refused outright on a
   Modal-only posture and reported nothing at all, which made the
   golden-dogfood teardown proof unexecutable under the posture the same
-  runbook prescribes ([#252]).
+  runbook prescribes ([#252]). The same rule reaches `stack list --remote`'s
+  configuration gate: a checkout that configures no Xata registry now lists
+  the hosted surface too, with the refusal it would have raised reported
+  under `xata_unavailable`.
 
   A per-provider skip never widens what the other provider reaps: `stack
   prune`'s Xata half selects from the same `--older-than` over the same

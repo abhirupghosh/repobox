@@ -79,6 +79,24 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_manifest(MANIFEST)
+    }
+
+    /// The same workspace with no `state.postgres.branch` at all — a hosted-only
+    /// checkout, which resolves no Xata registry and so stops at the
+    /// *configuration* gate rather than the credential one.
+    fn without_a_xata_registry() -> Self {
+        let start = MANIFEST.find("    branch:\n").expect("a branch descriptor");
+        let end = start
+            + MANIFEST[start..]
+                .find("    local:")
+                .expect("a local descriptor");
+        let mut manifest = MANIFEST.to_owned();
+        manifest.replace_range(start..end, "");
+        Self::with_manifest(&manifest)
+    }
+
+    fn with_manifest(manifest: &str) -> Self {
         let directory = tempfile::tempdir().expect("posture fixture");
         let root = directory.path();
         let init = std::process::Command::new("git")
@@ -87,7 +105,7 @@ impl Fixture {
             .status()
             .expect("git init");
         assert!(init.success(), "git init failed for the posture fixture");
-        fs::write(root.join("repobox.workspace.yml"), MANIFEST).unwrap();
+        fs::write(root.join("repobox.workspace.yml"), manifest).unwrap();
         Self { directory }
     }
 
@@ -406,4 +424,50 @@ fn a_posture_carrying_neither_credential_still_refuses_with_exit_four() {
         "refusing before the backstop ran is the regression the 2026-08-30 audit filed"
     );
     assert!(!expired.exists());
+}
+
+/// The configuration gate, per provider too. A hosted-only checkout configures
+/// no Xata registry, and the hosted listing needs none: it reads this machine's
+/// own records. The refusal that would have been raised still travels on the
+/// envelope, so a real configuration error is reported rather than buried.
+#[test]
+fn a_checkout_with_no_xata_registry_still_lists_the_hosted_surface() {
+    let fixture = Fixture::without_a_xata_registry();
+    fixture.seed("live-one", Duration::hours(5));
+
+    let output = fixture.list_remote(true);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let listed = data(&output);
+    assert_eq!(listed["providers"], serde_json::json!(["modal"]));
+    assert_eq!(
+        listed["hosted"]["sandboxes"]
+            .as_array()
+            .expect("a hosted listing")
+            .len(),
+        1
+    );
+    let skip = skipped(&listed, "xata");
+    assert_eq!(
+        skip["code"], "workspace_branch_xata_invalid",
+        "a configuration refusal travels as itself, not as a missing key: {listed}"
+    );
+    assert_eq!(
+        skip["missing"],
+        serde_json::json!([]),
+        "no variable would have fixed it, so none is suggested"
+    );
+    assert_eq!(listed["xata_unavailable"], "workspace_branch_xata_invalid");
+
+    // Without a Modal credential there is no surface left, so it refuses as it
+    // always did.
+    let refused = fixture.list_remote(false);
+    assert_eq!(refused.status.code(), Some(2));
+    let error: Value = serde_json::from_slice(&refused.stderr).expect("JSON error envelope");
+    assert_eq!(error["error"]["code"], "workspace_branch_xata_invalid");
 }
