@@ -8,7 +8,7 @@ use repobox_core::paths::RepoboxPaths;
 use repobox_core::stack_errors::StackErrorCode;
 use repobox_runtime_modal::{
     HostedCheckoutLock, HostedCheckoutLockRelease, HostedCheckoutLockState, HostedRecord,
-    record_path, write_hosted_record,
+    ModalRuntime, record_path, write_hosted_record,
 };
 use uuid::Uuid;
 
@@ -357,5 +357,117 @@ fn record_expiry_is_derived_from_the_ttl_constant() {
     assert_eq!(
         (record.expires_at - record.launched_at).num_seconds(),
         i64::try_from(record.ttl_seconds).unwrap()
+    );
+}
+
+/// A runtime pointed at `checkout`/`environment` inside `root`'s state tree.
+fn runtime(root: &std::path::Path, checkout: &std::path::Path, environment: &str) -> ModalRuntime {
+    ModalRuntime::for_workspace(
+        checkout.to_path_buf(),
+        Uuid::parse_str(WORKSPACE_UUID).unwrap(),
+        environment,
+        paths(root),
+    )
+}
+
+const WORKSPACE_UUID: &str = "0a6d2cb9-23ea-4b7f-a74f-70855a32e680";
+
+/// The ordinary case: a launch that still owns its lock releases it.
+#[test]
+fn a_failed_launch_releases_the_lock_it_actually_published() {
+    let directory = tempfile::tempdir().unwrap();
+    let checkout = directory.path().join("checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    let paths = paths(directory.path());
+    let lock = HostedCheckoutLock::acquire(&paths, &checkout, "feature/modal").expect("lock");
+    let mut record = HostedRecord::reservation(
+        "rbx-exited",
+        Uuid::parse_str(WORKSPACE_UUID).unwrap(),
+        "feature/modal",
+    );
+    record.checkout_lock = Some(lock.identity());
+    lock.retain();
+
+    let release = runtime(directory.path(), &checkout, "feature/modal")
+        .release_checkout_lock_for_exited_sandbox(&record);
+
+    assert_eq!(release, "released");
+    assert!(!HostedCheckoutLock::is_held(&paths, &checkout));
+}
+
+/// The release must be an *identity* operation, not an environment match.
+///
+/// This call can arrive arbitrarily late: a `stack down` or `stack prune` may
+/// already have cleared the dying launch's lock, and a replacement `stack up`
+/// on the same checkout and environment may already hold a new one. Releasing
+/// by environment would unlink the replacement's lock and let a third launch
+/// bill a second concurrent sandbox — the failure the lock exists to prevent.
+#[test]
+fn a_failed_launch_never_releases_a_replacement_launchs_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let checkout = directory.path().join("checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    let paths = paths(directory.path());
+
+    // The dying launch takes a lock and records its identity.
+    let first = HostedCheckoutLock::acquire(&paths, &checkout, "feature/modal").expect("lock");
+    let mut record = HostedRecord::reservation(
+        "rbx-exited",
+        Uuid::parse_str(WORKSPACE_UUID).unwrap(),
+        "feature/modal",
+    );
+    record.checkout_lock = Some(first.identity());
+    // Something else clears it — a teardown, or the machine-wide reap.
+    first.release().expect("release the first lock");
+    // …and a replacement launch takes the checkout, same environment.
+    let replacement = HostedCheckoutLock::acquire(&paths, &checkout, "feature/modal")
+        .expect("the replacement acquires freely");
+    let replacement_identity = replacement.identity();
+    replacement.retain();
+
+    // Only now does the dying launch's gate observe the exit.
+    let release = runtime(directory.path(), &checkout, "feature/modal")
+        .release_checkout_lock_for_exited_sandbox(&record);
+
+    assert_eq!(
+        release, "superseded",
+        "the lock present belongs to a newer launch, so it is not this one's to remove"
+    );
+    assert!(
+        HostedCheckoutLock::is_held(&paths, &checkout),
+        "the replacement launch must still hold its checkout"
+    );
+    assert_eq!(
+        HostedCheckoutLock::owner(&paths, &checkout).map(|owner| owner.nonce),
+        Some(replacement_identity.nonce),
+        "and it must be the very lock the replacement published"
+    );
+}
+
+/// A record written before `checkout_lock` shipped names no lock. Guessing one
+/// by environment is the same bug as above, so it releases nothing and says so.
+#[test]
+fn a_launch_that_cannot_name_its_lock_releases_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let checkout = directory.path().join("checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    let paths = paths(directory.path());
+    HostedCheckoutLock::acquire(&paths, &checkout, "feature/modal")
+        .expect("lock")
+        .retain();
+    let record = HostedRecord::reservation(
+        "rbx-legacy",
+        Uuid::parse_str(WORKSPACE_UUID).unwrap(),
+        "feature/modal",
+    );
+    assert!(record.checkout_lock.is_none());
+
+    let release = runtime(directory.path(), &checkout, "feature/modal")
+        .release_checkout_lock_for_exited_sandbox(&record);
+
+    assert_eq!(release, "unrecorded");
+    assert!(
+        HostedCheckoutLock::is_held(&paths, &checkout),
+        "a lock this launch cannot prove is its own stays where it is"
     );
 }

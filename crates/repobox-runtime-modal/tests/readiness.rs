@@ -124,6 +124,25 @@ impl LivenessProbe for ScriptedLiveness {
     }
 }
 
+/// The same scripted control plane, but one that knows which sandbox it is
+/// polling — the shape [`repobox_runtime_modal::RecordedSandboxLiveness`] has
+/// in production, where the id comes off the launch record.
+struct NamedLiveness {
+    inner: ScriptedLiveness,
+    sandbox_id: String,
+}
+
+#[async_trait]
+impl LivenessProbe for NamedLiveness {
+    async fn observe(&self, deadline: Duration) -> Liveness {
+        self.inner.observe(deadline).await
+    }
+
+    fn sandbox_id(&self) -> Option<&str> {
+        Some(&self.sandbox_id)
+    }
+}
+
 /// A control plane that accepts the poll and never answers, ignoring the
 /// deadline it was handed.
 ///
@@ -620,4 +639,59 @@ async fn a_trailing_slash_on_the_tunnel_does_not_double_the_health_path() {
         gateway.paths.lock().await.clone(),
         vec!["/api-health".to_owned()]
     );
+}
+
+/// platform#250: the sandbox id is the only handle an operator has left once
+/// the gate fails, and reading it out of a separate `hosted_runtime` event is
+/// not the same as the error naming it.
+#[tokio::test]
+async fn the_exited_error_names_the_sandbox_when_the_probe_knows_it() {
+    let gateway = Gateway::script(vec![Answer::Hangup]).await;
+    let liveness = NamedLiveness {
+        inner: ScriptedLiveness::new(vec![Liveness::Exited { exit_code: Some(1) }]),
+        sandbox_id: "sb-NbH1UABhsHMUQlEN6AWTI8".to_owned(),
+    };
+    let error = wait_until_ready(
+        &probe(),
+        ReadyLeg::Gateway,
+        &gateway.origin,
+        fast_budget(60_000),
+        Some(&liveness),
+        |_, _| Ok(()),
+    )
+    .await
+    .expect_err("a corpse must not be waited on");
+
+    assert!(
+        error
+            .message
+            .contains("sandbox `sb-NbH1UABhsHMUQlEN6AWTI8`"),
+        "the error must name the sandbox: {}",
+        error.message
+    );
+}
+
+/// A probe that cannot name its sandbox still produces a readable sentence,
+/// rather than an empty pair of backticks where a name should be.
+#[tokio::test]
+async fn an_unnamed_probe_still_reports_a_readable_exit() {
+    let gateway = Gateway::script(vec![Answer::Hangup]).await;
+    let liveness = ScriptedLiveness::new(vec![Liveness::Exited { exit_code: Some(1) }]);
+    let error = wait_until_ready(
+        &probe(),
+        ReadyLeg::Gateway,
+        &gateway.origin,
+        fast_budget(60_000),
+        Some(&liveness),
+        |_, _| Ok(()),
+    )
+    .await
+    .expect_err("a corpse must not be waited on");
+
+    assert!(
+        error.message.starts_with("the hosted Modal sandbox exited"),
+        "no empty name may be spliced in: {}",
+        error.message
+    );
+    assert!(!error.message.contains("``"), "{}", error.message);
 }

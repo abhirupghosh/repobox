@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 use repobox_core::paths::RepoboxPaths;
-use repobox_runtime_modal::{HostedRecord, record_path, write_hosted_record};
+use repobox_runtime_modal::{HostedCheckoutLock, HostedRecord, record_path, write_hosted_record};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -445,6 +445,14 @@ esac
         .unwrap();
     }
 
+    /// Whether this checkout still holds a hosted launch lock, asked of the
+    /// filesystem rather than of any envelope — the lock is what refuses the
+    /// *next* `stack up`, so a test that trusted the report would not be
+    /// testing the thing that refuses.
+    fn checkout_lock_held(&self) -> bool {
+        HostedCheckoutLock::is_held(&self.paths(), self.path())
+    }
+
     fn hosted_record_count(&self) -> usize {
         let workspace_id = Uuid::parse_str(WORKSPACE_ID).unwrap();
         let directory = record_path(&self.paths(), workspace_id, ENVIRONMENT, "x")
@@ -611,6 +619,238 @@ fn a_launch_whose_sandbox_has_already_exited_fails_fast_with_its_own_code() {
         "the gate must fail fast, took {:?}",
         started.elapsed()
     );
+}
+
+/// platform#250: a launch whose sandbox the control plane proved dead must hand
+/// the checkout back before it returns, and say so on the stream.
+///
+/// The gate runs after `launch_stub_with_secrets` has retained the lock, so a
+/// launch that created a sandbox and then watched it exit used to keep the lock
+/// for a sandbox that could never serve. In the golden-dogfood run that filed
+/// the issue, the whole launch emitted exactly one `hosted_checkout_lock` event
+/// — `{"held": true}` — and four later launches on that worktree were refused.
+#[test]
+fn a_sandbox_that_exits_during_boot_releases_the_checkout_lock_and_reports_it() {
+    let fixture = Fixture::new();
+    let output = fixture.launch_dead_sandbox();
+
+    assert_eq!(
+        error_envelope(&output)["error"]["code"],
+        "hosted_sandbox_exited"
+    );
+    let stream = stream(&output);
+    let locks = events(&stream, "hosted_checkout_lock");
+    assert_eq!(
+        locks.len(),
+        2,
+        "the contract is a `held` on acquire and a `{{held, release}}` after it \
+         is let go; the issue's run emitted only the first: {locks:?}"
+    );
+    assert_eq!(
+        locks[0]["held"], true,
+        "the launch took the lock: {locks:?}"
+    );
+    assert_eq!(
+        locks[1]["held"], false,
+        "a dead sandbox has nothing left to protect: {locks:?}"
+    );
+    assert_eq!(
+        locks[1]["release"], "released",
+        "`release` says why the lock went, and this launch owned it: {locks:?}"
+    );
+    assert!(
+        !fixture.checkout_lock_held(),
+        "the lock file itself must be gone, not merely reported gone"
+    );
+    // The record is what `stack logs`, `stack status` and `stack down` resolve
+    // through. Releasing the lock must not take it with it.
+    assert_eq!(
+        fixture.hosted_record_count(),
+        1,
+        "the record is the surviving handle on a sandbox that may still bill"
+    );
+}
+
+/// The error must name the sandbox, because that name is the only handle left.
+///
+/// The issue's reporter had to read `sb-NbH1UABhsHMUQlEN6AWTI8` out of a
+/// separate `hosted_runtime` event to inspect the corpse through the Modal SDK.
+#[test]
+fn the_exited_sandbox_error_names_the_sandbox_it_is_talking_about() {
+    let fixture = Fixture::new();
+    let output = fixture.launch_dead_sandbox();
+
+    let message = error_envelope(&output)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        message.contains("sb-stub-obs"),
+        "the sandbox id is the handle for every follow-up: {message}"
+    );
+    assert!(
+        message.contains("exit code 1"),
+        "the exit code the sandbox died with must still be reported: {message}"
+    );
+    assert!(
+        message.contains("lock was released"),
+        "and it must say the checkout is free, because that is what makes the \
+         relaunch it invites possible: {message}"
+    );
+}
+
+/// platform#250's headline: *"an error's `suggestion` must be executable."*
+///
+/// Rather than restate the suggestion, this reads the commands out of it and
+/// runs them in the order it names them, so the test fails the moment the
+/// wording promises a verb this path cannot serve. In the run that filed the
+/// issue both named verbs answered `stack_not_running` and suggested
+/// `stack up`, which the still-held checkout lock then refused — the circular
+/// refusal the fix exists to break.
+#[test]
+fn every_command_the_exited_sandbox_error_suggests_actually_runs() {
+    let fixture = Fixture::new();
+    let failed = fixture.launch_dead_sandbox();
+
+    let suggestion = error_envelope(&failed)["error"]["suggestion"]
+        .as_str()
+        .expect("the exited-sandbox error carries a suggestion")
+        .to_owned();
+    let verbs = suggested_stack_verbs(&suggestion);
+    assert!(
+        verbs.contains(&"logs".to_owned()) && verbs.contains(&"down".to_owned()),
+        "the suggestion should send an agent to the log and then the teardown: {suggestion}"
+    );
+
+    for verb in &verbs {
+        let output = fixture
+            .command()
+            .env(
+                "REPOBOX_MODAL_SIDECAR",
+                fixture.sidecar(DEAD_GATEWAY, DEAD_MINIO),
+            )
+            .env("STUB_SANDBOX_RUNNING", "false")
+            .env("STUB_SANDBOX_RETURNCODE", "1")
+            .args(["stack", verb, "--yes", "--json", "--no-input"])
+            .output()
+            .unwrap_or_else(|error| panic!("run `stack {verb}`: {error}"));
+        assert!(
+            output.status.success(),
+            "`repobox stack {verb}` is suggested by `hosted_sandbox_exited` but failed \
+             ({:?}): {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if verb == "logs" {
+            // The suggestion promises "the supervisor output that ends at this
+            // exit", so an empty success would satisfy the exit code and break
+            // the promise.
+            let stream = stream(&output);
+            let lines = events(&stream, "hosted_log");
+            assert!(
+                !lines.is_empty(),
+                "`stack logs` must actually serve the exited sandbox's output"
+            );
+        }
+        if verb == "down" {
+            let stream = stream(&output);
+            assert_eq!(
+                events(&stream, "hosted_record_deleted").len(),
+                1,
+                "the teardown the suggestion names must clear the record it names"
+            );
+            assert_eq!(fixture.hosted_record_count(), 0);
+        }
+    }
+}
+
+/// The other half of platform#250: the gate's items 2, 3, 5 and 6.
+///
+/// Each was a `stack up` on the worktree whose earlier launch had died, and
+/// each was refused with `hosted_checkout_lock_held`. Nothing was live to
+/// protect. A relaunch must simply be allowed — and it must not need the
+/// `stack down` first, because that teardown is exactly what the refusal's own
+/// suggestion could not reach.
+#[test]
+fn a_relaunch_is_accepted_on_a_worktree_whose_sandbox_died_during_boot() {
+    let fixture = Fixture::new();
+    fixture.launch_dead_sandbox();
+
+    let second = fixture.launch_dead_sandbox();
+
+    let error = error_envelope(&second);
+    assert_ne!(
+        error["error"]["code"], "hosted_checkout_lock_held",
+        "the dead launch's lock must not refuse its own replacement: {error}"
+    );
+    // It fails for the honest reason — this stub's sandbox is dead too — but
+    // only after getting far enough to create one, which is the proof that the
+    // lock let it through.
+    assert_eq!(error["error"]["code"], "hosted_sandbox_exited");
+    assert_eq!(
+        events(&stream(&second), "hosted_runtime").len(),
+        1,
+        "the relaunch reached `create`, so the checkout really was free"
+    );
+}
+
+/// The guard on the fix: only a *proven* death frees the checkout.
+///
+/// A launch that merely ran out of readiness budget may still own a live,
+/// billed sandbox. Releasing its lock would let the next `stack up` create a
+/// second one, which is the concurrency the lock exists to prevent — a worse
+/// bug than the deadlock this change fixes.
+#[test]
+fn a_readiness_timeout_keeps_the_lock_because_its_sandbox_may_still_be_running() {
+    let fixture = Fixture::new();
+    let output = fixture.launch(DEAD_GATEWAY, DEAD_MINIO);
+
+    assert_eq!(
+        error_envelope(&output)["error"]["code"],
+        "hosted_not_ready_timeout"
+    );
+    assert!(
+        fixture.checkout_lock_held(),
+        "an unobserved sandbox may still be alive; its checkout stays locked"
+    );
+    let releases = events(&stream(&output), "hosted_checkout_lock")
+        .into_iter()
+        .filter(|event| event.get("release").is_some())
+        .count();
+    assert_eq!(
+        releases, 0,
+        "nothing was released, so nothing may claim a release"
+    );
+
+    // And the documented recovery still works: the teardown clears both.
+    let down = fixture
+        .command()
+        .env(
+            "REPOBOX_MODAL_SIDECAR",
+            fixture.sidecar(DEAD_GATEWAY, DEAD_MINIO),
+        )
+        .args(["stack", "down", "--yes", "--json", "--no-input"])
+        .output()
+        .unwrap();
+    assert!(
+        down.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&down.stderr)
+    );
+    assert!(!fixture.checkout_lock_held());
+}
+
+/// Every `repobox stack <verb>` a suggestion names, in the order it names them.
+fn suggested_stack_verbs(suggestion: &str) -> Vec<String> {
+    suggestion
+        .match_indices("repobox stack ")
+        .filter_map(|(at, marker)| {
+            suggestion[at + marker.len()..]
+                .split(|character: char| !character.is_ascii_alphanumeric() && character != '-')
+                .find(|word| !word.is_empty())
+                .map(str::to_owned)
+        })
+        .collect()
 }
 
 /// The timeout message may only assert what a probe observed.
