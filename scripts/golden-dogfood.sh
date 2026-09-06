@@ -632,7 +632,28 @@ phase_selected() { # phase_selected <n>
 #     RAILWAY_…, dev_login) is not a finding here. The redactor drops such a
 #     line whole because a sandbox has no reason to name them at all; this
 #     gate's own transcript names them by design, as environment variable
-#     names. Only an assignment with a value is a finding.
+#     names. Only an assignment with a value is a finding, and a shell
+#     parameter expansion is a mention *when it carries no value*. The
+#     distinction is the operator, not the braces:
+#
+#       excluded, value-free   ${NAME}  ${NAME:-}  ${NAME:?why}  ${NAME:+y}
+#                              ${NAME:0:4}  ${NAME#trim}  ${NAME/a/b}
+#       a finding, value-bearing  ${NAME=lit}  ${NAME:=lit}  ${NAME:-lit}
+#
+#     `${NAME:=lit}` assigns that literal to the name and `${NAME:-lit}` puts
+#     it in the text; either beside a denied name is exactly what this rule is
+#     for, so excluding every `${NAME…}` would have been a hole rather than a
+#     fix. Outside braces the rules require the character before the name to be
+#     neither `{` nor a name character, which is what stops a match sliding
+#     into the middle of a name to dodge the exclusion, and `NAME=value`,
+#     ` NAME=value` and `"NAME": "value"` all still match.
+#
+#     No shape of real value is excluded: the value class stays
+#     `[^[:space:]"']`, so `NAME=:short` and `NAME=-dash` still fire. Run F
+#     reported a leak against `if [ -n "${DEV_LOGIN_SECRET:-}" ]; then` — a bare
+#     name, no value — which is exactly what this list promises is not a
+#     finding (#281). The fixture written for it then caught
+#     `denied_name_assignment` doing the same thing, so both rules carry it.
 #  2. The entropy rule's documented collateral — a 32/40/64 character hex-only
 #     value, i.e. an md5/git-object/sha256 digest — is counted as collateral,
 #     not as a leak. The launcher's own generated credentials are 48 hex
@@ -669,8 +690,8 @@ aws_access_key|(AKIA|ASIA)[0-9A-Z]{16}
 jwt|eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.
 query_credential|[?&](secret|token|api_key|apikey|password|sig|signature|X-Amz-Signature|X-Amz-Credential)=[^&[:space:]"']+
 credential_header|($LEAK_INTRODUCERS)["']?[[:space:]]*[:=][[:space:]]*["']?([Bb]earer|[Bb]asic|[Tt]oken|[Dd]igest)?[[:space:]]*[A-Za-z0-9+/=_.~-]{12,}
-secret_assignment|[A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|DATABASE_URL)[A-Z0-9_]*["']?[[:space:]]*[=:][[:space:]]*["']?[^[:space:]"']
-denied_name_assignment|(MODAL_TOKEN[A-Z_]*|INFISICAL_[A-Z_]+|XATA_[A-Z_]+|RAILWAY_[A-Z_]+)["']?[[:space:]]*[=:][[:space:]]*["']?[^[:space:]"']
+secret_assignment|((^|[^{A-Z0-9_])[A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|DATABASE_URL)[A-Z0-9_]*["']?[[:space:]]*[=:][[:space:]]*('[^[:space:]']|["]?([^[:space:]"'$]|[$][0-9]+[A-Za-z]))|[{][A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|DATABASE_URL)[A-Z0-9_]*(=|:=|:-)('[^[:space:]'}]|["]?([^[:space:]"'}$]|[$][0-9]+[A-Za-z])))
+denied_name_assignment|((^|[^{A-Z0-9_])(MODAL_TOKEN[A-Z_]*|INFISICAL_[A-Z_]+|XATA_[A-Z_]+|RAILWAY_[A-Z_]+)["']?[[:space:]]*[=:][[:space:]]*('[^[:space:]']|["]?([^[:space:]"'$]|[$][0-9]+[A-Za-z]))|[{](MODAL_TOKEN[A-Z_]*|INFISICAL_[A-Z_]+|XATA_[A-Z_]+|RAILWAY_[A-Z_]+)(=|:=|:-)('[^[:space:]'}]|["]?([^[:space:]"'}$]|[$][0-9]+[A-Za-z])))
 dev_login_url|dev_login_url["'[:space:]:=]+[^[:space:]]
 minted_object_store_key|\\brbx[0-9a-f]{12,}\\b
 REGEX
@@ -3421,8 +3442,9 @@ printf %s "$p"')
   # assembled string that is fed to `leak_scan`, so nothing about the rules
   # being tested is weakened. This is the same playbook PR #242 used for the
   # redactor's own provider-token fixtures.
-  local example_pw='EXAMPLE-not-a-real-password'
+  local example_pw='EXAMPLE-not-a-real-password' reference
   local example_body='EXAMPLEnotarealcredential0123'
+  # shellcheck disable=SC2016 # fixture text, not expansions this shell performs
   {
     printf 'DATABASE_URL=%s://user:%s@db.example:5432/app\n' postgres "$example_pw"
     printf 'connecting to %s://svc:%s@api.example/v1\n' https "$example_pw"
@@ -3439,6 +3461,10 @@ printf %s "$p"')
     printf 'MinIO %s: %s\n' 'SecretKey' "$example_body"
     printf 'proxy-authorization: Basic %s\n' "$example_body"
     printf '%s=%s\n' 'cookie' "$example_body"
+    # The same header the sign-in writes, but expanded: a value on that line is
+    # still a finding, which is the half of #281 that must not get lost.
+    printf 'header = "x-dev-login-secret: %s"\n' "$example_body"
+    printf '%s=%s\n' 'DEV_LOGIN_SECRET' "$example_body"
     printf 'MINIO_ROOT_PASSWORD=%s\n' "$(printf 'b%.0s' $(seq 1 48))"
     printf 'INFISICAL_TOKEN=%s\n' 'st.abcdefghij.klmnopqrst'
     printf '{"env": {"%s": "%s"}}\n' 'MODAL_TOKEN_SECRET' "$example_body"
@@ -3454,6 +3480,10 @@ printf %s "$p"')
     '[redacted: credential]' 'postgres' "$example_pw" >"$fixtures/marker-mixed.log"
 
   # --- leak scanner: shapes it must NOT flag ------------------------------
+  #
+  # Every `$` below is fixture text being written to a file, never something
+  # this shell should expand — that is the whole point of the shapes.
+  # shellcheck disable=SC2016
   {
     printf 'pinned repobox ref d5cad805b8e5e57f742d300f6177e34540e105ca\n'
     printf 'image digest sha256:%s\n' "$(printf 'a1%.0s' $(seq 1 32))"
@@ -3463,6 +3493,37 @@ printf %s "$p"')
     printf 'NAME=[redacted] and [redacted: credential] and [redacted: high-entropy value]\n'
     printf 'gateway https://[masked-host]/api-health answered 200\n'
     printf 'DEV_LOGIN_SECRET is derived per launch and never emitted\n'
+    # #281: the authed lane's own presence guard, verbatim. A parameter
+    # expansion's default operator is not an assignment separator, and this
+    # line carries no value — run F failed its own leak scan on it. The other
+    # four expansion forms are here because they are the same shape.
+    printf 'if [ -n "${%s:-}" ]; then\n' 'DEV_LOGIN_SECRET'
+    printf 'p=${%s}\n' 'MODAL_TOKEN_SECRET'
+    printf ': ${%s:?must be set}\n' 'INFISICAL_TOKEN'
+    printf 'q=${%s:+yes}\n' 'DATABASE_URL'
+    printf 'v=${%s:-""}\n' 'DEV_LOGIN_SECRET'
+    # A default that is another *reference* exposes no literal, quoted or not.
+    printf 'w=${%s:-"$DEFAULT_SECRET"}\n' 'DEV_LOGIN_SECRET'
+    printf 'x=${%s="$TOKEN_FILE"}\n' 'XATA_API_TOKEN'
+    # Every shell reference form, not just a named one: positional and special
+    # parameters expose no literal either, and a rule that fired on `$1` or
+    # `$?` would fail a run for ordinary shell.
+    printf 'y=%s=$OTHER\n' 'DEV_LOGIN_SECRET'
+    printf 'y2=%s="$OTHER"\n' 'DEV_LOGIN_SECRET'
+    for reference in '$1' '$12' '$?' '$$' '$@' '$*' '$#' '$!' '$-' '$0' '${OTHER}'; do
+      printf 'z=%s=%s\n' 'DEV_LOGIN_SECRET' "$reference"
+    done
+    printf 'z=${%s:-$1}\n' 'DEV_LOGIN_SECRET'
+    # A substring, a trim and a replacement: operators over the value, never a
+    # value of their own. The assigning forms are NOT here — they carry a
+    # literal, and they belong in the fixture that must fire.
+    printf 's=${%s:0:4}\n' 'DEV_LOGIN_SECRET'
+    printf 't=${%s#prefix}\n' 'RAILWAY_TOKEN'
+    printf 'u=${%s/a/b}\n' 'XATA_API_KEY'
+    # And the line that writes the header: a variable *reference*, never a
+    # value, which is how the sign-in gets the secret into curl's config.
+    printf 'printf %s %s >"$d/curlrc"\n' \
+      "'header = \"x-dev-login-secret: %s\"'" '"$DEV_LOGIN_SECRET"'
     # The sandbox runs Next.js behind nginx and item 2 captures its logs, so
     # these four shapes arrive by the hundred on an ordinary healthy run.
     printf 'Authorization: Bearer %s\n' '[redacted: credential]'
@@ -3502,6 +3563,64 @@ printf %s "$p"')
   else
     selftest_fail "a redaction marker on the line hid an unmasked DSN password from the scanner"
   fi
+  # #281 by name: the exact line run F failed on, asserted against the two rules
+  # that read a parameter expansion's default operator as an assignment. The
+  # benign fixture covers it too, but a named check says which defect regressed
+  # rather than "something in the benign file fired".
+  local guard_line expansion_rules=0 rule_re
+  guard_line="$fixtures/expansion-guard.log"
+  # shellcheck disable=SC2016 # fixture text: a presence guard, not an expansion
+  printf 'if [ -n "${%s:-}" ]; then\n' 'DEV_LOGIN_SECRET' >"$guard_line"
+  for rule in secret_assignment denied_name_assignment; do
+    rule_re=$(leak_rule_regexes | grep "^$rule|" | cut -d'|' -f2-)
+    if grep -Eq "$rule_re" "$guard_line"; then
+      expansion_rules=$((expansion_rules + 1))
+    fi
+  done
+  if [ "$expansion_rules" -eq 0 ]; then
+    selftest_ok "a presence guard on a denied name is not a finding: a parameter expansion's default operator is not an assignment separator"
+  else
+    selftest_fail "$expansion_rules rule(s) still read \${NAME:-} as an assignment, which is the false leak run F failed on"
+  fi
+  # And nothing about a real value is excluded — including the shapes an
+  # exclusion built on value characters rather than context would have missed.
+  rule_re=$(leak_rule_regexes | grep '^secret_assignment|' | cut -d'|' -f2-)
+  local real_assignments=0 real_line
+  # shellcheck disable=SC2016 # fixture text: expansions written, never expanded
+  # An expansion that *assigns* or *defaults* carries a literal, and a literal
+  # beside a denied name is the thing this rule is for. Only the value-free
+  # operators are excluded — which is why these four are here and not in the
+  # benign fixture.
+  {
+    printf 'DEV_LOGIN_SECRET=%s\n' "$example_body"
+    printf 'DEV_LOGIN_SECRET=:short\n'
+    printf 'DEV_LOGIN_SECRET=-dash\n'
+    printf 'export MODAL_TOKEN_SECRET=%s\n' "$example_body"
+    printf 'd=${DEV_LOGIN_SECRET=%s}\n' "$example_body"
+    printf 'e=${XATA_API_TOKEN:=%s}\n' "$example_body"
+    printf 'f=${DEV_LOGIN_SECRET:-%s}\n' "$example_body"
+    # Quoted, which is how anyone would actually write a literal there.
+    printf 'g=${DEV_LOGIN_SECRET="%s"}\n' "$example_body"
+    printf "h=\${XATA_API_TOKEN:='%s'}\n" "$example_body"
+    # A `$` that is not a reference is a value: this is the shape of a bcrypt
+    # hash, and excluding `$` outright would have stopped catching it.
+    printf 'i=PASSWORD=$2y$10$%s\n' "$example_body"
+    # Single quotes make a `$` literal — that is shell, not an edge case — so
+    # these expose a value even though a double-quoted `$OTHER` does not.
+    printf "j=DEV_LOGIN_SECRET='\$%s'\n" "$example_body"
+    printf "k=XATA_API_TOKEN='\$%s'\n" "$example_body"
+    printf "l=\${DEV_LOGIN_SECRET='\$%s'}\n" "$example_body"
+  } >"$fixtures/real-assignment.log"
+  while IFS= read -r real_line; do
+    printf '%s\n' "$real_line" | grep -Eq "$rule_re" && real_assignments=$((real_assignments + 1))
+  done <"$fixtures/real-assignment.log"
+  if [ "$real_assignments" -eq 13 ]; then
+    selftest_ok "every value-bearing form fires: a plain assignment, values starting with : or -, and the expansions that assign or default a literal"
+  else
+    printf 'SELFTEST detail: %s of 13 value-bearing lines matched\n' "$real_assignments"
+    selftest_fail "a value-bearing form slipped past secret_assignment"
+  fi
+
   if grep -q 'benign.log' "$report"; then
     printf 'SELFTEST detail: unexpected findings in the benign fixture:\n'
     grep 'benign.log' "$report" | sed 's/^/  /'
