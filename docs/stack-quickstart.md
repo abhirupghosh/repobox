@@ -127,7 +127,10 @@ repobox 0.1.0
 ```
 
 Exit 0. That d5cad80 source build predates the compile-time SHA embed, so it still prints the
-bare package version. Any binary from v0.3.0 onwards prints `<version> (<sha>)` instead.
+bare package version. A release artifact from v0.3.0 onwards prints `<version> (<sha>)` instead —
+the SHA is embedded at compile time from the build's own Git metadata, so a build with none
+reachable (a crates.io install, an unpacked tarball) falls back to the bare version whatever its
+version number, and no SHA is not by itself evidence of a stale binary.
 `REPOBOX_NO_UPDATE_CHECK=1` suppresses the release check.
 
 ### Pinning the ref
