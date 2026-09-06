@@ -1076,7 +1076,14 @@ async fn gate_hosted_readiness(
         .await;
         let attempts = match waited {
             Ok(attempts) => attempts,
-            Err(error) => return Err(free_checkout_after_proven_exit(output, runtime, error)),
+            Err(error) => {
+                return Err(free_checkout_after_proven_exit(
+                    output,
+                    runtime,
+                    &gated_record,
+                    error,
+                ));
+            }
         };
         output.stream(
             "hosted_ready",
@@ -1126,15 +1133,13 @@ async fn gate_hosted_readiness(
 fn free_checkout_after_proven_exit(
     output: &Output,
     runtime: &ModalRuntime,
+    record: &HostedRecord,
     error: RepoboxError,
 ) -> RepoboxError {
     if error.code != StackErrorCode::HostedSandboxExited.code() {
         return error;
     }
-    let release = match runtime.release_checkout_lock_for_exited_sandbox() {
-        Ok(release) => release.as_str().to_owned(),
-        Err(failure) => format!("failed:{}", failure.code),
-    };
+    let release = runtime.release_checkout_lock_for_exited_sandbox(record);
     // Read `held` back off the filesystem rather than inferring it from the
     // release, exactly as `stack down` does: `held` is the state an agent acts
     // on next, and a superseded lock is still held by someone.
