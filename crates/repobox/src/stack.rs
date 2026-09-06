@@ -697,25 +697,35 @@ struct ModeSelections {
 /// those guard a directory repobox is about to run a command in, while this
 /// only reports where a checkout is expected to be.
 ///
-/// The root is canonicalized first so the `..` segments can be resolved
-/// lexically without lying. With no symlinks left in the prefix, dropping a
-/// `..` against the component before it names the same directory the OS would
-/// reach — and the member path itself cannot be canonicalized, because the
-/// whole question is whether it exists. A root that will not canonicalize is
-/// used as written: a longer path in a message beats no path at all.
+/// Existence is never decided here — the caller asks the filesystem, which
+/// resolves symlinks and `..` correctly whatever this returned. What this does
+/// is make the path *readable*, because it is the one an operator will be told
+/// to `git clone` into, and `/home/me/platform/../neura-frontend` is a poor
+/// thing to hand someone.
+///
+/// A `..` is therefore folded away only while that is provably the same path
+/// the OS would reach: the root is canonicalized first, so it holds no
+/// symlinks, and folding stops the moment a named component is appended. After
+/// that the prefix may be a symlink, and `..` means "the parent of the link's
+/// *target*" rather than "the parent of what is written" — so the rest is kept
+/// verbatim and left for the filesystem to resolve.
 fn member_checkout_path(workspace_root: &Path, member_path: &Path) -> PathBuf {
     if member_path.is_absolute() {
         return member_path.to_path_buf();
     }
     let mut resolved =
         fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut prefix_is_canonical = true;
     for component in member_path.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => {
+            Component::ParentDir if prefix_is_canonical => {
                 resolved.pop();
             }
-            other => resolved.push(other),
+            other => {
+                prefix_is_canonical = false;
+                resolved.push(other);
+            }
         }
     }
     resolved
