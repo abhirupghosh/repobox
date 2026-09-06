@@ -55,8 +55,6 @@ The tagged path is the GitHub Release. `stack` first shipped in v0.2.0 and the c
 v0.3.0; see
 [CHANGELOG.md](../CHANGELOG.md) and the [README Install section](../README.md#install).
 
-> UNTESTED against v0.3.0 — GitHub Release assets are produced when the tag is cut.
-
 ```sh
 # POSIX sh; no jq. From a clone. Private repo: export GH_TOKEN or GITHUB_TOKEN first (never printed).
 ./scripts/install.sh v0.3.0
