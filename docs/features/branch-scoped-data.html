@@ -86,7 +86,7 @@ error:    { schema_version, error: { kind, code, message, ... } }</code></pre>
 </tbody></table>
 
 <h2 id="rollout">Rollout and migration plan</h2>
-<ol><li>Land implementation, schemas, docs, and CI without a tag.</li><li>Verify offline on Linux and macOS.</li><li>Run browser login and service-token automation in the credentialed provider smoke, then clean every resource.</li><li>Resolve whether Repobox needs a dedicated PlanetScale OAuth client.</li><li>Tag v0.1.0 and publish checksummed, attested artifacts, crates, and Homebrew formula.</li></ol>
+<ol><li>Land implementation, schemas, docs, and CI without a tag.</li><li>Verify offline on Linux and macOS.</li><li>Run browser login and service-token automation in the credentialed provider smoke, then clean every resource.</li><li>Resolve whether Repobox needs a dedicated PlanetScale OAuth client.</li><li>Tag v0.1.0 and publish checksummed artifacts, crates, and Homebrew formula (attested only while the repository is public).</li></ol>
 <h3>Rollback plan</h3><p>Before release, revert the bootstrap. After release, deprecate the affected release and publish a patch. Remote environments are only deleted by an explicit <code>repobox env delete NAME --yes</code>. Interrupted pulls resume forward; deleted old branch data has no rollback.</p>
 
 <h2 id="tests">Test plan</h2>
