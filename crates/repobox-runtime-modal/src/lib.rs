@@ -67,7 +67,8 @@ pub use sidecar::{StreamSink as HostedStreamSink, TTL_SECONDS as HOSTED_TTL_SECO
 pub use supervisor::{
     DevLoginSecretSource, SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED,
     SUPERVISOR_DB_POSTGRES, SUPERVISOR_DB_XATA, SUPERVISOR_GENERATED_NAMES, SUPERVISOR_STACK_FULL,
-    SupervisorContract, is_supervisor_control, is_supervisor_generated, supervisor_control_env,
+    SeedRole, SupervisorContract, classify_seed_role, is_supervisor_control,
+    is_supervisor_generated, seed_role_for_checkout, supervisor_control_env,
 };
 
 /// Exact `--hosted` token reserved as a whole-stack runtime selector.
