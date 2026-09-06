@@ -6,25 +6,47 @@ All notable changes to Repobox will be documented here.
 
 ### Fixed
 
+- `scripts/golden-dogfood.sh` records `command_to_ready_seconds` as `n/a`, with
+  the failure's `error.code` beside it in the console `DETAIL=` field, in
+  metrics.tsv's third column and in item 1's verdict line, whenever the launch
+  observed no `200` — it failed, or it exited `0` with no `hosted_ready`
+  `http_class=200`. It previously wrote the launch's time to exit, so a run that
+  died with `hosted_sandbox_exited` after 76 s recorded `76`, which reads as a
+  pass to anything checking `value <= budget` off metrics.tsv alone. The budget
+  sub-check is `SKIPPED` rather than `PASS` in the same case. (#251)
+- `scripts/golden-dogfood.sh` drains a failed launch's registered teardown for
+  the primary at the end of that phase, before `--launch-if-needed`, item 6's
+  disposal subject or its reap subject touch the same worktree, and drops the
+  registration so the run-scoped drain does not `stack down` a released stack.
+  The teardown stays unconditional and by `(worktree, environment)` identity;
+  only its timing moves. A `SKIPPED` caused by a checkout an earlier subject of
+  the same run still holds now names that environment and the error code its
+  teardown was refused with, instead of reading as a contract refusal — taking
+  the owning environment from the refusal itself, which the binary writes into
+  the `hosted_checkout_lock_held` message, so a lock held by somebody else is
+  never blamed on one of ours, and forgetting a remembered hold once that
+  `(worktree, environment)` tears down. `stack down` remains the only disposal
+  path the gate uses; when it refuses, the gate says so in a `NOTE` and
+  continues. (#253)
 - `--hosted modal`: a sandbox that exits during the readiness gate no longer
   strands the worktree. `hosted_sandbox_exited` now releases the checkout lock
   before it returns and reports it as a `hosted_checkout_lock`
-  `{held, release}` pair — releasing by the lock identity the launch's own
-  record published, so a lock a replacement launch already holds is reported
-  `superseded` and left alone, and the message then says not to force a
-  teardown that would terminate it — so a replacement `stack up` is accepted instead of
+  `{held, release}` pair, so a replacement `stack up` is accepted instead of
   being refused with `hosted_checkout_lock_held` — whose own suggested recovery
-  was a teardown that had nothing left to reach. The launch record is still
-  kept, so `stack status`, `stack logs` and `stack down` all resolve to the
-  exited sandbox, and the error now names the sandbox id. A readiness
-  *timeout* still keeps the lock: that launch may own a live, billed sandbox
-  (platform#250).
+  was a teardown that had nothing left to reach. The release is keyed on the
+  lock identity the launch's own record published, so a lock a replacement
+  launch already holds is reported `superseded`, left alone, and named in a
+  message that says not to force a teardown that would terminate it. The launch
+  record is still kept, so `stack status`, `stack logs` and `stack down` all
+  resolve to the exited sandbox, and the error now names the sandbox id. A
+  readiness *timeout* still keeps the lock: that launch may own a live, billed
+  sandbox. (#250)
 - `stack logs` can read a hosted sandbox that has already exited. Its log files
   died with its filesystem and nothing can `exec` a `tail` in it, so the
   `supervisor` source is served from the sandbox's own stdout and stderr —
   through the same redactor as a live read, instead of only being recoverable
   by going around repobox to the Modal SDK. Per-service sources on an exited
-  sandbox are refused rather than answered with the entrypoint's output.
+  sandbox are refused rather than answered with the entrypoint's output. (#250)
 
 ## [0.3.0] - 2026-08-31
 
