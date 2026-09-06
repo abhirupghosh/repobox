@@ -27,6 +27,22 @@ All notable changes to Repobox will be documented here.
   `SKIPPED` naming the pin rather than `FAIL`, since nothing about the stack has
   been shown to be wrong; the two are told apart by whose environment the
   refusal names. (#268)
+- The native gated-restart commit no longer treats a replacement that has
+  exited but not been reaped as a stolen pid. It required the replacement to
+  still be *running*, but a replacement is allowed to exit the moment its gate
+  opens, so the commit was racing it and lost often enough on the slow macOS
+  runner to fail a release run with `stack_state_invalid` / "Native gated
+  replacement identity changed". It now asks whether the pid still names the
+  recorded process rather than whether that process is still running, which is
+  sound there because the supervisor holds the replacement's handle: an unreaped
+  process keeps its pid, so an owner that has not waited on it cannot be looking
+  at anyone else. A pid that has actually been released is still refused, and
+  the read surfaces (`stack status`, `stack logs`), whose callers own nothing,
+  decide on the recorded identity instead: on Linux a zombie keeps its
+  `starttime`, so a workload read in the ordinary window between exiting and
+  being reaped is served rather than refused, while a recycled pid is still
+  rejected on its identity. macOS cannot see a zombie through `pidinfo`, so
+  those reads keep failing closed there as before. (#260)
 
 ## [0.3.1] - 2026-09-06
 
