@@ -301,7 +301,9 @@ pub enum StackCommand {
     )]
     Status(EnvironmentSelector),
     /// Print the resolved URL for a binding.
-    #[command(after_long_help = "EXAMPLES:\n  repobox stack url\n  repobox stack url web --json")]
+    #[command(
+        after_long_help = "EXAMPLES:\n  repobox stack url\n  repobox stack url web --json\n  repobox stack url --environment feature/demo --json --no-input"
+    )]
     Url(StackUrlArgs),
     /// Run a command inside the resolved sandbox environment.
     #[command(
@@ -390,6 +392,9 @@ pub enum ShareMode {
 pub struct StackUrlArgs {
     /// Binding to resolve. Omit to print every sandbox URL.
     pub binding: Option<String>,
+
+    #[command(flatten)]
+    pub environment: EnvironmentSelector,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -869,6 +874,56 @@ mod tests {
         }
         match stack_command(&["repobox", "stack", "url", "web"]) {
             StackCommand::Url(args) => assert_eq!(args.binding.as_deref(), Some("web")),
+            other => panic!("expected `stack url`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stack_url_accepts_an_environment_selector_with_or_without_a_binding() {
+        match stack_command(&["repobox", "stack", "url", "--environment", "feature/demo"]) {
+            StackCommand::Url(args) => {
+                assert_eq!(args.binding, None);
+                assert_eq!(
+                    args.environment.environment.as_deref(),
+                    Some("feature/demo")
+                );
+            }
+            other => panic!("expected `stack url`, got {other:?}"),
+        }
+        match stack_command(&[
+            "repobox",
+            "stack",
+            "url",
+            "web",
+            "--environment",
+            "feature/demo",
+        ]) {
+            StackCommand::Url(args) => {
+                assert_eq!(args.binding.as_deref(), Some("web"));
+                assert_eq!(
+                    args.environment.environment.as_deref(),
+                    Some("feature/demo")
+                );
+            }
+            other => panic!("expected `stack url`, got {other:?}"),
+        }
+        // The flag may also precede the positional, which is how the
+        // golden-dogfood gate writes it.
+        match stack_command(&[
+            "repobox",
+            "stack",
+            "url",
+            "--environment",
+            "feature/demo",
+            "web",
+        ]) {
+            StackCommand::Url(args) => {
+                assert_eq!(args.binding.as_deref(), Some("web"));
+                assert_eq!(
+                    args.environment.environment.as_deref(),
+                    Some("feature/demo")
+                );
+            }
             other => panic!("expected `stack url`, got {other:?}"),
         }
     }
