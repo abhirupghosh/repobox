@@ -18,6 +18,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
@@ -377,6 +378,44 @@ fn a_manifest_whose_only_member_is_the_checkout_is_untouched() {
     assert!(
         output.status.success(),
         "`path: .` always exists: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A `..` that follows a symlink means "the parent of the link's *target*",
+/// which is not what folding the text would say.
+///
+/// The workspace holds `link -> elsewhere`, and the member declares
+/// `link/../frontend`. The OS resolves that to `elsewhere/../frontend`, which
+/// exists — so the launch must be allowed. Folding the text instead would look
+/// at `<workspace>/frontend`, find nothing, and refuse a workspace that is
+/// perfectly well set up. (The mirror image is worse in a quieter way: folding
+/// could find some *other* directory that happens to exist and let the launch
+/// through to fail later at the real path, which is the bug this whole check
+/// exists to prevent.)
+#[test]
+fn a_parent_segment_after_a_symlink_is_resolved_by_the_filesystem() {
+    let fixture = Fixture::new();
+    let outside = fixture.directory.path().join("outside");
+    fs::create_dir_all(outside.join("elsewhere")).unwrap();
+    // `link/../frontend` resolves to `outside/frontend`, which exists.
+    fs::create_dir_all(outside.join("frontend")).unwrap();
+    symlink(outside.join("elsewhere"), fixture.root().join("link")).unwrap();
+    fs::write(
+        fixture.root().join("repobox.workspace.yml"),
+        MANIFEST.replace(
+            "data:\n",
+            "  - { name: frontend, repo: abhirupghosh/f, path: link/../frontend, git: { base_branch: main } }\ndata:\n",
+        ),
+    )
+    .unwrap();
+
+    let output = fixture.up(&["--hosted", "modal", "--local", "postgres", "--dry-run"]);
+
+    assert!(
+        output.status.success(),
+        "the filesystem resolves this member to a directory that exists, so it \
+         must not be refused: {}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
