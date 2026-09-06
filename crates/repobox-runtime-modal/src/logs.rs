@@ -51,8 +51,9 @@ pub const DEFAULT_HOSTED_LOG_SOURCE: &str = "supervisor";
 /// `LOG_DIR`, not just the long-running services. The last five are the
 /// one-shot database diagnostics — the RLS gate's before/after transcripts, the
 /// per-tenant probes, and the restore log — and they are the surface that
-/// explains the `hosted_seed_mode_superuser_role` failure hosted mode currently
-/// dies on. Refusing them would send an agent to a log that cannot answer.
+/// explains a seed or RLS failure inside the sandbox, which is the class of
+/// boot failure the host can see nothing else about. Refusing them would send
+/// an agent to a log that cannot answer.
 pub const HOSTED_LOG_SOURCES: [(&str, &str); 17] = [
     ("alembic", "alembic.log"),
     ("api", "api.log"),
