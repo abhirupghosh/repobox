@@ -330,7 +330,7 @@ Checkout lock (not a launch record; PR2):
 
 Atomic write matches `crates/repobox-core/src/state.rs` ~122–141: same-dir tempfile, `fsync`, unix mode `0600`, rename. `0600` ships in the launch/record PR (PR2), **not** delayed until the TTL PR (platform#793).
 
-Delete both record files on successful down. Release the checkout lock on down or failed create.
+Delete both record files on successful down. Release the checkout lock on down, on failed create, and on a launch whose sandbox the control plane **proved** exited (platform#250: the readiness gate runs after the lock is retained, so an exited sandbox used to deadlock the checkout behind a `hosted_checkout_lock_held` whose own recovery was a teardown of a launch with nothing left to run). A readiness *timeout* keeps the lock: an unobserved sandbox may still be live and billing, and releasing there would permit a second concurrent launch from one checkout, which §8 forbids.
 
 Contents are secret-free: `schema_version`, `sandbox_id`, `sandbox_name`, `workspace_id`, `environment`, `host_id` (hash of `/etc/machine-id` or hostname), `launched_at`, `expires_at`, ttl/idle seconds, `provider=modal`, tunnels (8080/9000 https only, no query; empty until PR4), `xata {branch_id, branch_name, owned}` with **no URLs**, `image {cache_hit, id}` with no layer contents. No `DATABASE_URL`, no Xata URLs, no tokens, no `dev_login_url`.
 
