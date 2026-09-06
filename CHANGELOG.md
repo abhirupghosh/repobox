@@ -6,6 +6,20 @@ All notable changes to Repobox will be documented here.
 
 ### Fixed
 
+- The native supervisor's own reads of durable state no longer refuse a
+  workload it still holds. `stack restart` could fail with `stack_state_invalid`
+  / "Native workload identity is stale or has been reused" on macOS: the
+  supervisor commits the restart, then immediately reads the state back to build
+  its response, and the replacement it just adopted is allowed to have exited by
+  then. That read asked as though it owned nothing, so on macOS — where a zombie
+  is invisible to `pidinfo` and its start identity cannot be compared — it
+  rejected the workload it was itself holding. Supervisor-side reads now say so,
+  and a zombie the platform cannot identify is accepted only on that claim; every
+  CLI read still decides from the pid alone, and a zombie the platform *can*
+  identify is still decided on its identity whoever asks. (#260)
+
+### Fixed
+
 - `scripts/golden-dogfood.sh`'s leak scanner no longer reads a shell parameter
   expansion as an assignment. `secret_assignment` and `denied_name_assignment`
   now exclude a `${NAME…}` expansion only when it carries no value — `${NAME}`,
