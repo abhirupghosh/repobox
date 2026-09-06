@@ -331,8 +331,27 @@ never emits: it is derived per launch and never reaches a record, an event or a 
 **The cookie is the proof, not the 200.** The certified sandbox runs with
 `NEURA_SANDBOX_E2E_AUTH=1` (frontend auth bypass) on publicly reachable tunnels, so an
 *unauthenticated* read of the data path also answers `200 source:pepper`. The sub-check that makes
-this a round trip is `authed_session_cookie`: a `wos-session` cookie set by the sign-in. Treat a
-hosted sandbox as an unauthenticated environment and put nothing in it you would not publish.
+this a round trip is `authed_session_cookie`: a session cookie set by the sign-in. Treat a hosted
+sandbox as an unauthenticated environment and put nothing in it you would not publish.
+
+**The sign-in is the certified callers' request, verbatim.** platform's supervisor patches
+`/api/dev/login` into a **GET** that reads `persona` and `to` and answers a **redirect** which sets
+the cookie; from loopback its `loopbackBypassAllowed` is true, so no secret is needed, and
+`x-dev-login-secret` appears nowhere in neura. So the gate signs in the way
+`scripts/certify-stack.sh` does — `curl -c jar -b jar -L
+".../api/dev/login?persona=default&to=/tickets"` — and asserts the cookie by **name field** in the
+jar, not by grepping the file, because a path or a value carrying the name is not a sign-in.
+
+Two cookie names are accepted and the evidence says which was found, because they mean different
+postures: `neura-sandbox-session` is what the certified sandbox sets under
+`NEURA_SANDBOX_E2E_AUTH=1`, and `wos-session` is the real WorkOS session of a non-E2E one. What
+the gate used to send — a `POST`, no query string, no redirect follow, and one header the route does
+not read — is not a request that route answers, and it reported `login=400 signed_in_jar=no` on every
+run while the read that followed passed
+([#270](https://github.com/abhirupghosh/repobox/issues/270)). On a non-2xx/3xx the login response
+body is kept — in the results directory for the host lane, truncated onto the assertion line for the
+sandbox lane — because that body is the one diagnostic that says why, and `-o /dev/null` was throwing
+it away.
 
 ---
 
@@ -574,7 +593,7 @@ Verified against `2b941b0` (main at the time of writing) with:
 
 - `bash -n` and `shellcheck scripts/golden-dogfood.sh` clean — the latter is already a CI gate, which
   runs `shellcheck scripts/*.sh`.
-- `--self-test`, 60 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
+- `--self-test`, 66 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
   `command_to_ready_seconds` as `n/a` with its `error.code` beside it, in both the console line and
   metrics.tsv, while only the launch that observed a `200` records a number; a failed launch draining
   the primary's teardown before the next subject touches the worktree and leaving nothing registered
@@ -593,8 +612,12 @@ Verified against `2b941b0` (main at the time of writing) with:
   while only an absent `stack url` gateway is skipped; a pre-#255 fallback refused about a
   detached-HEAD environment told apart from one refused about the environment the gate named, and the
   fallback itself driven end to end against a recorder binary that predates both features — asserting
-  the retry carries `REPOBOX_ENV`, that no other child does, and that the verdict is `SKIPPED`; all
-  fourteen
+  the retry carries `REPOBOX_ENV`, that no other child does, and that the verdict is `SKIPPED`; the
+  session cookie read out of a jar's name field rather than matched as a substring, so a decoy path
+  or value is not a sign-in, and the in-sandbox request asserted to be the certified caller's — a
+  parsing `sh -n`, the query string, `-L`, the jar, the kept body, and no `POST` or dev-login secret,
+  with the host lane's own argv read the same way — it needs a live stack and a secret to run, so
+  that is the only place its request can be checked offline; all fourteen
   leak rules firing on their
   fixtures; zero findings on the benign fixture (git SHA, sha256 digest, md5, redaction markers, bare
   environment names, header *prose*, an `integrity sha512-` value and a content-hashed webpack asset);
