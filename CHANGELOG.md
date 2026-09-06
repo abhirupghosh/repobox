@@ -15,6 +15,35 @@ All notable changes to Repobox will be documented here.
   unchanged (schema_version 1). Without the flag an agent could not ask for the
   URLs of the sandbox it had just launched (#255).
 
+### Changed
+
+- **Correction to the 0.3.0 notes below.** That section says hosted Modal is
+  control-plane-only and that a hosted sandbox's API "does not reach a ready
+  state". It was already wrong when it was written: platform#842 (merged
+  2026-08-31) made the certified supervisor mint a `NOBYPASSRLS` seed app role,
+  and on 2026-09-06 two independent cold `stack up --hosted modal` launches
+  against `abhirupghosh/platform` at staging reached a host-observed
+  `/api-health` 200 in 94 s and 97 s with `runtime.readiness: ready`. The
+  0.3.0 entries are left as they were shipped; `docs/agent-contract.md` now
+  describes what the code does — `stack up --hosted modal` exits 0 only behind
+  the host-side readiness gate, and reaching it depends on the consuming repo's
+  supervisor providing an RLS-subject role. (#261)
+- `hosted_seed_mode_superuser_role` no longer fires on every hosted plan. It
+  fired whenever the plan used in-sandbox Postgres under the supervisor's
+  `seed` data mode, which is every hosted plan the launcher accepts — so it
+  warned even for the one certified consumer whose supervisor mints the role
+  and whose sandbox serves, and consuming docs had to explain it away as a
+  false warning. It now fires only on positive evidence that the checkout's
+  `scripts/modal_neura_start.sh` asks for a role that can bypass RLS.
+  Enforcement was never this warning; it is the application's own fail-closed
+  guard, in the consuming repo. (#261)
+- `hosted_supervisor_contract` reports an additive `seed_role`: `minted` when
+  the checkout's supervisor script provisions an RLS-subject role (it names
+  `NOBYPASSRLS`, or stamps the `seed_role_verified` phase), `superuser` when it
+  asks for a bypass-capable one, and `unknown` when the checkout does not say.
+  `unknown` is a report, not a verdict. The event's other keys are unchanged.
+  (#261)
+
 ### Fixed
 
 - `stack up` refuses with `workspace_member_missing` (exit 2) when the manifest

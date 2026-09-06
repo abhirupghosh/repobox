@@ -183,6 +183,16 @@ else:
         fs::write(self.path().join("scenario"), scenario).unwrap();
     }
 
+    /// Replace the checkout's supervisor script, which is the only artifact
+    /// the host can read to classify `seed_role`.
+    fn write_start_script(&self, body: &str) {
+        fs::write(
+            self.path().join("scripts/modal_neura_start.sh"),
+            format!("#!/bin/bash\n{body}\n"),
+        )
+        .unwrap();
+    }
+
     fn cache_dir(&self) -> PathBuf {
         #[cfg(target_os = "macos")]
         {
@@ -614,7 +624,7 @@ fn a_missing_start_script_refuses_before_the_secret_store_is_touched() {
 }
 
 #[test]
-fn the_dry_run_preview_carries_the_boot_warnings_before_a_sandbox_is_billed() {
+fn the_dry_run_preview_carries_the_supervisor_contract_before_a_sandbox_is_billed() {
     let fixture = Fixture::new(ordered_secrets_block());
     fixture.scenario("success");
     let sidecar = fixture.write_sidecar("sidecar-ok", create_ok());
@@ -628,15 +638,23 @@ fn the_dry_run_preview_carries_the_boot_warnings_before_a_sandbox_is_billed() {
         .iter()
         .filter_map(|warning| warning["code"].as_str())
         .collect::<Vec<_>>();
+    // The fixture's supervisor script says nothing about the seed role, so
+    // the host cannot classify it and must not warn: in-sandbox Postgres is
+    // every hosted plan, and warning on it warned on the one consumer whose
+    // supervisor mints the role (#261). The `superuser` case is covered below.
     assert!(
-        warnings.contains(&"hosted_seed_mode_superuser_role"),
-        "the preview must name the boot-fatal seed-mode role, not only the launch: {warnings:?}"
+        !warnings.contains(&"hosted_seed_mode_superuser_role"),
+        "a checkout that gives no evidence of a bypass role must not be warned about: {warnings:?}"
     );
     // The same axes the launch would inject, previewed without spending.
     let contract = event(&events, "hosted_supervisor_contract");
     assert_eq!(contract["data"]["db_mode"], "postgres");
     assert_eq!(contract["data"]["data_mode"], "seed");
     assert_eq!(contract["data"]["stack"], "full");
+    assert_eq!(
+        contract["data"]["seed_role"], "unknown",
+        "a script that names neither marker is unknown, which is a report and not a verdict"
+    );
     assert!(
         contract["data"].get("dev_login_secret_source").is_none(),
         "no credential is derived at preview time, so no source is claimed"
@@ -645,6 +663,87 @@ fn the_dry_run_preview_carries_the_boot_warnings_before_a_sandbox_is_billed() {
     assert!(fixture.infisical_calls().is_empty());
     assert!(Fixture::sidecar_log(&sidecar).is_empty());
     assert!(fixture.orphaned_secret_files().is_empty());
+}
+
+/// The three `seed_role` readings, on the preview, where no sandbox is billed.
+///
+/// Each case is the checkout's supervisor script and nothing else: the host
+/// cannot run the supervisor, so the script is the whole of its evidence.
+#[test]
+fn the_preview_classifies_the_seed_role_from_the_checkouts_supervisor_script() {
+    for (script, expected_role, expect_warning) in [
+        // Neura#842's shape: the role the API's guard requires.
+        (
+            "psql -c \"CREATE ROLE neura_app LOGIN NOBYPASSRLS\"",
+            "minted",
+            false,
+        ),
+        // The phase stamp the golden-dogfood gate reads back out of phases.tsv
+        // is equally good evidence, and is what a script that mints the role
+        // through a helper still writes.
+        ("phase seed_role_verified", "minted", false),
+        // Positive evidence of the composition the API refuses.
+        (
+            "psql -c \"ALTER ROLE neura_app BYPASSRLS\"",
+            "superuser",
+            true,
+        ),
+        // Says nothing either way. Not a verdict, and not a warning.
+        ("echo starting", "unknown", false),
+    ] {
+        let fixture = Fixture::new(ordered_secrets_block());
+        fixture.scenario("success");
+        fixture.write_start_script(script);
+        let sidecar = fixture.write_sidecar("sidecar-ok", create_ok());
+        let output = fixture.up(&sidecar, &["--dry-run"]);
+        assert_eq!(output.status.code(), Some(0), "{}", rendered(&output));
+
+        let events = events(&output.stdout);
+        let contract = event(&events, "hosted_supervisor_contract");
+        assert_eq!(
+            contract["data"]["seed_role"], expected_role,
+            "script `{script}` must classify as {expected_role}"
+        );
+        let warnings = event(&events, "plan")["data"]["warnings"]
+            .as_array()
+            .expect("plan warnings")
+            .iter()
+            .filter_map(|warning| warning["code"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            warnings.contains(&"hosted_seed_mode_superuser_role"),
+            expect_warning,
+            "script `{script}` warning expectation: {warnings:?}"
+        );
+    }
+}
+
+/// A checkout that asks for the bypass role is warned about on the launch
+/// plan too, not only on the preview — an agent that skipped `--dry-run` must
+/// still be told before the sandbox it is billing tries to boot.
+#[test]
+fn a_bypass_role_checkout_warns_on_the_launch_plan_as_well_as_the_preview() {
+    let fixture = Fixture::new(ordered_secrets_block());
+    fixture.scenario("success");
+    fixture.write_start_script("psql -c \"ALTER ROLE neura_app BYPASSRLS\"");
+    let sidecar = fixture.write_sidecar("sidecar-ok", create_ok());
+    let output = fixture.up(&sidecar, &[]);
+
+    let events = events(&output.stdout);
+    let warnings = event(&events, "plan")["data"]["warnings"]
+        .as_array()
+        .expect("plan warnings")
+        .iter()
+        .filter_map(|warning| warning["code"].as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        warnings.contains(&"hosted_seed_mode_superuser_role"),
+        "the launch plan must carry the warning too: {warnings:?}"
+    );
+    assert_eq!(
+        event(&events, "hosted_supervisor_contract")["data"]["seed_role"],
+        "superuser"
+    );
 }
 
 #[test]

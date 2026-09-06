@@ -1866,6 +1866,7 @@ fn live_hosted_modal_secret_plan_filters_deny_list_and_unlinks_file() {
     assert_eq!(supervisor["data"]["db_mode"], "postgres");
     assert_eq!(supervisor["data"]["data_mode"], "seed");
     assert_eq!(supervisor["data"]["stack"], "full");
+    assert_eq!(supervisor["data"]["seed_role"], "unknown");
     let plan = events
         .iter()
         .find(|event| event["event"] == "plan")
@@ -1894,13 +1895,16 @@ fn live_hosted_modal_secret_plan_filters_deny_list_and_unlinks_file() {
         );
     }
     assert!(assignments.iter().all(|row| row.get("value").is_none()));
+    // This fixture's supervisor script names neither seed-role marker, so the
+    // host has no evidence and must not warn. In-sandbox Postgres alone is not
+    // evidence: it is every hosted plan the launcher accepts (#261).
     assert!(
-        plan["data"]["warnings"]
+        !plan["data"]["warnings"]
             .as_array()
             .expect("warnings")
             .iter()
             .any(|warning| warning["code"] == "hosted_seed_mode_superuser_role"),
-        "an in-sandbox-postgres launch must warn about the seed-mode superuser role"
+        "an unclassifiable checkout must not be warned about the seed-mode superuser role"
     );
     let create = fake_sidecar_log(&sidecar)
         .into_iter()
