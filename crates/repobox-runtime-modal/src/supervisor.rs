@@ -30,6 +30,7 @@
 //! per-launch random value that is exactly as unusable as the supervisor's own.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use uuid::Uuid;
 
@@ -94,6 +95,107 @@ impl SupervisorContract {
     pub fn uses_in_sandbox_postgres(&self) -> bool {
         self.db_mode != SUPERVISOR_DB_XATA
     }
+}
+
+/// What the checkout's supervisor script shows about the database role the
+/// application will hold once the sandbox has seeded.
+///
+/// The API refuses to start under a role that can bypass RLS, so this is the
+/// single supervisor-side property that decides whether a hosted sandbox can
+/// ever answer `200`. It is the **consuming repo's** property, not repobox's:
+/// the host cannot run the supervisor to find out, and cannot repair it.
+///
+/// Only positive evidence is reported. [`SeedRole::Unknown`] is the honest
+/// answer whenever the checkout does not say, and it is deliberately *not*
+/// read as a problem: a script may provision an RLS-subject role without
+/// naming either marker, and the previous unconditional
+/// `hosted_seed_mode_superuser_role` warning — which fired for every hosted
+/// plan, including the one consumer whose supervisor demonstrably mints the
+/// role — is the false claim this classification exists to remove.
+/// Every variant is a statement about the **script**, not a proven statement
+/// about the role the running application ends up holding — which only the
+/// sandbox can settle, and which the app's own fail-closed guard enforces.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SeedRole {
+    /// The script's executable text provisions a role subject to RLS.
+    Minted,
+    /// The script's executable text asks for a role that can bypass RLS. The
+    /// app's fail-closed guard will refuse it, and this is the only case worth
+    /// warning about.
+    Superuser,
+    /// The checkout says neither, or could not be read. Not a verdict.
+    Unknown,
+}
+
+impl SeedRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Minted => "minted",
+            Self::Superuser => "superuser",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Evidence that the script provisions an RLS-subject role.
+///
+/// `NOBYPASSRLS` is the SQL attribute the role must carry; `seed_role_verified`
+/// is the supervisor phase stamped once it has been asserted, which the
+/// golden-dogfood gate reads back out of `phases.tsv`. Neura mints exactly
+/// this role and pins it with `tests/governance/test_modal_seed_app_role.py`.
+const SEED_ROLE_MINTED_MARKERS: [&str; 2] = ["NOBYPASSRLS", "seed_role_verified"];
+
+/// Evidence that the script asks for a role that can bypass RLS.
+///
+/// Checked only after the minted markers, because `NOBYPASSRLS` contains this
+/// string: a script carrying both provisions an RLS-subject role somewhere and
+/// is never reported as `superuser`. Failing towards `Minted` is deliberate —
+/// a warning that is wrong is worse than a warning that is missing, and the
+/// enforcement is the app's own guard either way.
+const SEED_ROLE_SUPERUSER_MARKER: &str = "BYPASSRLS";
+
+/// Read the seed-role evidence out of a supervisor script's text.
+///
+/// This is a **read of the script's text**, not an execution of it: the host
+/// cannot run the supervisor, so a marker in a line the script would really
+/// execute is the strongest evidence available. Two deliberate narrowings keep
+/// that from becoming a guess:
+///
+/// * **Comment lines are not evidence.** `# never grant BYPASSRLS` is a note to
+///   a human, and reading it as the composition the API refuses would invent
+///   exactly the false warning this module exists to remove. Whole-line
+///   comments are dropped; a trailing `#` is left alone, because in shell it
+///   may sit inside a quoted string and stripping it would corrupt the line.
+/// * **Case-sensitive.** Both markers are SQL keywords or a phase name the
+///   certified script writes in exactly this case, and a case-insensitive scan
+///   would match English prose.
+pub fn classify_seed_role(script: &str) -> SeedRole {
+    let executable = script
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if SEED_ROLE_MINTED_MARKERS
+        .iter()
+        .any(|marker| executable.contains(marker))
+    {
+        SeedRole::Minted
+    } else if executable.contains(SEED_ROLE_SUPERUSER_MARKER) {
+        SeedRole::Superuser
+    } else {
+        SeedRole::Unknown
+    }
+}
+
+/// Classify the supervisor script in a checkout.
+///
+/// A missing or unreadable script is [`SeedRole::Unknown`], never an error:
+/// this runs on the `--dry-run` preview too, where nothing has been staged,
+/// and a launch that truly needs the script is already refused by
+/// [`crate::ensure_hosted_start_script`] with `hosted_start_script_missing`.
+pub fn seed_role_for_checkout(checkout: &Path) -> SeedRole {
+    std::fs::read_to_string(checkout.join(crate::HOSTED_START_SCRIPT))
+        .map_or(SeedRole::Unknown, |script| classify_seed_role(&script))
 }
 
 /// How `DEV_LOGIN_SECRET` was obtained, for the plan and the contract event.
@@ -169,9 +271,102 @@ fn random_token(byte_length: usize) -> String {
 mod tests {
     use super::{
         DevLoginSecretSource, SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DB_POSTGRES, SUPERVISOR_DB_XATA,
-        SUPERVISOR_GENERATED_NAMES, SupervisorContract, is_supervisor_control,
-        is_supervisor_generated, random_token, supervisor_control_env,
+        SUPERVISOR_GENERATED_NAMES, SeedRole, SupervisorContract, classify_seed_role,
+        is_supervisor_control, is_supervisor_generated, random_token, seed_role_for_checkout,
+        supervisor_control_env,
     };
+
+    #[test]
+    fn a_script_that_provisions_an_rls_subject_role_is_minted() {
+        assert_eq!(
+            classify_seed_role("psql -c \"CREATE ROLE app LOGIN NOBYPASSRLS\"\n"),
+            SeedRole::Minted
+        );
+        // The phase stamp is equally good evidence, and is what a script that
+        // mints the role inside a sourced helper still writes itself.
+        assert_eq!(
+            classify_seed_role("phase seed_role_verified\n"),
+            SeedRole::Minted
+        );
+    }
+
+    #[test]
+    fn a_script_that_asks_for_the_bypass_role_is_superuser() {
+        assert_eq!(
+            classify_seed_role("psql -c \"ALTER ROLE app BYPASSRLS\"\n"),
+            SeedRole::Superuser
+        );
+    }
+
+    /// `NOBYPASSRLS` contains `BYPASSRLS`, so a naive substring order would
+    /// report every minting script as the thing it exists to prevent — the
+    /// exact false warning #261 is about.
+    #[test]
+    fn nobypassrls_is_never_read_as_a_bypass_grant() {
+        assert_eq!(classify_seed_role("NOBYPASSRLS"), SeedRole::Minted);
+        // A script doing both provisions an RLS-subject role somewhere, so it
+        // is not warned about: a wrong warning is worse than a missing one,
+        // and the app's own guard is the enforcement either way.
+        assert_eq!(
+            classify_seed_role("CREATE ROLE app NOBYPASSRLS; ALTER ROLE other BYPASSRLS;"),
+            SeedRole::Minted
+        );
+    }
+
+    /// A comment is a note to a human, not the composition the script runs.
+    /// Reading `# never grant BYPASSRLS` as evidence of a bypass role would
+    /// invent the same false warning this module exists to remove.
+    #[test]
+    fn a_comment_is_not_evidence_about_the_role() {
+        assert_eq!(
+            classify_seed_role("#!/bin/bash\n# never grant BYPASSRLS to the app\nexec start\n"),
+            SeedRole::Unknown
+        );
+        assert_eq!(
+            classify_seed_role("  # NOBYPASSRLS is what we should mint one day\nexec start\n"),
+            SeedRole::Unknown
+        );
+        // A commented-out marker does not cancel a real statement elsewhere.
+        assert_eq!(
+            classify_seed_role(
+                "# seed_role_verified is not stamped yet\nALTER ROLE app BYPASSRLS\n"
+            ),
+            SeedRole::Superuser
+        );
+    }
+
+    #[test]
+    fn a_script_that_says_neither_is_unknown_rather_than_a_verdict() {
+        assert_eq!(
+            classify_seed_role("#!/bin/bash\nexec start\n"),
+            SeedRole::Unknown
+        );
+        assert_eq!(SeedRole::Unknown.as_str(), "unknown");
+        assert_eq!(SeedRole::Minted.as_str(), "minted");
+        assert_eq!(SeedRole::Superuser.as_str(), "superuser");
+    }
+
+    /// The classification runs on the `--dry-run` preview, where the checkout
+    /// may not be staged at all. A missing script is unknown, never an error:
+    /// a launch that truly needs it is refused by `ensure_hosted_start_script`.
+    #[test]
+    fn a_checkout_without_a_supervisor_script_is_unknown_not_an_error() {
+        let directory = tempfile::tempdir().expect("checkout");
+        assert_eq!(seed_role_for_checkout(directory.path()), SeedRole::Unknown);
+    }
+
+    #[test]
+    fn a_checkout_is_classified_from_the_script_on_disk() {
+        let directory = tempfile::tempdir().expect("checkout");
+        let scripts = directory.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(
+            scripts.join("modal_neura_start.sh"),
+            "#!/bin/bash\npsql -c \"CREATE ROLE app NOBYPASSRLS\"\n",
+        )
+        .unwrap();
+        assert_eq!(seed_role_for_checkout(directory.path()), SeedRole::Minted);
+    }
 
     #[test]
     fn control_names_are_sorted_and_unique() {
