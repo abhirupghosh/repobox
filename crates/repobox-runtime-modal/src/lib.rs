@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use allowlist::HostedSecretFile;
 use lock::{CheckoutLock, CheckoutLockRelease};
+use reap::release_recorded_lock;
 use record::{delete_hosted_record, list_hosted_records};
 use sidecar::{
     IDLE_TIMEOUT_SECONDS, TTL_SECONDS, invoke, invoke_with_secret_file, invoke_within,
@@ -237,16 +238,22 @@ impl ModalRuntime {
     /// readiness budget may still own a live, billed sandbox, and the lock is
     /// the one thing stopping a second `stack up` from creating a second one.
     ///
-    /// Environment-scoped and never forcing, like every other release: a lock a
-    /// newer launch has already taken over reports
-    /// [`CheckoutLockRelease::Superseded`] and is left where it is.
-    pub fn release_checkout_lock_for_exited_sandbox(&self) -> Result<CheckoutLockRelease> {
-        CheckoutLock::release_checkout_owned_by(
-            &self.paths,
-            &self.checkout,
-            &self.environment,
-            false,
-        )
+    /// Released **by identity**, never by environment. Matching on the
+    /// environment would release whatever lock that environment holds *now*,
+    /// and this call can arrive arbitrarily late — a `stack down` or a
+    /// `stack prune` may already have cleared this launch's lock and a
+    /// replacement `stack up` may already hold a new one. Releasing that would
+    /// let a third launch run concurrently with the second and bill a second
+    /// sandbox, which is the exact failure the lock exists to prevent. The
+    /// nonce this launch recorded before `create` is what makes the removal an
+    /// identity operation, so a replacement lock reports `superseded` and is
+    /// left where it is.
+    ///
+    /// Returns the same release token vocabulary as `stack prune`, including
+    /// `unrecorded` for a record written before `checkout_lock` shipped: a
+    /// launch that cannot name its lock releases nothing rather than guessing.
+    pub fn release_checkout_lock_for_exited_sandbox(&self, record: &HostedRecord) -> String {
+        release_recorded_lock(&self.paths, record.checkout_lock.as_ref())
     }
 
     /// Every hosted launch record for this workspace and environment, newest
