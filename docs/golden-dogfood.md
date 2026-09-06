@@ -137,6 +137,17 @@ contract refused it with `<code>`*. A remembered hold is forgotten the moment th
 `(worktree, environment)` does tear down, so a later refusal is never blamed on an environment that
 has since let go. These have different fixes, and the 2026-09-06 run reported one as another.
 
+The disposal proof reads `stack list --remote`, and it runs under the gate's Modal-only credential
+posture. That listing spans two providers and is gated on each one separately: with Modal
+credentials present by name and no Xata key it reports the hosted sandboxes recorded on this machine
+under `data.hosted.sandboxes`, exits 0, and names the Xata surface — and the variables that would
+have reached it — in `data.skipped_providers`. So "no sandbox with the prefix is left" is a claim
+this posture can actually make. Before [#252](https://github.com/abhirupghosh/repobox/issues/252)
+the same command exited 4 with `xata_api_key_missing` and listed nothing at all, which meant the
+teardown proof this document prescribes could not be executed under the posture this document also
+prescribes. An empty `data.hosted.sandboxes` is a clean machine; a `null` one is a state tree that
+could not be read, and is never read as a clean machine.
+
 Item 6 is the one place a phase performs its own teardown as the thing under test, so it drops the
 registered net once that `stack down` succeeds. Leaving it registered ran `stack down` twice on the
 happy path, and the second one errors — producing "needed `--force`", a `--force` retry, and possibly
@@ -280,6 +291,12 @@ ttl_seconds` when that cannot be read; `--older-than` is the floor **only** for 
 expiry at all."* The record this gate plants carries an `expires_at`, so **any** `--older-than` reaps
 it identically. The Xata half reads the same flag as a real age threshold over remote branches on
 the configured target — branches this run never created.
+
+The two halves are also gated on separate credentials, and the gate's posture carries only Modal's.
+That skips the Xata half outright — it is reported `null` with `xata_unavailable` and named in
+`skipped_providers`, and none of its events fire — which makes the blast radius below smaller than
+the guards assume, not larger: a skipped half selects nothing and deletes nothing. The guards stay
+exactly as they are, because the posture is the gate's choice and not a property of `stack prune`.
 
 So `0h`, which the same help text suggests, is the single most destructive value available and buys
 the hosted half nothing. The gate's default is **`--prune-older-than 8760h`**: one year is past every

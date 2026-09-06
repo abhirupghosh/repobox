@@ -57,7 +57,7 @@ pub use ready::{
 };
 pub use reap::{
     HostedReapObserver, HostedReapOutcome, HostedReapPlan, HostedReapReport, HostedReapSelection,
-    plan_hosted_reap, reap_hosted_records,
+    HostedSandboxRow, list_hosted_sandboxes, plan_hosted_reap, reap_hosted_records,
 };
 pub use record::{
     HostedRecord, mark_hosted_record_ready, record_path, walk_hosted_records, write_hosted_record,
