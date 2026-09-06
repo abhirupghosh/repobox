@@ -347,8 +347,20 @@ parsed line by line. Both are fixed, so the assertion now reads what the command
 
 A binary that *predates* #255 still rejects the flag with `cli_usage_error`, and the gate runs
 against whatever `--binary` it is given — including a pin older than the flag — so the probe falls
-back to the bare call and its evidence names which call it made, rather than reporting a gateway that
-is missing only because the flag is.
+back and its evidence names which call it made, rather than reporting a gateway that is missing only
+because the flag is.
+
+Dropping the flag is not enough on its own. The resolver's precedence is flag, then `REPOBOX_ENV`,
+then the git branch, and these worktrees sit at a **detached HEAD** — so a bare call has no branch to
+name an environment after, looks for `detached-<sha>` and refuses `stack_not_running` about an
+environment nobody asked for ([#268](https://github.com/abhirupghosh/repobox/issues/268)). The
+fallback therefore sets `REPOBOX_ENV` for that child only, which is the one remaining way an older
+binary can be told which environment is meant.
+
+A binary older than `REPOBOX_ENV` as well cannot be asked the question at all, and that is reported
+`SKIPPED` naming the pin — not `FAIL`, because nothing about the stack has been shown to be wrong.
+The two are told apart by whose environment the refusal is about: a resolver that read `REPOBOX_ENV`
+names the gate's environment, one that ignored it names the detached commit.
 
 `stack status`'s own `runtime.gateway_url` is kept as a separate `url_matches_status` sub-check,
 because #255 contracts the two to be the same value for a hosted environment. A disagreement is a
@@ -562,7 +574,7 @@ Verified against `2b941b0` (main at the time of writing) with:
 
 - `bash -n` and `shellcheck scripts/golden-dogfood.sh` clean — the latter is already a CI gate, which
   runs `shellcheck scripts/*.sh`.
-- `--self-test`, 56 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
+- `--self-test`, 60 checks, exit 0: the verdict grammar; a launch that observed no `200` recording
   `command_to_ready_seconds` as `n/a` with its `error.code` beside it, in both the console line and
   metrics.tsv, while only the launch that observed a `200` records a number; a failed launch draining
   the primary's teardown before the next subject touches the worktree and leaving nothing registered
@@ -578,7 +590,11 @@ Verified against `2b941b0` (main at the time of writing) with:
   event reporting `stream_errors`, and a payload carrying no diagnostic line at all each failing
   distinguishably; the surviving-line count read inside the event payload; a `stack url` and `stack
   status` that name different gateways, and a status envelope that names none at all, both failing
-  while only an absent `stack url` gateway is skipped; all fourteen
+  while only an absent `stack url` gateway is skipped; a pre-#255 fallback refused about a
+  detached-HEAD environment told apart from one refused about the environment the gate named, and the
+  fallback itself driven end to end against a recorder binary that predates both features — asserting
+  the retry carries `REPOBOX_ENV`, that no other child does, and that the verdict is `SKIPPED`; all
+  fourteen
   leak rules firing on their
   fixtures; zero findings on the benign fixture (git SHA, sha256 digest, md5, redaction markers, bare
   environment names, header *prose*, an `integrity sha512-` value and a content-hashed webpack asset);

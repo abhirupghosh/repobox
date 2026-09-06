@@ -457,6 +457,15 @@ run_repobox() { # run_repobox <slug> <args...>
   run_capture "$slug" env REPOBOX_NO_UPDATE_CHECK=1 "$BINARY" "$@"
 }
 
+# One extra environment variable for a single child. The assignment is recorded
+# in that capture's `.argv` like every other argument, so this is for naming
+# things — an environment — never for passing a value that must not be written
+# down.
+run_repobox_env() { # run_repobox_env <NAME=value> <slug> <args...>
+  local assignment=$1 slug=$2; shift 2
+  run_capture "$slug" env REPOBOX_NO_UPDATE_CHECK=1 "$assignment" "$BINARY" "$@"
+}
+
 # The last parsable JSON error code in a captured stderr. repobox writes
 # diagnostics to stderr alongside the JSON envelope, so this scans rather than
 # assuming the whole file is JSON.
@@ -1318,6 +1327,30 @@ require_primary_stack() {
   return 1
 }
 
+# What the pre-#255 `stack url` fallback did, told apart.
+#
+# The resolver's precedence is flag, then `REPOBOX_ENV`, then the git branch. A
+# binary that honours `REPOBOX_ENV` looks for the environment the gate names and
+# answers for it. One that predates the variable falls through to the branch —
+# and a worktree at a detached HEAD has no branch, so it looks for
+# `detached-<sha>` and answers `stack_not_running` about an environment that was
+# never asked for (#268). That is a gap in the pinned build, not a broken
+# gateway, so it is told apart here and reported as a SKIP rather than a FAIL.
+#
+# The tell is whose environment the refusal is about: a resolver that read
+# `REPOBOX_ENV` names ours, one that ignored it names something else.
+url_fallback_class() { # url_fallback_class <exit> <stderr file> <environment>
+  local exit_code=$1 stderr=$2 environment=$3
+  if [ "$exit_code" -eq 0 ]; then
+    printf answered
+  elif [ "$(json_error_code "$stderr")" = stack_not_running ] &&
+    ! grep -qF -- "$environment" "$stderr"; then
+    printf env_ignored
+  else
+    printf refused
+  fi
+}
+
 # The `stack url` / `stack status` agreement check, as a function so the
 # self-test can drive every branch of it without a live stack.
 #
@@ -1329,7 +1362,7 @@ require_primary_stack() {
 check_url_matches_status() { # check_url_matches_status <url gateway> <status gateway> <scope>
   local gateway=$1 status_gateway=$2 scope=$3
   if [ -z "$gateway" ]; then
-    item_check 2 url_matches_status SKIPPED "stack url ($scope) named no gateway to compare; url_gateway carries that failure"
+    item_check 2 url_matches_status SKIPPED "stack url ($scope) named no gateway to compare; url_gateway carries that outcome"
   elif [ -z "$status_gateway" ]; then
     item_check 2 url_matches_status FAIL "stack url ($scope) named a gateway for $PRIMARY_ENV but stack status carried no runtime.gateway_url, which the contract names on a hosted stack"
   elif [ "$gateway" != "$status_gateway" ]; then
@@ -1379,7 +1412,7 @@ check_logs_follow() { # check_logs_follow <exit> <stdout file> <stderr file>
 
 phase_2() {
   local gateway health_url code source status_json health liveness
-  local url_exit url_json status_gateway url_scope
+  local url_exit url_json status_gateway url_scope url_fallback
   item_begin
   if ! require_primary_stack; then
     item_check 2 prerequisite SKIPPED "$REQUIRE_REASON"
@@ -1421,18 +1454,28 @@ phase_2() {
   status_gateway=$(printf '%s' "$status_json" | jq -r '.runtime.gateway_url // empty' 2>/dev/null || true)
 
   url_scope="asked for $PRIMARY_ENV"
+  url_fallback=none
   run_repobox obs-url stack url --json --no-input \
     --repo "$PRIMARY_WORKTREE" --environment "$PRIMARY_ENV"
   if [ "$LAST_EXIT" -ne 0 ] && [ "$(json_error_code "$LAST_STDERR")" = cli_usage_error ]; then
-    url_scope="asked without --environment, which this binary predates (#255)"
-    run_repobox obs-url-bare stack url --json --no-input --repo "$PRIMARY_WORKTREE"
+    # This binary predates #255. Dropping the flag is not enough: without it the
+    # resolver falls through to the git branch, and these worktrees sit at a
+    # detached HEAD, so the bare call looked for `detached-<sha>` and answered
+    # `stack_not_running` about an environment nobody asked about (#268). The
+    # environment is named the only other way this binary understands.
+    url_scope="asked through REPOBOX_ENV, since this binary predates --environment on stack url (#255)"
+    run_repobox_env "REPOBOX_ENV=$PRIMARY_ENV" obs-url-bare stack url --json --no-input \
+      --repo "$PRIMARY_WORKTREE"
+    url_fallback=$(url_fallback_class "$LAST_EXIT" "$LAST_STDERR" "$PRIMARY_ENV")
   fi
   url_exit=$LAST_EXIT
   url_json=$(json_last_data "$LAST_STDOUT")
   gateway=$(printf '%s' "$url_json" | jq -r '.gateway // empty' 2>/dev/null || true)
   health_url=$(printf '%s' "$url_json" | jq -r '.urls.health // empty' 2>/dev/null || true)
 
-  if [ "$url_exit" -ne 0 ]; then
+  if [ "$url_fallback" = env_ignored ]; then
+    item_check 2 url_gateway SKIPPED "this binary predates both --environment on stack url (#255) and REPOBOX_ENV, so there is no way to ask it about $PRIMARY_ENV: it resolved the environment from a detached-HEAD worktree's branch and refused with stack_not_running about one nobody asked for${PIN_SHA:+ (pin ${PIN_SHA:0:12})}"
+  elif [ "$url_exit" -ne 0 ]; then
     item_check 2 url_gateway FAIL "stack url ($url_scope) exited $url_exit with $(json_error_code "$LAST_STDERR")"
   elif [ -z "$gateway" ]; then
     item_check 2 url_gateway FAIL "stack url ($url_scope) exited 0 but named no gateway"
@@ -2694,6 +2737,97 @@ with a newline	and a tab"
   else
     printf 'SELFTEST detail:\n'; sed 's/^/  /' "$VERDICT_FILE"
     selftest_fail "the three follow failures are not distinguishable from their evidence"
+  fi
+
+  # --- the pre-#255 fallback names the environment, or says it cannot ------
+  #
+  # #268: dropping `--environment` is not enough on a binary that predates the
+  # flag, because the resolver then falls through to the git branch and these
+  # worktrees sit at a detached HEAD. The fallback sets `REPOBOX_ENV`, and the
+  # tell for a binary that predates that too is whose environment the refusal
+  # is about: ours means it was read, `detached-<sha>` means it was not.
+  printf '{"schema_version":1,"error":{"code":"stack_not_running","message":"no running stack for environment gd-selftest-primary","suggestion":"repobox stack up"}}\n' \
+    >"$fixtures/url-not-running.stderr"
+  printf '{"schema_version":1,"error":{"code":"stack_not_running","message":"no hosted record under workspaces/w-1/detached-97bad7560aa6-9f2c/hosted/modal","suggestion":"repobox stack up"}}\n' \
+    >"$fixtures/url-detached.stderr"
+  printf '{"schema_version":1,"error":{"code":"hosted_sidecar_failed","message":"the Modal sidecar failed"}}\n' \
+    >"$fixtures/url-sidecar.stderr"
+  if [ "$(url_fallback_class 0 "$fixtures/url-detached.stderr" gd-selftest-primary)" = answered ] &&
+     [ "$(url_fallback_class 3 "$fixtures/url-detached.stderr" gd-selftest-primary)" = env_ignored ] &&
+     [ "$(url_fallback_class 3 "$fixtures/url-not-running.stderr" gd-selftest-primary)" = refused ] &&
+     [ "$(url_fallback_class 1 "$fixtures/url-sidecar.stderr" gd-selftest-primary)" = refused ]; then
+    selftest_ok "a fallback refused about a detached-HEAD environment is told apart from one refused about the environment the gate asked for"
+  else
+    selftest_fail "the pre-#255 fallback cannot tell a binary that ignored REPOBOX_ENV from one that answered about our own environment"
+  fi
+
+  # --- and the fallback really does carry it, end to end -------------------
+  #
+  # Classifying a handcrafted stderr proves the decision, not the invocation.
+  # This runs the gate's own `--phase 2` in a subprocess against a binary that
+  # predates both features and records what it was handed, so a regression that
+  # dropped `REPOBOX_ENV` from the retry, or leaked it onto every other child,
+  # fails here rather than on the next hosted run. The recorder's log path
+  # arrives through the environment because a quoted heredoc interpolates
+  # nothing — which is the point: the script below is data, not code this shell
+  # should expand.
+  mkdir -p "$tmp/fallback/wt/scripts"
+  printf 'version: 1\n' >"$tmp/fallback/wt/repobox.workspace.yml"
+  printf '#!/bin/sh\n' >"$tmp/fallback/wt/scripts/modal_neura_start.sh"
+  local calls="$tmp/fallback/calls.txt"
+  : >"$calls"
+  cat >"$tmp/fallback/recorder" <<'RECORDER'
+#!/bin/sh
+# A binary predating both `--environment` on `stack url` (#255) and REPOBOX_ENV:
+# without the flag it resolves from the git branch, and a detached HEAD leaves
+# it looking for `detached-<sha>`.
+printf '%s|REPOBOX_ENV=%s\n' "$*" "${REPOBOX_ENV:-unset}" >>"$GOLDEN_DOGFOOD_SELFTEST_CALLS"
+case "$1 $2" in
+  "stack --help") printf 'stack\n'; exit 0 ;;
+  "stack prune") printf 'HOSTED MODAL:\n'; exit 0 ;;
+esac
+case "$2" in
+  status)
+    # Pretty-printed on purpose: the one-shot shape, through the slurping parser.
+    printf '{\n  "schema_version": 1,\n  "data": {\n    "bindings": [ { "kind": "code", "health_state": "healthy" } ],\n    "liveness": { "state": "running" },\n    "runtime": { "sandbox_id": "sb-selftest", "gateway_url": "https://example.invalid", "readiness": "ready" }\n  }\n}\n'
+    exit 0 ;;
+  url)
+    case "$*" in
+      *--environment*)
+        printf '{"schema_version":1,"error":{"kind":"usage","code":"cli_usage_error","message":"error: unexpected argument --environment found"}}\n' >&2
+        exit 2 ;;
+      *)
+        printf '{"schema_version":1,"error":{"code":"stack_not_running","message":"no hosted record under workspaces/w-1/detached-97bad7560aa6-9f2c/hosted/modal"}}\n' >&2
+        exit 3 ;;
+    esac ;;
+  logs) printf '{"event":"hosted_log_eof","data":{"reason":"interrupted","stream_errors":0}}\n'; exit 0 ;;
+  *) exit 0 ;;
+esac
+RECORDER
+  chmod 700 "$tmp/fallback/recorder"
+  GOLDEN_DOGFOOD_SELFTEST_CALLS="$calls" "$0" --phase 2 --auth-mode off \
+    --env-prefix gd-selftest --results-dir "$tmp/fallback/results" \
+    --binary "$tmp/fallback/recorder" "$tmp/fallback/wt" \
+    >"$tmp/fallback/out.txt" 2>&1 || true
+  if grep -q 'stack url .*--environment gd-selftest-primary|REPOBOX_ENV=unset' "$calls" &&
+     grep -q 'stack url [^|]*|REPOBOX_ENV=gd-selftest-primary' "$calls"; then
+    selftest_ok "the pre-#255 fallback retries with REPOBOX_ENV naming the environment, which the flagged call does not need"
+  else
+    printf 'SELFTEST detail: stack url calls were:\n'; grep 'stack url' "$calls" | sed 's/^/  /'
+    selftest_fail "the pre-#255 stack url fallback did not carry REPOBOX_ENV to its child"
+  fi
+  if grep -v 'stack url' "$calls" | grep -q 'REPOBOX_ENV=gd-selftest-primary'; then
+    printf 'SELFTEST detail: other calls carrying it:\n'
+    grep -v 'stack url' "$calls" | grep 'REPOBOX_ENV=gd-selftest-primary' | sed 's/^/  /'
+    selftest_fail "REPOBOX_ENV leaked beyond the fallback child"
+  else
+    selftest_ok "REPOBOX_ENV is set for that one child only, not for every command of the run"
+  fi
+  if grep -q 'NAME=url_gateway VERDICT=SKIPPED EVIDENCE=this binary predates both' "$tmp/fallback/out.txt"; then
+    selftest_ok "a binary predating REPOBOX_ENV too is reported SKIPPED, naming why, rather than FAILED"
+  else
+    printf 'SELFTEST detail:\n'; grep 'url_gateway' "$tmp/fallback/out.txt" | sed 's/^/  /'
+    selftest_fail "a binary that cannot be asked about the environment was not reported as SKIPPED"
   fi
 
   # --- stack url and stack status have to name the same gateway ------------

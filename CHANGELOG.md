@@ -59,6 +59,16 @@ is additive at `schema_version` 1. Ships #247, #249, #254, #257, #258, #259,
 
 ### Fixed
 
+- `scripts/golden-dogfood.sh` runs its pre-#255 `stack url` fallback with
+  `REPOBOX_ENV=<environment>` set for that child. Dropping `--environment` was
+  not enough: the resolver's precedence is flag, then `REPOBOX_ENV`, then the
+  git branch, and the gate's worktrees sit at a detached HEAD — so the bare call
+  looked for `detached-<sha>` and refused `stack_not_running` about an
+  environment nobody asked for. A binary older than `REPOBOX_ENV` too reports
+  `SKIPPED` naming the pin rather than `FAIL`, since nothing about the stack has
+  been shown to be wrong; the two are told apart by whose environment the
+  refusal names. (#268)
+
 - `stack up` refuses with `workspace_member_missing` (exit 2) when the manifest
   declares a member whose `path` is not a directory, naming the member, the
   absolute path it resolved to, and the repository to clone there. The check
