@@ -308,7 +308,13 @@ rather than report a sandbox that never existed.
   (`8080`/`9000`), and `runtime` to the existing `{environment, urls}` envelope,
   with `urls.web` = `{gateway}/`, `urls.api` = `{gateway}/api-backend/`,
   `urls.health` = `{gateway}/api-health`, and `urls.minio` = the `:9000` tunnel.
-  `dev_login_url` is never emitted.
+  `dev_login_url` is never emitted. `stack url` takes `--environment NAME` with
+  the same meaning and the same default as `stack status`, `stack logs`, and
+  `stack down`, so an agent can name the environment it just launched instead of
+  relying on the checkout's branch; `gateway` is the same value that
+  environment's `stack status` reports as `runtime.gateway_url`. An environment
+  with neither a hosted record nor a local stack is `stack_not_running`, exactly
+  as it is for `stack status`.
 - bare `stack list --json` reports `running: true` and the hosted `runtime`
   while a created sandbox is recorded. It never probes the network, so its
   `runtime.readiness` is always `not_checked`.

@@ -4,6 +4,17 @@ All notable changes to Repobox will be documented here.
 
 ## Unreleased
 
+### Added
+
+- `repobox stack url` accepts `--environment NAME` (`-e`), matching `stack
+  status`, `stack logs`, and `stack down`: same precedence over `REPOBOX_ENV`
+  and the current Git branch, same `stack_not_running` refusal for an
+  environment nothing has launched. A hosted environment's `gateway` is the
+  same value its `stack status` reports as `runtime.gateway_url`. The `[BINDING]`
+  positional still filters, with or without the flag, and the JSON envelope is
+  unchanged (schema_version 1). Without the flag an agent could not ask for the
+  URLs of the sandbox it had just launched (#255).
+
 ### Fixed
 
 - `scripts/golden-dogfood.sh` records `command_to_ready_seconds` as `n/a`, with
