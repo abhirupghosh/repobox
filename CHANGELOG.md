@@ -21,9 +21,13 @@ All notable changes to Repobox will be documented here.
   The teardown stays unconditional and by `(worktree, environment)` identity;
   only its timing moves. A `SKIPPED` caused by a checkout an earlier subject of
   the same run still holds now names that environment and the error code its
-  teardown was refused with, instead of reading as a contract refusal. `stack
-  down` remains the only disposal path the gate uses; when it refuses, the gate
-  says so in a `NOTE` and continues. (#253)
+  teardown was refused with, instead of reading as a contract refusal — taking
+  the owning environment from the refusal itself, which the binary writes into
+  the `hosted_checkout_lock_held` message, so a lock held by somebody else is
+  never blamed on one of ours, and forgetting a remembered hold once that
+  `(worktree, environment)` tears down. `stack down` remains the only disposal
+  path the gate uses; when it refuses, the gate says so in a `NOTE` and
+  continues. (#253)
 
 ## [0.3.0] - 2026-08-31
 
