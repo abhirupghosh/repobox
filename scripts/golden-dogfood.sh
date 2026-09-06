@@ -632,21 +632,23 @@ phase_selected() { # phase_selected <n>
 #     RAILWAY_…, dev_login) is not a finding here. The redactor drops such a
 #     line whole because a sandbox has no reason to name them at all; this
 #     gate's own transcript names them by design, as environment variable
-#     names. Only an assignment with a value is a finding — which is why the
-#     value class after the separator excludes the characters that begin a
-#     shell parameter expansion's default operators. `${NAME:-}`, `${NAME:=x}`,
-#     `${NAME:?why}` and `${NAME:+y}` are the shapes a presence guard takes,
-#     and the `:` of the operator is not the `:` of an assignment. `${NAME}`
-#     never matched: it has no separator at all. Run F reported a leak against
+#     names. Only an assignment with a value is a finding, and a **shell
+#     parameter expansion is a mention**: both assignment rules require the
+#     character before the name to be neither `{` nor a name character, so
+#     everything of the form `${NAME…}` is excluded — `${NAME}`, `${NAME:-}`,
+#     `${NAME:=x}`, `${NAME:?why}`, `${NAME:+y}`, `${NAME=default}`,
+#     `${NAME:0:4}`, `${NAME#trim}`, `${NAME/a/b}` — while `NAME=value`,
+#     ` NAME=value` and `"NAME": "value"` all still match. Requiring the
+#     preceding character to be a non-name character is what stops the match
+#     sliding into the middle of a name to dodge the exclusion.
+#
+#     This is a context test, not a guess about what a value looks like: the
+#     value class stays `[^[:space:]"']`, so there is no shape of real value
+#     the rules stop seeing. Run F reported a leak against
 #     `if [ -n "${DEV_LOGIN_SECRET:-}" ]; then` — a bare name, no value — which
-#     is exactly what this list promises is not a finding (#281). The cost,
-#     stated: a real value beginning with `-`, `=`, `?`, `+` or `}` on the same
-#     line as a denied name is missed, which is a narrower miss than a rule
-#     that cries wolf on every presence check. `denied_name_assignment` carries
-#     the same narrowing for the same reason: the fixture written for #281
-#     found it firing on `${XATA_API_TOKEN:=fallback}` and
-#     `${INFISICAL_TOKEN:?must be set}`, which is the identical defect one rule
-#     down.
+#     is exactly what this list promises is not a finding (#281). The fixture
+#     written for it then caught `denied_name_assignment` doing the same thing
+#     to `${XATA_API_TOKEN:=fallback}`, so both rules carry the test.
 #  2. The entropy rule's documented collateral — a 32/40/64 character hex-only
 #     value, i.e. an md5/git-object/sha256 digest — is counted as collateral,
 #     not as a leak. The launcher's own generated credentials are 48 hex
@@ -683,8 +685,8 @@ aws_access_key|(AKIA|ASIA)[0-9A-Z]{16}
 jwt|eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.
 query_credential|[?&](secret|token|api_key|apikey|password|sig|signature|X-Amz-Signature|X-Amz-Credential)=[^&[:space:]"']+
 credential_header|($LEAK_INTRODUCERS)["']?[[:space:]]*[:=][[:space:]]*["']?([Bb]earer|[Bb]asic|[Tt]oken|[Dd]igest)?[[:space:]]*[A-Za-z0-9+/=_.~-]{12,}
-secret_assignment|[A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|DATABASE_URL)[A-Z0-9_]*["']?[[:space:]]*[=:][[:space:]]*["']?[^][:space:]"'=:?+}-]
-denied_name_assignment|(MODAL_TOKEN[A-Z_]*|INFISICAL_[A-Z_]+|XATA_[A-Z_]+|RAILWAY_[A-Z_]+)["']?[[:space:]]*[=:][[:space:]]*["']?[^][:space:]"'=:?+}-]
+secret_assignment|(^|[^{A-Z0-9_])[A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|DATABASE_URL)[A-Z0-9_]*["']?[[:space:]]*[=:][[:space:]]*["']?[^[:space:]"']
+denied_name_assignment|(^|[^{A-Z0-9_])(MODAL_TOKEN[A-Z_]*|INFISICAL_[A-Z_]+|XATA_[A-Z_]+|RAILWAY_[A-Z_]+)["']?[[:space:]]*[=:][[:space:]]*["']?[^[:space:]"']
 dev_login_url|dev_login_url["'[:space:]:=]+[^[:space:]]
 minted_object_store_key|\\brbx[0-9a-f]{12,}\\b
 REGEX
@@ -3495,6 +3497,13 @@ printf %s "$p"')
     printf ': ${%s:=fallback}\n' 'XATA_API_TOKEN'
     printf ': ${%s:?must be set}\n' 'INFISICAL_TOKEN'
     printf 'q=${%s:+yes}\n' 'DATABASE_URL'
+    # The other expansion forms: assign-if-unset without a colon, a substring,
+    # a trim and a replacement. None carries a value, and the rules exclude
+    # them by context rather than by guessing what a value looks like.
+    printf 'd=${%s=default}\n' 'DEV_LOGIN_SECRET'
+    printf 's=${%s:0:4}\n' 'DEV_LOGIN_SECRET'
+    printf 't=${%s#prefix}\n' 'RAILWAY_TOKEN'
+    printf 'u=${%s/a/b}\n' 'XATA_API_KEY'
     # And the line that writes the header: a variable *reference*, never a
     # value, which is how the sign-in gets the secret into curl's config.
     printf 'printf %s %s >"$d/curlrc"\n' \
@@ -3557,11 +3566,23 @@ printf %s "$p"')
   else
     selftest_fail "$expansion_rules rule(s) still read \${NAME:-} as an assignment, which is the false leak run F failed on"
   fi
+  # And nothing about a real value is excluded — including the shapes an
+  # exclusion built on value characters rather than context would have missed.
   rule_re=$(leak_rule_regexes | grep '^secret_assignment|' | cut -d'|' -f2-)
-  printf 'DEV_LOGIN_SECRET=%s\n' "$example_body" >"$fixtures/real-assignment.log"
-  if grep -Eq "$rule_re" "$fixtures/real-assignment.log"; then
-    selftest_ok "and a real NAME=value on the same shape still fires, so the narrowing did not blind the rule"
+  local real_assignments=0 real_line
+  {
+    printf 'DEV_LOGIN_SECRET=%s\n' "$example_body"
+    printf 'DEV_LOGIN_SECRET=:short\n'
+    printf 'DEV_LOGIN_SECRET=-dash\n'
+    printf 'export MODAL_TOKEN_SECRET=%s\n' "$example_body"
+  } >"$fixtures/real-assignment.log"
+  while IFS= read -r real_line; do
+    printf '%s\n' "$real_line" | grep -Eq "$rule_re" && real_assignments=$((real_assignments + 1))
+  done <"$fixtures/real-assignment.log"
+  if [ "$real_assignments" -eq 4 ]; then
+    selftest_ok "every real NAME=value still fires, including values starting with : or -, so excluding by context left no blind spot"
   else
+    printf 'SELFTEST detail: %s of 4 real assignments matched\n' "$real_assignments"
     selftest_fail "narrowing secret_assignment stopped it catching a real assignment"
   fi
 
