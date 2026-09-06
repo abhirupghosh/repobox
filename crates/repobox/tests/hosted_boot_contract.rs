@@ -45,7 +45,21 @@ impl Fixture {
     fn new(secrets_block: &str) -> Self {
         let directory = tempfile::tempdir().expect("fixture directory");
         let path = directory.path();
-        fs::write(path.join("repobox.workspace.yml"), manifest(secrets_block)).unwrap();
+        // The committed manifest is the real Neura one, so it declares
+        // `frontend` at `../neura-frontend` — a sibling of the workspace.
+        // With the workspace at the tempdir root that sibling would be
+        // `/tmp/neura-frontend`, a path shared by every test on the machine,
+        // so the member is re-pointed inside the fixture and given a checkout.
+        // `stack up` refuses a member whose `path` is not a directory
+        // (`workspace_member_missing`), and nothing here is about that; the
+        // `..` form is covered by `tests/workspace_member_paths.rs`.
+        fs::create_dir_all(path.join("neura-frontend")).unwrap();
+        fs::write(
+            path.join("repobox.workspace.yml"),
+            manifest(secrets_block)
+                .replace("path: ../neura-frontend", "path: neura-frontend"),
+        )
+        .unwrap();
         let scripts = path.join("scripts");
         fs::create_dir_all(&scripts).unwrap();
         fs::write(scripts.join("modal_neura_start.sh"), "#!/bin/bash\n").unwrap();

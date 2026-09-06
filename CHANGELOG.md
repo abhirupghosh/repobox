@@ -46,6 +46,18 @@ All notable changes to Repobox will be documented here.
 
 ### Fixed
 
+- `stack up` refuses with `workspace_member_missing` (exit 2) when the manifest
+  declares a member whose `path` is not a directory, naming the member, the
+  absolute path it resolved to, and the repository to clone there. The check
+  runs before the environment is resolved, so it fires on `--dry-run` as well
+  as on a real launch, on the hosted path before any sandbox is created, and on
+  the local path before any Docker work. Previously `--hosted modal --dry-run`
+  exited 0 with no warning while the real launch died at
+  `hosted_sidecar_failed` (`FileNotFoundError: local dir ... does not exist`)
+  after the sandbox had been created and billed, so the dry run could not serve
+  as the preflight the adoption doc points agents at. A `..` member path such
+  as `../neura-frontend` is a sibling checkout and stays supported; only a
+  path that does not exist is refused. (#262)
 - `scripts/golden-dogfood.sh` records `command_to_ready_seconds` as `n/a`, with
   the failure's `error.code` beside it in the console `DETAIL=` field, in
   metrics.tsv's third column and in item 1's verdict line, whenever the launch
