@@ -6,6 +6,27 @@ All notable changes to Repobox will be documented here.
 
 ### Fixed
 
+- `scripts/golden-dogfood.sh` signs in the way platform's certified callers do:
+  a GET of `/api/dev/login?persona=default&to=/tickets`, following the redirect
+  that sets the cookie, with the jar read and written. The supervisor patches
+  that route into a GET that answers a redirect, and from loopback it needs no
+  secret — `x-dev-login-secret` appears nowhere in platform — so the previous
+  request (a POST, no query string, no redirect follow, one header the route
+  does not read) reported `login=400 signed_in_jar=no` on every run while the
+  read that followed passed. The cookie is now asserted by name field in the
+  jar rather than by grepping it, accepting `neura-sandbox-session` (the
+  certified `NEURA_SANDBOX_E2E_AUTH=1` posture) or `wos-session` and naming
+  which was found; a non-2xx/3xx login keeps its response body instead of
+  sending it to `/dev/null`. (#270)
+- `scripts/golden-dogfood.sh` runs its pre-#255 `stack url` fallback with
+  `REPOBOX_ENV=<environment>` set for that child. Dropping `--environment` was
+  not enough: the resolver's precedence is flag, then `REPOBOX_ENV`, then the
+  git branch, and the gate's worktrees sit at a detached HEAD — so the bare call
+  looked for `detached-<sha>` and refused `stack_not_running` about an
+  environment nobody asked for. A binary older than `REPOBOX_ENV` too reports
+  `SKIPPED` naming the pin rather than `FAIL`, since nothing about the stack has
+  been shown to be wrong; the two are told apart by whose environment the
+  refusal names. (#268)
 - Native restart and journal reads no longer treat a workload that has exited
   but not been reaped as a stolen pid. The gated-restart commit required the
   replacement to still be *running*, but a replacement is allowed to exit the
@@ -73,16 +94,6 @@ is additive at `schema_version` 1. Ships #247, #249, #254, #257, #258, #259,
   (#261)
 
 ### Fixed
-
-- `scripts/golden-dogfood.sh` runs its pre-#255 `stack url` fallback with
-  `REPOBOX_ENV=<environment>` set for that child. Dropping `--environment` was
-  not enough: the resolver's precedence is flag, then `REPOBOX_ENV`, then the
-  git branch, and the gate's worktrees sit at a detached HEAD — so the bare call
-  looked for `detached-<sha>` and refused `stack_not_running` about an
-  environment nobody asked for. A binary older than `REPOBOX_ENV` too reports
-  `SKIPPED` naming the pin rather than `FAIL`, since nothing about the stack has
-  been shown to be wrong; the two are told apart by whose environment the
-  refusal names. (#268)
 
 - `stack up` refuses with `workspace_member_missing` (exit 2) when the manifest
   declares a member whose `path` is not a directory, naming the member, the
