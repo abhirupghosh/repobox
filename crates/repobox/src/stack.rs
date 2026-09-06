@@ -33,11 +33,11 @@ use repobox_runtime_modal::{
     DevLoginSecretSource, GATEWAY_HEALTH_PATH, HostedCheckoutLockRelease, HostedRecord,
     HostedRuntimeSelector, Liveness, ModalRuntime, ReadinessProbe, ReadyBudget, ReadyLeg,
     SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES,
-    SUPERVISOR_DB_XATA, SupervisorContract, compose_sandbox_env, extract_hosted_runtime,
+    SUPERVISOR_DB_XATA, SeedRole, SupervisorContract, compose_sandbox_env, extract_hosted_runtime,
     hosted_frontend_root, hosted_log_path, hosted_log_unavailable, is_supervisor_control,
     is_supervisor_generated, list_hosted_sandboxes, mark_hosted_record_ready, observe_readiness,
-    plan_hosted_reap, reap_hosted_records, resolve_hosted_log_source, supervisor_control_env,
-    sweep_orphaned_hosted_secret_files, wait_until_ready,
+    plan_hosted_reap, reap_hosted_records, resolve_hosted_log_source, seed_role_for_checkout,
+    supervisor_control_env, sweep_orphaned_hosted_secret_files, wait_until_ready,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -893,7 +893,8 @@ async fn launch_hosted_modal_stub(
     // mutation envelope: the boot-fatal compositions are still true after the
     // readiness gate has run, and an agent that only reads the final envelope
     // must not see them silently dropped.
-    let mut hosted_warnings = hosted_supervisor_warnings(&contract);
+    let seed_role = seed_role_for_checkout(&context.workspace_root);
+    let mut hosted_warnings = hosted_supervisor_warnings(&contract, seed_role);
     hosted_warnings.extend(hosted_divergence_warning(
         &bundle.divergence_routed_names,
         &context.config.secrets.bundle_divergence,
@@ -921,7 +922,12 @@ async fn launch_hosted_modal_stub(
     )?;
     output.stream(
         "hosted_supervisor_contract",
-        &hosted_supervisor_contract_event(&contract, &control_names, Some(dev_login_source)),
+        &hosted_supervisor_contract_event(
+            &contract,
+            seed_role,
+            &control_names,
+            Some(dev_login_source),
+        ),
     )?;
     output.stream(
         "hosted_checkout_lock",
@@ -1870,8 +1876,13 @@ fn hosted_supervisor_contract(table: &BindingTable) -> SupervisorContract {
 /// Shared by the dry-run preview and the launch so an agent reads the same
 /// axes before and after spending. `dev_login_secret_source` is absent on the
 /// preview, where no credential has been derived yet; it never carries a value.
+/// `seed_role` is what the checkout's supervisor script shows about the role
+/// the app will hold after seeding — the one supervisor-side property that
+/// decides whether the sandbox can answer `200`. It is a report, not a
+/// verdict: `unknown` means the host cannot tell from the checkout.
 fn hosted_supervisor_contract_event(
     contract: &SupervisorContract,
+    seed_role: SeedRole,
     control_names: &[String],
     dev_login_source: Option<DevLoginSecretSource>,
 ) -> serde_json::Value {
@@ -1879,6 +1890,7 @@ fn hosted_supervisor_contract_event(
         "db_mode": contract.db_mode,
         "data_mode": contract.data_mode,
         "stack": contract.stack,
+        "seed_role": seed_role.as_str(),
         "control_names": control_names,
     });
     if let Some(source) = dev_login_source
@@ -1981,17 +1993,34 @@ fn hosted_divergence_warning(
 /// launcher can repair from here, so it is reported on the plan rather than
 /// silently launched into.
 ///
+/// It fires only on **positive** evidence that the checkout asks for a
+/// bypass-capable role. It used to fire for every in-sandbox-Postgres plan,
+/// which is every hosted plan the launcher will accept — including the one
+/// certified consumer whose supervisor mints an RLS-subject role and whose
+/// sandbox reaches `200`. A warning that is wrong for the only consumer it
+/// describes is a claim the tooling makes that is not true, so what the
+/// launcher can actually see is reported as the `seed_role` datum on
+/// `hosted_supervisor_contract` and only `superuser` warns. The enforcement
+/// was never this warning: it is the app's own fail-closed guard, in the
+/// consuming repo.
+///
 /// The companion `hosted_xata_database_url_missing` warning that used to live
 /// here is gone: `refuse_hosted_branch_postgres` now refuses that composition
 /// outright, before the dry-run branch, so the warning could never be reached.
 /// Both come back together if ADR 0001 §9 wires host Xata provisioning.
-fn hosted_supervisor_warnings(contract: &SupervisorContract) -> Vec<StackWarning> {
+fn hosted_supervisor_warnings(
+    contract: &SupervisorContract,
+    seed_role: SeedRole,
+) -> Vec<StackWarning> {
     let mut warnings = Vec::new();
-    if contract.uses_in_sandbox_postgres() && contract.data_mode == SUPERVISOR_DATA_MODE_SEED {
+    if contract.uses_in_sandbox_postgres()
+        && contract.data_mode == SUPERVISOR_DATA_MODE_SEED
+        && seed_role == SeedRole::Superuser
+    {
         warnings.push(StackWarning {
             code: "hosted_seed_mode_superuser_role".to_owned(),
             message:
-                "the certified supervisor's `seed` data mode leaves the app on the in-sandbox `postgres` superuser, and the API refuses to start under a role that can bypass RLS"
+                "this checkout's scripts/modal_neura_start.sh asks for a role that can bypass RLS for `seed` data, and the API refuses to start under one"
                     .to_owned(),
             suggestion: Some(
                 "Use a checkout whose scripts/modal_neura_start.sh mints a NOBYPASSRLS app role for seed data, or expect the sandbox entrypoint to exit before the gateway answers."
@@ -9566,8 +9595,10 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 // the same warnings the launch carries is the whole point.
                 let hosted_contract = (hosted_runtime == Some(HostedRuntimeSelector::Modal))
                     .then(|| hosted_supervisor_contract(&table));
+                let seed_role = seed_role_for_checkout(&context.workspace_root);
                 if let Some(contract) = &hosted_contract {
-                    plan.warnings.extend(hosted_supervisor_warnings(contract));
+                    plan.warnings
+                        .extend(hosted_supervisor_warnings(contract, seed_role));
                 }
                 output.stream("plan", &plan)?;
                 if let Some(contract) = &hosted_contract {
@@ -9577,7 +9608,12 @@ pub(crate) async fn dispatch_with_workspace_branch(
                         .collect::<Vec<_>>();
                     output.stream(
                         "hosted_supervisor_contract",
-                        &hosted_supervisor_contract_event(contract, &control_names, None),
+                        &hosted_supervisor_contract_event(
+                            contract,
+                            seed_role,
+                            &control_names,
+                            None,
+                        ),
                     )?;
                 }
                 output.stream(

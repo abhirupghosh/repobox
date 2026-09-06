@@ -388,9 +388,15 @@ fn hosted_supervisor_contract_event_is_documented_names_only() {
         "agent contract must name the hosted_supervisor_contract event"
     );
     assert!(
-        contract.contains("{db_mode, data_mode, stack, control_names}"),
-        "hosted_supervisor_contract data must be documented as its four keys"
+        contract.contains("{db_mode, data_mode, stack, seed_role, control_names}"),
+        "hosted_supervisor_contract data must be documented as its five keys"
     );
+    for value in ["`minted`", "`superuser`", "`unknown`"] {
+        assert!(
+            contract.contains(value),
+            "the seed_role vocabulary must document {value}"
+        );
+    }
     for name in ["DEV_LOGIN_SECRET", "MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD"] {
         assert!(
             contract.contains(name),
@@ -474,12 +480,35 @@ fn launch_time_mutual_exclusion_is_documented_with_both_directions() {
     );
 }
 
+/// The maturity claim is the one an agent plans its whole run around, so it is
+/// pinned to what the code does rather than left to drift. It said hosted
+/// Modal was control-plane-only and could not reach a ready state; two cold
+/// boots served a host-observed 200 six days before v0.3.0 was tagged (#261).
+/// What replaces it must stay honest in both directions: `stack up` reports
+/// success only behind the readiness gate, and reaching it depends on the
+/// consuming supervisor providing an RLS-subject role.
 #[test]
 fn hosted_modal_maturity_and_auth_posture_are_documented() {
     let contract = agent_contract();
     assert!(
-        contract.contains("Hosted Modal is control-plane-only in this release"),
-        "the contract must say plainly that a hosted sandbox does not serve yet"
+        !contract.contains("control-plane-only"),
+        "a hosted sandbox serves; the contract must not still claim otherwise"
+    );
+    assert!(
+        contract.contains("**A hosted sandbox serves, and `stack up` says so only when it did.**"),
+        "the contract must say plainly that a successful hosted launch is one whose API answered"
+    );
+    assert!(
+        contract.contains("exits 0 only after `hosted_ready` reports an observed `200`"),
+        "the maturity claim must be anchored to the readiness gate that backs it"
+    );
+    assert!(
+        contract.contains("tests/governance/test_modal_seed_app_role.py"),
+        "the contract must name the consuming repo's check that proves the seed role"
+    );
+    assert!(
+        contract.contains("`seed_role_verified`"),
+        "the contract must name the supervisor phase that stamps the minted role"
     );
     for name in ["NEURA_SANDBOX_E2E_AUTH", "NEURA_FGA_STUB_ALLOW_ALL"] {
         assert!(
