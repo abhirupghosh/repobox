@@ -8962,6 +8962,18 @@ pub(crate) fn machine_has_hosted_records(paths: &RepoboxPaths) -> bool {
     repobox_runtime_modal::walk_hosted_records(paths).is_some_and(|records| !records.is_empty())
 }
 
+/// Whether this machine's hosted state tree could be walked at all.
+///
+/// The weaker half of the question above, and the one a reap that is otherwise
+/// reachable should ask. An *empty* tree is a complete answer — nothing on this
+/// machine is billing, so the pass reaps nothing and says so, exactly as the
+/// listing shows an empty surface (issue #276). An *un-enumerable* tree is not
+/// an answer at all, and the fail-closed rule stands: the Xata refusal is
+/// reported as itself rather than replaced by a pass that inspected nothing.
+pub(crate) fn hosted_records_enumerable(paths: &RepoboxPaths) -> bool {
+    repobox_runtime_modal::walk_hosted_records(paths).is_some()
+}
+
 fn parse_prune_ttl(value: Option<&str>) -> Result<chrono::Duration> {
     let value = value.ok_or_else(|| {
         RepoboxError::new(
