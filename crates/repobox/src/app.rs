@@ -4910,7 +4910,7 @@ async fn restart_native_supervisor(
     state.group_guard_identity = Some(pending.group_guard_identity);
     state.restart_origin_exited = false;
     refresh_native_terminal(state)?;
-    let committed = crate::stack::native_journal_view(&state.state_path, &state.binding)?;
+    let committed = crate::stack::native_journal_view_owned(&state.state_path, &state.binding)?;
     Ok(NativeControlResponse::Acknowledged {
         phase: committed.phase.to_owned(),
         pid: (committed.phase == "running").then_some(replacement_pid),
@@ -4933,7 +4933,7 @@ async fn handle_native_request(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .counters();
             crate::stack::update_native_retention(&state.state_path, &state.binding, retention)?;
-            let view = crate::stack::native_journal_view(&state.state_path, &state.binding)?;
+            let view = crate::stack::native_journal_view_owned(&state.state_path, &state.binding)?;
             Ok(NativeControlResponse::Status {
                 phase: view.phase.to_owned(),
                 pid: (view.phase == "running").then_some(view.identity.pid),
@@ -5075,7 +5075,7 @@ async fn serve_native_connection(
     }
     let expected = {
         let state = state.lock().await;
-        crate::stack::native_journal_view(&state.state_path, &state.binding)?.identity
+        crate::stack::native_journal_view_owned(&state.state_path, &state.binding)?.identity
     };
     if wire.identity != expected {
         return write_native_frame(
