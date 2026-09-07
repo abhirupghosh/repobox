@@ -17395,6 +17395,119 @@ services:
     /// the pid provably still names our replacement and nothing else; treating
     /// that as "identity changed" is what made
     /// `native_natural_exit_is_terminal_and_reconnectable` flake on the slow
+    /// Block until `pid` is an unreaped zombie, or fail the test.
+    ///
+    /// `kill(pid, 0)` still succeeds for a zombie — the pid is held until it is
+    /// waited on — while `observed_process_start_identity` reports it gone, and
+    /// that pair holds on exactly one state. Detecting it, rather than sleeping
+    /// long enough for it to be likely, is what makes the tests that call this
+    /// deterministic instead of a race with a timer.
+    ///
+    /// `role` names the process in the failure message only.
+    #[cfg(unix)]
+    fn wait_for_observable_zombie(pid: u32, role: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let observed = super::observed_process_start_identity(pid)
+                .unwrap_or_else(|error| panic!("observe the {role}: {error}"));
+            let signalable = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(i32::try_from(pid).expect("pid fits in i32")),
+                None,
+            )
+            .is_ok();
+            if observed.is_none() && signalable {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the {role} never became an observable zombie"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// A `running` native state naming the given guard and workload, written to
+    /// a private directory beside a live control endpoint.
+    ///
+    /// `verified_native_view` checks more than the workload identity: it wants
+    /// the state directory to be exactly 0700 and the endpoint to really be the
+    /// private socket the record names. Building both here is what lets the
+    /// callers reach the identity check they are actually about.
+    ///
+    /// The directory and the listener come back with the path because both have
+    /// to outlive the read — the recorded socket device and inode are among the
+    /// things re-checked, so dropping either would fail the read for an
+    /// unrelated reason.
+    #[cfg(unix)]
+    fn seed_running_native_state(
+        invocation_id: &str,
+        guard_pid: u32,
+        guard_identity: String,
+        workload_pid: u32,
+        workload_start_identity: String,
+    ) -> (
+        tempfile::TempDir,
+        std::os::unix::net::UnixListener,
+        std::path::PathBuf,
+    ) {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let directory = tempfile::tempdir().expect("state directory");
+        let path = directory.path().join("state.json");
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+            .expect("private state directory");
+        let endpoint = directory.path().join("api");
+        let listener = std::os::unix::net::UnixListener::bind(&endpoint).expect("bind endpoint");
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600))
+            .expect("private endpoint");
+        let endpoint_metadata = fs::symlink_metadata(&endpoint).expect("endpoint metadata");
+
+        let state = super::PersistedStackState {
+            state_version: super::STACK_STATE_VERSION,
+            invocation_id: invocation_id.to_owned(),
+            launch_complete: true,
+            status: super::sanitize_status(stack_status_from_table(
+                &status_table_with_private_metadata(),
+                &BTreeMap::new(),
+            )),
+            processes: vec![super::PersistedProcessState {
+                binding: "api".to_owned(),
+                launch_token_sha256: "0".repeat(64),
+                phase: super::PersistedProcessPhase::Running,
+                supervisor_pid: Some(guard_pid),
+                process_group_id: Some(i32::try_from(guard_pid).expect("pid fits in i32")),
+                supervisor_start_identity: Some(guard_identity.clone()),
+                workload_pid: Some(workload_pid),
+                workload_start_identity: Some(workload_start_identity),
+                started_at_unix_ms: Some(1),
+                native_control: Some(super::PersistedNativeControl {
+                    endpoint_name: "api".to_owned(),
+                    socket_device: endpoint_metadata.dev(),
+                    socket_inode: endpoint_metadata.ino(),
+                    phase: super::PersistedNativePhase::Running,
+                    restart_generation: 0,
+                    group_guard_pid: guard_pid,
+                    group_guard_start_identity: guard_identity,
+                    old_pid: None,
+                    old_start_identity: None,
+                    replacement_pid: None,
+                    replacement_start_identity: None,
+                    replacement_group_guard_pid: None,
+                    replacement_group_guard_start_identity: None,
+                    gate_released: false,
+                    exit_classification: None,
+                    terminal_at_unix_ms: None,
+                    retention: repobox_process::NativeRetentionCounters::default(),
+                }),
+            }],
+            runtimes: Vec::new(),
+            recorded_at_unix_ms: 2,
+        };
+        super::write_stack_state(&path, &state).expect("seed running state");
+
+        (directory, listener, path)
+    }
+
     /// macOS runner, where a `printf; exit 17` workload reliably won the race.
     ///
     /// Deterministic on purpose: it waits for the zombie state to be
@@ -17491,29 +17604,7 @@ services:
         // in for the width of the window this test is about.
         drop(replacement.stdin.take());
 
-        // Wait for the replacement to become an unreaped zombie. `kill(pid, 0)`
-        // still succeeds for one — the pid is held until it is waited on —
-        // which is what tells it apart from a pid that is simply gone.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let observed = super::observed_process_start_identity(replacement_pid)
-                .expect("observe the replacement");
-            let signalable = nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(
-                    i32::try_from(replacement_pid).expect("pid fits in i32"),
-                ),
-                None,
-            )
-            .is_ok();
-            if observed.is_none() && signalable {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the replacement never became an observable zombie"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        wait_for_observable_zombie(replacement_pid, "replacement");
 
         let committed = super::commit_native_restart(&path, "api", 1);
         cleanup(&mut guard);
@@ -17637,11 +17728,6 @@ services:
     #[cfg(target_os = "linux")]
     #[test]
     fn a_journal_read_accepts_a_workload_that_exited_but_is_provably_the_same() {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-
-        let directory = tempfile::tempdir().expect("state directory");
-        let path = directory.path().join("state.json");
-
         let mut guard = Command::new("/bin/sh")
             .arg("-c")
             .arg("exec sleep 60")
@@ -17676,80 +17762,16 @@ services:
             }
         };
 
-        // `verified_native_view` refuses to read a journal unless the state
-        // directory is exactly 0700 and the endpoint really is the private
-        // socket the record names. Build both, so the test reaches the identity
-        // check it is actually about.
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
-            .expect("private state directory");
-        let endpoint = directory.path().join("api");
-        let _listener = std::os::unix::net::UnixListener::bind(&endpoint).expect("bind endpoint");
-        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600))
-            .expect("private endpoint");
-        let endpoint_metadata = fs::symlink_metadata(&endpoint).expect("endpoint metadata");
-
-        let state = super::PersistedStackState {
-            state_version: super::STACK_STATE_VERSION,
-            invocation_id: "00000000-0000-4000-8000-00000000260c".to_owned(),
-            launch_complete: true,
-            status: super::sanitize_status(stack_status_from_table(
-                &status_table_with_private_metadata(),
-                &BTreeMap::new(),
-            )),
-            processes: vec![super::PersistedProcessState {
-                binding: "api".to_owned(),
-                launch_token_sha256: "0".repeat(64),
-                phase: super::PersistedProcessPhase::Running,
-                supervisor_pid: Some(guard_pid),
-                process_group_id: Some(i32::try_from(guard_pid).expect("pid fits in i32")),
-                supervisor_start_identity: Some(guard_identity.clone()),
-                workload_pid: Some(workload_pid),
-                workload_start_identity: Some(workload_identity),
-                started_at_unix_ms: Some(1),
-                native_control: Some(super::PersistedNativeControl {
-                    endpoint_name: "api".to_owned(),
-                    socket_device: endpoint_metadata.dev(),
-                    socket_inode: endpoint_metadata.ino(),
-                    phase: super::PersistedNativePhase::Running,
-                    restart_generation: 0,
-                    group_guard_pid: guard_pid,
-                    group_guard_start_identity: guard_identity,
-                    old_pid: None,
-                    old_start_identity: None,
-                    replacement_pid: None,
-                    replacement_start_identity: None,
-                    replacement_group_guard_pid: None,
-                    replacement_group_guard_start_identity: None,
-                    gate_released: false,
-                    exit_classification: None,
-                    terminal_at_unix_ms: None,
-                    retention: repobox_process::NativeRetentionCounters::default(),
-                }),
-            }],
-            runtimes: Vec::new(),
-            recorded_at_unix_ms: 2,
-        };
-        super::write_stack_state(&path, &state).expect("seed running state");
+        let (_directory, _listener, path) = seed_running_native_state(
+            "00000000-0000-4000-8000-00000000260c",
+            guard_pid,
+            guard_identity,
+            workload_pid,
+            workload_identity,
+        );
 
         drop(workload.stdin.take());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let observed =
-                super::observed_process_start_identity(workload_pid).expect("observe the workload");
-            let signalable = nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(i32::try_from(workload_pid).expect("pid fits in i32")),
-                None,
-            )
-            .is_ok();
-            if observed.is_none() && signalable {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the workload never became an observable zombie"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        wait_for_observable_zombie(workload_pid, "workload");
 
         let view = super::native_journal_view(&path, "api");
         cleanup(&mut guard);
@@ -17773,11 +17795,6 @@ services:
     #[cfg(unix)]
     #[test]
     fn a_supervisor_read_back_accepts_a_workload_it_still_holds() {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-
-        let directory = tempfile::tempdir().expect("state directory");
-        let path = directory.path().join("state.json");
-
         let mut guard = Command::new("/bin/sh")
             .arg("-c")
             .arg("exec sleep 60")
@@ -17816,76 +17833,16 @@ services:
         // directory is exactly 0700 and the endpoint really is the private
         // socket the record names. Build both, so the test reaches the identity
         // check it is actually about.
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
-            .expect("private state directory");
-        let endpoint = directory.path().join("api");
-        let _listener = std::os::unix::net::UnixListener::bind(&endpoint).expect("bind endpoint");
-        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600))
-            .expect("private endpoint");
-        let endpoint_metadata = fs::symlink_metadata(&endpoint).expect("endpoint metadata");
-
-        let state = super::PersistedStackState {
-            state_version: super::STACK_STATE_VERSION,
-            invocation_id: "00000000-0000-4000-8000-00000000260e".to_owned(),
-            launch_complete: true,
-            status: super::sanitize_status(stack_status_from_table(
-                &status_table_with_private_metadata(),
-                &BTreeMap::new(),
-            )),
-            processes: vec![super::PersistedProcessState {
-                binding: "api".to_owned(),
-                launch_token_sha256: "0".repeat(64),
-                phase: super::PersistedProcessPhase::Running,
-                supervisor_pid: Some(guard_pid),
-                process_group_id: Some(i32::try_from(guard_pid).expect("pid fits in i32")),
-                supervisor_start_identity: Some(guard_identity.clone()),
-                workload_pid: Some(workload_pid),
-                workload_start_identity: Some(workload_identity),
-                started_at_unix_ms: Some(1),
-                native_control: Some(super::PersistedNativeControl {
-                    endpoint_name: "api".to_owned(),
-                    socket_device: endpoint_metadata.dev(),
-                    socket_inode: endpoint_metadata.ino(),
-                    phase: super::PersistedNativePhase::Running,
-                    restart_generation: 0,
-                    group_guard_pid: guard_pid,
-                    group_guard_start_identity: guard_identity,
-                    old_pid: None,
-                    old_start_identity: None,
-                    replacement_pid: None,
-                    replacement_start_identity: None,
-                    replacement_group_guard_pid: None,
-                    replacement_group_guard_start_identity: None,
-                    gate_released: false,
-                    exit_classification: None,
-                    terminal_at_unix_ms: None,
-                    retention: repobox_process::NativeRetentionCounters::default(),
-                }),
-            }],
-            runtimes: Vec::new(),
-            recorded_at_unix_ms: 2,
-        };
-        super::write_stack_state(&path, &state).expect("seed running state");
+        let (_directory, _listener, path) = seed_running_native_state(
+            "00000000-0000-4000-8000-00000000260e",
+            guard_pid,
+            guard_identity,
+            workload_pid,
+            workload_identity,
+        );
 
         drop(workload.stdin.take());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let observed =
-                super::observed_process_start_identity(workload_pid).expect("observe the workload");
-            let signalable = nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(i32::try_from(workload_pid).expect("pid fits in i32")),
-                None,
-            )
-            .is_ok();
-            if observed.is_none() && signalable {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the workload never became an observable zombie"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        wait_for_observable_zombie(workload_pid, "workload");
 
         let view = super::native_journal_view_owned(&path, "api");
         cleanup(&mut guard);
@@ -17901,11 +17858,6 @@ services:
     #[cfg(unix)]
     #[test]
     fn a_journal_read_refuses_a_workload_pid_it_cannot_match() {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-
-        let directory = tempfile::tempdir().expect("state directory");
-        let path = directory.path().join("state.json");
-
         let mut guard = Command::new("/bin/sh")
             .arg("-c")
             .arg("exec sleep 60")
@@ -17924,14 +17876,6 @@ services:
             }
         };
 
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
-            .expect("private state directory");
-        let endpoint = directory.path().join("api");
-        let _listener = std::os::unix::net::UnixListener::bind(&endpoint).expect("bind endpoint");
-        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600))
-            .expect("private endpoint");
-        let endpoint_metadata = fs::symlink_metadata(&endpoint).expect("endpoint metadata");
-
         // A workload that has been fully reaped: its pid is released, so the
         // recorded identity can no longer be matched against anything.
         let mut workload = Command::new("/bin/sh")
@@ -17942,48 +17886,13 @@ services:
         let workload_pid = workload.id();
         workload.wait().expect("reap the workload");
 
-        let state = super::PersistedStackState {
-            state_version: super::STACK_STATE_VERSION,
-            invocation_id: "00000000-0000-4000-8000-00000000260d".to_owned(),
-            launch_complete: true,
-            status: super::sanitize_status(stack_status_from_table(
-                &status_table_with_private_metadata(),
-                &BTreeMap::new(),
-            )),
-            processes: vec![super::PersistedProcessState {
-                binding: "api".to_owned(),
-                launch_token_sha256: "0".repeat(64),
-                phase: super::PersistedProcessPhase::Running,
-                supervisor_pid: Some(guard_pid),
-                process_group_id: Some(i32::try_from(guard_pid).expect("pid fits in i32")),
-                supervisor_start_identity: Some(guard_identity.clone()),
-                workload_pid: Some(workload_pid),
-                workload_start_identity: Some("linux-starttime:1".to_owned()),
-                started_at_unix_ms: Some(1),
-                native_control: Some(super::PersistedNativeControl {
-                    endpoint_name: "api".to_owned(),
-                    socket_device: endpoint_metadata.dev(),
-                    socket_inode: endpoint_metadata.ino(),
-                    phase: super::PersistedNativePhase::Running,
-                    restart_generation: 0,
-                    group_guard_pid: guard_pid,
-                    group_guard_start_identity: guard_identity,
-                    old_pid: None,
-                    old_start_identity: None,
-                    replacement_pid: None,
-                    replacement_start_identity: None,
-                    replacement_group_guard_pid: None,
-                    replacement_group_guard_start_identity: None,
-                    gate_released: false,
-                    exit_classification: None,
-                    terminal_at_unix_ms: None,
-                    retention: repobox_process::NativeRetentionCounters::default(),
-                }),
-            }],
-            runtimes: Vec::new(),
-            recorded_at_unix_ms: 2,
-        };
-        super::write_stack_state(&path, &state).expect("seed running state");
+        let (_directory, _listener, path) = seed_running_native_state(
+            "00000000-0000-4000-8000-00000000260d",
+            guard_pid,
+            guard_identity,
+            workload_pid,
+            "linux-starttime:1".to_owned(),
+        );
 
         let view = super::native_journal_view(&path, "api");
         cleanup(&mut guard);
