@@ -448,8 +448,20 @@ Union this machine's hosted records with existing Xata `select_prune_candidates`
   — is still raised as itself, but a credential refusal now runs the machine-wide reap first and raises
   the refusal after it, because refusing before the backstop ran is exactly the shape the audit
   reproduced (`--older-than 1s --dry-run` failing at `xata_api_key_missing` without considering a single
-  hosted record). `stack list --remote` is unchanged; a machine with no hosted records gets the original
-  refusal.
+  hosted record).
+- **Prune reachability, corrected (#276).** The divert above was conditioned on *this machine holding a
+  hosted record*, and `stack list --remote` was later given the same configuration divert with no such
+  condition. The two surfaces then answered one posture differently: on a checkout with no manifest the
+  listing exited 0 and named the Xata surface skipped with `config_not_found`, while the prune exited 3
+  and reaped nothing — found by the platform v0.3.1 pin-bump lane. A machine with no hosted record is a
+  *complete* answer to the question a reap asks — nothing here is billing — and refusing it made a
+  per-provider rule apply per-surface. Both surfaces now answer that posture identically
+  whenever a Modal credential is resolvable. Two asymmetries stay, and are the point rather than an
+  oversight. Without a Modal credential the listing has nothing to show and refuses, while the prune
+  reaps anyway — this section's whole premise is that a hosted-only workspace must reach the
+  machine-wide backstop, and the 13 reap proofs run under exactly that posture. And the fail-closed rule
+  is unchanged: a state tree that could not be *enumerated* is not an empty one, so the prune still
+  raises the Xata refusal there rather than reporting a pass that inspected nothing.
 
 ## 10. JSONL event contract additions
 

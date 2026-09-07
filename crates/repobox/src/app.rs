@@ -482,10 +482,20 @@ async fn stack_command_with_factory(
 /// refusal that got them here as `xata_unavailable`, so a real configuration
 /// error is still reported rather than buried under a success.
 ///
-/// Everything else keeps today's behaviour exactly. Without a Modal credential
-/// the listing still refuses, and so does a `stack prune` on a machine holding
-/// no hosted record — including one whose state tree could not be read, because
-/// a hosted-only prune there would have inspected nothing.
+/// The prune runs whether or not this machine holds a hosted record: an empty
+/// machine reaps nothing and says so at exit 0, which is what the listing
+/// already answers on a clean machine (issue #276). Conditioning the reap on a
+/// record already being there was what made the two surfaces answer one posture
+/// differently. The fail-closed half is unchanged — a state tree that could not
+/// be *walked* is not an empty one, and a pass that inspected nothing is no
+/// substitute for the Xata refusal.
+///
+/// The Modal credential is the one axis on which the two still differ, by
+/// design. Without it the listing has nothing to show and refuses, while the
+/// prune reaps anyway: ADR 0001 §9's whole point is that a hosted-only
+/// workspace must reach the machine-wide backstop, and a sandbox billing right
+/// now has no other reaper here. Withholding a listing costs nothing; skipping
+/// the reap costs money.
 async fn hosted_only_remote_or(
     cli: &Cli,
     output: &Output,
@@ -518,7 +528,17 @@ async fn hosted_only_remote_or(
     let StackCommand::Prune(args) = command else {
         return Err(refusal);
     };
-    if !crate::stack::machine_has_hosted_records(&paths) {
+    // Issue #276: a machine holding no hosted record is a *complete* answer to
+    // what this pass has to reap — nothing is billing — and it is the same
+    // answer the listing already gives at exit 0 on a clean machine. Refusing
+    // it left the two surfaces disagreeing about one posture: the pin-bump lane
+    // ran both, and the listing reported the hosted surface plus a skipped Xata
+    // half while the prune exited 3 and reaped nothing.
+    //
+    // The fail-closed half of that guard stands. A state tree that could not be
+    // walked is not an empty tree: a pass that inspected nothing has nothing to
+    // report in place of the Xata refusal, so the refusal is raised as itself.
+    if !crate::stack::hosted_records_enumerable(&paths) {
         return Err(refusal);
     }
     let skipped = crate::remote_credentials::SkippedProvider::xata_unavailable(&refusal.code);
