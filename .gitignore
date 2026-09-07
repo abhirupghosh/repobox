@@ -9,3 +9,8 @@
 !.env.example
 __pycache__/
 *.py[cod]
+
+# Rebuild PR Lens evidence from each committed PR diff.
+/.pr-lens/
+
+/scripts/pr-lens/node_modules/
