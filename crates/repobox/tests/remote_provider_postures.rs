@@ -96,7 +96,50 @@ impl Fixture {
         Self::with_manifest(&manifest)
     }
 
+    /// A checkout with no workspace manifest and no `.repobox.yml` at all —
+    /// issue #276's posture. It resolves no registry of either kind, so the
+    /// refusal it stops at is `config_not_found` rather than the
+    /// `workspace_branch_xata_invalid` a manifest without a branch descriptor
+    /// raises.
+    fn without_any_registry() -> Self {
+        Self::new_checkout(None)
+    }
+
+    /// A `.repobox.yml` project that resolves a registry but declares no Xata
+    /// service, so `xata_targets` refuses with `provider_operation_unsupported`
+    /// — the third refusal `xata_registry_absent` reads as *no Xata registry is
+    /// configured here*, and the only one that gets there with a config that
+    /// parsed.
+    fn with_no_xata_service() -> Self {
+        let fixture = Self::new_checkout(None);
+        fs::write(
+            fixture.path().join(".repobox.yml"),
+            concat!(
+                "version: 1\n",
+                "project:\n",
+                "  id: 5aad83aa-da89-433a-9800-7e7da5bb032e\n",
+                "  name: no-xata-service\n",
+                "  git: { base_branch: main }\n",
+                "runtime:\n",
+                "  driver: native\n",
+                "  native:\n",
+                "    command: [sh, -c, \"exit 0\"]\n",
+                "    interactive: true\n",
+                "    working_directory: .\n",
+                "services: {}\n",
+                "data: { allow_copy: false }\n",
+                "agents: { claude: true, codex: true }\n",
+            ),
+        )
+        .unwrap();
+        fixture
+    }
+
     fn with_manifest(manifest: &str) -> Self {
+        Self::new_checkout(Some(manifest))
+    }
+
+    fn new_checkout(manifest: Option<&str>) -> Self {
         let directory = tempfile::tempdir().expect("posture fixture");
         let root = directory.path();
         let init = std::process::Command::new("git")
@@ -105,7 +148,9 @@ impl Fixture {
             .status()
             .expect("git init");
         assert!(init.success(), "git init failed for the posture fixture");
-        fs::write(root.join("repobox.workspace.yml"), manifest).unwrap();
+        if let Some(manifest) = manifest {
+            fs::write(root.join("repobox.workspace.yml"), manifest).unwrap();
+        }
         Self { directory }
     }
 
@@ -470,4 +515,198 @@ fn a_checkout_with_no_xata_registry_still_lists_the_hosted_surface() {
     assert_eq!(refused.status.code(), Some(2));
     let error: Value = serde_json::from_slice(&refused.stderr).expect("JSON error envelope");
     assert_eq!(error["error"]["code"], "workspace_branch_xata_invalid");
+}
+
+/// #276's own repro. The pin-bump lane ran both remote surfaces on a checkout
+/// with no manifest: the listing exited 0 and reported the Xata surface skipped
+/// with `config_not_found`, and the prune exited 3 with the same code and
+/// reaped nothing. A machine that holds no hosted record has *answered* the
+/// question the reap asks — nothing here is billing — and that is the same
+/// answer the listing gives at exit 0.
+#[test]
+fn a_clean_machine_with_no_registry_reaps_nothing_at_exit_zero_just_as_it_lists_nothing() {
+    // Every refusal `xata_registry_absent` reads as *no Xata registry is
+    // configured here* takes this divert, so every one of them is asserted:
+    // no config at all, a manifest with no `state.postgres.branch`, and a
+    // project config declaring no Xata service.
+    for (fixture, code) in [
+        (Fixture::without_any_registry(), "config_not_found"),
+        (
+            Fixture::without_a_xata_registry(),
+            "workspace_branch_xata_invalid",
+        ),
+        (
+            Fixture::with_no_xata_service(),
+            "provider_operation_unsupported",
+        ),
+    ] {
+        a_clean_machine_reaps_nothing_at_exit_zero(&fixture, code);
+    }
+}
+
+fn a_clean_machine_reaps_nothing_at_exit_zero(fixture: &Fixture, code: &str) {
+    let output = fixture.prune(true, &["--yes"]);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the posture the listing answers at exit 0 must not refuse the prune: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let data = &data(&output);
+    assert_eq!(data["providers"], serde_json::json!(["modal"]));
+    assert_eq!(data["hosted"]["reaped"], serde_json::json!([]));
+    assert_eq!(
+        skipped(data, "xata"),
+        serde_json::json!({
+            "provider": "xata",
+            "code": code,
+            "missing": [],
+        }),
+        "no variable would have reached the Xata surface, so none is suggested"
+    );
+    assert_eq!(data["xata_unavailable"], code);
+    for key in ["deleted", "reconciled_absent", "targets", "provider"] {
+        assert_eq!(data[key], Value::Null, "`{key}` must be null, not absent");
+    }
+}
+
+/// The same posture with something to reap: the hosted half does its work, the
+/// Xata half is named skipped by its configuration refusal, and the exit is 0.
+#[test]
+fn a_checkout_with_no_registry_still_reaps_the_hosted_surface() {
+    let fixture = Fixture::without_any_registry();
+    let expired = fixture.seed("expired-one", -Duration::hours(1));
+    let live = fixture.seed("live-one", Duration::hours(5));
+
+    let planned = fixture.prune(true, &["--dry-run"]);
+    assert_eq!(
+        planned.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&planned.stderr)
+    );
+    assert_eq!(
+        events(&planned, "hosted_reap_planned").len(),
+        1,
+        "the dry run plans the expired record and only that one"
+    );
+    assert!(expired.exists(), "a dry run must not reap");
+    assert_eq!(data(&planned)["xata_unavailable"], "config_not_found");
+
+    let output = fixture.prune(true, &["--yes"]);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reaped = events(&output, "hosted_reaped");
+    assert_eq!(reaped.len(), 1, "the planted expiry was reaped");
+    assert_eq!(reaped[0]["record_deleted"], true);
+    assert!(!expired.exists(), "the expired record was cleared");
+    assert!(live.exists(), "a live launch is never reaped");
+    assert_eq!(skipped(&data(&output), "xata")["code"], "config_not_found");
+}
+
+/// The divergence #276 filed, stated as the invariant that closes it: on this
+/// posture the two remote surfaces must report the same providers, the same
+/// skipped surfaces, and the same exit status. They are per-provider by the
+/// same rule or they are not per-provider at all.
+#[test]
+fn both_remote_surfaces_agree_on_a_checkout_with_no_registry() {
+    // A machine holding a record and a machine holding none: the divergence was
+    // reported on the second, and a parity that only held on the first would
+    // have missed it. Asserted for every refusal that takes the divert.
+    for (fixture, code) in [
+        (Fixture::without_any_registry(), "config_not_found"),
+        (
+            Fixture::without_a_xata_registry(),
+            "workspace_branch_xata_invalid",
+        ),
+        (
+            Fixture::with_no_xata_service(),
+            "provider_operation_unsupported",
+        ),
+    ] {
+        surfaces_agree(&fixture, code);
+        fixture.seed("live-one", Duration::hours(5));
+        surfaces_agree(&fixture, code);
+    }
+}
+
+fn surfaces_agree(fixture: &Fixture, code: &str) {
+    let listed = fixture.list_remote(true);
+    // `--dry-run` so the comparison reads the same machine twice; what the
+    // reap does when it is not a dry run is pinned by the test above.
+    let pruned = fixture.prune(true, &["--dry-run"]);
+
+    assert_eq!(listed.status.code(), pruned.status.code());
+    assert_eq!(listed.status.code(), Some(0));
+    let listed = data(&listed);
+    let pruned = data(&pruned);
+    assert_eq!(
+        listed["providers"], pruned["providers"],
+        "the surfaces disagreed about which providers this posture reaches"
+    );
+    assert_eq!(
+        listed["skipped_providers"], pruned["skipped_providers"],
+        "the surfaces disagreed about which providers this posture skips"
+    );
+    assert_eq!(listed["xata_unavailable"], pruned["xata_unavailable"]);
+    assert_eq!(pruned["xata_unavailable"], code);
+}
+
+/// The one axis on which the two surfaces still differ, pinned so the parity
+/// above is never read as covering it. Without a Modal credential the listing
+/// has nothing to show and refuses, while the prune reaps anyway: ADR 0001 §9's
+/// backstop is the reason the hosted-only prune exists at all, and a sandbox
+/// billing right now has no other reaper on this machine. Withholding a listing
+/// costs nothing; skipping the reap costs money.
+#[test]
+fn without_a_modal_credential_the_listing_refuses_but_the_backstop_still_reaps() {
+    let fixture = Fixture::without_any_registry();
+    let expired = fixture.seed("expired-one", -Duration::hours(1));
+
+    let listed = fixture.list_remote(false);
+    assert_eq!(listed.status.code(), Some(3));
+    assert!(listed.stdout.is_empty(), "nothing may be listed");
+    let error: Value = serde_json::from_slice(&listed.stderr).expect("JSON error envelope");
+    assert_eq!(error["error"]["code"], "config_not_found");
+
+    let pruned = fixture.prune(false, &["--yes"]);
+    assert_eq!(
+        pruned.status.code(),
+        Some(0),
+        "the machine-wide backstop is not withheld for want of the other surface: {}",
+        String::from_utf8_lossy(&pruned.stderr)
+    );
+    assert_eq!(
+        events(&pruned, "hosted_reaped").len(),
+        1,
+        "refusing before the backstop ran is the regression the 2026-08-30 audit filed"
+    );
+    assert!(!expired.exists());
+    assert_eq!(data(&pruned)["xata_unavailable"], "config_not_found");
+}
+
+/// The Xata half's blast radius is untouched by any of this: a surface that was
+/// never consulted still reports unknown rather than zero, and still emits none
+/// of its own events, on the configuration gate exactly as on the credential
+/// one.
+#[test]
+fn a_xata_half_skipped_by_configuration_is_also_reported_unknown_and_never_as_a_zero() {
+    let fixture = Fixture::without_any_registry();
+    fixture.seed("expired-one", -Duration::hours(1));
+
+    let output = fixture.prune(true, &["--yes"]);
+    let data = &data(&output);
+
+    assert_eq!(data["deleted"], Value::Null, "never a fake zero");
+    assert_eq!(data["reconciled_absent"], Value::Null);
+    assert!(
+        events(&output, "prune_selected").is_empty() && events(&output, "prune_deleted").is_empty(),
+        "a surface that was not consulted emits none of its events"
+    );
 }

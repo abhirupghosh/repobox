@@ -6,6 +6,24 @@ All notable changes to Repobox will be documented here.
 
 ### Fixed
 
+- `stack prune` and `stack list --remote` now answer a checkout with no Xata
+  registry the same way. #259 made both surfaces per-provider, but the prune's
+  configuration divert was conditioned on this machine already holding a hosted
+  record, so on a checkout with no workspace manifest the listing exited 0 and
+  named the Xata surface skipped with `config_not_found` while the prune exited
+  3 and reaped nothing — found by the platform v0.3.1 pin-bump lane running both
+  at repobox `9386d157`. A machine holding no hosted record is a complete answer
+  to what the reap asks (nothing here is billing) and is the same answer the
+  listing gives at exit 0, so the prune now plans and performs the hosted reap,
+  reports the Xata surface skipped by name under `config_not_found`, and exits
+  0. Two asymmetries remain deliberately: without a Modal credential the
+  listing refuses while the prune still reaps, because ADR 0001 §9's backstop
+  is never withheld for want of the other surface, and a state tree that could
+  not be enumerated still refuses. Every existing guard stands: the
+  both-credentials-absent posture still exits 4, an un-enumerable state tree
+  still refuses rather than reporting a pass that inspected nothing, and the
+  Xata half selects and deletes exactly what it did before. (#276)
+
 - The native supervisor's own reads of durable state no longer refuse a
   workload it still holds. `stack restart` could fail with `stack_state_invalid`
   / "Native workload identity is stale or has been reused" on macOS: the
