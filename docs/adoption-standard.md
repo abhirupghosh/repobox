@@ -151,7 +151,7 @@ differ and §6 tells agents to branch on `error.code`:
 | Command | With no manifest | Exit |
 |---|---|---:|
 | `stack up/down/status/url/logs/restart/exec`, bare `stack list` | `workspace_manifest_not_found` | 3 |
-| `stack list --remote`, `stack prune` *once past the gate* (`--yes` or `--dry-run`) | resolve a *remote registry*, falling back to `.repobox.yml` (`crates/repobox/src/app.rs:154-157`): with neither file, `config_not_found` suggesting `repobox init`, routing the agent onto the v0.1 environments surface. With a `.repobox.yml` present they operate on the project registry and never mention the manifest. | 3 |
+| `stack list --remote`, `stack prune` *once past the gate* (`--yes` or `--dry-run`) | resolve a *remote registry*, falling back to `.repobox.yml`: with neither file, `config_not_found` suggesting `repobox init`, routing the agent onto the v0.1 environments surface. With a `.repobox.yml` present they operate on the project registry and never mention the manifest. | 3, or **0** when the hosted Modal half carries the command on its own: with Modal credentials resolvable the listing lists this machine's hosted sandboxes and the prune reaps its expired ones, each reporting the Xata surface skipped under `config_not_found` (#276). |
 | bare `stack prune` (no `--yes`, no `--dry-run`) | `confirmation_required` — the confirmation gate fires **before** any config resolution, so this answer is identical with and without a manifest. The split is three-way, not two-way: a bare prune never reaches the row above. | 2 |
 
 One mandatory **dated expectation table** — command, exit, emits, observed values with a date and
