@@ -663,16 +663,41 @@ fn a_reap_never_releases_another_checkouts_lock() {
     );
 }
 
-/// A machine with no hosted records gets the Xata refusal it always got. The
-/// hosted union may not turn an unrelated misconfiguration into a success.
+/// A machine with no hosted records reaps nothing and says so, and the Xata
+/// refusal it would have raised is still reported — as the per-provider skip
+/// #259 introduced, not as a failure that hides the pass (#276).
+///
+/// This case used to refuse outright, so that the hosted union could not turn
+/// an unrelated misconfiguration into a success. It no longer needs to: the
+/// refusal travels on the envelope under `xata_unavailable` and in
+/// `skipped_providers`, and an empty machine is a complete answer to what the
+/// reap asks rather than a pass that failed to run. `stack list --remote`
+/// already answered this posture at exit 0, and two surfaces the same PR made
+/// per-provider must not disagree about one posture. A misconfiguration that
+/// really is unrelated — a manifest that will not parse, a descriptor that is
+/// present and wrong — still fails as itself; that is the test below.
 #[test]
-fn a_machine_with_no_hosted_records_still_gets_the_xata_refusal() {
+fn a_machine_with_no_hosted_records_reaps_nothing_and_reports_the_xata_refusal() {
     let fixture = Fixture::new();
     let output = fixture.prune("proven", &["--yes"]);
 
-    assert!(!output.status.success(), "the refusal must survive");
-    let error: Value = serde_json::from_slice(&output.stderr).expect("JSON error envelope");
-    assert_eq!(error["error"]["code"], "workspace_branch_xata_invalid");
+    assert!(
+        output.status.success(),
+        "an empty machine is an empty reap, not a refusal: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let data = receipt(&stream(&output));
+    assert_eq!(data["xata_unavailable"], "workspace_branch_xata_invalid");
+    assert_eq!(
+        data["skipped_providers"][0]["code"], "workspace_branch_xata_invalid",
+        "the refusal is reported by name, never dropped: {data}"
+    );
+    assert_eq!(data["hosted"]["reaped"], serde_json::json!([]));
+    assert_eq!(
+        data["deleted"],
+        Value::Null,
+        "a Xata half that was never consulted is never a zero"
+    );
 }
 
 /// A refusal that means *the manifest is broken* must not be answered with a

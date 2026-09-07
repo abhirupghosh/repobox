@@ -8883,17 +8883,52 @@ impl repobox_runtime_modal::HostedReapObserver for HostedReapStream<'_> {
 /// `--dry-run` state, with the Xata-side values `null`: a reader diffing the two
 /// receipts should find the Xata half reported as unknown, not a different
 /// shape. An absent key is not a `null`, so the keys stay.
+/// What a hosted-only prune does when the hosted state tree could not be
+/// enumerated at all — the case `HostedReapReport::planned` reports as `null`
+/// rather than as an empty list.
+pub(crate) enum UnenumerableTree {
+    /// Report it and exit 0: `data.hosted.planned` is `null` with a note saying
+    /// what could not be read, beside the Xata refusal on `xata_unavailable`.
+    /// The credential gate answers this way because both halves of that receipt
+    /// are honest about what they did and did not see.
+    Report,
+    /// Raise the Xata refusal instead. The configuration gate answers this way:
+    /// a pass that inspected nothing is no substitute for the refusal it was
+    /// diverted from, and an un-enumerable tree is not an empty one (#276).
+    Refuse,
+}
+
+/// Everything a hosted-only prune knows about the Xata half it is standing in
+/// for: the refusal that diverted it here, how that surface is named in
+/// `skipped_providers`, and what to do if the hosted tree turns out not to be
+/// enumerable either.
+pub(crate) struct SkippedXataHalf {
+    pub(crate) refusal: RepoboxError,
+    pub(crate) skipped: SkippedProvider,
+    pub(crate) unenumerable: UnenumerableTree,
+}
+
 pub(crate) async fn dispatch_hosted_only_prune(
     cli: &Cli,
     output: &Output,
     paths: &RepoboxPaths,
     older_than: Option<&str>,
-    refusal: RepoboxError,
-    skipped: SkippedProvider,
+    xata: SkippedXataHalf,
     cancellation: &OperationCancellation,
 ) -> Result<()> {
+    let SkippedXataHalf {
+        refusal,
+        skipped,
+        unenumerable,
+    } = xata;
     let ttl = parse_prune_ttl(older_than)?;
     let report = drive_hosted_reap(cli, output, paths, ttl, cancellation).await?;
+    // The reap's own walk answers this, and it is the only walk: a preflight
+    // check would have been a second enumeration, and the tree could go
+    // unreadable between the two.
+    if report.planned.is_none() && matches!(unenumerable, UnenumerableTree::Refuse) {
+        return Err(refusal);
+    }
     if cli.dry_run {
         return output.data(
             "stack prune",
