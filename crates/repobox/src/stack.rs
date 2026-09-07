@@ -6449,13 +6449,13 @@ fn verified_native_view(
                 .ok_or_else(|| invalid_stack_state("Native workload start identity is absent"))?,
         )
     };
-    // Not the ownership-scoped check the restart commit uses: this runs in
-    // whichever process typed the command — `stack status` and `stack logs`
-    // reach it — and such a caller holds no handle on the workload, so it
-    // cannot rule out that the supervisor reaped the pid and something
-    // unrelated now sits behind it. It decides on the recorded identity
-    // instead, which lets a workload that has exited but not been reaped still
-    // be read while a recycled pid is still refused.
+    // Decided on the recorded identity, and on `claim` only where the platform
+    // has no identity to compare — see `identity_still_held`. Both claims reach
+    // here: the supervisor reads its own state back after committing a restart
+    // and holds the workload's `Child` (`native_journal_view_owned`), while a
+    // CLI connecting in holds nothing and must decide from the pid alone
+    // (`native_journal_view`). The difference matters only for a zombie on a
+    // platform that cannot identify one, which is macOS.
     if native.phase != PersistedNativePhase::Exited
         && !process_identity_still_held(workload_pid, workload_identity, claim)?
     {

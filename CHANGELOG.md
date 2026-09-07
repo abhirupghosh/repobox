@@ -17,9 +17,6 @@ All notable changes to Repobox will be documented here.
   and a zombie the platform cannot identify is accepted only on that claim; every
   CLI read still decides from the pid alone, and a zombie the platform *can*
   identify is still decided on its identity whoever asks. (#260)
-
-### Fixed
-
 - `scripts/golden-dogfood.sh`'s leak scanner no longer reads a shell parameter
   expansion as an assignment. `secret_assignment` and `denied_name_assignment`
   now exclude a `${NAME…}` expansion only when it carries no value — `${NAME}`,
