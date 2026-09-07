@@ -17,6 +17,12 @@ git diff --exit-code -- docs/schemas
 prints the gate list), kept in lockstep with `.github/workflows/ci.yml` by the test
 `verify_package_gates_match_ci`.
 
+After these checks, complete the [PR Lens pre-PR checklist](.github/PR_LENS.md):
+author the current committed diff graph, run `scripts/pr-lens-pre-pr.sh "$PR_BASE_REF"`
+using the target selected in that checklist,
+and attach the inspected diagrams in the PR description. Repeat after each commit
+or rebase. This review-evidence step also applies to tooling and documentation PRs.
+
 Public CLI JSON schemas are versioned contracts. Update their snapshots only
 when the compatibility impact is intentional and documented in the changelog.
 
