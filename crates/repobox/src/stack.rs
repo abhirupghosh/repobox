@@ -17829,10 +17829,6 @@ services:
             }
         };
 
-        // `verified_native_view` refuses to read a journal unless the state
-        // directory is exactly 0700 and the endpoint really is the private
-        // socket the record names. Build both, so the test reaches the identity
-        // check it is actually about.
         let (_directory, _listener, path) = seed_running_native_state(
             "00000000-0000-4000-8000-00000000260e",
             guard_pid,
