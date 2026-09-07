@@ -1,0 +1,8 @@
+{
+  "name": "neura-pr-lens-tooling",
+  "private": true,
+  "version": "1.0.0",
+  "dependencies": {
+    "@coldtea/pr-lens-cli": "0.4.0"
+  }
+}
