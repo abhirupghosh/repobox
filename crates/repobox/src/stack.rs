@@ -17420,16 +17420,6 @@ services:
         ));
     }
 
-    /// platform#260: a gated replacement is allowed to exit the instant its
-    /// gate opens, and the commit must still be able to adopt it.
-    ///
-    /// The replacement here becomes a **zombie** — exited, but not reaped,
-    /// which is exactly the state the supervisor's own child is in during the
-    /// window between `try_wait` reporting "not yet reaped" and the commit
-    /// reading the pid back. A zombie holds its pid until it is waited on, so
-    /// the pid provably still names our replacement and nothing else; treating
-    /// that as "identity changed" is what made
-    /// `native_natural_exit_is_terminal_and_reconnectable` flake on the slow
     /// Block until `pid` is an unreaped zombie, or fail the test.
     ///
     /// `kill(pid, 0)` still succeeds for a zombie — the pid is held until it is
@@ -17543,6 +17533,16 @@ services:
         (directory, listener, path)
     }
 
+    /// platform#260: a gated replacement is allowed to exit the instant its
+    /// gate opens, and the commit must still be able to adopt it.
+    ///
+    /// The replacement here becomes a **zombie** — exited, but not reaped,
+    /// which is exactly the state the supervisor's own child is in during the
+    /// window between `try_wait` reporting "not yet reaped" and the commit
+    /// reading the pid back. A zombie holds its pid until it is waited on, so
+    /// the pid provably still names our replacement and nothing else; treating
+    /// that as "identity changed" is what made
+    /// `native_natural_exit_is_terminal_and_reconnectable` flake on the slow
     /// macOS runner, where a `printf; exit 17` workload reliably won the race.
     ///
     /// Deterministic on purpose: it waits for the zombie state to be
