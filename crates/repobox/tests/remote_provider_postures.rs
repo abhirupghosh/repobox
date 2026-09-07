@@ -105,6 +105,36 @@ impl Fixture {
         Self::new_checkout(None)
     }
 
+    /// A `.repobox.yml` project that resolves a registry but declares no Xata
+    /// service, so `xata_targets` refuses with `provider_operation_unsupported`
+    /// — the third refusal `xata_registry_absent` reads as *no Xata registry is
+    /// configured here*, and the only one that gets there with a config that
+    /// parsed.
+    fn with_no_xata_service() -> Self {
+        let fixture = Self::new_checkout(None);
+        fs::write(
+            fixture.path().join(".repobox.yml"),
+            concat!(
+                "version: 1\n",
+                "project:\n",
+                "  id: 5aad83aa-da89-433a-9800-7e7da5bb032e\n",
+                "  name: no-xata-service\n",
+                "  git: { base_branch: main }\n",
+                "runtime:\n",
+                "  driver: native\n",
+                "  native:\n",
+                "    command: [sh, -c, \"exit 0\"]\n",
+                "    interactive: true\n",
+                "    working_directory: .\n",
+                "services: {}\n",
+                "data: { allow_copy: false }\n",
+                "agents: { claude: true, codex: true }\n",
+            ),
+        )
+        .unwrap();
+        fixture
+    }
+
     fn with_manifest(manifest: &str) -> Self {
         Self::new_checkout(Some(manifest))
     }
@@ -495,8 +525,26 @@ fn a_checkout_with_no_xata_registry_still_lists_the_hosted_surface() {
 /// answer the listing gives at exit 0.
 #[test]
 fn a_clean_machine_with_no_registry_reaps_nothing_at_exit_zero_just_as_it_lists_nothing() {
-    let fixture = Fixture::without_any_registry();
+    // Every refusal `xata_registry_absent` reads as *no Xata registry is
+    // configured here* takes this divert, so every one of them is asserted:
+    // no config at all, a manifest with no `state.postgres.branch`, and a
+    // project config declaring no Xata service.
+    for (fixture, code) in [
+        (Fixture::without_any_registry(), "config_not_found"),
+        (
+            Fixture::without_a_xata_registry(),
+            "workspace_branch_xata_invalid",
+        ),
+        (
+            Fixture::with_no_xata_service(),
+            "provider_operation_unsupported",
+        ),
+    ] {
+        a_clean_machine_reaps_nothing_at_exit_zero(&fixture, code);
+    }
+}
 
+fn a_clean_machine_reaps_nothing_at_exit_zero(fixture: &Fixture, code: &str) {
     let output = fixture.prune(true, &["--yes"]);
 
     assert_eq!(
@@ -512,12 +560,12 @@ fn a_clean_machine_with_no_registry_reaps_nothing_at_exit_zero_just_as_it_lists_
         skipped(data, "xata"),
         serde_json::json!({
             "provider": "xata",
-            "code": "config_not_found",
+            "code": code,
             "missing": [],
         }),
         "no variable would have reached the Xata surface, so none is suggested"
     );
-    assert_eq!(data["xata_unavailable"], "config_not_found");
+    assert_eq!(data["xata_unavailable"], code);
     for key in ["deleted", "reconciled_absent", "targets", "provider"] {
         assert_eq!(data[key], Value::Null, "`{key}` must be null, not absent");
     }
@@ -570,14 +618,25 @@ fn a_checkout_with_no_registry_still_reaps_the_hosted_surface() {
 fn both_remote_surfaces_agree_on_a_checkout_with_no_registry() {
     // A machine holding a record and a machine holding none: the divergence was
     // reported on the second, and a parity that only held on the first would
-    // have missed it.
-    surfaces_agree(&Fixture::without_any_registry());
-    let seeded = Fixture::without_any_registry();
-    seeded.seed("live-one", Duration::hours(5));
-    surfaces_agree(&seeded);
+    // have missed it. Asserted for every refusal that takes the divert.
+    for (fixture, code) in [
+        (Fixture::without_any_registry(), "config_not_found"),
+        (
+            Fixture::without_a_xata_registry(),
+            "workspace_branch_xata_invalid",
+        ),
+        (
+            Fixture::with_no_xata_service(),
+            "provider_operation_unsupported",
+        ),
+    ] {
+        surfaces_agree(&fixture, code);
+        fixture.seed("live-one", Duration::hours(5));
+        surfaces_agree(&fixture, code);
+    }
 }
 
-fn surfaces_agree(fixture: &Fixture) {
+fn surfaces_agree(fixture: &Fixture, code: &str) {
     let listed = fixture.list_remote(true);
     // `--dry-run` so the comparison reads the same machine twice; what the
     // reap does when it is not a dry run is pinned by the test above.
@@ -596,7 +655,7 @@ fn surfaces_agree(fixture: &Fixture) {
         "the surfaces disagreed about which providers this posture skips"
     );
     assert_eq!(listed["xata_unavailable"], pruned["xata_unavailable"]);
-    assert_eq!(pruned["xata_unavailable"], "config_not_found");
+    assert_eq!(pruned["xata_unavailable"], code);
 }
 
 /// The one axis on which the two surfaces still differ, pinned so the parity
