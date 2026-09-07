@@ -425,8 +425,11 @@ async fn stack_command_with_factory(
                     output,
                     &paths,
                     args.older_than.as_deref(),
-                    refusal,
-                    crate::remote_credentials::SkippedProvider::xata(),
+                    crate::stack::SkippedXataHalf {
+                        refusal,
+                        skipped: crate::remote_credentials::SkippedProvider::xata(),
+                        unenumerable: crate::stack::UnenumerableTree::Report,
+                    },
                     cancellation,
                 )
                 .await;
@@ -530,25 +533,26 @@ async fn hosted_only_remote_or(
     };
     // Issue #276: a machine holding no hosted record is a *complete* answer to
     // what this pass has to reap — nothing is billing — and it is the same
-    // answer the listing already gives at exit 0 on a clean machine. Refusing
-    // it left the two surfaces disagreeing about one posture: the pin-bump lane
-    // ran both, and the listing reported the hosted surface plus a skipped Xata
-    // half while the prune exited 3 and reaped nothing.
+    // answer the listing already gives at exit 0 on a clean machine. Requiring
+    // a record to be there left the two surfaces disagreeing about one posture:
+    // the pin-bump lane ran both, and the listing reported the hosted surface
+    // plus a skipped Xata half while the prune exited 3 and reaped nothing.
     //
-    // The fail-closed half of that guard stands. A state tree that could not be
-    // walked is not an empty tree: a pass that inspected nothing has nothing to
-    // report in place of the Xata refusal, so the refusal is raised as itself.
-    if !crate::stack::hosted_records_enumerable(&paths) {
-        return Err(refusal);
-    }
+    // The fail-closed half of that guard stands, decided by the reap's own walk
+    // rather than by a second one: a tree that could not be enumerated is not
+    // an empty tree, and a pass that inspected nothing has nothing to report in
+    // place of the Xata refusal.
     let skipped = crate::remote_credentials::SkippedProvider::xata_unavailable(&refusal.code);
     crate::stack::dispatch_hosted_only_prune(
         cli,
         output,
         &paths,
         args.older_than.as_deref(),
-        refusal,
-        skipped,
+        crate::stack::SkippedXataHalf {
+            refusal,
+            skipped,
+            unenumerable: crate::stack::UnenumerableTree::Refuse,
+        },
         cancellation,
     )
     .await
