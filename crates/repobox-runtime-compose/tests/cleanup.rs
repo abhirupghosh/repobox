@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use repobox_core::runtime::RuntimeDriver;
@@ -846,9 +846,4 @@ async fn missing_or_invalid_authority_fails_closed() {
         .unwrap_err();
     assert_eq!(failure.error.code, "compose_cleanup_identity_ambiguous");
     assert!(fake.commands().is_empty());
-}
-
-#[allow(dead_code)]
-fn _assert_paths_are_scoped(path: &Path) {
-    assert!(path.is_absolute());
 }
