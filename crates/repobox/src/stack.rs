@@ -3866,7 +3866,6 @@ const fn workspace_mode_to_wire(mode: workspace::BindingMode) -> BindingMode {
 /// remain unresolved here. This package only contributes literal manifest
 /// values, expanded templates, build-argument markers, and generated-secret
 /// descriptors.
-#[allow(dead_code)]
 fn expand_templates(table: &BindingTable) -> Result<AttachmentPlan> {
     validate_consumes_acyclic(table)?;
 
@@ -4446,7 +4445,6 @@ fn local_state_attachment_value(
 ///
 /// This is the dry-run seam: callers can report the target path and rewrite
 /// names while the manifest-provided rewrite values remain private.
-#[allow(dead_code)]
 fn plan_service_config(
     table: &BindingTable,
     source_path: &Path,
@@ -4463,7 +4461,6 @@ fn plan_service_config(
 }
 
 /// Copy the committed service config into state and apply mode-driven rewrites.
-#[allow(dead_code)]
 fn generate_service_config(
     table: &BindingTable,
     source_path: &Path,
@@ -4644,7 +4641,6 @@ fn validate_service_config_root(document: &serde_yaml_ng::Value) -> Result<()> {
 ///
 /// `dry_run` deliberately selects planning rather than materialization, so the
 /// returned plan is reportable without touching the filesystem.
-#[allow(dead_code)]
 fn prepare_service_config(
     table: &BindingTable,
     attachments: &mut AttachmentPlan,
@@ -4985,7 +4981,6 @@ fn service_config_write_error(path: &Path, operation: &str, error: std::io::Erro
     .with_suggestion("Fix XDG state-directory permissions, then retry the stack command.")
 }
 
-#[allow(dead_code)]
 fn claim_attachment_name(
     claimed_names: &mut BTreeMap<String, String>,
     name: &str,
@@ -4999,7 +4994,6 @@ fn claim_attachment_name(
     Ok(())
 }
 
-#[allow(dead_code)]
 fn insert_expanded_value(
     values: &mut BTreeMap<String, String>,
     templates: &mut BTreeMap<String, String>,
@@ -5019,7 +5013,6 @@ struct ExpandedTemplate {
     was_template: bool,
 }
 
-#[allow(dead_code)]
 fn expand_template_value(
     input: &str,
     current: &ResolvedBinding,
@@ -5141,7 +5134,6 @@ fn expand_template_value(
     })
 }
 
-#[allow(dead_code)]
 fn json_literal_prefix_length(input: &str) -> Option<usize> {
     if !matches!(input.as_bytes().first(), Some(b'{' | b'[')) {
         return None;
@@ -5155,7 +5147,6 @@ fn json_literal_prefix_length(input: &str) -> Option<usize> {
     }
 }
 
-#[allow(dead_code)]
 fn looks_like_template_reference(reference: &str) -> bool {
     !reference.is_empty()
         && reference.split('.').all(|segment| {
@@ -5169,7 +5160,6 @@ fn looks_like_template_reference(reference: &str) -> bool {
         })
 }
 
-#[allow(dead_code)]
 fn looks_like_malformed_template_reference(reference: &str) -> bool {
     reference.is_empty()
         || reference.contains('{')
@@ -5184,7 +5174,6 @@ fn looks_like_malformed_template_reference(reference: &str) -> bool {
         })
 }
 
-#[allow(dead_code)]
 fn looks_like_unknown_placeholder(reference: &str) -> bool {
     looks_like_template_reference(reference)
         || looks_like_malformed_template_reference(reference)
@@ -5193,7 +5182,6 @@ fn looks_like_unknown_placeholder(reference: &str) -> bool {
             .any(|character| character.is_ascii_alphabetic() || matches!(character, '_' | '.'))
 }
 
-#[allow(dead_code)]
 fn unknown_template_reference(
     binding: &ResolvedBinding,
     env_name: &str,
@@ -5206,7 +5194,6 @@ fn unknown_template_reference(
     ))
 }
 
-#[allow(dead_code)]
 fn validate_consumes_acyclic(table: &BindingTable) -> Result<()> {
     let bindings = table
         .bindings
@@ -5223,7 +5210,6 @@ fn validate_consumes_acyclic(table: &BindingTable) -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
 fn visit_consumes<'a>(
     name: &'a str,
     bindings: &BTreeMap<&'a str, &'a ResolvedBinding>,
