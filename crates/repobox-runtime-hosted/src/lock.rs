@@ -66,7 +66,7 @@ impl CheckoutLockRef {
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
         (fingerprint_is_a_digest && !self.nonce.is_empty())
-            .then(|| locks_dir(paths).join(&self.fingerprint))
+            .then(|| locks_dir(paths, LOCK_PROVIDER_SEGMENT).join(&self.fingerprint))
     }
 }
 
@@ -565,13 +565,23 @@ fn remove_lock_file(path: &Path) -> Result<()> {
     }
 }
 
-fn locks_dir(paths: &RepoboxPaths) -> PathBuf {
-    paths.state_dir.join("hosted/modal/locks")
+/// The provider segment the lock directory currently sits under.
+///
+/// The crate design relocates the lock to `{state_dir}/hosted/locks`: it is
+/// keyed on a realpath fingerprint of the *worktree*, not on a provider, and a
+/// second per-provider directory would silently permit two runtimes to launch
+/// from one checkout. That relocation moves a lock a running launch may be
+/// holding, so PR1 parameterises the segment and keeps Modal's path
+/// byte-identical; PR2 threads the real provider through and drops the segment.
+const LOCK_PROVIDER_SEGMENT: &str = "modal";
+
+fn locks_dir(paths: &RepoboxPaths, provider: &str) -> PathBuf {
+    paths.state_dir.join("hosted").join(provider).join("locks")
 }
 
 fn lock_path(paths: &RepoboxPaths, checkout: &Path) -> PathBuf {
     let canonical = fs::canonicalize(checkout).unwrap_or_else(|_| checkout.to_path_buf());
-    locks_dir(paths).join(hex::encode(Sha256::digest(
+    locks_dir(paths, LOCK_PROVIDER_SEGMENT).join(hex::encode(Sha256::digest(
         canonical.to_string_lossy().as_bytes(),
     )))
 }

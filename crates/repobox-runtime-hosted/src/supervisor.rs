@@ -43,6 +43,13 @@ pub const SUPERVISOR_STACK_FULL: &str = "full";
 /// Data provenance axis: empty schema plus the in-sandbox E2E seed.
 pub const SUPERVISOR_DATA_MODE_SEED: &str = "seed";
 
+/// Certified supervisor entrypoint, relative to the platform checkout.
+///
+/// Modal-named because it names a file in a repository we do not own; renaming
+/// `modal_neura_start.sh` is a platform change, not a repobox one. Daytona
+/// runs the same script.
+pub const HOSTED_START_SCRIPT: &str = "scripts/modal_neura_start.sh";
+
 /// Names the launcher owns end to end; Infisical may never supply them.
 ///
 /// Sorted, because the injected-name list is reported to agents and a stable
@@ -191,10 +198,10 @@ pub fn classify_seed_role(script: &str) -> SeedRole {
 ///
 /// A missing or unreadable script is [`SeedRole::Unknown`], never an error:
 /// this runs on the `--dry-run` preview too, where nothing has been staged,
-/// and a launch that truly needs the script is already refused by
-/// [`crate::ensure_hosted_start_script`] with `hosted_start_script_missing`.
+/// and a launch that truly needs the script is already refused by the
+/// provider's own preflight with `hosted_start_script_missing`.
 pub fn seed_role_for_checkout(checkout: &Path) -> SeedRole {
-    std::fs::read_to_string(checkout.join(crate::HOSTED_START_SCRIPT))
+    std::fs::read_to_string(checkout.join(HOSTED_START_SCRIPT))
         .map_or(SeedRole::Unknown, |script| classify_seed_role(&script))
 }
 

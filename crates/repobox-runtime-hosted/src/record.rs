@@ -12,7 +12,18 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::lock::CheckoutLockRef;
-use crate::sidecar::{IDLE_TIMEOUT_SECONDS, TTL_SECONDS};
+
+/// Wall-clock TTL handed to the provider at create, in seconds.
+///
+/// Modal's `Sandbox.create(timeout=…)`; moved here from the Modal sidecar
+/// because the record's `expires_at` and `ttl_seconds` must describe the same
+/// TTL and both are written here. PR2 makes it a per-provider value.
+pub const TTL_SECONDS: u64 = 21_600;
+/// Idle timeout handed to the provider at create, in seconds.
+pub const IDLE_TIMEOUT_SECONDS: u64 = 7_200;
+
+/// The provider segment [`record_dir`] is called with for Modal records.
+pub const PROVIDER_MODAL: &str = "modal";
 
 /// `expires_at` and `ttl_seconds` must describe the same TTL as the one handed
 /// to `Sandbox.create`, so both derive from `TTL_SECONDS` rather than restating
@@ -62,7 +73,13 @@ pub struct HostedRecord {
 }
 
 impl HostedRecord {
-    pub fn reservation(name: impl Into<String>, workspace_id: Uuid, environment: &str) -> Self {
+    /// A reservation record for `provider`, before any sandbox id exists.
+    pub fn reservation_for(
+        provider: &str,
+        name: impl Into<String>,
+        workspace_id: Uuid,
+        environment: &str,
+    ) -> Self {
         let launched_at = Utc::now();
         Self {
             schema_version: 1,
@@ -75,12 +92,22 @@ impl HostedRecord {
             expires_at: launched_at + Duration::seconds(TTL_SECONDS_SIGNED),
             ttl_seconds: TTL_SECONDS,
             idle_timeout_seconds: IDLE_TIMEOUT_SECONDS,
-            provider: "modal".to_owned(),
+            provider: provider.to_owned(),
             tunnels: BTreeMap::new(),
             ready_at: None,
             db_mode: None,
             checkout_lock: None,
         }
+    }
+
+    /// [`reservation_for`] with Modal's provider name.
+    ///
+    /// Kept so `stack.rs` compiles unchanged through PR1's pure move; PR2
+    /// converts its one call site and deletes it.
+    ///
+    /// [`reservation_for`]: HostedRecord::reservation_for
+    pub fn reservation(name: impl Into<String>, workspace_id: Uuid, environment: &str) -> Self {
+        Self::reservation_for(PROVIDER_MODAL, name, workspace_id, environment)
     }
 
     /// The `:8080` nginx gateway tunnel, https and query-free, once created.
@@ -94,19 +121,28 @@ impl HostedRecord {
     }
 }
 
-pub fn record_dir(paths: &RepoboxPaths, workspace_id: Uuid, environment: &str) -> PathBuf {
+/// `{workspace_state}/hosted/<provider>` — one directory per provider, so a
+/// record written by one runtime is never read as another's.
+pub fn record_dir(
+    paths: &RepoboxPaths,
+    provider: &str,
+    workspace_id: Uuid,
+    environment: &str,
+) -> PathBuf {
     paths
         .workspace_state(workspace_id, environment)
-        .join("hosted/modal")
+        .join("hosted")
+        .join(provider)
 }
 
 pub fn record_path(
     paths: &RepoboxPaths,
+    provider: &str,
     workspace_id: Uuid,
     environment: &str,
     launch_id: &str,
 ) -> PathBuf {
-    record_dir(paths, workspace_id, environment).join(format!("{launch_id}.json"))
+    record_dir(paths, provider, workspace_id, environment).join(format!("{launch_id}.json"))
 }
 
 pub fn write_hosted_record(path: &Path, record: &HostedRecord) -> Result<()> {
@@ -156,10 +192,11 @@ pub fn delete_hosted_record(path: &Path) -> Result<()> {
 
 pub fn list_hosted_records(
     paths: &RepoboxPaths,
+    provider: &str,
     workspace_id: Uuid,
     environment: &str,
 ) -> Result<Vec<(String, PathBuf, HostedRecord)>> {
-    let entries = match fs::read_dir(record_dir(paths, workspace_id, environment)) {
+    let entries = match fs::read_dir(record_dir(paths, provider, workspace_id, environment)) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(record_io(error)),
@@ -214,11 +251,11 @@ pub struct HostedRecordFile {
 /// that launch while keeping an orphan only defers it to the next pass; for the
 /// TTL reap, an empty-looking tree would report a clean machine it never
 /// inspected.
-pub fn walk_hosted_records(paths: &RepoboxPaths) -> Option<Vec<HostedRecordFile>> {
+pub fn walk_hosted_records(paths: &RepoboxPaths, provider: &str) -> Option<Vec<HostedRecordFile>> {
     let mut found = Vec::new();
     for workspace in subdirectories(&paths.state_dir.join("workspaces"))? {
         for environment in subdirectories(&workspace)? {
-            collect_record_files(&environment.join("hosted/modal"), &mut found)?;
+            collect_record_files(&environment.join("hosted").join(provider), &mut found)?;
         }
     }
     Some(found)
@@ -229,9 +266,9 @@ pub fn walk_hosted_records(paths: &RepoboxPaths) -> Option<Vec<HostedRecordFile>
 /// The ownership question the secret sweep asks, answered from the one walk
 /// above so the sweep and the TTL reap can never disagree about which launches
 /// this machine has records for.
-pub fn recorded_launch_ids(paths: &RepoboxPaths) -> Option<HashSet<String>> {
+pub fn recorded_launch_ids(paths: &RepoboxPaths, provider: &str) -> Option<HashSet<String>> {
     Some(
-        walk_hosted_records(paths)?
+        walk_hosted_records(paths, provider)?
             .into_iter()
             .map(|record| record.launch_id)
             .collect(),
