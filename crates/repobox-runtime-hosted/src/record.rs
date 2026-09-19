@@ -17,13 +17,11 @@ use crate::lock::CheckoutLockRef;
 ///
 /// Modal's `Sandbox.create(timeout=…)`; moved here from the Modal sidecar
 /// because the record's `expires_at` and `ttl_seconds` must describe the same
-/// TTL and both are written here. PR2 makes it a per-provider value.
+/// TTL and both are written here. A provider whose control plane takes a
+/// different TTL overrides both on the record it writes.
 pub const TTL_SECONDS: u64 = 21_600;
 /// Idle timeout handed to the provider at create, in seconds.
 pub const IDLE_TIMEOUT_SECONDS: u64 = 7_200;
-
-/// The provider segment [`record_dir`] is called with for Modal records.
-pub const PROVIDER_MODAL: &str = "modal";
 
 /// `expires_at` and `ttl_seconds` must describe the same TTL as the one handed
 /// to `Sandbox.create`, so both derive from `TTL_SECONDS` rather than restating
@@ -100,16 +98,6 @@ impl HostedRecord {
         }
     }
 
-    /// [`reservation_for`] with Modal's provider name.
-    ///
-    /// Kept so `stack.rs` compiles unchanged through PR1's pure move; PR2
-    /// converts its one call site and deletes it.
-    ///
-    /// [`reservation_for`]: HostedRecord::reservation_for
-    pub fn reservation(name: impl Into<String>, workspace_id: Uuid, environment: &str) -> Self {
-        Self::reservation_for(PROVIDER_MODAL, name, workspace_id, environment)
-    }
-
     /// The `:8080` nginx gateway tunnel, https and query-free, once created.
     pub fn gateway_url(&self) -> Option<&str> {
         self.tunnels.get("8080").map(String::as_str)
@@ -133,6 +121,63 @@ pub fn record_dir(
         .workspace_state(workspace_id, environment)
         .join("hosted")
         .join(provider)
+}
+
+/// The provider directories this environment's `hosted/` tree holds, sorted.
+///
+/// Read off the filesystem rather than from a fixed list of compiled
+/// providers: a record written by a future provider must still be *visible* to
+/// status, url and prune on a build that has no driver for it, because it
+/// still describes a sandbox somebody is paying for.
+fn record_providers(
+    paths: &RepoboxPaths,
+    workspace_id: Uuid,
+    environment: &str,
+) -> Result<Vec<String>> {
+    let root = paths
+        .workspace_state(workspace_id, environment)
+        .join("hosted");
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(record_io(error)),
+    };
+    let mut providers = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(record_io)?;
+        if entry.file_type().map_err(record_io)?.is_dir()
+            && let Some(name) = entry.file_name().to_str()
+        {
+            providers.push(name.to_owned());
+        }
+    }
+    providers.sort();
+    Ok(providers)
+}
+
+/// Every hosted record this workspace and environment holds, across every
+/// provider, newest launch first.
+///
+/// This is the discovery half of the runtime seam: asking one provider's
+/// runtime for its records answers only about that provider, which is how a
+/// second runtime's live sandbox would become invisible to `status`, `url` and
+/// `down`. An unreadable directory is an error and classifies nothing (ADR
+/// 0001 §9's fail-closed rule); it never reads as "no records here".
+pub fn list_records(
+    paths: &RepoboxPaths,
+    workspace_id: Uuid,
+    environment: &str,
+) -> Result<Vec<HostedRecord>> {
+    let mut records = Vec::new();
+    for provider in record_providers(paths, workspace_id, environment)? {
+        records.extend(
+            list_hosted_records(paths, &provider, workspace_id, environment)?
+                .into_iter()
+                .map(|(_, _, record)| record),
+        );
+    }
+    records.sort_by_key(|record| std::cmp::Reverse(record.launched_at));
+    Ok(records)
 }
 
 pub fn record_path(
@@ -243,7 +288,7 @@ pub struct HostedRecordFile {
 /// wrong scope for a cleanup pass: the hosted state tree is shared by every
 /// workspace and every checkout, so a pass that only knows its own
 /// environment's records cannot tell another launch's live artifact from
-/// debris. This walks `workspaces/<id>/<environment>/hosted/modal` instead.
+/// debris. This walks `workspaces/<id>/<environment>/hosted/<provider>` instead.
 ///
 /// `None` means the tree could not be enumerated, and a caller deciding what
 /// to delete must then delete nothing: an unreadable directory is not an empty
@@ -335,7 +380,7 @@ pub fn host_id() -> String {
 fn record_io(error: io::Error) -> RepoboxError {
     if error.kind() == io::ErrorKind::PermissionDenied {
         StackErrorCode::HostedRecordPermission.error(format!(
-            "could not write the hosted Modal record with mode 0600: {error}"
+            "could not write the hosted launch record with mode 0600: {error}"
         ))
     } else {
         error.into()

@@ -777,8 +777,12 @@ mod tests {
     }
 
     fn seed_record(paths: &RepoboxPaths, launch_id: &str, expires_in: Duration) -> HostedRecord {
-        let mut record =
-            HostedRecord::reservation(format!("rbx-{launch_id}"), workspace(), ENVIRONMENT);
+        let mut record = HostedRecord::reservation_for(
+            PROVIDER,
+            format!("rbx-{launch_id}"),
+            workspace(),
+            ENVIRONMENT,
+        );
         record.sandbox_id = Some(format!("sb-{launch_id}"));
         record.expires_at = Utc::now() + expires_in;
         write_hosted_record(
@@ -1195,7 +1199,7 @@ mod tests {
         let checkout = directory.path().join("checkout");
         fs::create_dir_all(&checkout).unwrap();
         let lock = CheckoutLock::acquire(&paths, &checkout, ENVIRONMENT).expect("lock");
-        let mut record = HostedRecord::reservation("rbx-x", workspace(), ENVIRONMENT);
+        let mut record = HostedRecord::reservation_for(PROVIDER, "rbx-x", workspace(), ENVIRONMENT);
         record.expires_at = Utc::now() - Duration::hours(1);
         record.checkout_lock = Some(lock.identity());
         lock.retain();

@@ -20,7 +20,7 @@ use repobox_runtime_hosted::reap::{TerminateFailure, TerminateProof, TerminateRe
 use repobox_runtime_hosted::secrets::HostedSecretFile;
 use repobox_runtime_hosted::{lock, reap, record};
 
-use lock::{CheckoutLock, CheckoutLockRelease};
+use lock::CheckoutLock;
 use reap::release_recorded_lock;
 use record::{delete_hosted_record, list_hosted_records};
 use sidecar::{
@@ -36,7 +36,7 @@ pub const PROVIDER: &str = "modal";
 // name" would stop being an invariant the moment a second producer could call
 // it. `HostedSecretFile::write` is the only way in, and `compose_sandbox_env`
 // is the only producer of what it writes.
-pub use exec::{HOSTED_EXEC_WORKDIR, HostedExec};
+pub use exec::HOSTED_EXEC_WORKDIR;
 pub use logs::hosted_log_unavailable;
 pub use repobox_runtime_hosted::lock::{
     CheckoutLock as HostedCheckoutLock, CheckoutLockOwner as HostedCheckoutLockOwner,
@@ -59,6 +59,10 @@ pub use repobox_runtime_hosted::reap::{
 };
 pub use repobox_runtime_hosted::record::{
     HostedRecord, mark_hosted_record_ready, write_hosted_record,
+};
+pub use repobox_runtime_hosted::runtime::{
+    HostedExec, HostedRuntime, HostedRuntimeRegistry, LogSink as HostedLogSink, Termination,
+    UnreapedSandbox,
 };
 pub use repobox_runtime_hosted::secrets::{
     SECRET_ALLOWLIST, SECRET_FILE_ENV, compose_sandbox_env, hosted_frontend_root,
@@ -195,25 +199,6 @@ pub struct HostedLaunch {
     pub cache_hit: bool,
     pub db_mode: String,
     pub stack: String,
-}
-
-/// A hosted record cleared by `stack down --force` without proof the sandbox died.
-pub struct UnreapedSandbox {
-    pub launch_id: String,
-    pub sandbox_id: Option<String>,
-    pub sandbox_name: String,
-    pub reason: String,
-}
-
-/// Outcome of a hosted teardown: what was proven gone, and what was only forgotten.
-pub struct HostedTermination {
-    pub deleted: Vec<String>,
-    pub unreaped: Vec<UnreapedSandbox>,
-    pub lock_released: bool,
-    /// Why the checkout lock was or was not removed. `lock_released` is the
-    /// boolean shorthand; this says which of the four not-removed cases it was,
-    /// which is what an agent's next move depends on.
-    pub lock_release: CheckoutLockRelease,
 }
 
 impl ModalRuntime {
@@ -478,7 +463,7 @@ impl ModalRuntime {
     /// `force`, the local record and the lock are cleared anyway and the
     /// still-unproven sandbox is reported to the caller so the operator learns
     /// it may keep billing until its TTL.
-    pub async fn terminate_records(&self, force: bool) -> Result<HostedTermination> {
+    pub async fn terminate_records(&self, force: bool) -> Result<Termination> {
         let mut deleted = Vec::new();
         let mut unreaped = Vec::new();
         for (launch_id, path, record) in
@@ -509,22 +494,13 @@ impl ModalRuntime {
                 }
             }
         }
-        // Checkout-scoped lock, environment-scoped records: only the
-        // environment that took the lock out may release it, or a teardown of
-        // an unrelated environment would free a live launch's checkout and let
-        // a second `stack up` bill a second sandbox (ADR 0001:413).
-        let lock_release = CheckoutLock::release_checkout_owned_by(
-            &self.paths,
-            &self.checkout,
-            &self.environment,
-            force,
-        )?;
-        Ok(HostedTermination {
-            deleted,
-            unreaped,
-            lock_released: lock_release.removed(),
-            lock_release,
-        })
+        // The checkout lock is not released here. It is checkout-scoped and
+        // provider-free, so `stack down` releases it once after every provider
+        // that held a record has been torn down; releasing it per provider
+        // would have the second teardown report `absent` for a lock the first
+        // had just cleared. An unproven terminate returns above and keeps it,
+        // which is the whole point of that refusal.
+        Ok(Termination { deleted, unreaped })
     }
 
     /// Best-effort terminate by the recorded sandbox id. `Err` carries a bounded,
@@ -552,8 +528,12 @@ impl ModalRuntime {
     ) -> Result<HostedLaunch> {
         let launch_id = Uuid::new_v4().to_string();
         let sandbox_name = format!("rbx-{launch_id}");
-        let mut record =
-            HostedRecord::reservation(&sandbox_name, self.workspace_id, &self.environment);
+        let mut record = HostedRecord::reservation_for(
+            PROVIDER,
+            &sandbox_name,
+            self.workspace_id,
+            &self.environment,
+        );
         // Stamped on the *reservation*, before create is called: a launch that
         // dies mid-create leaves the record behind by design (ADR 0001 §8), and
         // that record is the only handle a later `stack prune` has on the lock
@@ -949,6 +929,54 @@ impl RuntimeDriver for ModalRuntime {
     }
 }
 
+/// Modal's half of the runtime-selection seam.
+///
+/// Every method here already existed as an inherent `ModalRuntime` method and
+/// keeps its behaviour; the trait only makes them reachable through the record
+/// that named this provider. `launch` is not among them — Modal bakes an image
+/// and a synced-worktree provider does not, so §2.2 keeps launch off the trait
+/// rather than making one of them lie about what it did.
+#[async_trait(?Send)]
+impl HostedRuntime for ModalRuntime {
+    fn provider(&self) -> &'static str {
+        PROVIDER
+    }
+
+    fn records(&self) -> Result<Vec<HostedRecord>> {
+        Self::records(self)
+    }
+
+    async fn terminate_records(&self, force: bool) -> Result<Termination> {
+        Self::terminate_records(self, force).await
+    }
+
+    async fn observe_sandbox_liveness_for_status(&self, record: &HostedRecord) -> Liveness {
+        Self::observe_sandbox_liveness_for_status(self, record).await
+    }
+
+    async fn stream_hosted_logs<'a>(
+        &'a self,
+        record: &'a HostedRecord,
+        source: &'a str,
+        tail: usize,
+        follow: bool,
+        interrupt: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>,
+        on_line: HostedLogSink<'a>,
+    ) -> Result<HostedLogOutcome> {
+        Self::stream_hosted_logs(self, record, source, tail, follow, interrupt, on_line).await
+    }
+
+    async fn exec<'a>(
+        &'a self,
+        record: &'a HostedRecord,
+        sandbox_id: &'a str,
+        argv: &'a [String],
+        sink: HostedStreamSink<'a>,
+    ) -> Result<HostedExec> {
+        self.exec_in_sandbox(record, sandbox_id, argv, sink).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1045,7 +1073,12 @@ mod tests {
 
     #[test]
     fn persist_create_tunnels_keeps_https_8080_and_9000_only() {
-        let mut record = HostedRecord::reservation("rbx-test", Uuid::nil(), "feature/modal");
+        let mut record = HostedRecord::reservation_for(
+            crate::PROVIDER,
+            "rbx-test",
+            Uuid::nil(),
+            "feature/modal",
+        );
         persist_create_tunnels(
             &mut record,
             &serde_json::json!({

@@ -247,8 +247,12 @@ impl Fixture {
     /// Seed one launch record, dated relative to now.
     fn seed(&self, launch_id: &str, expires_in: Duration) -> PathBuf {
         let workspace_id = Uuid::parse_str(WORKSPACE_ID).unwrap();
-        let mut record =
-            HostedRecord::reservation(format!("rbx-{launch_id}"), workspace_id, ENVIRONMENT);
+        let mut record = HostedRecord::reservation_for(
+            repobox_runtime_modal::PROVIDER,
+            format!("rbx-{launch_id}"),
+            workspace_id,
+            ENVIRONMENT,
+        );
         record.sandbox_id = Some("sb-proven".to_owned());
         record.expires_at = Utc::now() + expires_in;
         let path = record_path(&self.paths(), workspace_id, ENVIRONMENT, launch_id);

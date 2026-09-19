@@ -106,7 +106,7 @@ pub fn compose_sandbox_env(
     for name in control.keys() {
         if !is_supervisor_control(name) {
             return Err(StackErrorCode::HostedSecretNotAllowlisted.error(format!(
-                "hosted Modal supervisor variable `{name}` is not a launcher-owned control name"
+                "hosted supervisor variable `{name}` is not a launcher-owned control name"
             )));
         }
     }
@@ -125,7 +125,7 @@ pub fn ensure_from_dict_keys(secrets: &BTreeMap<String, String>) -> Result<()> {
             name == "DATABASE_URL" || is_allowlisted(name) || is_supervisor_control(name);
         if is_denied_secret(name) || !accepted {
             return Err(StackErrorCode::HostedSecretNotAllowlisted.error(format!(
-                "hosted Modal secret `{name}` is not allowlisted for sandbox injection"
+                "hosted secret `{name}` is not allowlisted for sandbox injection"
             )));
         }
     }
@@ -491,7 +491,7 @@ fn secret_file_name(launch_id: &str) -> Result<String> {
 fn secret_file_io(error: std::io::Error) -> RepoboxError {
     if error.kind() == std::io::ErrorKind::PermissionDenied {
         StackErrorCode::HostedRecordPermission.error(format!(
-            "could not write the hosted Modal secret file with mode 0600: {error}"
+            "could not write the hosted secret file with mode 0600: {error}"
         ))
     } else {
         error.into()
@@ -858,7 +858,12 @@ mod tests {
     /// Give `launch_id` the hosted record a live launch writes before its
     /// bundle, in `workspace`'s own state directory.
     fn record_launch(paths: &RepoboxPaths, workspace: Uuid, environment: &str, launch_id: &str) {
-        let record = HostedRecord::reservation(format!("rbx-{launch_id}"), workspace, environment);
+        let record = HostedRecord::reservation_for(
+            PROVIDER,
+            format!("rbx-{launch_id}"),
+            workspace,
+            environment,
+        );
         write_hosted_record(
             &record_path(paths, workspace, environment, launch_id),
             &record,

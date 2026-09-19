@@ -694,9 +694,7 @@ print(json.dumps({{"ok": True, "verb": verb, "sandbox_id": "sb-stub", "sandbox_n
 /// never-unlinked `<lock>.guard` sibling, and counting it as a held lock would
 /// make every "the lock was released" assertion below silently false.
 fn hosted_lock_files(repository: &Path) -> Vec<PathBuf> {
-    let locks = isolated_paths(repository)
-        .state_dir
-        .join("hosted/modal/locks");
+    let locks = isolated_paths(repository).state_dir.join("hosted/locks");
     let Ok(entries) = fs::read_dir(&locks) else {
         return Vec::new();
     };
