@@ -46,6 +46,7 @@ pub enum StackErrorCode {
     ImageDigestUnresolved,
     ImageRegistryUnauthenticated,
     ImageBuildArgMismatch,
+    DaytonaApiKeyMissing,
     HostedRuntimeRequired,
     HostedRuntimeUnknown,
     HostedRuntimeConflict,
@@ -59,9 +60,13 @@ pub enum StackErrorCode {
     HostedSecretNotAllowlisted,
     HostedNpmrcLiteralCredential,
     HostedStartScriptMissing,
+    HostedSnapshotMissing,
+    HostedSnapshotInactive,
+    HostedQuotaExhausted,
     HostedNotReadyTimeout,
     HostedSandboxExited,
     HostedSandboxAbsent,
+    HostedSandboxStopped,
     HostedLogSourceUnknown,
     HostedLogUnavailable,
     HostedOperationUnsupported,
@@ -119,6 +124,7 @@ impl StackErrorCode {
         Self::ImageDigestUnresolved,
         Self::ImageRegistryUnauthenticated,
         Self::ImageBuildArgMismatch,
+        Self::DaytonaApiKeyMissing,
         Self::HostedRuntimeRequired,
         Self::HostedRuntimeUnknown,
         Self::HostedRuntimeConflict,
@@ -132,9 +138,13 @@ impl StackErrorCode {
         Self::HostedSecretNotAllowlisted,
         Self::HostedNpmrcLiteralCredential,
         Self::HostedStartScriptMissing,
+        Self::HostedSnapshotMissing,
+        Self::HostedSnapshotInactive,
+        Self::HostedQuotaExhausted,
         Self::HostedNotReadyTimeout,
         Self::HostedSandboxExited,
         Self::HostedSandboxAbsent,
+        Self::HostedSandboxStopped,
         Self::HostedLogSourceUnknown,
         Self::HostedLogUnavailable,
         Self::HostedOperationUnsupported,
@@ -192,6 +202,7 @@ impl StackErrorCode {
             Self::ImageDigestUnresolved => "image_digest_unresolved",
             Self::ImageRegistryUnauthenticated => "image_registry_unauthenticated",
             Self::ImageBuildArgMismatch => "image_build_arg_mismatch",
+            Self::DaytonaApiKeyMissing => "daytona_api_key_missing",
             Self::HostedRuntimeRequired => "hosted_runtime_required",
             Self::HostedRuntimeUnknown => "hosted_runtime_unknown",
             Self::HostedRuntimeConflict => "hosted_runtime_conflict",
@@ -207,6 +218,10 @@ impl StackErrorCode {
             Self::HostedSecretNotAllowlisted => "hosted_secret_not_allowlisted",
             Self::HostedNpmrcLiteralCredential => "hosted_npmrc_literal_credential",
             Self::HostedStartScriptMissing => "hosted_start_script_missing",
+            Self::HostedSnapshotMissing => "hosted_snapshot_missing",
+            Self::HostedSnapshotInactive => "hosted_snapshot_inactive",
+            Self::HostedQuotaExhausted => "hosted_quota_exhausted",
+            Self::HostedSandboxStopped => "hosted_sandbox_stopped",
             Self::HostedNotReadyTimeout => "hosted_not_ready_timeout",
             Self::HostedSandboxExited => "hosted_sandbox_exited",
             Self::HostedSandboxAbsent => "hosted_sandbox_absent",
@@ -261,6 +276,10 @@ impl StackErrorCode {
             | Self::HostedSecretNotAllowlisted
             | Self::HostedNpmrcLiteralCredential
             | Self::HostedStartScriptMissing
+            | Self::DaytonaApiKeyMissing
+            | Self::HostedSnapshotMissing
+            | Self::HostedSnapshotInactive
+            | Self::HostedQuotaExhausted
             | Self::HostedTerminateUnproven
             | Self::HostedRestartUnsupported
             | Self::HostedBranchUnsupported
@@ -291,6 +310,7 @@ impl StackErrorCode {
             | Self::HostedNotReadyTimeout
             | Self::HostedSandboxExited
             | Self::HostedSandboxAbsent
+            | Self::HostedSandboxStopped
             | Self::HostedLogUnavailable
             | Self::LocalStateNotReady => ErrorKind::Runtime,
             Self::SecretSourceUnauthorized | Self::ImageRegistryUnauthenticated => {
@@ -423,6 +443,9 @@ impl StackErrorCode {
             Self::ImageBuildArgMismatch => {
                 "Rebuild and republish the image with the current build arguments, or select a digest whose baked `Config.Env` / `org.repobox.build_arg.*` values match."
             }
+            Self::DaytonaApiKeyMissing => {
+                "Export `DAYTONA_API_KEY` in the environment that runs repobox (it is never injected into the sandbox and is never read from a `.env` file), then retry `repobox stack up --runtime daytona`."
+            }
             Self::HostedRuntimeRequired => {
                 "Pass `--runtime modal` to select the whole-stack Modal runtime, or drop `--hosted BINDING` until railway hosted bindings ship."
             }
@@ -461,6 +484,18 @@ impl StackErrorCode {
             }
             Self::HostedStartScriptMissing => {
                 "Add `scripts/modal_neura_start.sh` to the checkout (platform artifact), then retry `repobox stack up --hosted modal`."
+            }
+            Self::HostedSnapshotMissing => {
+                "Run `repobox stack status --json` to see the snapshot this workspace resolves to, build it with the Daytona snapshot tooling, then retry the launch."
+            }
+            Self::HostedSnapshotInactive => {
+                "Re-activate the snapshot this message names in the Daytona dashboard and retry the launch; the snapshot's contents are intact and do not need rebuilding."
+            }
+            Self::HostedQuotaExhausted => {
+                "Run `repobox stack down --delete` on a workspace you are finished with to free the CPU, memory, or disk this message names, or ask Daytona support to raise the per-sandbox cap it names, then retry."
+            }
+            Self::HostedSandboxStopped => {
+                "Run `repobox stack up --runtime daytona` to resume the stopped sandbox this workspace recorded, or `repobox stack down --delete` to remove it; a stopped sandbox still costs disk."
             }
             Self::HostedSidecarFailed => {
                 "Read the redacted sidecar stderr in the message, fix the reported Modal failure, then retry `repobox stack up --hosted modal`; run `repobox stack down --force` first if a hosted record was left behind."

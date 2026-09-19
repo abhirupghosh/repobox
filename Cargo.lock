@@ -2922,6 +2922,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "repobox-runtime-daytona"
+version = "0.3.1"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "repobox-core",
+ "repobox-runtime-hosted",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "repobox-runtime-hosted"
 version = "0.3.1"
 dependencies = [
