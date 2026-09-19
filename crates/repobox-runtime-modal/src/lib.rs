@@ -68,6 +68,9 @@ pub use repobox_runtime_hosted::secrets::{
     SECRET_ALLOWLIST, SECRET_FILE_ENV, compose_sandbox_env, hosted_frontend_root,
     insert_database_url, overlay_secret_allowlist, refuse_frontend_npmrc, refuse_npmrc_tree,
 };
+pub use repobox_runtime_hosted::selection::{
+    HOSTED_RUNTIME_ALIAS_MODAL, RuntimeResolution, resolve_runtime,
+};
 pub use repobox_runtime_hosted::supervisor::{
     DevLoginSecretSource, HOSTED_START_SCRIPT, SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED,
     SUPERVISOR_DB_POSTGRES, SUPERVISOR_DB_XATA, SUPERVISOR_GENERATED_NAMES, SUPERVISOR_STACK_FULL,
@@ -142,34 +145,10 @@ impl TerminateRecorded for ModalTerminator {
     }
 }
 
-/// Exact `--hosted` token reserved as a whole-stack runtime selector.
-pub const HOSTED_RUNTIME_TOKEN_MODAL: &str = "modal";
 const HOSTED_FRONTEND_ROOT_ENV: &str = "NEURA_MODAL_FRONTEND_ROOT";
 /// The bake's stack shape. Same constant the injected `NEURA_SANDBOX_STACK`
 /// carries, so the image and the supervisor can never disagree about it.
 const HOSTED_STACK: &str = SUPERVISOR_STACK_FULL;
-
-/// Reserved runtime selector intercepted after clap parse.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HostedRuntimeSelector {
-    Modal,
-}
-
-/// Strip every exact `modal` token from `--hosted` values.
-pub fn extract_hosted_runtime(
-    hosted: &[String],
-) -> Result<(Option<HostedRuntimeSelector>, Vec<String>)> {
-    let mut selector = None;
-    let mut remaining = Vec::new();
-    for value in hosted {
-        if value == HOSTED_RUNTIME_TOKEN_MODAL {
-            selector = Some(HostedRuntimeSelector::Modal);
-        } else {
-            remaining.push(value.clone());
-        }
-    }
-    Ok((selector, remaining))
-}
 
 pub struct ModalRuntime {
     instance: String,
@@ -980,10 +959,11 @@ impl HostedRuntime for ModalRuntime {
 #[cfg(test)]
 mod tests {
     use super::{
-        HostedRuntimeSelector, Liveness, extract_hosted_runtime, https_without_query,
-        liveness_from_poll, persist_create_tunnels, terminate_response_proves_identity,
+        Liveness, https_without_query, liveness_from_poll, persist_create_tunnels, resolve_runtime,
+        terminate_response_proves_identity,
     };
     use crate::record::HostedRecord;
+    use repobox_core::runtime_selector::RuntimeSelector;
     use repobox_core::stack_errors::StackErrorCode;
     use std::path::Path;
     use uuid::Uuid;
@@ -996,14 +976,14 @@ mod tests {
     }
 
     #[test]
-    fn extract_strips_every_exact_modal_token() {
+    fn the_alias_strips_every_exact_modal_token() {
         let hosted = ["search", "modal", "api", "modal"]
             .into_iter()
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        let (selector, remaining) = extract_hosted_runtime(&hosted).expect("extract");
-        assert_eq!(selector, Some(HostedRuntimeSelector::Modal));
-        assert_eq!(remaining, ["search", "api"]);
+        let resolved = resolve_runtime(None, &hosted, None).expect("resolve");
+        assert_eq!(resolved.runtime, RuntimeSelector::Modal);
+        assert_eq!(resolved.remaining_hosted, ["search", "api"]);
     }
 
     #[test]
@@ -1109,13 +1089,13 @@ mod tests {
     }
 
     #[test]
-    fn extract_leaves_binding_names_when_modal_is_absent() {
+    fn binding_names_survive_when_the_alias_is_absent() {
         let hosted = ["search"]
             .into_iter()
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        let (selector, remaining) = extract_hosted_runtime(&hosted).expect("extract");
-        assert_eq!(selector, None);
-        assert_eq!(remaining, ["search"]);
+        let resolved = resolve_runtime(None, &hosted, None).expect("resolve");
+        assert_eq!(resolved.runtime, RuntimeSelector::Local);
+        assert_eq!(resolved.remaining_hosted, ["search"]);
     }
 }

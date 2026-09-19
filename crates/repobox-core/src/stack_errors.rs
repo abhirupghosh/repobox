@@ -48,6 +48,7 @@ pub enum StackErrorCode {
     ImageBuildArgMismatch,
     HostedRuntimeRequired,
     HostedRuntimeUnknown,
+    HostedRuntimeConflict,
     HostedRuntimeMixedWithBindings,
     HostedRuntimeNameCollidesWithBinding,
     HostedShareUnsupported,
@@ -120,6 +121,7 @@ impl StackErrorCode {
         Self::ImageBuildArgMismatch,
         Self::HostedRuntimeRequired,
         Self::HostedRuntimeUnknown,
+        Self::HostedRuntimeConflict,
         Self::HostedRuntimeMixedWithBindings,
         Self::HostedRuntimeNameCollidesWithBinding,
         Self::HostedShareUnsupported,
@@ -192,6 +194,7 @@ impl StackErrorCode {
             Self::ImageBuildArgMismatch => "image_build_arg_mismatch",
             Self::HostedRuntimeRequired => "hosted_runtime_required",
             Self::HostedRuntimeUnknown => "hosted_runtime_unknown",
+            Self::HostedRuntimeConflict => "hosted_runtime_conflict",
             Self::HostedRuntimeMixedWithBindings => "hosted_runtime_mixed_with_bindings",
             Self::HostedRuntimeNameCollidesWithBinding => {
                 "hosted_runtime_name_collides_with_binding"
@@ -247,6 +250,7 @@ impl StackErrorCode {
             | Self::ImageBuildArgMismatch
             | Self::HostedRuntimeRequired
             | Self::HostedRuntimeUnknown
+            | Self::HostedRuntimeConflict
             | Self::HostedRuntimeMixedWithBindings
             | Self::HostedRuntimeNameCollidesWithBinding
             | Self::HostedShareUnsupported
@@ -420,16 +424,19 @@ impl StackErrorCode {
                 "Rebuild and republish the image with the current build arguments, or select a digest whose baked `Config.Env` / `org.repobox.build_arg.*` values match."
             }
             Self::HostedRuntimeRequired => {
-                "Pass `--hosted modal` to select the whole-stack Modal runtime, or drop `--hosted BINDING` until railway hosted bindings ship."
+                "Pass `--runtime modal` to select the whole-stack Modal runtime, or drop `--hosted BINDING` until railway hosted bindings ship."
             }
             Self::HostedRuntimeUnknown => {
                 "Upgrade repobox to a build that drives the provider named in this message; the sandbox may still exist and bill, so remove it in that provider's dashboard if no upgrade is available."
             }
+            Self::HostedRuntimeConflict => {
+                "Name one runtime: use `--runtime daytona` or `--runtime modal`, and drop the other selector."
+            }
             Self::HostedRuntimeMixedWithBindings => {
-                "Use `--hosted modal` alone; leftover `--hosted BINDING` cannot share a Modal sandbox."
+                "Use `--runtime modal` alone; leftover `--hosted BINDING` cannot share one whole-stack sandbox."
             }
             Self::HostedRuntimeNameCollidesWithBinding => {
-                "Rename the workspace binding named `modal`, or drop `--hosted modal`."
+                "Rename the workspace binding this message names, or drop the `--runtime` selector of that name."
             }
             Self::HostedShareUnsupported => {
                 "Drop `--share`; Modal already publishes encrypted tunnels."
@@ -471,10 +478,10 @@ impl StackErrorCode {
                 "Re-run with `--local postgres` for in-sandbox Postgres; `--branch postgres` under `--hosted modal` needs host Xata provisioning that is not wired yet."
             }
             Self::HostedStackActive => {
-                "Run `repobox stack down` to terminate the hosted Modal sandbox recorded for this environment before starting a local stack for it, adding `--force` if the teardown cannot prove the sandbox is gone."
+                "Run `repobox stack down` to terminate the hosted sandbox recorded for this environment before starting another stack for it, adding `--force` if the teardown cannot prove the sandbox is gone."
             }
             Self::LocalStackActive => {
-                "Run `repobox stack down` to stop the local stack for this environment before launching a hosted Modal sandbox for it."
+                "Run `repobox stack down` to stop the local stack for this environment before launching a hosted sandbox for it."
             }
             Self::HostedNotReadyTimeout => {
                 "Read `repobox stack logs --json` for the sandbox supervisor log, re-probe with `repobox stack status --json`, whose `liveness` says whether the sandbox is still running, then run `repobox stack down` to terminate the sandbox this launch left recorded."

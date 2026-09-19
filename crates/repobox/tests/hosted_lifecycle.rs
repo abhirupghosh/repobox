@@ -371,7 +371,7 @@ esac
             // 45-minute cold-boot budget.
             .env("REPOBOX_HOSTED_READY_TIMEOUT_SECONDS", "1")
             .env("REPOBOX_HOSTED_READY_INTERVAL_MILLIS", "50")
-            .args(["stack", "up", "--hosted", "modal", "--local", "postgres"])
+            .args(["stack", "up", "--runtime", "modal", "--local", "postgres"])
             .args(extra);
         for (name, value) in envs {
             command.env(name, value);

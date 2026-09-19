@@ -4,6 +4,7 @@ use std::fs;
 use std::future::Future;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use repobox_core::identity::{namespace_prefix, provider_branch_name, validate_environment_name};
@@ -13,6 +14,7 @@ use repobox_core::paths::RepoboxPaths;
 use repobox_core::provider::{DatabaseProvider, ObservedBranch};
 use repobox_core::redaction::SecretRedactor;
 use repobox_core::runtime::RuntimeDriver;
+use repobox_core::runtime_selector::RuntimeSelector;
 use repobox_core::stack::{
     BindingHealth, BindingKind, BindingMode, EnvAssignment, EnvLayer, GuardApplication, GuardCode,
     HostedReadiness, HostedRuntimeInfo, IsolationPlan, ModeSource, StackBinding, StackList,
@@ -31,15 +33,16 @@ use repobox_runtime_compose::{
 };
 use repobox_runtime_hosted::lock::CheckoutLock as HostedCheckoutLock;
 use repobox_runtime_hosted::runtime::{HostedRuntimeRegistry, UnreapedSandbox};
+use repobox_runtime_hosted::selection::resolve_runtime;
 use repobox_runtime_modal::{
-    DevLoginSecretSource, GATEWAY_HEALTH_PATH, HostedCheckoutLockRelease, HostedRecord,
-    HostedRuntimeSelector, Liveness, ModalRuntime, ReadinessProbe, ReadyBudget, ReadyLeg,
-    SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES,
-    SUPERVISOR_DB_XATA, SeedRole, SupervisorContract, compose_sandbox_env, extract_hosted_runtime,
-    hosted_frontend_root, hosted_log_path, hosted_log_unavailable, is_supervisor_control,
-    is_supervisor_generated, list_hosted_sandboxes, mark_hosted_record_ready, observe_readiness,
-    plan_hosted_reap, reap_hosted_records, resolve_hosted_log_source, seed_role_for_checkout,
-    supervisor_control_env, sweep_orphaned_hosted_secret_files, wait_until_ready,
+    DevLoginSecretSource, GATEWAY_HEALTH_PATH, HostedCheckoutLockRelease, HostedRecord, Liveness,
+    ModalRuntime, ReadinessProbe, ReadyBudget, ReadyLeg, SUPERVISOR_CONTROL_NAMES,
+    SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES, SUPERVISOR_DB_XATA, SeedRole,
+    SupervisorContract, compose_sandbox_env, hosted_frontend_root, hosted_log_path,
+    hosted_log_unavailable, is_supervisor_control, is_supervisor_generated, list_hosted_sandboxes,
+    mark_hosted_record_ready, observe_readiness, plan_hosted_reap, reap_hosted_records,
+    resolve_hosted_log_source, seed_role_for_checkout, supervisor_control_env,
+    sweep_orphaned_hosted_secret_files, wait_until_ready,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -147,7 +150,7 @@ pub(crate) struct BindingTable {
     reachability: StateReachability,
     guard_outcomes: Vec<GuardOutcome>,
     overridden_guards: Vec<GuardOutcome>,
-    hosted_runtime: Option<HostedRuntimeSelector>,
+    hosted_runtime: Option<RuntimeSelector>,
     /// The observed hosted runtime, once a launch record exists.
     ///
     /// Populated from `HostedLaunch`/`HostedRecord` after a real launch and by
@@ -908,49 +911,103 @@ fn runtime_group_descriptors(
 const HOSTED_MODAL_COMPUTE_WARNING: &str =
     "compute is the Modal sandbox, not this laptop and not live preprod processes";
 
-/// Intercept reserved `--hosted modal` after clap parse and before flag validation.
+/// Resolve `--runtime`, the `--hosted modal` alias and the manifest default
+/// into one runtime, after clap parse and before flag validation.
+///
+/// Every refusal here is argv arithmetic plus the manifest, so it needs no
+/// state and costs nothing: naming two runtimes, mixing a runtime with
+/// leftover `--hosted BINDING`, colliding with a workspace binding of the
+/// runtime's own name, and the share/shared-Postgres postures a cloud sandbox
+/// cannot serve. Only the record-vs-record exclusion (§3.5) happens later,
+/// because only that one has to read the disk.
 pub(crate) fn take_hosted_runtime(
     config: &WorkspaceConfig,
     args: &mut StackUpArgs,
-) -> Result<Option<HostedRuntimeSelector>> {
-    let (selector, remaining) = extract_hosted_runtime(&args.hosted)?;
-    args.hosted = remaining;
-    match selector {
-        Some(HostedRuntimeSelector::Modal) => {
-            if !args.hosted.is_empty() {
-                return Err(
-                    StackErrorCode::HostedRuntimeMixedWithBindings.error(format!(
-                        "`--hosted modal` cannot be combined with leftover `--hosted` binding(s): {}",
-                        args.hosted.join(", ")
-                    )),
-                );
-            }
-            if config.bindings.contains_key("modal") || config.state.contains_key("modal") {
-                return Err(StackErrorCode::HostedRuntimeNameCollidesWithBinding.error(
-                    "workspace binding named `modal` collides with the reserved `--hosted modal` runtime selector",
-                ));
-            }
-            if args.share.is_some() {
-                return Err(StackErrorCode::HostedShareUnsupported.error(
-                    "`--hosted modal` cannot be combined with `--share`; Modal already publishes encrypted tunnels",
-                ));
-            }
-            if postgres_would_be_shared(config, args) {
-                return Err(StackErrorCode::HostedSharedPostgresRefused.error(
-                    "`--hosted modal` refuses shared Postgres (explicit `--shared postgres` or manifest default)",
-                ));
-            }
-            Ok(Some(HostedRuntimeSelector::Modal))
-        }
-        None if !args.hosted.is_empty() => Err(StackErrorCode::HostedRuntimeRequired.error(
-            format!(
-                "`--hosted {}` requires a hosted runtime; pass `--hosted modal` for the whole-stack Modal runtime",
-                args.hosted.join(", ")
-            ),
-        )),
-        None => Ok(None),
+    output: &Output,
+) -> Result<Option<RuntimeSelector>> {
+    let manifest_default = config.runtime.as_ref().map(|runtime| runtime.default);
+    let resolved = resolve_runtime(args.runtime, &args.hosted, manifest_default)?;
+    args.hosted = resolved.remaining_hosted;
+    if resolved.alias_used {
+        report_hosted_runtime_alias_deprecation(output);
     }
+    let selection = resolved.runtime.hosted();
+    let Some(hosted) = selection else {
+        if !args.hosted.is_empty() {
+            return Err(StackErrorCode::HostedRuntimeRequired.error(format!(
+                "`--hosted {}` requires a hosted runtime; pass `--runtime modal` for the whole-stack Modal runtime",
+                args.hosted.join(", ")
+            )));
+        }
+        return Ok(selection);
+    };
+    let name = hosted.as_str();
+    if !args.hosted.is_empty() {
+        return Err(StackErrorCode::HostedRuntimeMixedWithBindings.error(format!(
+            "`--runtime {name}` cannot be combined with leftover `--hosted` binding(s): {}; one sandbox per stack cannot be shared with a binding",
+            args.hosted.join(", ")
+        )));
+    }
+    if config.bindings.contains_key(name) || config.state.contains_key(name) {
+        return Err(StackErrorCode::HostedRuntimeNameCollidesWithBinding.error(format!(
+            "workspace binding named `{name}` collides with the `--runtime {name}` whole-stack runtime selector"
+        )));
+    }
+    if args.share.is_some() {
+        return Err(StackErrorCode::HostedShareUnsupported.error(format!(
+            "`--runtime {name}` cannot be combined with `--share`; {} already publishes encrypted tunnels",
+            hosted.display_name()
+        )));
+    }
+    if postgres_would_be_shared(config, args) {
+        return Err(StackErrorCode::HostedSharedPostgresRefused.error(format!(
+            "`--runtime {name}` refuses shared Postgres (explicit `--shared postgres` or manifest default)"
+        )));
+    }
+    // The honest placeholder. `--runtime daytona` is a real grammar this
+    // release parses and validates, and PR5 gives it a driver; until then a
+    // build with no driver must say so rather than fall through to Modal's
+    // launch path or invent a plan for a sandbox nothing can create. It is
+    // refused here, at parse time, so no `--dry-run` ever previews it either.
+    if !HOSTED_RUNTIME_DRIVERS.contains(&name) {
+        return Err(StackErrorCode::HostedRuntimeUnknown.error(format!(
+            "`--runtime {name}` names a hosted runtime this build has no driver for; it drives {}",
+            HOSTED_RUNTIME_DRIVERS.join(", ")
+        )));
+    }
+    Ok(selection)
 }
+
+/// Report `--hosted modal` as deprecated, once per process.
+///
+/// Once, because the alias is a repeatable flag *and* the runtime is resolved
+/// twice on the way to a launch — once to route the command, once to run it —
+/// and a deprecation an agent sees three times for one argv teaches it that
+/// the notice is noise. It is emitted before every refusal this function can
+/// raise, so an operator whose aliased argv is rejected for an unrelated
+/// reason still learns the spelling has moved.
+fn report_hosted_runtime_alias_deprecation(output: &Output) {
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    if REPORTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    output.diagnostic(
+        "hosted_runtime_alias_deprecated",
+        &serde_json::json!({
+            "deprecated": "--hosted modal",
+            "replacement": "--runtime modal",
+            "runtime": RuntimeSelector::Modal.as_str(),
+        }),
+        "`--hosted modal` is deprecated; use `--runtime modal`. Behaviour is unchanged.",
+    );
+}
+
+/// Hosted providers this build can actually drive.
+///
+/// The list a refusal reads from, not a compile-time assumption: PR5 adds
+/// `daytona` here in the same commit that adds `DaytonaRuntime`, so the
+/// grammar and the driver set can never disagree.
+const HOSTED_RUNTIME_DRIVERS: &[&str] = &["modal"];
 
 /// Every hosted record this workspace and environment holds, across providers.
 ///
@@ -1175,7 +1232,7 @@ async fn gate_hosted_readiness(
         return Ok(HostedReadiness::Unknown);
     };
     let budget = ReadyBudget::from_environment();
-    let probe = ReadinessProbe::new(budget.request_timeout)?;
+    let probe = ReadinessProbe::for_provider(budget.request_timeout, RuntimeSelector::Modal)?;
     // A snapshot, because `mark_hosted_record_ready` below takes `&mut
     // launch.record`. Only `sandbox_id` decides a poll, and that is fixed for
     // the life of the launch.
@@ -1602,7 +1659,7 @@ async fn hosted_stack_status(
         environment,
         &ModeSelections::default(),
         true,
-        Some(HostedRuntimeSelector::Modal),
+        Some(RuntimeSelector::Modal),
     )?;
     table.hosted_runtime_observed = Some(hosted_runtime_info_from_record(record, readiness));
     apply_hosted_postgres_mode(&mut table, record.db_mode.as_deref());
@@ -1946,24 +2003,50 @@ fn hosted_db_mode(table: &BindingTable) -> &'static str {
     }
 }
 
-/// Refuse a local `stack up` while a hosted Modal sandbox owns this environment.
+/// Refuse a `stack up` while a hosted sandbox some *other* runtime owns holds
+/// this environment.
 ///
-/// Nothing reaps hosted sandboxes, so without this the two stacks coexist for
-/// one workspace and environment: `stack status` has to pick one to report,
+/// Nothing reaps hosted sandboxes, so without this two stacks coexist for one
+/// workspace and environment: `stack status` has to pick one to report,
 /// `stack down` tears down whichever it finds first, and the sandbox keeps
-/// billing behind a local stack the agent believes is the whole story.
+/// billing behind a stack the agent believes is the whole story. With two
+/// hosted runtimes the rule is one runtime **live** per workspace and
+/// environment, not merely one of local and hosted: a Modal record and a
+/// Daytona launch are as invisible to each other as a Modal record and a local
+/// stack, and it is the same fact from the caller's position, so it is the
+/// same code.
+///
+/// `requested` is the runtime about to launch, `None` for local. A record
+/// naming the runtime being requested is *not* refused here — the checkout
+/// lock governs a second launch onto the same provider, and PR5 makes a
+/// stopped Daytona sandbox a resume rather than a refusal.
 ///
 /// The proof is `hosted_record_for`, not "a record file exists": a reservation
-/// stranded by a failed `create` describes no sandbox, and blocking a local
-/// launch on one would brick the local workflow in a workspace that has no
-/// sandbox and no reaper to clear the record.
-fn refuse_launch_over_hosted_sandbox(context: &WorkspaceContext, environment: &str) -> Result<()> {
-    if hosted_record_for(context, environment)?.is_some() {
-        return Err(StackErrorCode::HostedStackActive.error(format!(
-            "a hosted Modal sandbox is recorded for `{environment}`, so starting a local stack for the same environment would leave two stacks claiming it"
-        )));
+/// stranded by a failed `create` describes no sandbox, and blocking a launch
+/// on one would brick the workflow in a workspace that has no sandbox and no
+/// reaper to clear the record.
+fn refuse_launch_over_hosted_sandbox(
+    context: &WorkspaceContext,
+    environment: &str,
+    requested: Option<RuntimeSelector>,
+) -> Result<()> {
+    let Some(record) = hosted_record_for(context, environment)? else {
+        return Ok(());
+    };
+    // The *recorded* provider, never the requested one: with two hosted
+    // runtimes the fact an operator needs is which control plane holds the
+    // sandbox `repobox stack down` has to reach.
+    let provider = record.provider.clone();
+    if requested.is_some_and(|requested| requested.as_str() == provider) {
+        return Ok(());
     }
-    Ok(())
+    let starting = requested.map_or_else(
+        || "a local stack".to_owned(),
+        |requested| format!("a hosted {} sandbox", requested.display_name()),
+    );
+    Err(StackErrorCode::HostedStackActive.error(format!(
+        "a hosted {provider} sandbox is recorded for `{environment}`, so starting {starting} for the same environment would leave two stacks claiming it; run `repobox stack down --environment {environment}` first"
+    )))
 }
 
 /// Refuse a hosted launch while a live local stack owns this environment.
@@ -1978,6 +2061,7 @@ fn refuse_launch_over_hosted_sandbox(context: &WorkspaceContext, environment: &s
 async fn refuse_launch_over_live_local_stack(
     context: &WorkspaceContext,
     environment: &str,
+    requested: RuntimeSelector,
 ) -> Result<()> {
     let state_path = stack_state_path(context, environment);
     let Some(state) = with_stack_lock(&state_path, || read_stack_state_if_present(&state_path))?
@@ -1986,7 +2070,8 @@ async fn refuse_launch_over_live_local_stack(
     };
     if local_stack_is_running(context, &state).await? {
         return Err(StackErrorCode::LocalStackActive.error(format!(
-            "a local stack is running for `{environment}`, so launching a hosted Modal sandbox for the same environment would leave two stacks claiming it"
+            "a local stack is running for `{environment}`, so launching a hosted {} sandbox for the same environment would leave two stacks claiming it",
+            requested.display_name()
         )));
     }
     Ok(())
@@ -2370,17 +2455,18 @@ fn postgres_would_be_shared(config: &WorkspaceConfig, args: &StackUpArgs) -> boo
 ///
 /// Ids and URLs are JSON `null` and readiness is `not_checked` — a dry-run has
 /// created nothing and probed nothing.
-fn hosted_runtime_info(selector: HostedRuntimeSelector) -> HostedRuntimeInfo {
-    match selector {
-        HostedRuntimeSelector::Modal => HostedRuntimeInfo {
-            driver: "modal".to_owned(),
-            location: "sandbox".to_owned(),
-            sandbox_id: None,
-            sandbox_name: None,
-            gateway_url: None,
-            minio_url: None,
-            readiness: HostedReadiness::NotChecked,
-        },
+fn hosted_runtime_info(selector: RuntimeSelector) -> HostedRuntimeInfo {
+    HostedRuntimeInfo {
+        // The record's `provider` and this plan's `driver` are the same token
+        // by construction, so a plan and the record it becomes can never name
+        // different providers.
+        driver: selector.as_str().to_owned(),
+        location: "sandbox".to_owned(),
+        sandbox_id: None,
+        sandbox_name: None,
+        gateway_url: None,
+        minio_url: None,
+        readiness: HostedReadiness::NotChecked,
     }
 }
 
@@ -3243,7 +3329,7 @@ fn resolve_modes_with_hosted_runtime(
     environment: &str,
     selections: &ModeSelections,
     confirmed: bool,
-    hosted_runtime: Option<HostedRuntimeSelector>,
+    hosted_runtime: Option<RuntimeSelector>,
 ) -> Result<BindingTable> {
     let mut table = resolve_selected_modes(manifest, environment, selections)?;
     apply_hosted_runtime_to_table(manifest, &mut table, hosted_runtime);
@@ -3595,10 +3681,10 @@ fn local_state_compose_environment<'a>(
 fn apply_hosted_runtime_to_table(
     manifest: &WorkspaceConfig,
     table: &mut BindingTable,
-    hosted_runtime: Option<HostedRuntimeSelector>,
+    hosted_runtime: Option<RuntimeSelector>,
 ) {
     table.hosted_runtime = hosted_runtime;
-    if hosted_runtime != Some(HostedRuntimeSelector::Modal) {
+    if hosted_runtime != Some(RuntimeSelector::Modal) {
         return;
     }
     for binding in &mut table.bindings {
@@ -9844,6 +9930,7 @@ pub(crate) async fn plan_stack_up(
         local: Vec::new(),
         shared: Vec::new(),
         branch: Vec::new(),
+        runtime: None,
         hosted: Vec::new(),
         off: Vec::new(),
         image: Vec::new(),
@@ -9904,7 +9991,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
     match command {
         StackCommand::Up(args) => {
             let mut args = args;
-            let hosted_runtime = take_hosted_runtime(&context.config, &mut args)?;
+            let hosted_runtime = take_hosted_runtime(&context.config, &mut args, output)?;
             validate_explicit_mode_flags(&context.config, &args)?;
             // Before the environment is resolved, and so before `--dry-run`
             // returns its plan or either launch path spends anything: a plan
@@ -9929,7 +10016,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 cli.yes,
                 hosted_runtime,
             )?;
-            if hosted_runtime == Some(HostedRuntimeSelector::Modal) {
+            if hosted_runtime == Some(RuntimeSelector::Modal) {
                 refuse_hosted_branch_postgres(&table)?;
             }
             validate_write_escalation_mode(&table, args.write)?;
@@ -9952,7 +10039,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 // sandbox exists — and `repobox stack up --hosted modal
                 // --dry-run --json` is the documented way to look. Carrying
                 // the same warnings the launch carries is the whole point.
-                let hosted_contract = (hosted_runtime == Some(HostedRuntimeSelector::Modal))
+                let hosted_contract = (hosted_runtime == Some(RuntimeSelector::Modal))
                     .then(|| hosted_supervisor_contract(&table));
                 let seed_role = seed_role_for_checkout(&context.workspace_root);
                 if let Some(contract) = &hosted_contract {
@@ -9996,13 +10083,14 @@ pub(crate) async fn dispatch_with_workspace_branch(
             // happen to report. Enforced on the create path only — `--dry-run`
             // creates nothing, and previewing the plan you would get after a
             // teardown is legitimate.
-            if hosted_runtime == Some(HostedRuntimeSelector::Modal) {
-                refuse_launch_over_live_local_stack(&context, &table.environment).await?;
+            if let Some(hosted) = hosted_runtime {
+                refuse_launch_over_live_local_stack(&context, &table.environment, hosted).await?;
+                refuse_launch_over_hosted_sandbox(&context, &table.environment, Some(hosted))?;
                 // `args.detach` is deliberately not forwarded: the sandbox is
                 // already detached, and the readiness gate runs either way.
                 return launch_hosted_modal_stub(output, &context, &table, cancellation).await;
             }
-            refuse_launch_over_hosted_sandbox(&context, &table.environment)?;
+            refuse_launch_over_hosted_sandbox(&context, &table.environment, None)?;
             let state_path = stack_state_path(&context, &table.environment);
             ensure_process_lifecycle_supported()?;
             let _launch_reservation = StackLaunchReservation::acquire(&state_path)?;
@@ -13195,12 +13283,19 @@ services:
         validate_explicit_mode_flags, validate_write_escalation_mode,
     };
     use crate::cli::{EnvironmentSelector, ShareMode, StackUpArgs};
-    use repobox_runtime_modal::{HostedRuntimeSelector, extract_hosted_runtime};
+    use repobox_core::runtime_selector::RuntimeSelector;
+    use repobox_core::workspace::WorkspaceRuntimeConfig;
 
     const WORKSPACE_FIXTURE: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/neura-workspace/repobox.workspace.yml"
     ));
+
+    /// These tests exercise argv arithmetic, not reporting; the alias's
+    /// deprecation notice is pinned end-to-end in `tests/cli.rs` instead.
+    fn quiet_output() -> Output {
+        Output::new(false, crate::cli::ColorChoice::Never)
+    }
 
     fn args() -> StackUpArgs {
         StackUpArgs {
@@ -13208,6 +13303,7 @@ services:
             local: Vec::new(),
             shared: Vec::new(),
             branch: Vec::new(),
+            runtime: None,
             hosted: Vec::new(),
             off: Vec::new(),
             image: Vec::new(),
@@ -15945,26 +16041,92 @@ services:
     }
 
     #[test]
-    fn hosted_modal_token_is_stripped_from_binding_names() {
-        let hosted = ["modal", "search", "modal"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let (selector, remaining) = extract_hosted_runtime(&hosted).expect("extract");
-        assert_eq!(selector, Some(HostedRuntimeSelector::Modal));
-        assert_eq!(remaining, ["search"]);
-    }
-
-    #[test]
-    fn hosted_modal_alone_is_accepted() {
+    fn hosted_modal_alone_is_accepted_and_reports_its_deprecation() {
         let context = workspace();
         let mut args = args();
-        args.hosted.push("modal".to_owned());
+        args.hosted = vec!["modal".to_owned(), "modal".to_owned()];
         args.local.push("postgres".to_owned());
-        let selector = take_hosted_runtime(&context.config, &mut args).expect("hosted modal");
-        assert_eq!(selector, Some(HostedRuntimeSelector::Modal));
+        let selection =
+            take_hosted_runtime(&context.config, &mut args, &quiet_output()).expect("hosted modal");
+        assert_eq!(selection, Some(RuntimeSelector::Modal));
         assert!(args.hosted.is_empty());
         validate_explicit_mode_flags(&context.config, &args).expect("remaining flags validate");
+    }
+
+    /// The canonical spelling behaves identically and raises no deprecation.
+    #[test]
+    fn runtime_modal_is_accepted_without_a_deprecation() {
+        let context = workspace();
+        let mut args = args();
+        args.runtime = Some(RuntimeSelector::Modal);
+        args.local.push("postgres".to_owned());
+        let selection = take_hosted_runtime(&context.config, &mut args, &quiet_output())
+            .expect("runtime modal");
+        assert_eq!(selection, Some(RuntimeSelector::Modal));
+    }
+
+    /// Precedence is argv then manifest then local — and `--runtime local`
+    /// must be able to override a cloud manifest default without editing it.
+    #[test]
+    fn the_manifest_default_is_used_only_when_argv_names_no_runtime() {
+        let mut context = workspace();
+        context.config.runtime = Some(WorkspaceRuntimeConfig {
+            default: RuntimeSelector::Modal,
+        });
+        let mut args = args();
+        args.local.push("postgres".to_owned());
+        let from_manifest =
+            take_hosted_runtime(&context.config, &mut args, &quiet_output()).expect("manifest");
+        assert_eq!(from_manifest, Some(RuntimeSelector::Modal));
+
+        let mut explicit_local = args;
+        explicit_local.runtime = Some(RuntimeSelector::Local);
+        let overridden = take_hosted_runtime(&context.config, &mut explicit_local, &quiet_output())
+            .expect("argv wins");
+        assert_eq!(overridden, None);
+    }
+
+    /// Two runtimes named in one argv is never resolved by precedence: a
+    /// silent winner here launches the wrong cloud.
+    #[test]
+    fn a_runtime_that_disagrees_with_the_alias_fails_closed() {
+        let context = workspace();
+        let mut args = args();
+        args.runtime = Some(RuntimeSelector::Daytona);
+        args.hosted.push("modal".to_owned());
+        let error = take_hosted_runtime(&context.config, &mut args, &quiet_output()).unwrap_err();
+        assert_catalog_error(error, StackErrorCode::HostedRuntimeConflict);
+    }
+
+    /// The honest placeholder: the grammar parses `daytona` and this build
+    /// then says plainly that it has no driver for it, rather than launching
+    /// Modal or previewing a plan nothing can execute.
+    #[test]
+    fn runtime_daytona_parses_and_is_refused_as_an_undriven_provider() {
+        let context = workspace();
+        let mut args = args();
+        args.runtime = Some(RuntimeSelector::Daytona);
+        args.local.push("postgres".to_owned());
+        let error = take_hosted_runtime(&context.config, &mut args, &quiet_output()).unwrap_err();
+        assert!(
+            error.message.contains("daytona") && error.message.contains("modal"),
+            "the refusal must name the undriven provider and what this build drives: {}",
+            error.message
+        );
+        assert_catalog_error(error, StackErrorCode::HostedRuntimeUnknown);
+    }
+
+    /// A binding named after *either* cloud runtime collides with it.
+    #[test]
+    fn runtime_daytona_collides_with_a_binding_named_daytona() {
+        let mut context = workspace();
+        let api = context.config.bindings.get("api").expect("api").clone();
+        context.config.bindings.insert("daytona".to_owned(), api);
+        let mut args = args();
+        args.runtime = Some(RuntimeSelector::Daytona);
+        args.local.push("postgres".to_owned());
+        let error = take_hosted_runtime(&context.config, &mut args, &quiet_output()).unwrap_err();
+        assert_catalog_error(error, StackErrorCode::HostedRuntimeNameCollidesWithBinding);
     }
 
     #[test]
@@ -15972,7 +16134,7 @@ services:
         let context = workspace();
         let mut args = args();
         args.hosted.push("api".to_owned());
-        let error = take_hosted_runtime(&context.config, &mut args).unwrap_err();
+        let error = take_hosted_runtime(&context.config, &mut args, &quiet_output()).unwrap_err();
         assert_catalog_error(error, StackErrorCode::HostedRuntimeRequired);
     }
 
@@ -15981,7 +16143,7 @@ services:
         let context = workspace();
         let mut args = args();
         args.hosted = vec!["modal".to_owned(), "api".to_owned()];
-        let error = take_hosted_runtime(&context.config, &mut args).unwrap_err();
+        let error = take_hosted_runtime(&context.config, &mut args, &quiet_output()).unwrap_err();
         assert_catalog_error(error, StackErrorCode::HostedRuntimeMixedWithBindings);
     }
 
@@ -15993,7 +16155,7 @@ services:
         let mut args = args();
         args.hosted.push("modal".to_owned());
         args.local.push("postgres".to_owned());
-        let error = take_hosted_runtime(&context.config, &mut args).unwrap_err();
+        let error = take_hosted_runtime(&context.config, &mut args, &quiet_output()).unwrap_err();
         assert_catalog_error(error, StackErrorCode::HostedRuntimeNameCollidesWithBinding);
     }
 
@@ -16004,7 +16166,7 @@ services:
         args.hosted.push("modal".to_owned());
         args.local.push("postgres".to_owned());
         args.share = Some(ShareMode::Tailscale);
-        let error = take_hosted_runtime(&context.config, &mut args).unwrap_err();
+        let error = take_hosted_runtime(&context.config, &mut args, &quiet_output()).unwrap_err();
         assert_catalog_error(error, StackErrorCode::HostedShareUnsupported);
     }
 
@@ -16013,7 +16175,7 @@ services:
         let context = workspace();
         let mut args = args();
         args.hosted.push("modal".to_owned());
-        let error = take_hosted_runtime(&context.config, &mut args).unwrap_err();
+        let error = take_hosted_runtime(&context.config, &mut args, &quiet_output()).unwrap_err();
         assert_catalog_error(error, StackErrorCode::HostedSharedPostgresRefused);
     }
 
@@ -16023,7 +16185,7 @@ services:
         let mut args = args();
         args.hosted.push("modal".to_owned());
         args.shared.push("postgres".to_owned());
-        let error = take_hosted_runtime(&context.config, &mut args).unwrap_err();
+        let error = take_hosted_runtime(&context.config, &mut args, &quiet_output()).unwrap_err();
         assert_catalog_error(error, StackErrorCode::HostedSharedPostgresRefused);
     }
 
@@ -16033,7 +16195,8 @@ services:
         let mut args = args();
         args.hosted.push("modal".to_owned());
         args.local.push("postgres".to_owned());
-        let hosted_runtime = take_hosted_runtime(&context.config, &mut args).expect("hosted modal");
+        let hosted_runtime =
+            take_hosted_runtime(&context.config, &mut args, &quiet_output()).expect("hosted modal");
         validate_explicit_mode_flags(&context.config, &args).expect("flags");
         let flags = explicit_mode_selections(&args).expect("selections");
         let table = resolve_modes_with_hosted_runtime(

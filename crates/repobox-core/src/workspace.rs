@@ -21,6 +21,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::config::{self, GitConfig, RemoteServiceConfig};
+use crate::runtime_selector::RuntimeSelector;
 use crate::stack_errors::StackErrorCode;
 use crate::{ErrorKind, RepoboxError, Result};
 
@@ -76,6 +77,22 @@ pub struct WorkspaceConfig {
     /// path. Not a parse-time default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp_runner: Option<StampRunnerConfig>,
+    /// Optional whole-stack runtime default (ADR 0002 §4). Omitted on every
+    /// manifest that has never named one, and absent means `local`: a bare
+    /// `repobox stack up` in an unconfigured checkout must not reach for a
+    /// cloud provider, so this is a manifest key rather than a compiled-in
+    /// default. `--runtime` on argv always wins over it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<WorkspaceRuntimeConfig>,
+}
+
+/// The manifest's runtime block. `default` is the only key, and it is required
+/// when the block is present: a `runtime:` mapping that names nothing is a
+/// typo, not a default, and `deny_unknown_fields` says so.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceRuntimeConfig {
+    pub default: RuntimeSelector,
 }
 
 /// Member and locked uv package used to run identity stamps.
