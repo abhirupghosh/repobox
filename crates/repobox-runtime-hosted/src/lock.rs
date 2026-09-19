@@ -43,7 +43,7 @@ pub struct CheckoutLockOwner {
 /// path `release` and `Drop` use.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CheckoutLockRef {
-    /// File name of the lock under `{state_dir}/hosted/modal/locks`. A hash of
+    /// File name of the lock under `{state_dir}/hosted/locks`. A hash of
     /// the canonical checkout path, so it names the lock without recording the
     /// checkout path itself.
     pub fingerprint: String,
@@ -66,7 +66,7 @@ impl CheckoutLockRef {
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
         (fingerprint_is_a_digest && !self.nonce.is_empty())
-            .then(|| locks_dir(paths, LOCK_PROVIDER_SEGMENT).join(&self.fingerprint))
+            .then(|| lock_file(paths, &self.fingerprint))
     }
 }
 
@@ -229,7 +229,7 @@ impl CheckoutLock {
             ),
         };
         StackErrorCode::HostedCheckoutLockHeld.error(format!(
-            "another hosted Modal launch{held_by}already holds the checkout lock for this worktree ({}).{recovery}",
+            "another hosted launch{held_by}already holds the checkout lock for this worktree ({}).{recovery}",
             path.display()
         ))
     }
@@ -565,25 +565,45 @@ fn remove_lock_file(path: &Path) -> Result<()> {
     }
 }
 
-/// The provider segment the lock directory currently sits under.
+/// `{state_dir}/hosted/locks` — provider-free, one lock per checkout.
 ///
-/// The crate design relocates the lock to `{state_dir}/hosted/locks`: it is
-/// keyed on a realpath fingerprint of the *worktree*, not on a provider, and a
-/// second per-provider directory would silently permit two runtimes to launch
-/// from one checkout. That relocation moves a lock a running launch may be
-/// holding, so PR1 parameterises the segment and keeps Modal's path
-/// byte-identical; PR2 threads the real provider through and drops the segment.
-const LOCK_PROVIDER_SEGMENT: &str = "modal";
+/// The lock is keyed on a realpath fingerprint of the *worktree*, not on a
+/// provider: two runtimes launching from one checkout is exactly the
+/// concurrency it exists to forbid, so a second per-provider lock directory
+/// would silently permit it.
+fn locks_dir(paths: &RepoboxPaths) -> PathBuf {
+    paths.state_dir.join("hosted").join("locks")
+}
 
-fn locks_dir(paths: &RepoboxPaths, provider: &str) -> PathBuf {
-    paths.state_dir.join("hosted").join(provider).join("locks")
+/// Where locks lived before the relocation: `{state_dir}/hosted/modal/locks`.
+fn legacy_locks_dir(paths: &RepoboxPaths) -> PathBuf {
+    paths.state_dir.join("hosted").join("modal").join("locks")
+}
+
+/// The file a lock with this fingerprint occupies *right now*.
+///
+/// A lock already published under the old provider-scoped path belongs to a
+/// launch that may still be running, and moving it out from under that launch
+/// would let the next `stack up` bill a second sandbox. So every reader —
+/// `is_held`, `state`, `path_for`, a record's `CheckoutLockRef`, and `acquire`
+/// itself — prefers the old path while a file is sitting there, and the
+/// relocation happens on the next successful acquire, which by definition runs
+/// only once no lock is held at either path.
+fn lock_file(paths: &RepoboxPaths, fingerprint: &str) -> PathBuf {
+    let legacy = legacy_locks_dir(paths).join(fingerprint);
+    if legacy.exists() {
+        legacy
+    } else {
+        locks_dir(paths).join(fingerprint)
+    }
 }
 
 fn lock_path(paths: &RepoboxPaths, checkout: &Path) -> PathBuf {
     let canonical = fs::canonicalize(checkout).unwrap_or_else(|_| checkout.to_path_buf());
-    locks_dir(paths, LOCK_PROVIDER_SEGMENT).join(hex::encode(Sha256::digest(
-        canonical.to_string_lossy().as_bytes(),
-    )))
+    lock_file(
+        paths,
+        &hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes())),
+    )
 }
 
 fn lock_io(error: io::Error) -> RepoboxError {
@@ -597,8 +617,12 @@ fn lock_io(error: io::Error) -> RepoboxError {
 
 #[cfg(test)]
 mod tests {
-    use super::{CheckoutLock, CheckoutLockRelease, guard_path, lock_path, read_owner};
+    use super::{
+        CheckoutLock, CheckoutLockRelease, guard_path, legacy_locks_dir, lock_path, locks_dir,
+        read_owner,
+    };
     use repobox_core::paths::RepoboxPaths;
+    use repobox_core::stack_errors::StackErrorCode;
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -616,6 +640,98 @@ mod tests {
         fs::create_dir_all(&checkout).unwrap();
         let paths = paths(directory.path());
         (directory, paths, checkout)
+    }
+
+    /// Publish a lock at the pre-relocation `hosted/modal/locks` path, the way
+    /// a launch from a build before PR2 left it.
+    fn seed_legacy_lock(paths: &RepoboxPaths, checkout: &Path, environment: &str) -> PathBuf {
+        let current = lock_path(paths, checkout);
+        let fingerprint = current.file_name().unwrap().to_owned();
+        CheckoutLock::acquire(paths, checkout, environment)
+            .expect("acquire at the current path")
+            .retain();
+        let legacy = legacy_locks_dir(paths).join(&fingerprint);
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::rename(locks_dir(paths).join(&fingerprint), &legacy).unwrap();
+        legacy
+    }
+
+    /// A developer with a live Modal launch must not lose its lock to the
+    /// relocation: every reader follows the old path while a file sits there.
+    #[test]
+    fn a_lock_at_the_old_provider_path_is_still_the_lock() {
+        let (_directory, paths, checkout) = fixture();
+        let legacy = seed_legacy_lock(&paths, &checkout, "feature/one");
+
+        assert_eq!(lock_path(&paths, &checkout), legacy);
+        assert!(CheckoutLock::is_held(&paths, &checkout));
+        assert!(CheckoutLock::is_held_by(&paths, &checkout, "feature/one"));
+        assert!(!CheckoutLock::owner_unknown(&paths, &checkout));
+        assert_eq!(CheckoutLock::path_for(&paths, &checkout), legacy);
+        // And it still excludes a second launch, which is the whole point.
+        assert_eq!(
+            CheckoutLock::acquire(&paths, &checkout, "feature/two")
+                .unwrap_err()
+                .code,
+            StackErrorCode::HostedCheckoutLockHeld.code()
+        );
+    }
+
+    /// The relocation happens on the next successful acquire — which by
+    /// definition runs only once no lock is held at either path, so it never
+    /// moves a lock out from under a launch that is still running.
+    #[test]
+    fn releasing_an_old_lock_migrates_the_next_acquire_to_the_new_path() {
+        let (_directory, paths, checkout) = fixture();
+        let legacy = seed_legacy_lock(&paths, &checkout, "feature/one");
+
+        assert_eq!(
+            CheckoutLock::release_checkout_owned_by(&paths, &checkout, "feature/one", false)
+                .unwrap(),
+            CheckoutLockRelease::Released
+        );
+        assert!(!legacy.exists());
+
+        let migrated = CheckoutLock::acquire(&paths, &checkout, "feature/two").expect("acquire");
+        let path = lock_path(&paths, &checkout);
+        assert_eq!(path.parent().unwrap(), locks_dir(&paths));
+        assert!(read_owner(&path).is_some_and(|owner| owner.environment == "feature/two"));
+        migrated.release().unwrap();
+    }
+
+    /// A record written before the relocation names its lock by fingerprint
+    /// alone, so the reap has to resolve it against the old path too.
+    #[test]
+    fn a_recorded_reference_resolves_to_the_old_path() {
+        let (_directory, paths, checkout) = fixture();
+        let legacy = seed_legacy_lock(&paths, &checkout, "feature/one");
+        let nonce = read_owner(&legacy).unwrap().nonce;
+        let reference = super::CheckoutLockRef {
+            fingerprint: legacy.file_name().unwrap().to_str().unwrap().to_owned(),
+            nonce,
+        };
+
+        assert_eq!(reference.resolve(&paths), Some(legacy.clone()));
+        assert_eq!(
+            CheckoutLock::release_recorded(&paths, &reference).unwrap(),
+            Some(CheckoutLockRelease::Released)
+        );
+        assert!(!legacy.exists());
+    }
+
+    /// With no legacy lock present, a lock is published under the
+    /// provider-free directory — one lock per checkout, whichever runtime
+    /// takes it out.
+    #[test]
+    fn a_new_lock_is_published_under_the_provider_free_directory() {
+        let (_directory, paths, checkout) = fixture();
+        let lock = CheckoutLock::acquire(&paths, &checkout, "feature/one").expect("acquire");
+        assert_eq!(
+            lock_path(&paths, &checkout).parent().unwrap(),
+            locks_dir(&paths)
+        );
+        assert!(!legacy_locks_dir(&paths).exists());
+        lock.release().unwrap();
     }
 
     /// Simulate the actor the guard cannot serialize — a stale pre-fix binary,

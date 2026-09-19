@@ -47,6 +47,7 @@ pub enum StackErrorCode {
     ImageRegistryUnauthenticated,
     ImageBuildArgMismatch,
     HostedRuntimeRequired,
+    HostedRuntimeUnknown,
     HostedRuntimeMixedWithBindings,
     HostedRuntimeNameCollidesWithBinding,
     HostedShareUnsupported,
@@ -118,6 +119,7 @@ impl StackErrorCode {
         Self::ImageRegistryUnauthenticated,
         Self::ImageBuildArgMismatch,
         Self::HostedRuntimeRequired,
+        Self::HostedRuntimeUnknown,
         Self::HostedRuntimeMixedWithBindings,
         Self::HostedRuntimeNameCollidesWithBinding,
         Self::HostedShareUnsupported,
@@ -189,6 +191,7 @@ impl StackErrorCode {
             Self::ImageRegistryUnauthenticated => "image_registry_unauthenticated",
             Self::ImageBuildArgMismatch => "image_build_arg_mismatch",
             Self::HostedRuntimeRequired => "hosted_runtime_required",
+            Self::HostedRuntimeUnknown => "hosted_runtime_unknown",
             Self::HostedRuntimeMixedWithBindings => "hosted_runtime_mixed_with_bindings",
             Self::HostedRuntimeNameCollidesWithBinding => {
                 "hosted_runtime_name_collides_with_binding"
@@ -243,6 +246,7 @@ impl StackErrorCode {
             | Self::ImageModeIllegalForState
             | Self::ImageBuildArgMismatch
             | Self::HostedRuntimeRequired
+            | Self::HostedRuntimeUnknown
             | Self::HostedRuntimeMixedWithBindings
             | Self::HostedRuntimeNameCollidesWithBinding
             | Self::HostedShareUnsupported
@@ -417,6 +421,9 @@ impl StackErrorCode {
             }
             Self::HostedRuntimeRequired => {
                 "Pass `--hosted modal` to select the whole-stack Modal runtime, or drop `--hosted BINDING` until railway hosted bindings ship."
+            }
+            Self::HostedRuntimeUnknown => {
+                "Upgrade repobox to a build that drives the provider named in this message; the sandbox may still exist and bill, so remove it in that provider's dashboard if no upgrade is available."
             }
             Self::HostedRuntimeMixedWithBindings => {
                 "Use `--hosted modal` alone; leftover `--hosted BINDING` cannot share a Modal sandbox."

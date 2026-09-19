@@ -227,8 +227,12 @@ impl Fixture {
     /// Seed one launch record, optionally proven and optionally holding a lock.
     fn seed(&self, launch_id: &str, expires_in: Duration, sandbox_id: Option<&str>) -> PathBuf {
         let workspace_id = Uuid::parse_str(WORKSPACE_ID).unwrap();
-        let mut record =
-            HostedRecord::reservation(format!("rbx-{launch_id}"), workspace_id, ENVIRONMENT);
+        let mut record = HostedRecord::reservation_for(
+            repobox_runtime_modal::PROVIDER,
+            format!("rbx-{launch_id}"),
+            workspace_id,
+            ENVIRONMENT,
+        );
         record.sandbox_id = sandbox_id.map(str::to_owned);
         record.expires_at = Utc::now() + expires_in;
         let path = record_path(&self.paths(), workspace_id, ENVIRONMENT, launch_id);

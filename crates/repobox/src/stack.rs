@@ -29,6 +29,8 @@ use repobox_runtime_compose::{
     ComposeRuntime, GeneratedComposeSpec, GeneratedHealthcheck, GeneratedService,
     ImageBindingService, generate_project,
 };
+use repobox_runtime_hosted::lock::CheckoutLock as HostedCheckoutLock;
+use repobox_runtime_hosted::runtime::{HostedRuntimeRegistry, UnreapedSandbox};
 use repobox_runtime_modal::{
     DevLoginSecretSource, GATEWAY_HEALTH_PATH, HostedCheckoutLockRelease, HostedRecord,
     HostedRuntimeSelector, Liveness, ModalRuntime, ReadinessProbe, ReadyBudget, ReadyLeg,
@@ -950,13 +952,34 @@ pub(crate) fn take_hosted_runtime(
     }
 }
 
-fn hosted_modal_runtime(context: &WorkspaceContext, environment: &str) -> ModalRuntime {
-    ModalRuntime::for_workspace(
+/// Every hosted record this workspace and environment holds, across providers.
+///
+/// Discovery must read every provider's directory: asking one runtime for its
+/// records answers only about that runtime, which is how a second provider's
+/// live, billed sandbox would become invisible to `status`, `url` and `down`.
+fn hosted_records_for(context: &WorkspaceContext, environment: &str) -> Result<Vec<HostedRecord>> {
+    repobox_runtime_hosted::record::list_records(
+        &context.paths,
+        context.config.workspace.id,
+        environment,
+    )
+}
+
+/// The hosted runtimes this build can drive for one workspace and environment.
+///
+/// Action is dispatched on a record's own `provider` and never on argv:
+/// `stack status` in a checkout whose last launch was Modal must answer about
+/// that Modal sandbox whatever the manifest now defaults to. A record naming a
+/// provider that is not in here is refused with `hosted_runtime_unknown` — it
+/// still describes a sandbox somebody is paying for, and hiding it is the
+/// orphan class ADR 0001 §9 exists to prevent.
+fn hosted_runtimes(context: &WorkspaceContext, environment: &str) -> HostedRuntimeRegistry {
+    HostedRuntimeRegistry::new(vec![Box::new(ModalRuntime::for_workspace(
         context.workspace_root.clone(),
         context.config.workspace.id,
         environment,
         context.paths.clone(),
-    )
+    ))])
 }
 
 const HOSTED_SECRET_BUNDLE_FILE_ENV: &str = "REPOBOX_MODAL_SECRET_BUNDLE_FILE";
@@ -972,8 +995,16 @@ async fn launch_hosted_modal_stub(
     cancellation: &OperationCancellation,
 ) -> Result<()> {
     let contract = hosted_supervisor_contract(table);
-    let runtime = hosted_modal_runtime(context, &table.environment)
-        .with_bake(resolve_hosted_frontend_root(context), &contract.db_mode);
+    // Constructed concretely, and only here: launch is the one verb the
+    // selection trait deliberately does not carry (§2.2), because Modal bakes
+    // an image where another provider syncs a worktree.
+    let runtime = ModalRuntime::for_workspace(
+        context.workspace_root.clone(),
+        context.config.workspace.id,
+        &table.environment,
+        context.paths.clone(),
+    )
+    .with_bake(resolve_hosted_frontend_root(context), &contract.db_mode);
     // Every cheap, named refusal — the certified entrypoint and the `.npmrc`
     // walks over both trees — runs before a single declared path is read out
     // of the secret store. The returned token is what the launch consumes, so
@@ -1049,7 +1080,7 @@ async fn launch_hosted_modal_stub(
     output.stream(
         "hosted_checkout_lock",
         &serde_json::json!({
-            "held": hosted_modal_runtime(context, &table.environment).checkout_lock_held(),
+            "held": runtime.checkout_lock_held(),
         }),
     )?;
     output.stream(
@@ -1090,13 +1121,7 @@ async fn launch_hosted_modal_stub(
             )?;
         }
     }
-    let readiness = gate_hosted_readiness(
-        output,
-        &hosted_modal_runtime(context, &table.environment),
-        &mut launch,
-        cancellation,
-    )
-    .await?;
+    let readiness = gate_hosted_readiness(output, &runtime, &mut launch, cancellation).await?;
     let mut result = table;
     result.hosted_runtime_observed =
         Some(hosted_runtime_info_from_record(&launch.record, readiness));
@@ -1336,8 +1361,7 @@ fn hosted_record_for(
     context: &WorkspaceContext,
     environment: &str,
 ) -> Result<Option<HostedRecord>> {
-    Ok(hosted_modal_runtime(context, environment)
-        .records()?
+    Ok(hosted_records_for(context, environment)?
         .into_iter()
         .find(hosted_record_proves_a_sandbox))
 }
@@ -1448,15 +1472,16 @@ async fn hosted_stack_logs(
             "sandbox_id": record.sandbox_id,
         }),
     )?;
-    let runtime = hosted_modal_runtime(context, environment);
-    let outcome = runtime
+    let runtimes = hosted_runtimes(context, environment);
+    let outcome = runtimes
+        .resolve(&record.provider)?
         .stream_hosted_logs(
             record,
             source,
             args.tail,
             args.follow,
-            follow_interrupted(cancellation, args.follow),
-            |stream, line| {
+            Box::pin(follow_interrupted(cancellation, args.follow)),
+            &mut |stream, line| {
                 cancellation.check()?;
                 output.stream(
                     "hosted_log",
@@ -1559,7 +1584,12 @@ async fn hosted_stack_status(
         readiness,
         HostedReadiness::NotReady | HostedReadiness::Unknown
     ) {
-        hosted_modal_runtime(context, environment)
+        // Resolved here rather than at the top of the function on purpose: a
+        // gateway that answered 200 has already proven the sandbox, and a
+        // record naming a provider this build cannot drive should not turn a
+        // status that succeeded into a refusal.
+        hosted_runtimes(context, environment)
+            .resolve(&record.provider)?
             .observe_sandbox_liveness_for_status(record)
             .await
     } else {
@@ -1717,7 +1747,8 @@ async fn hosted_stack_exec(
             Some("terminate the hosted Modal sandbox this command would run in".to_owned()),
         );
     }
-    let runtime = hosted_modal_runtime(context, environment);
+    let runtimes = hosted_runtimes(context, environment);
+    let runtime = runtimes.resolve(&record.provider)?;
     // The sink is infallible so a failed write cannot abandon the sidecar — and
     // the remote command behind it — mid-verb. The first error is kept and
     // raised once the stream has drained.
@@ -1744,7 +1775,7 @@ async fn hosted_stack_exec(
             println!("{line}");
         }
     };
-    let running = runtime.exec_in_sandbox(record, sandbox_id, argv, &mut sink);
+    let running = runtime.exec(record, sandbox_id, argv, &mut sink);
     // Ctrl-C and SIGTERM already reach here: `app::run` cancels this token for
     // every stack verb. Without this select the token was never read, so an
     // interrupt was swallowed and the caller waited out the full command —
@@ -2185,6 +2216,21 @@ fn hosted_secret_assignments(
         .collect()
 }
 
+/// What one `stack down` proved, summed over every provider that held a record.
+///
+/// Per-provider [`repobox_runtime_hosted::runtime::Termination`]s carry no lock state
+/// because the checkout lock is provider-free; this is where the one release
+/// this teardown performed is joined back onto what it cleared.
+struct HostedTermination {
+    deleted: Vec<String>,
+    unreaped: Vec<UnreapedSandbox>,
+    lock_released: bool,
+    /// Why the checkout lock was or was not removed. `lock_released` is the
+    /// boolean shorthand; this says which of the four not-removed cases it
+    /// was, which is what an agent's next move depends on.
+    lock_release: HostedCheckoutLockRelease,
+}
+
 async fn terminate_hosted_modal_stub(
     cli: &Cli,
     output: &Output,
@@ -2192,11 +2238,34 @@ async fn terminate_hosted_modal_stub(
     environment: &str,
     force: bool,
 ) -> Result<()> {
-    let runtime = hosted_modal_runtime(context, environment);
+    let records = hosted_records_for(context, environment)?;
+    let runtimes = hosted_runtimes(context, environment);
+    // Two records naming different providers is two live sandboxes, so the
+    // teardown runs per provider present rather than picking one. The checkout
+    // lock is released exactly once afterwards: it is keyed on the worktree,
+    // not on a provider, and an unproven terminate returns above and keeps it.
     let termination = if cli.dry_run {
         None
     } else {
-        Some(runtime.terminate_records(force).await?)
+        let mut deleted = Vec::new();
+        let mut unreaped = Vec::new();
+        for runtime in runtimes.holding_records(&records)? {
+            let terminated = runtime.terminate_records(force).await?;
+            deleted.extend(terminated.deleted);
+            unreaped.extend(terminated.unreaped);
+        }
+        let lock_release = HostedCheckoutLock::release_checkout_owned_by(
+            &context.paths,
+            &context.workspace_root,
+            environment,
+            force,
+        )?;
+        Some(HostedTermination {
+            deleted,
+            unreaped,
+            lock_released: lock_release.removed(),
+            lock_release,
+        })
     };
     for launch_id in termination.iter().flat_map(|it| &it.deleted) {
         output.stream(
@@ -2227,7 +2296,8 @@ async fn terminate_hosted_modal_stub(
     }
     // Read the filesystem back rather than trusting the teardown's own report:
     // `held` is the state an agent will act on next.
-    let lock_still_held = termination.is_some() && runtime.checkout_lock_held();
+    let lock_still_held = termination.is_some()
+        && HostedCheckoutLock::is_held(&context.paths, &context.workspace_root);
     let lock_release = termination
         .as_ref()
         .map(|termination| termination.lock_release);
@@ -10629,12 +10699,18 @@ pub(crate) async fn dispatch_with_workspace_branch(
             // checkout-scoped while records are environment-scoped, so only a
             // lock this environment owns counts: a `down` on some other
             // environment must not free a live launch's checkout (ADR 0001:413).
-            let hosted = hosted_modal_runtime(&context, &environment);
             // A lock whose owner cannot be read counts as present so `--force`
             // can reach it; the release itself still refuses without `--force`.
-            let hosted_present = hosted.has_records()?
-                || hosted.checkout_lock_owned_here()
-                || hosted.checkout_lock_owner_unknown();
+            // Records are read across every provider and the lock through the
+            // provider-free path both halves now share, so neither question is
+            // answered by one runtime on behalf of all of them.
+            let hosted_present = !hosted_records_for(&context, &environment)?.is_empty()
+                || HostedCheckoutLock::is_held_by(
+                    &context.paths,
+                    &context.workspace_root,
+                    &environment,
+                )
+                || HostedCheckoutLock::owner_unknown(&context.paths, &context.workspace_root);
             if hosted_present {
                 terminate_hosted_modal_stub(cli, output, &context, &environment, args.force)
                     .await?;
@@ -12434,7 +12510,8 @@ services:
         expires_in: chrono::Duration,
     ) -> std::path::PathBuf {
         let workspace_id = uuid::Uuid::nil();
-        let mut record = repobox_runtime_modal::HostedRecord::reservation(
+        let mut record = repobox_runtime_modal::HostedRecord::reservation_for(
+            repobox_runtime_modal::PROVIDER,
             format!("rbx-{launch_id}"),
             workspace_id,
             "feature/hosted-union",

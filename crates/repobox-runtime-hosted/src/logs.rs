@@ -105,7 +105,7 @@ pub fn resolve_hosted_log_source(binding: Option<&str>) -> Result<&'static str> 
         return Ok(source);
     }
     Err(StackErrorCode::HostedLogSourceUnknown.error(format!(
-        "`{binding}` is not a hosted Modal log source; the sandbox's `{HOSTED_LOG_DIR}` holds {}",
+        "`{binding}` is not a hosted log source; the sandbox's `{HOSTED_LOG_DIR}` holds {}",
         hosted_log_source_list()
     )))
 }

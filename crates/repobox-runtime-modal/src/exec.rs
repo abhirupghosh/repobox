@@ -11,6 +11,8 @@
 use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::{ErrorKind, RepoboxError, Result};
 
+use repobox_runtime_hosted::runtime::HostedExec;
+
 use crate::ModalRuntime;
 use crate::record::HostedRecord;
 use crate::sidecar::{
@@ -24,17 +26,6 @@ use crate::sidecar::{
 /// A hosted `stack exec` runs there for the same reason a local one runs in the
 /// checkout: the argv an agent writes is relative to the repository, not to `/`.
 pub const HOSTED_EXEC_WORKDIR: &str = "/workspace/platform";
-
-/// A remote command that started and completed.
-pub struct HostedExec {
-    /// `argv[0]` only. The rest of the vector is caller text that can carry
-    /// anything, so it never reaches an event — ADR 0001 §10 specifies
-    /// `hosted_exec` data as `{argv_head, returncode}`.
-    pub argv_head: String,
-    /// The remote wait status, already normalized to `0..=255` by the sidecar
-    /// (a signal death is reported as `128+signal`, matching the local path).
-    pub returncode: u8,
-}
 
 impl ModalRuntime {
     /// Run `argv` inside `sandbox_id` and return its exit status.
