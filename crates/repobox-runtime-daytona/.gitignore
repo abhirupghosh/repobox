@@ -1,0 +1,7 @@
+# The Python reference implementation the crate was ported from, and the
+# pinned image the snapshot was built from. Both are scratch references kept
+# beside the crate for the next reader; neither is a build input, and
+# committing the spike would ship a second copy of every rule the crate
+# encodes.
+/spike/
+/image/

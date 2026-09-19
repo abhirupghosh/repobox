@@ -89,8 +89,14 @@ All help pages include concrete examples. Long prose is available through `repob
   stack runs on exactly one runtime — and resolution is argv, then the
   manifest's `runtime.default`, then `local`. A bare `stack up` in a checkout
   that configures no default therefore never reaches for a cloud provider.
-  `--runtime daytona` parses and is then refused with `hosted_runtime_unknown`
-  in this release: the grammar is settled, the driver is not built yet.
+  `--runtime daytona` needs `DAYTONA_API_KEY` in the environment that runs
+  repobox and is refused with `daytona_api_key_missing` without it, at parse
+  time and on `--dry-run` too. In this release it creates or resumes the
+  worktree's sandbox and stops there: it does not sync the worktree or start
+  the stack inside it, and the plan says so in a `hosted_stack_not_booted`
+  warning. Its `stack down` **stops** the sandbox and keeps the launch record,
+  because a stopped Daytona sandbox keeps its filesystem and its preview
+  hostname and the next `stack up` resumes it.
 - The read verbs — `stack status`, `url`, `logs`, `exec`, `down`, `restart` —
   take **no** `--runtime`. They dispatch on the launch record's own `provider`,
   because a `--runtime` on a read would let an operator assert a provider the
@@ -852,6 +858,11 @@ The `Agent action` column is each code's catalogue suggestion. Two codes special
 | `hosted_secret_not_allowlisted` | 2 | A secret name is not on the hosted Modal allowlist (or a frontend `.npmrc` env-ref names one that cannot be injected). | Remove the non-allowlisted secret or restore an env-ref whose name is in the hosted SECRET_ALLOWLIST, then retry `repobox stack up --hosted modal`. |
 | `hosted_npmrc_literal_credential` | 2 | The discoverable frontend `.npmrc` has a literal `_authToken`, `_auth`, or `_password` value. | Replace literal `_authToken`/`_auth`/`_password` values in the frontend `.npmrc` with `${NPM_TOKEN}`, then retry `repobox stack up --hosted modal`. |
 | `hosted_start_script_missing` | 2 | The checkout has no `scripts/modal_neura_start.sh`, so the certified hosted image cannot boot. | Add `scripts/modal_neura_start.sh` to the checkout (platform artifact), then retry `repobox stack up --hosted modal`. |
+| `daytona_api_key_missing` | 2 | `--runtime daytona` was selected and no `DAYTONA_API_KEY` is resolvable from the process environment. Refused before any network call, so a `--dry-run` never previews a plan it could not execute, and an SDK 401 traceback never stands in for a named error. | Export `DAYTONA_API_KEY` in the environment that runs repobox (it is never injected into the sandbox and is never read from a `.env` file), then retry `repobox stack up --runtime daytona`. |
+| `hosted_snapshot_missing` | 2 | The snapshot this launch resolves to does not exist on the Daytona account. A listing that could not be read reports as a sidecar failure instead, because a failure to look is not a proof of absence. | Run `repobox stack status --json` to see the snapshot this workspace resolves to, build it with the Daytona snapshot tooling, then retry the launch. |
+| `hosted_snapshot_inactive` | 2 | The snapshot exists but Daytona deactivated it after two weeks of disuse, so it cannot create a sandbox until it is re-activated. Distinct from missing on purpose: its contents are intact. | Re-activate the snapshot this message names in the Daytona dashboard and retry the launch; the snapshot's contents are intact and do not need rebuilding. |
+| `hosted_quota_exhausted` | 2 | The Daytona region has no headroom for another sandbox of this shape, or the shape exceeds a per-sandbox maximum — including one the API reported as `null`, which means "not reported" and never "unlimited". The message names the binding dimension, both numbers, and whether the cap was reported or assumed. | Run `repobox stack down --delete` on a workspace you are finished with to free the CPU, memory, or disk this message names, or ask Daytona support to raise the per-sandbox cap it names, then retry. |
+| `hosted_sandbox_stopped` | 1 | A read surface found the sandbox `stopped` or `archived` rather than running. Its filesystem and its preview hostnames are preserved and the launch record is kept, so this is a resumable state and not a death. | Run `repobox stack up --runtime daytona` to resume the stopped sandbox this workspace recorded, or `repobox stack down --delete` to remove it; a stopped sandbox still costs disk. |
 | `hosted_sidecar_failed` | 1 | The Modal sidecar ran and the operation failed; the message carries a bounded, secret-redacted tail of its stderr. | Read the redacted sidecar stderr in the message, fix the reported Modal failure, then retry `repobox stack up --hosted modal`; run `repobox stack down --force` first if a hosted record was left behind. |
 | `hosted_sidecar_timeout` | 1 | The Modal sidecar exceeded its deadline for this verb and was killed. | Retry `repobox stack up --hosted modal`, or raise `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS` when a cold image bake legitimately needs longer; run `repobox stack down --force` to clear the record the timed-out launch left behind. |
 | `hosted_terminate_unproven` | 2 | `stack down` could not prove the recorded Modal sandbox is gone, so the record and the checkout lock were kept. | Re-run `repobox stack down --force` to delete the hosted record named in this message and release the checkout lock; the Modal sandbox may still be running until its TTL, so terminate it in the Modal dashboard too. |
