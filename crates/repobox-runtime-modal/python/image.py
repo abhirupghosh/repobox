@@ -6,36 +6,17 @@ from pathlib import Path
 
 PG_MAJOR = "18"
 
-IGNORE_PATTERNS = [
-    ".git",
-    ".git/**",
-    "**/.git/**",
-    ".venv",
-    ".venv/**",
-    "**/node_modules/**",
-    "**/.next/**",
-    "**/dist/**",
-    "**/.turbo/**",
-    "**/.pytest_cache/**",
-    "**/.mypy_cache/**",
-    "**/.ruff_cache/**",
-    "**/__pycache__/**",
-    ".claude/**",
-    "docs/prototypes/**",
-    "thoughts/**",
-    "**/.modal-neura-sandbox*.json",
-    "**/.env",
-    "**/.env.*",
-    "**/.netrc",
-    "**/.pgpass",
-    "**/.git-credentials",
-    "**/.aws/credentials",
-    "**/.aws/config",
-    "**/.ssh/**",
-    "**/.docker/config.json",
-    "**/credentials.json",
-    "**/.npmrc",
-]
+# The host-tree exclusion list is shared: Modal bakes the tree into an image
+# and Daytona uploads it into a running sandbox, but what must never leave this
+# host is the same either way. No inline fallback — a stale copy here would
+# bake a credential into an image.
+try:
+    from ignore import IGNORE_PATTERNS
+except ImportError as error:  # pragma: no cover - exercised by a Rust test
+    raise RuntimeError(
+        "the shared hosted ignore list could not be imported "
+        f"({error}); refusing to bake a tree with an unaudited exclusion list"
+    ) from error
 
 GATE_SQL_FILENAMES = ("sandbox_rls_gate.sql", "sandbox_tenant_probe.sql")
 
