@@ -229,7 +229,12 @@ separators=(',', ':'), sort_keys=True), end='')",
                 cache_dir: directory.path().join("cache"),
             },
         );
-        let record = crate::HostedRecord::reservation("rbx-never-created", workspace_id, "x");
+        let record = crate::HostedRecord::reservation_for(
+            crate::PROVIDER,
+            "rbx-never-created",
+            workspace_id,
+            "x",
+        );
         assert!(record.sandbox_id.is_none());
         // No `REPOBOX_MODAL_SIDECAR` is set and `uv` is never reached: the
         // guard must return before anything is spawned.

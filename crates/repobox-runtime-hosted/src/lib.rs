@@ -17,6 +17,7 @@ pub mod ready;
 pub mod reap;
 pub mod record;
 pub mod redact;
+pub mod runtime;
 pub mod secrets;
 pub mod sidecar;
 pub mod supervisor;

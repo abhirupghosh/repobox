@@ -406,7 +406,12 @@ esac
         minio: Option<&str>,
     ) -> HostedRecord {
         let workspace_id = Uuid::parse_str(WORKSPACE_ID).unwrap();
-        let mut record = HostedRecord::reservation("rbx-seeded", workspace_id, environment);
+        let mut record = HostedRecord::reservation_for(
+            repobox_runtime_modal::PROVIDER,
+            "rbx-seeded",
+            workspace_id,
+            environment,
+        );
         record.sandbox_id = Some(sandbox_id.to_owned());
         if let Some(gateway) = gateway {
             record.tunnels.insert("8080".to_owned(), gateway.to_owned());
@@ -426,7 +431,12 @@ esac
     /// state, which is what the read surfaces below have to stay honest about.
     fn seed_reservation_record(&self) {
         let workspace_id = Uuid::parse_str(WORKSPACE_ID).unwrap();
-        let record = HostedRecord::reservation("rbx-never-created", workspace_id, ENVIRONMENT);
+        let record = HostedRecord::reservation_for(
+            repobox_runtime_modal::PROVIDER,
+            "rbx-never-created",
+            workspace_id,
+            ENVIRONMENT,
+        );
         assert!(record.sandbox_id.is_none(), "a reservation has no sandbox");
         let path = record_path(&self.paths(), workspace_id, ENVIRONMENT, "stranded-launch");
         write_hosted_record(&path, &record).expect("seed reservation record");
