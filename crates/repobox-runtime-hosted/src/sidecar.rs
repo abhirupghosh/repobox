@@ -878,9 +878,38 @@ fn sidecar_command(spec: &SidecarSpec, verb: &str) -> Result<Command> {
             "--python",
             spec.python_version,
         ])
-        .arg(script)
+        .arg(&script)
         .arg(verb);
+    apply_shared_python_path(&mut command);
     Ok(command)
+}
+
+/// Put the shared Python modules on the sidecar's import path.
+///
+/// `allowlist.py` and `ignore.py` live in `repobox-runtime-hosted/python`, not
+/// beside any sidecar script, so a source checkout has to be told where they
+/// are. Python already supplies the script's own directory as `sys.path[0]`,
+/// which is where a packaged install finds the copies written next to the
+/// materialized script, so this only adds the source directory and only when
+/// it exists. An operator's own `PYTHONPATH` is preserved *after* ours: a
+/// stray `allowlist.py` on their path must not outrank the shipped one.
+fn apply_shared_python_path(command: &mut Command) {
+    let shared = PathBuf::from(crate::python::SHARED_PYTHON_DIR);
+    if !shared.is_dir() {
+        return;
+    }
+    let existing = std::env::var_os("PYTHONPATH");
+    let joined = match existing {
+        Some(existing) if !existing.is_empty() => {
+            let mut entries = vec![shared];
+            entries.extend(std::env::split_paths(&existing));
+            std::env::join_paths(entries).ok()
+        }
+        _ => Some(shared.into_os_string()),
+    };
+    if let Some(joined) = joined {
+        command.env("PYTHONPATH", joined);
+    }
 }
 
 pub fn resolve_sidecar_script(spec: &SidecarSpec) -> Result<PathBuf> {

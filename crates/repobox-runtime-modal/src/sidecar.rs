@@ -17,6 +17,17 @@ pub use repobox_runtime_hosted::sidecar::{StreamOutcome, StreamSink};
 const SIDECAR_PATH_ENV: &str = "REPOBOX_MODAL_SIDECAR";
 const EMBEDDED_SIDECAR: &str = include_str!("../python/modal_sidecar.py");
 const EMBEDDED_IMAGE: &str = include_str!("../python/image.py");
+const EMBEDDED_EXTRAS: &[(&str, &str)] = &[
+    ("image.py", EMBEDDED_IMAGE),
+    (
+        repobox_runtime_hosted::python::SHARED_PYTHON_FILES[0].0,
+        repobox_runtime_hosted::python::SHARED_PYTHON_FILES[0].1,
+    ),
+    (
+        repobox_runtime_hosted::python::SHARED_PYTHON_FILES[1].0,
+        repobox_runtime_hosted::python::SHARED_PYTHON_FILES[1].1,
+    ),
+];
 pub const TTL_SECONDS: u64 = 21_600;
 pub const IDLE_TIMEOUT_SECONDS: u64 = 7_200;
 
@@ -40,7 +51,13 @@ pub(crate) const MODAL_SIDECAR: SidecarSpec = SidecarSpec {
     source_python_dir: concat!(env!("CARGO_MANIFEST_DIR"), "/python"),
     cache_dir_name: "modal-sidecar",
     embedded_script: EMBEDDED_SIDECAR,
-    embedded_extras: &[("image.py", EMBEDDED_IMAGE)],
+    // `image.py` is Modal's own; `allowlist.py` and `ignore.py` are the shared
+    // modules both it and the sidecar import. They are written beside the
+    // materialized script so a packaged install — where
+    // `repobox-runtime-hosted/python` does not exist to be put on PYTHONPATH —
+    // resolves the same modules rather than an inline copy. There is no inline
+    // copy left to resolve.
+    embedded_extras: EMBEDDED_EXTRAS,
 };
 
 pub async fn invoke(verb: &str, request: &serde_json::Value) -> Result<serde_json::Value> {
@@ -635,7 +652,10 @@ class Sandbox:
         ] {
             let mut command = python3();
             command.arg(&script).arg("terminate");
-            command.env("PYTHONPATH", directory.path());
+            command.env(
+                "PYTHONPATH",
+                repobox_runtime_hosted::python::python_path_with_shared(directory.path()),
+            );
             for (name, value) in environment {
                 command.env(name, value);
             }
@@ -687,7 +707,10 @@ class Sandbox:
         ] {
             let mut command = python3();
             command.arg(&script).arg("terminate");
-            command.env("PYTHONPATH", directory.path());
+            command.env(
+                "PYTHONPATH",
+                repobox_runtime_hosted::python::python_path_with_shared(directory.path()),
+            );
             for (name, value) in environment {
                 command.env(name, value);
             }
@@ -704,6 +727,10 @@ class Sandbox:
 
     fn python3() -> std::process::Command {
         let mut command = std::process::Command::new("python3");
+        command.env(
+            "PYTHONPATH",
+            repobox_runtime_hosted::python::SHARED_PYTHON_DIR,
+        );
         command.env("PYTHONDONTWRITEBYTECODE", "1");
         command
     }
