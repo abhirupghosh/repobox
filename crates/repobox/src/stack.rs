@@ -31,6 +31,7 @@ use repobox_runtime_compose::{
     ComposeRuntime, GeneratedComposeSpec, GeneratedHealthcheck, GeneratedService,
     ImageBindingService, generate_project,
 };
+use repobox_runtime_daytona::DaytonaRuntime;
 use repobox_runtime_hosted::lock::CheckoutLock as HostedCheckoutLock;
 use repobox_runtime_hosted::runtime::{HostedRuntimeRegistry, UnreapedSandbox};
 use repobox_runtime_hosted::selection::resolve_runtime;
@@ -964,16 +965,21 @@ pub(crate) fn take_hosted_runtime(
             "`--runtime {name}` refuses shared Postgres (explicit `--shared postgres` or manifest default)"
         )));
     }
-    // The honest placeholder. `--runtime daytona` is a real grammar this
-    // release parses and validates, and PR5 gives it a driver; until then a
-    // build with no driver must say so rather than fall through to Modal's
-    // launch path or invent a plan for a sandbox nothing can create. It is
-    // refused here, at parse time, so no `--dry-run` ever previews it either.
+    // A build with no driver for the named runtime must say so rather than
+    // fall through to another provider's launch path or invent a plan for a
+    // sandbox nothing can create. Refused at parse time, so no `--dry-run`
+    // ever previews it either.
     if !HOSTED_RUNTIME_DRIVERS.contains(&name) {
         return Err(StackErrorCode::HostedRuntimeUnknown.error(format!(
             "`--runtime {name}` names a hosted runtime this build has no driver for; it drives {}",
             HOSTED_RUNTIME_DRIVERS.join(", ")
         )));
+    }
+    // The credential, by name and at parse time. A `--dry-run` that previewed
+    // a Daytona plan and then failed on a 401 the first time it was run would
+    // have told the operator nothing about which variable to export.
+    if hosted == RuntimeSelector::Daytona {
+        DaytonaRuntime::require_api_key()?;
     }
     Ok(selection)
 }
@@ -1004,10 +1010,9 @@ fn report_hosted_runtime_alias_deprecation(output: &Output) {
 
 /// Hosted providers this build can actually drive.
 ///
-/// The list a refusal reads from, not a compile-time assumption: PR5 adds
-/// `daytona` here in the same commit that adds `DaytonaRuntime`, so the
+/// The list a refusal reads from, not a compile-time assumption, so the
 /// grammar and the driver set can never disagree.
-const HOSTED_RUNTIME_DRIVERS: &[&str] = &["modal"];
+const HOSTED_RUNTIME_DRIVERS: &[&str] = &["modal", "daytona"];
 
 /// Every hosted record this workspace and environment holds, across providers.
 ///
@@ -1031,16 +1036,88 @@ fn hosted_records_for(context: &WorkspaceContext, environment: &str) -> Result<V
 /// still describes a sandbox somebody is paying for, and hiding it is the
 /// orphan class ADR 0001 §9 exists to prevent.
 fn hosted_runtimes(context: &WorkspaceContext, environment: &str) -> HostedRuntimeRegistry {
-    HostedRuntimeRegistry::new(vec![Box::new(ModalRuntime::for_workspace(
-        context.workspace_root.clone(),
-        context.config.workspace.id,
-        environment,
-        context.paths.clone(),
-    ))])
+    HostedRuntimeRegistry::new(vec![
+        Box::new(ModalRuntime::for_workspace(
+            context.workspace_root.clone(),
+            context.config.workspace.id,
+            environment,
+            context.paths.clone(),
+        )),
+        Box::new(DaytonaRuntime::for_workspace(
+            context.workspace_root.clone(),
+            context.config.workspace.id,
+            environment,
+            context.paths.clone(),
+        )),
+    ])
 }
 
 const HOSTED_SECRET_BUNDLE_FILE_ENV: &str = "REPOBOX_MODAL_SECRET_BUNDLE_FILE";
 const HOSTED_FRONTEND_ROOT_ENV: &str = "NEURA_MODAL_FRONTEND_ROOT";
+
+/// One `DaytonaRuntime` for this workspace environment.
+fn daytona_runtime(context: &WorkspaceContext, environment: &str) -> DaytonaRuntime {
+    DaytonaRuntime::for_workspace(
+        context.workspace_root.clone(),
+        context.config.workspace.id,
+        environment,
+        context.paths.clone(),
+    )
+}
+
+/// Create the worktree's Daytona sandbox, or resume the one it already has.
+///
+/// This stops at "sandbox started, record written". It deliberately does not
+/// sync the worktree, start the supervisor, or gate readiness — those are the
+/// next increments — so the mutation says plainly that nothing is serving yet
+/// rather than letting an agent read a started sandbox as a running stack.
+///
+/// No secret bundle is materialized. Nothing inside the sandbox is started, so
+/// there is nothing to consume one, and reading every declared path out of the
+/// vault for a launch that cannot use them would be a cost with no purchase.
+async fn launch_hosted_daytona(
+    output: &Output,
+    context: &WorkspaceContext,
+    table: &BindingTable,
+) -> Result<()> {
+    let runtime = daytona_runtime(context, &table.environment);
+    let preflight = runtime.preflight().await?;
+    let launch = runtime.launch_or_resume(preflight).await?;
+    output.stream(
+        "hosted_runtime",
+        &serde_json::json!({
+            "provider": repobox_runtime_daytona::PROVIDER,
+            "sandbox_id": launch.record.sandbox_id,
+            "sandbox_name": launch.record.sandbox_name,
+            "workspace_id": launch.record.workspace_id,
+            "host_id": launch.record.host_id,
+            "snapshot": launch.snapshot,
+            // Reported rather than smoothed over: a resume keeps the sandbox's
+            // filesystem and its hostname, and a create does not.
+            "resumed": launch.resumed,
+            "public": launch.record.public,
+        }),
+    )?;
+    for (port, host) in &launch.record.preview_hosts {
+        output.stream(
+            "hosted_preview_host",
+            &serde_json::json!({ "port": port, "host": host }),
+        )?;
+    }
+    let mut result = stack_plan(context, table, "up", Vec::new(), None);
+    result.warnings.push(StackWarning {
+        code: "hosted_stack_not_booted".to_owned(),
+        message: "the Daytona sandbox is started, but nothing is serving yet: this build does not sync the worktree or start the platform supervisor".to_owned(),
+        suggestion: Some(
+            "read `repobox stack status --json` for the sandbox state; its preview hostnames are stable and will answer once a build that boots the stack runs against it".to_owned(),
+        ),
+    });
+    output.stream_mutation(
+        &result,
+        Some("repobox stack down".to_owned()),
+        Some("stop the Daytona sandbox, keeping its filesystem and hostname".to_owned()),
+    )
+}
 
 /// `--detach` is not a parameter here: a Modal sandbox is detached by
 /// construction (ADR 0001 §11), so the flag has nothing to change and must not
@@ -10088,7 +10165,17 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 refuse_launch_over_hosted_sandbox(&context, &table.environment, Some(hosted))?;
                 // `args.detach` is deliberately not forwarded: the sandbox is
                 // already detached, and the readiness gate runs either way.
-                return launch_hosted_modal_stub(output, &context, &table, cancellation).await;
+                //
+                // Dispatched on the selector rather than through the runtime
+                // trait: launch is the one verb that trait deliberately does
+                // not carry, because Modal bakes a checkout into an image
+                // where Daytona creates once and resumes.
+                return match hosted {
+                    RuntimeSelector::Daytona => {
+                        launch_hosted_daytona(output, &context, &table).await
+                    }
+                    _ => launch_hosted_modal_stub(output, &context, &table, cancellation).await,
+                };
             }
             refuse_launch_over_hosted_sandbox(&context, &table.environment, None)?;
             let state_path = stack_state_path(&context, &table.environment);
@@ -16098,22 +16185,43 @@ services:
         assert_catalog_error(error, StackErrorCode::HostedRuntimeConflict);
     }
 
-    /// The honest placeholder: the grammar parses `daytona` and this build
-    /// then says plainly that it has no driver for it, rather than launching
-    /// Modal or previewing a plan nothing can execute.
+    /// Both cloud runtimes have a driver, so neither is refused as unknown —
+    /// and the list a refusal reads from is the list the dispatch uses, so the
+    /// grammar and the driver set cannot disagree.
     #[test]
-    fn runtime_daytona_parses_and_is_refused_as_an_undriven_provider() {
+    fn every_cloud_runtime_token_has_a_driver_in_this_build() {
+        for selector in [RuntimeSelector::Modal, RuntimeSelector::Daytona] {
+            assert!(
+                super::HOSTED_RUNTIME_DRIVERS.contains(&selector.as_str()),
+                "{} parses as a runtime but has no driver",
+                selector.as_str()
+            );
+        }
+    }
+
+    /// `--runtime daytona` with no credential refuses by name and before any
+    /// network call. An SDK 401 traceback names neither the variable nor the
+    /// action, and `--dry-run` must refuse on the same terms rather than
+    /// previewing a plan it would fail to execute.
+    #[test]
+    fn runtime_daytona_without_a_credential_refuses_by_name() {
+        if std::env::var("DAYTONA_API_KEY").is_ok_and(|value| !value.trim().is_empty()) {
+            // The check reads the process environment, which this test may not
+            // mutate under `edition 2024`. A machine that has the credential
+            // exercises the launch path instead.
+            return;
+        }
         let context = workspace();
         let mut args = args();
         args.runtime = Some(RuntimeSelector::Daytona);
         args.local.push("postgres".to_owned());
         let error = take_hosted_runtime(&context.config, &mut args, &quiet_output()).unwrap_err();
         assert!(
-            error.message.contains("daytona") && error.message.contains("modal"),
-            "the refusal must name the undriven provider and what this build drives: {}",
+            error.message.contains("DAYTONA_API_KEY"),
+            "the refusal must name the variable to export: {}",
             error.message
         );
-        assert_catalog_error(error, StackErrorCode::HostedRuntimeUnknown);
+        assert_catalog_error(error, StackErrorCode::DaytonaApiKeyMissing);
     }
 
     /// A binding named after *either* cloud runtime collides with it.

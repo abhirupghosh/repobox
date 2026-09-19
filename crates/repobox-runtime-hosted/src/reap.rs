@@ -622,7 +622,19 @@ fn classify(
     // for exactly the records the lenient decode exists to tolerate: without
     // this, one mangled timestamp would drop a launch created seconds ago onto
     // the floor, and `--older-than 0h` would end it.
-    let expires_at = timestamp(&body, "expires_at").or_else(|| expiry_from_ttl(&body, launched_at));
+    // A record that wrote `ttl_minutes: 0` handed its control plane a
+    // *disabled* wall-clock TTL, so there is no expiry to read and the
+    // `expires_at` the reservation stamped describes nothing. Reading it
+    // anyway would put a long-lived sandbox on the floor six hours after it
+    // was created and reap a worktree somebody is still using. Provider-
+    // neutral on purpose: the rule is "a disabled TTL has no expiry", not
+    // "Daytona is special".
+    let ttl_disabled = body.get("ttl_minutes").and_then(serde_json::Value::as_i64) == Some(0);
+    let expires_at = if ttl_disabled {
+        None
+    } else {
+        timestamp(&body, "expires_at").or_else(|| expiry_from_ttl(&body, launched_at))
+    };
     let reason = if let Some(expires_at) = expires_at {
         // The record's own TTL governs, alone. `--older-than` is not consulted:
         // it must never be able to shorten a live launch's TTL.
