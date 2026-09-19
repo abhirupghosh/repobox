@@ -1,10 +1,103 @@
 #![cfg(unix)]
 
-//! The rules the shipped sidecar and the Rust lifecycle vocabulary must agree
-//! on, proven by executing the script rather than by reading it.
+//! The rules a Daytona teardown and a Daytona state read must not get
+//! backwards, proven against the filesystem and against the shipped script.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use repobox_core::paths::RepoboxPaths;
+use repobox_runtime_daytona::PROVIDER;
+use repobox_runtime_hosted::record::{
+    HostedRecord, list_hosted_records, record_path, write_hosted_record,
+};
+use uuid::Uuid;
+
+fn paths(root: &Path) -> RepoboxPaths {
+    RepoboxPaths {
+        config_dir: root.join("config"),
+        state_dir: root.join("state"),
+        cache_dir: root.join("cache"),
+    }
+}
+
+fn seed(paths: &RepoboxPaths, launch_id: &str) -> PathBuf {
+    let mut record =
+        HostedRecord::reservation_for(PROVIDER, "rbx-1", Uuid::nil(), "feature/daytona");
+    record.sandbox_id = Some("sb-1".to_owned());
+    record.preview_hosts.insert(
+        "8080".to_owned(),
+        "https://8080-sb-1.daytonaproxy01.net".to_owned(),
+    );
+    let path = record_path(paths, PROVIDER, Uuid::nil(), "feature/daytona", launch_id);
+    write_hosted_record(&path, &record).expect("seed the record");
+    path
+}
+
+/// The single most likely place for a copy-paste bug from Modal. A Daytona
+/// `stack down` **stops** and the record survives, because the record is how
+/// the next `stack up` finds the sandbox to resume — and with auto-delete
+/// disabled, a deleted record means nothing will ever find the sandbox again.
+#[test]
+fn a_stopped_sandboxs_record_survives_on_disk_with_its_hostnames() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = paths(directory.path());
+    seed(&paths, "launch-1");
+
+    // The stop itself needs a control plane, so what is asserted here is the
+    // record contract the stop must preserve: `stop_records` rewrites the
+    // record in place and never reaches for `delete_hosted_record`. Read by
+    // matching the function's own braces rather than by slicing to the next
+    // `fn`, so a method added after it cannot quietly widen what is inspected.
+    let stop = function_body("pub async fn stop_records");
+    assert!(
+        !stop.contains("delete_hosted_record"),
+        "`stack down` stops a Daytona sandbox and must leave its record on disk"
+    );
+    let records = list_hosted_records(&paths, PROVIDER, Uuid::nil(), "feature/daytona").unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].2.preview_hosts.get("8080").map(String::as_str),
+        Some("https://8080-sb-1.daytonaproxy01.net"),
+        "a stopped sandbox keeps the hostname the frontend bundle was built against"
+    );
+}
+
+/// The record round-trips through serde with every additive field, and reading
+/// a record written before they shipped does not fail.
+#[test]
+fn the_additive_record_fields_default_on_an_older_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("old.json");
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "schema_version": 1,
+            "sandbox_id": "sb-old",
+            "sandbox_name": "rbx-old",
+            "workspace_id": Uuid::nil().to_string(),
+            "environment": "feature/daytona",
+            "host_id": "host",
+            "launched_at": "2026-09-01T00:00:00Z",
+            "expires_at": "2026-09-01T06:00:00Z",
+            "ttl_seconds": 21600,
+            "idle_timeout_seconds": 7200,
+            "provider": "daytona",
+            "tunnels": {},
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let record: HostedRecord =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).expect("an older record decodes");
+    assert!(record.ports.is_empty());
+    assert!(record.preview_hosts.is_empty());
+    assert!(!record.public);
+    assert!(!record.delete_requested);
+    assert_eq!(record.ttl_minutes, None);
+    assert_eq!(record.auto_stop_minutes, None);
+}
 
 /// Every Daytona state the sidecar knows collapses to one of the six phases
 /// the Rust vocabulary defines, and the mappings with teeth are pinned.
@@ -84,6 +177,31 @@ fn the_interval_values_appear_in_exactly_one_place() {
     }
 }
 
+/// One function's body, located by its signature and bounded by its own
+/// braces.
+fn function_body(signature: &str) -> String {
+    let source = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
+        .expect("read the runtime source");
+    let start = source
+        .find(signature)
+        .unwrap_or_else(|| panic!("{signature} exists"));
+    let open = start + source[start..].find('{').expect("an opening brace");
+    let mut depth = 0_usize;
+    for (offset, character) in source[open..].char_indices() {
+        match character {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return source[open..=open + offset].to_owned();
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("{signature} is unbalanced");
+}
+
 /// Import the sidecar with the real interpreter and dump one module-level
 /// value as JSON. `None` when python3 is not available, which is a loud skip
 /// rather than a red suite on a machine that cannot run the interpreter.
@@ -111,4 +229,42 @@ print(json.dumps(getattr(module, {name:?})), end='')"
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).ok()
+}
+
+/// A Daytona record must never advertise the six-hour expiry the shared
+/// reservation stamps.
+///
+/// `HostedRecord::reservation_for` writes Modal's `ttl_seconds` and the
+/// `expires_at` derived from it, because that is what a Modal launch hands
+/// `Sandbox.create`. A Daytona launch hands the control plane `ttl_minutes: 0`
+/// — a *disabled* wall-clock TTL — so that `expires_at` describes nothing. Read
+/// literally it would report a long-lived sandbox as expiring six hours after
+/// it was created, and the machine-wide reap would then terminate a worktree
+/// somebody is still using.
+#[test]
+fn a_disabled_ttl_reports_as_undated_and_not_as_expiring_in_six_hours() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = paths(directory.path());
+    let now = chrono::Utc::now();
+
+    let mut record =
+        HostedRecord::reservation_for(PROVIDER, "rbx-1", Uuid::nil(), "feature/daytona");
+    record.sandbox_id = Some("sb-1".to_owned());
+    record.launched_at = now - chrono::Duration::try_hours(12).unwrap();
+    record.expires_at = record.launched_at + chrono::Duration::try_hours(6).unwrap();
+    record.ttl_minutes = Some(0);
+    write_hosted_record(
+        &record_path(&paths, PROVIDER, Uuid::nil(), "feature/daytona", "launch-1"),
+        &record,
+    )
+    .expect("seed");
+
+    let rows = repobox_runtime_hosted::reap::list_hosted_sandboxes(&paths, PROVIDER, now)
+        .expect("a readable tree lists");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].state, "undated",
+        "a sandbox with no wall-clock TTL has no expiry to report"
+    );
+    assert_eq!(rows[0].expires_at, None);
 }

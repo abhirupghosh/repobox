@@ -2822,6 +2822,7 @@ dependencies = [
  "repobox-provider-planetscale",
  "repobox-provider-xata",
  "repobox-runtime-compose",
+ "repobox-runtime-daytona",
  "repobox-runtime-hosted",
  "repobox-runtime-modal",
  "repobox-runtime-native",

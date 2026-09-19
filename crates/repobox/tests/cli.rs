@@ -1858,11 +1858,12 @@ fn live_stack_up_refuses_two_named_runtimes() {
     );
 }
 
-/// `--runtime daytona` is real grammar with no driver behind it yet. It must
-/// refuse by name rather than fall through to Modal or preview a plan for a
-/// sandbox nothing can create — on `--dry-run` as well as on a real launch.
+/// `--runtime daytona` without a credential refuses by name, at parse time,
+/// on `--dry-run` as well as on a real launch — rather than previewing a plan
+/// it would fail to execute, or answering with an SDK 401 traceback that names
+/// no variable and no action.
 #[test]
-fn live_stack_up_runtime_daytona_parses_and_refuses_as_undriven() {
+fn live_stack_up_runtime_daytona_without_a_credential_refuses_by_name() {
     let directory = hosted_workspace();
     for extra in [vec![], vec!["--dry-run"]] {
         let mut argv = vec![
@@ -1880,6 +1881,7 @@ fn live_stack_up_runtime_daytona_parses_and_refuses_as_undriven() {
         ];
         argv.extend(extra.iter().copied());
         let output = isolated_hosted_command(directory.path())
+            .env_remove("DAYTONA_API_KEY")
             .args(&argv)
             .output()
             .unwrap();
@@ -1891,7 +1893,13 @@ fn live_stack_up_runtime_daytona_parses_and_refuses_as_undriven() {
             output.status.code().expect("process exited normally"),
             &envelope,
             2,
-            repobox_core::stack_errors::StackErrorCode::HostedRuntimeUnknown,
+            repobox_core::stack_errors::StackErrorCode::DaytonaApiKeyMissing,
+        );
+        assert!(
+            envelope["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("DAYTONA_API_KEY")),
+            "the refusal must name the variable to export: {envelope}"
         );
         assert!(hosted_record_files(directory.path()).is_empty());
     }

@@ -68,6 +68,67 @@ pub struct HostedRecord {
     /// reap releases no lock at all rather than guessing at one.
     #[serde(default)]
     pub checkout_lock: Option<CheckoutLockRef>,
+    /// The sandbox ports this launch published a hostname for.
+    ///
+    /// Modal records answer from `tunnels`; a provider whose hostnames are
+    /// derived rather than allocated records the port list it asked for, so a
+    /// read surface can tell "9000 was never published" from "9000 answered
+    /// nothing".
+    #[serde(default)]
+    pub ports: Vec<u16>,
+    /// `{port: https origin}` for a provider with **stable** hostnames.
+    ///
+    /// Separate from `tunnels` because the two are different promises: a Modal
+    /// tunnel is allocated per launch and dies with it, while a Daytona
+    /// standard preview hostname is `{port}-{sandboxId}.<proxy-domain>` and
+    /// survives every stop/start because the sandbox id is invariant.
+    ///
+    /// There is deliberately **no** `preview_token` field and there must never
+    /// be one: the standard token rotates on every stop/start, so a persisted
+    /// copy is a stale credential by the next resume — and it authenticates the
+    /// web terminal and the toolbox API, which makes it shell access.
+    #[serde(default)]
+    pub preview_hosts: BTreeMap<String, String>,
+    /// Whether the sandbox's stable hostname answers without a preview token.
+    ///
+    /// `false` by default and opt-in per launch: this stack's database holds
+    /// preprod-derived data, so an openable hostname is a decision somebody
+    /// makes rather than one a default makes for them.
+    #[serde(default)]
+    pub public: bool,
+    /// The noVNC port a desktop launch probed, and how it was learned.
+    ///
+    /// Written by PR9. The source is recorded beside the port because a probed
+    /// value and a documented default are not the same claim, and reporting a
+    /// default as if it were a probe result is how a URL gets opened for a port
+    /// nothing is listening on.
+    #[serde(default)]
+    pub desktop_port: Option<u16>,
+    #[serde(default)]
+    pub desktop_port_source: Option<String>,
+    /// The lifecycle intervals this launch handed the control plane, in
+    /// minutes, as they were actually sent.
+    ///
+    /// Recorded rather than recomputed from today's constants: a record written
+    /// by a build with a different auto-stop window describes a sandbox that
+    /// still behaves the old way, and a reaper that assumed otherwise would
+    /// reason about a sandbox it cannot see.
+    #[serde(default)]
+    pub ttl_minutes: Option<i64>,
+    #[serde(default)]
+    pub auto_stop_minutes: Option<i64>,
+    #[serde(default)]
+    pub auto_archive_minutes: Option<i64>,
+    #[serde(default)]
+    pub auto_delete_minutes: Option<i64>,
+    /// A `delete` the control plane accepted but nothing has yet observed
+    /// complete.
+    ///
+    /// `delete(wait=False)` returns as soon as the request is accepted, and an
+    /// accepted delete is **not** an observed absence. The record is kept with
+    /// this set and the next pass's 404 is what deletes it.
+    #[serde(default)]
+    pub delete_requested: bool,
 }
 
 impl HostedRecord {
@@ -95,6 +156,16 @@ impl HostedRecord {
             ready_at: None,
             db_mode: None,
             checkout_lock: None,
+            ports: Vec::new(),
+            preview_hosts: BTreeMap::new(),
+            public: false,
+            desktop_port: None,
+            desktop_port_source: None,
+            ttl_minutes: None,
+            auto_stop_minutes: None,
+            auto_archive_minutes: None,
+            auto_delete_minutes: None,
+            delete_requested: false,
         }
     }
 
