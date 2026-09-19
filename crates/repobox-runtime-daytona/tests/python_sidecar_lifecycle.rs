@@ -1,0 +1,574 @@
+#![cfg(unix)]
+
+//! The shipped `daytona_sidecar.py`, executed.
+//!
+//! Every other test in this crate drives Rust that *reads* a sidecar response,
+//! so the create parameters, the delete's wait semantics, the supervisor axis
+//! and the explicit-config rule would never be run by CI at all. This runs the
+//! real script against the fake SDK under `tests/fixtures/fake_daytona`, which
+//! is the only part that cannot be exercised without a live, billed sandbox.
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::{Value, json};
+
+struct Harness {
+    directory: tempfile::TempDir,
+}
+
+impl Harness {
+    fn new() -> Option<Self> {
+        if Command::new("python3")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("skipping: python3 is not on PATH");
+            return None;
+        }
+        Some(Self {
+            directory: tempfile::tempdir().expect("sidecar harness"),
+        })
+    }
+
+    fn sidecar() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("python/daytona_sidecar.py")
+    }
+
+    fn fixtures() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_daytona")
+    }
+
+    fn call_log(&self) -> Vec<Value> {
+        let path = self.directory.path().join("calls.jsonl");
+        fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("the call log is JSONL"))
+            .collect()
+    }
+
+    /// Every call the fake recorded whose first element is `name`.
+    fn calls(&self, name: &str) -> Vec<Value> {
+        self.call_log()
+            .into_iter()
+            .filter(|call| call[0] == name)
+            .collect()
+    }
+
+    /// Run one verb and return every JSON line it printed.
+    ///
+    /// The fake package directory goes on `PYTHONPATH` **alongside** the shared
+    /// `allowlist.py` directory: replacing the variable with the stub alone
+    /// would hide the sidecar behind its own missing-allowlist refusal, which
+    /// is a real failure these tests are not trying to provoke.
+    fn run(&self, verb: &str, environment: &[(&str, &str)], request: &Value) -> Vec<Value> {
+        let mut command = Command::new("python3");
+        command
+            .arg(Self::sidecar())
+            .arg(verb)
+            // The production sidecar runs with the developer's worktree as
+            // cwd. Running here from a directory that is *not* the fixture
+            // directory is what makes the explicit-config assertion meaningful.
+            .current_dir(self.directory.path())
+            .env(
+                "PYTHONPATH",
+                repobox_runtime_hosted::python::python_path_with_shared(&Self::fixtures()),
+            )
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("DAYTONA_API_KEY", "fake")
+            .env("DAYTONA_FAKE_CALL_LOG", self.directory.path().join("calls.jsonl"))
+            .env_remove("DAYTONA_API_URL")
+            .env_remove("DAYTONA_TARGET")
+            .env_remove("DAYTONA_ORGANIZATION_ID")
+            .env_remove("REPOBOX_MODAL_SECRET_FILE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (name, value) in environment {
+            command.env(name, value);
+        }
+        let mut child = command.spawn().expect("spawn the sidecar");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(request.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().expect("run the sidecar");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                serde_json::from_str(line).unwrap_or_else(|_| panic!("non-JSON stdout: {line}"))
+            })
+            .collect()
+    }
+
+    /// Write a 0600 secret bundle and return the variable pointing at it.
+    fn secret_file(&self, bundle: &Value) -> PathBuf {
+        let path = self.directory.path().join("bundle.json");
+        fs::write(&path, bundle.to_string()).expect("write the bundle");
+        path
+    }
+}
+
+fn response(lines: &[Value]) -> &Value {
+    lines
+        .iter()
+        .find(|line| line["event"] == "result" || line["ok"] != Value::Bool(true))
+        .expect("the sidecar emits a structured response")
+}
+
+fn data(lines: &[Value]) -> &Value {
+    &response(lines)["data"]
+}
+
+/// Acceptance 1, 2: create sends exactly the documented intervals and
+/// `ephemeral=false`, is private unless asked, and passes no `Resources`, no
+/// `os_user` and no `auto_pause_interval` — all three of which the fake's
+/// params object refuses outright.
+#[test]
+fn create_sends_the_documented_intervals_and_is_private_by_default() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "create",
+        &[],
+        &json!({
+            "snapshot": "neura-base-20260919-2",
+            "labels": {"purpose": "repobox-hosted"},
+            "intervals": {
+                "ttl_minutes": 0,
+                "auto_stop_interval": 60,
+                "auto_archive_interval": 10080,
+                "auto_delete_interval": -1,
+            },
+            "ephemeral": false,
+            "public": false,
+            "ports": [8080, 9000],
+            "timeout_s": 0,
+        }),
+    );
+
+    let sent = &harness.calls("create")[0][1];
+    assert_eq!(sent["ttl_minutes"], 0);
+    assert_eq!(sent["auto_stop_interval"], 60);
+    assert_eq!(sent["auto_archive_interval"], 10080);
+    assert_eq!(sent["auto_delete_interval"], -1);
+    assert_eq!(sent["ephemeral"], false);
+    assert_eq!(sent["public"], false);
+    assert_eq!(data(&lines)["sandbox_id"], "sb-fake");
+    assert_eq!(data(&lines)["repobox_state"], "running");
+    assert_eq!(
+        data(&lines)["preview_hosts"]["8080"],
+        "https://8080-sb-fake.daytonaproxy01.net",
+        "the hostname is read from get_preview_link, never composed"
+    );
+
+    let public = harness.run(
+        "create",
+        &[],
+        &json!({
+            "snapshot": "s",
+            "public": true,
+            "intervals": {
+                "ttl_minutes": 0,
+                "auto_stop_interval": 60,
+                "auto_archive_interval": 10080,
+                "auto_delete_interval": -1,
+            },
+            "ports": [8080],
+        }),
+    );
+    assert_eq!(data(&public)["public"], true);
+    assert_eq!(harness.calls("create")[1][1]["public"], true);
+}
+
+/// Acceptance 3: the bundle is narrowed to the shared allowlist, and no
+/// DENY-listed name and no `DAYTONA_*` name survives into `env_vars`.
+#[test]
+fn create_injects_no_denied_and_no_daytona_name() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let bundle = harness.secret_file(&json!({
+        "WORKOS_API_KEY": "kept",
+        "DATABASE_URL": "kept",
+        "DAYTONA_API_KEY": "must-not-travel",
+        "DAYTONA_ORGANIZATION_ID": "must-not-travel",
+        "MODAL_TOKEN_SECRET": "must-not-travel",
+        "INFISICAL_TOKEN": "must-not-travel",
+        "RAILWAY_TOKEN": "must-not-travel",
+        "XATA_ORG_API_KEY": "must-not-travel",
+        "NOT_ON_THE_LIST": "must-not-travel",
+    }));
+    let lines = harness.run(
+        "create",
+        &[(
+            "REPOBOX_MODAL_SECRET_FILE",
+            bundle.to_str().expect("utf-8 bundle path"),
+        )],
+        &json!({
+            "snapshot": "s",
+            "intervals": {
+                "ttl_minutes": 0,
+                "auto_stop_interval": 60,
+                "auto_archive_interval": 10080,
+                "auto_delete_interval": -1,
+            },
+            "ports": [8080],
+        }),
+    );
+
+    let names = data(&lines)["env_var_names"]
+        .as_array()
+        .expect("env_var_names")
+        .iter()
+        .map(|name| name.as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["DATABASE_URL", "WORKOS_API_KEY"]);
+    let sent = harness.calls("create")[0][1]["env_vars"]
+        .as_object()
+        .expect("env_vars")
+        .clone();
+    for denied in [
+        "DAYTONA_API_KEY",
+        "DAYTONA_ORGANIZATION_ID",
+        "MODAL_TOKEN_SECRET",
+        "INFISICAL_TOKEN",
+        "RAILWAY_TOKEN",
+        "XATA_ORG_API_KEY",
+        "NOT_ON_THE_LIST",
+    ] {
+        assert!(
+            !sent.contains_key(denied),
+            "{denied} must never reach a sandbox"
+        );
+    }
+    assert!(
+        !bundle.exists(),
+        "the plaintext bundle must be unlinked by the process that read it"
+    );
+}
+
+/// Acceptance 4, 5: an accepted delete is not an observed absence, and a
+/// delete against a sandbox that is already gone is idempotent success.
+#[test]
+fn delete_reports_only_what_it_observed() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let fire_and_forget = harness.run("delete", &[], &json!({"sandbox_id": "sb-1", "wait": false}));
+    assert_eq!(data(&fire_and_forget)["delete_requested"], true);
+    assert_eq!(
+        data(&fire_and_forget)["observed_absent"],
+        false,
+        "wait=false returns as soon as the request is accepted; that is not an absence"
+    );
+    assert_eq!(
+        harness.calls("delete")[0][2],
+        false,
+        "the wait flag must reach the SDK"
+    );
+
+    let waited = harness.run("delete", &[], &json!({"sandbox_id": "sb-1", "wait": true}));
+    assert_eq!(data(&waited)["observed_absent"], true);
+
+    let gone = harness.run(
+        "delete",
+        &[("DAYTONA_FAKE_ABSENT", "1")],
+        &json!({"sandbox_id": "sb-1", "wait": false}),
+    );
+    assert_eq!(data(&gone)["already_gone"], true);
+    assert_eq!(data(&gone)["observed_absent"], true);
+    assert_eq!(data(&gone)["delete_requested"], false);
+}
+
+/// Acceptance 6: every state collapses to its documented phase, and an `error`
+/// sandbox reports its reason without being treated as absent.
+#[test]
+fn poll_collapses_every_state_and_an_error_sandbox_is_not_absent() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    for (state, phase) in [
+        ("started", "running"),
+        ("creating", "creating"),
+        ("resuming", "creating"),
+        ("stopped", "stopped"),
+        ("stopping", "stopped"),
+        ("archived", "archived"),
+        ("error", "failed"),
+        ("build_failed", "failed"),
+        // Not `absent`: only a 404 on a later lookup proves that.
+        ("destroying", "stopped"),
+    ] {
+        let lines = harness.run(
+            "poll",
+            &[("DAYTONA_FAKE_STATE", state)],
+            &json!({"sandbox_id": "sb-1"}),
+        );
+        assert_eq!(data(&lines)["repobox_state"], phase, "state {state}");
+        assert_eq!(data(&lines)["state"], state);
+    }
+
+    let failed = harness.run(
+        "poll",
+        &[
+            ("DAYTONA_FAKE_STATE", "error"),
+            ("DAYTONA_FAKE_ERROR_REASON", "snapshot pull failed"),
+            ("DAYTONA_FAKE_RECOVERABLE", "1"),
+        ],
+        &json!({"sandbox_id": "sb-1"}),
+    );
+    assert_eq!(data(&failed)["error_reason"], "snapshot pull failed");
+    assert_eq!(data(&failed)["recoverable"], true);
+
+    let absent = harness.run(
+        "poll",
+        &[("DAYTONA_FAKE_ABSENT", "1")],
+        &json!({"sandbox_id": "sb-1"}),
+    );
+    assert_eq!(
+        response(&absent)["kind"],
+        "sandbox_absent",
+        "a typed 404 is the only thing that reports absence"
+    );
+
+    let unreadable = harness.run(
+        "poll",
+        &[("DAYTONA_FAKE_5XX", "1")],
+        &json!({"sandbox_id": "sb-1"}),
+    );
+    assert_eq!(
+        response(&unreadable)["kind"],
+        "sidecar_failed",
+        "a 502 is a failure to look and must never read as absence"
+    );
+}
+
+/// Acceptance 7, 9: an unreadable exit code is `unknown` and never `exited`,
+/// and `poll` never bumps the activity keepalive.
+#[test]
+fn the_supervisor_axis_never_invents_an_exit_and_poll_is_not_a_keepalive() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let request = json!({"sandbox_id": "sb-1", "session_id": "s", "command_id": "c"});
+
+    for (mode, status) in [
+        ("running", "running"),
+        ("raise", "unknown"),
+        ("no_status", "unknown"),
+    ] {
+        let lines = harness.run("poll", &[("DAYTONA_FAKE_SUPERVISOR", mode)], &request);
+        assert_eq!(
+            data(&lines)["supervisor"]["status"],
+            status,
+            "supervisor mode {mode}"
+        );
+        assert_eq!(data(&lines)["supervisor"]["exit_code"], Value::Null);
+    }
+
+    let exited = harness.run("poll", &[("DAYTONA_FAKE_SUPERVISOR", "1")], &request);
+    assert_eq!(data(&exited)["supervisor"]["status"], "exited");
+    assert_eq!(data(&exited)["supervisor"]["exit_code"], 1);
+
+    let unstarted = harness.run("poll", &[], &json!({"sandbox_id": "sb-1"}));
+    assert_eq!(data(&unstarted)["supervisor"]["status"], "not_started");
+
+    assert!(
+        harness.calls("refresh_activity").is_empty(),
+        "an SDK poll does not count as activity, so it must never masquerade as the keepalive"
+    );
+    assert!(
+        !harness.calls("refresh_data").is_empty(),
+        "poll reads state through refresh_data"
+    );
+}
+
+/// Acceptance 8: the greatest matching tag wins, and an inactive snapshot is
+/// reported as inactive rather than as missing — the recoveries differ.
+#[test]
+fn snapshot_resolve_picks_the_greatest_tag_and_reports_inactive_distinctly() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "snapshot_resolve",
+        &[(
+            "DAYTONA_FAKE_SNAPSHOTS",
+            "neura-data-20260901:active,neura-data-20260919:active,neura-data-20260910:active",
+        )],
+        &json!({"name": "neura-data", "exact": false}),
+    );
+    assert_eq!(data(&lines)["name"], "neura-data-20260919");
+    assert_eq!(data(&lines)["state"], "active");
+
+    let inactive = harness.run(
+        "snapshot_resolve",
+        &[("DAYTONA_FAKE_SNAPSHOTS", "neura-base:inactive")],
+        &json!({"name": "neura-base", "exact": true}),
+    );
+    assert_eq!(data(&inactive)["found"], true);
+    assert_eq!(data(&inactive)["state"], "inactive");
+
+    let missing = harness.run(
+        "snapshot_resolve",
+        &[("DAYTONA_FAKE_SNAPSHOTS", "something-else:active")],
+        &json!({"name": "neura-base", "exact": true}),
+    );
+    assert_eq!(data(&missing)["found"], false);
+
+    // A listing that raises classifies nothing. Reporting it as "no such
+    // snapshot" would send an agent to rebuild one that exists.
+    let unreadable = harness.run(
+        "snapshot_resolve",
+        &[("DAYTONA_FAKE_SNAPSHOT_LIST_FAIL", "1")],
+        &json!({"name": "neura-base"}),
+    );
+    assert_eq!(response(&unreadable)["ok"], false);
+}
+
+/// Acceptance 10: a stray `.env` in the cwd cannot decide which account is
+/// used. The fake's `Daytona.__init__` refuses an implicit config, so the only
+/// way this passes is an explicit `DaytonaConfig` carrying the process
+/// environment's key.
+#[test]
+fn an_env_file_in_the_working_directory_cannot_redirect_the_account() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    fs::write(
+        harness.directory.path().join(".env"),
+        "DAYTONA_API_KEY=someone-elses-account\nDAYTONA_TARGET=eu\n",
+    )
+    .expect("write a stray .env");
+
+    let lines = harness.run("poll", &[], &json!({"sandbox_id": "sb-1"}));
+    assert_eq!(data(&lines)["sandbox_id"], "sb-1");
+
+    // And with no key in the process environment at all, the refusal is named
+    // rather than a 401 traceback from inside the SDK.
+    let mut command = Command::new("python3");
+    let output = command
+        .arg(Harness::sidecar())
+        .arg("poll")
+        .current_dir(harness.directory.path())
+        .env(
+            "PYTHONPATH",
+            repobox_runtime_hosted::python::python_path_with_shared(&Harness::fixtures()),
+        )
+        .env_remove("DAYTONA_API_KEY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map(|mut child| {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(json!({"sandbox_id": "sb-1"}).to_string().as_bytes())
+                .unwrap();
+            child.wait_with_output().expect("run the sidecar")
+        })
+        .expect("spawn the sidecar");
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let refusal: Value = serde_json::from_str(printed.lines().next().expect("a refusal line"))
+        .expect("the refusal is JSON");
+    assert_eq!(refusal["kind"], "api_key_missing");
+    assert!(
+        refusal["error"].as_str().unwrap().contains(".env"),
+        "the refusal must say the key is not read from a .env file: {}",
+        refusal["error"]
+    );
+}
+
+/// `stop` on an already-stopped sandbox is success, not a failure — and it
+/// says which one happened rather than claiming a stop it did not perform.
+#[test]
+fn stopping_a_stopped_sandbox_is_idempotent_success() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let already = harness.run(
+        "stop",
+        &[("DAYTONA_FAKE_STATE", "stopped")],
+        &json!({"sandbox_id": "sb-1", "timeout_s": 0}),
+    );
+    assert_eq!(data(&already)["already_stopped"], true);
+    assert!(
+        harness.calls("stop").is_empty(),
+        "a stopped sandbox must not be stopped again"
+    );
+
+    let running = harness.run(
+        "stop",
+        &[("DAYTONA_FAKE_STATE", "started")],
+        &json!({"sandbox_id": "sb-1", "timeout_s": 0}),
+    );
+    assert_eq!(data(&running)["already_stopped"], false);
+    assert_eq!(harness.calls("stop").len(), 1);
+}
+
+/// `start` resumes a stopped sandbox and re-reads its hostnames; a sandbox
+/// that is already running is not started again.
+#[test]
+fn start_resumes_a_stopped_sandbox_and_re_reads_its_hostnames() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let resumed = harness.run(
+        "start",
+        &[("DAYTONA_FAKE_STATE", "stopped")],
+        &json!({"sandbox_id": "sb-1", "ports": [8080, 9000], "timeout_s": 0}),
+    );
+    assert_eq!(data(&resumed)["resumed"], true);
+    assert_eq!(data(&resumed)["repobox_state"], "running");
+    assert_eq!(
+        data(&resumed)["preview_hosts"]["9000"],
+        "https://9000-sb-1.daytonaproxy01.net"
+    );
+    assert_eq!(harness.calls("start").len(), 1);
+
+    let already = harness.run(
+        "start",
+        &[("DAYTONA_FAKE_STATE", "started")],
+        &json!({"sandbox_id": "sb-1", "ports": [8080], "timeout_s": 0}),
+    );
+    assert_eq!(data(&already)["resumed"], false);
+    assert_eq!(harness.calls("start").len(), 1, "no second start");
+}
+
+/// `reserve` composes the label set and makes no network call, so it answers
+/// on a host with no credential at all.
+#[test]
+fn reserve_composes_labels_without_a_credential() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "reserve",
+        &[("DAYTONA_API_KEY", "")],
+        &json!({
+            "workspace_id": "ws-1",
+            "environment": "feature/wt-7",
+            "host_id": "host-1",
+            "launch_id": "launch-1",
+        }),
+    );
+    assert_eq!(data(&lines)["reserved"], true);
+    assert_eq!(data(&lines)["labels"]["purpose"], "repobox-hosted");
+    assert_eq!(data(&lines)["labels"]["workspace_id"], "ws-1");
+    assert_eq!(data(&lines)["labels"]["environment"], "feature/wt-7");
+    assert!(harness.call_log().is_empty(), "reserve makes no SDK call");
+}

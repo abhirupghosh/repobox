@@ -13,16 +13,18 @@
 //! - `stack down` **stops** and leaves the record. Only `stack down --delete`
 //!   deletes. This is the inversion of Modal's record handling.
 //!
-//! This commit carries the vocabulary that decision needs and nothing that
-//! acts on it: the lifecycle intervals, the state collapse, the supervisor
-//! axis, typed absence, and snapshot resolution. The sidecar that talks to the
-//! control plane and the runtime that drives it arrive next, so every rule
-//! here is reviewable before anything can execute it.
+//! This commit carries the vocabulary that decision needs and the sidecar
+//! that speaks to the control plane, but nothing that drives them: the
+//! runtime arrives next, so every verb's JSON and every measured SDK
+//! behaviour is reviewable — and executed by CI against a fake SDK — before a
+//! launch path exists to call it.
 
 pub mod lifecycle;
+pub mod sidecar;
 pub mod snapshot;
 
 pub use lifecycle::{SandboxPhase, SupervisorStatus, looks_absent};
+pub use sidecar::API_KEY_ENV;
 pub use snapshot::{DEFAULT_SNAPSHOT, SNAPSHOT_ENV};
 
 /// The provider name every record, lock and bundle this crate writes carries.
