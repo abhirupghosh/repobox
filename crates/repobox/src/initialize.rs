@@ -379,6 +379,10 @@ fn scaffold_workspace(name: &str, repo: String, base_branch: String) -> Workspac
             bundle_divergence: BTreeMap::new(),
         },
         stamp_runner: None,
+        // A scaffolded workspace names no runtime: `repobox stack up` in a
+        // checkout that has configured nothing must resolve to `local` and
+        // never reach for a cloud provider.
+        runtime: None,
     }
 }
 

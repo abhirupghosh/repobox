@@ -19,5 +19,6 @@ pub mod record;
 pub mod redact;
 pub mod runtime;
 pub mod secrets;
+pub mod selection;
 pub mod sidecar;
 pub mod supervisor;
