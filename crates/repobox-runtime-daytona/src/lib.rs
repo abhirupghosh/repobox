@@ -18,6 +18,7 @@
 //! preview URL (PR9) or build a snapshot (PR10).
 
 pub mod lifecycle;
+pub mod quota;
 pub mod sidecar;
 pub mod snapshot;
 
@@ -40,11 +41,42 @@ use repobox_runtime_hosted::runtime::{
 use repobox_runtime_hosted::sidecar::StreamSink;
 
 pub use lifecycle::{SandboxPhase, SupervisorStatus, looks_absent};
+pub use quota::{CapSource, QuotaVerdict, SandboxShape, judge as judge_quota};
 pub use sidecar::API_KEY_ENV;
 pub use snapshot::{DEFAULT_SNAPSHOT, SNAPSHOT_ENV};
 
 /// The provider name every record this crate writes carries.
 pub const PROVIDER: &str = "daytona";
+
+/// The floor `stack prune` applies to a Daytona record, whatever
+/// `--older-than` was passed.
+///
+/// Not optional garnish. `auto_delete_interval` is disabled, so prune is the
+/// **sole** deletion authority for these sandboxes — nothing in the control
+/// plane will ever reap one. That makes the floor the only thing standing
+/// between an abandoned worktree and an indefinitely-retained sandbox, and it
+/// is also the only thing standing between a `--older-than 0h` meant for the
+/// Xata half and every long-lived sandbox on the machine. Thirty days, because
+/// an archived sandbox is not billed and the financial gradient past day seven
+/// is flat, so the cost of waiting is disk and the cost of being wrong is a
+/// developer's work.
+pub const PRUNE_FLOOR_DAYS: i64 = 30;
+
+/// Classify every Daytona record on this machine against the floor.
+///
+/// `--older-than` can only ever make the floor *longer*: a record whose TTL is
+/// disabled has no expiry to read, so the floor is the single rule deciding
+/// it, and letting a caller shorten it would reap a live sandbox.
+pub fn plan_hosted_reap(
+    paths: &RepoboxPaths,
+    older_than: chrono::Duration,
+    now: chrono::DateTime<chrono::Utc>,
+) -> repobox_runtime_hosted::reap::HostedReapReport {
+    let floor = chrono::Duration::try_days(PRUNE_FLOOR_DAYS)
+        .expect("thirty days is representable")
+        .max(older_than);
+    repobox_runtime_hosted::reap::plan_hosted_reap(paths, PROVIDER, floor, now)
+}
 
 /// One workspace environment's Daytona sandbox.
 pub struct DaytonaRuntime {
@@ -65,11 +97,23 @@ pub struct DaytonaRuntime {
 #[must_use = "a preflight is proof for a launch; dropping it wastes the checks"]
 pub struct DaytonaPreflight {
     snapshot: String,
+    /// `None` when the organization id could not be resolved, or the usage
+    /// overview could not be read. An unreadable quota is a **failure to
+    /// look**, and a failure to look never refuses.
+    quota: Option<QuotaVerdict>,
 }
 
 impl DaytonaPreflight {
     pub fn snapshot(&self) -> &str {
         &self.snapshot
+    }
+
+    /// The additive `quota` object a plan carries, or JSON `null` with a note
+    /// when nothing could be read.
+    pub fn quota_json(&self) -> serde_json::Value {
+        self.quota
+            .as_ref()
+            .map_or(serde_json::Value::Null, QuotaVerdict::to_json)
     }
 }
 
@@ -145,9 +189,16 @@ impl DaytonaRuntime {
                 &serde_json::json!({ "name": requested, "exact": true }),
             )
             .await?;
-        Ok(DaytonaPreflight {
-            snapshot: snapshot::resolved_name(&requested, &response)?,
-        })
+        let snapshot = snapshot::resolved_name(&requested, &response)?;
+        // The quota last, because it is the only one of the three that can
+        // decline to answer: an unresolvable organization id reports `null`
+        // and does not refuse, so a launch never fails for want of a number
+        // nobody could read.
+        let quota = match self.invoke("quota", &serde_json::json!({})).await {
+            Ok(response) => quota::judge(sidecar::payload(&response), SandboxShape::default())?,
+            Err(_) => None,
+        };
+        Ok(DaytonaPreflight { snapshot, quota })
     }
 
     /// Refuse before any network call when the credential is not set.
@@ -416,6 +467,79 @@ impl DaytonaRuntime {
         Ok(stopped)
     }
 
+    /// Delete every recorded sandbox, and delete a record only once its
+    /// absence has been **observed**.
+    ///
+    /// `wait` is the caller's: an interactive `stack down --delete` has a human
+    /// in front of it and can afford a bounded wait, so it observes the
+    /// absence and clears the record in one pass. The reaper uses `wait=false`
+    /// for speed, records `delete_requested` on the record it keeps, and lets
+    /// the next pass see the 404. An accepted delete is not an observed
+    /// absence, and treating it as one is how a live sandbox loses the record
+    /// that is its only handle.
+    pub async fn delete_records(&self, wait: bool) -> Result<Termination> {
+        let mut deleted = Vec::new();
+        let mut unreaped = Vec::new();
+        for (launch_id, path, mut record) in
+            list_hosted_records(&self.paths, PROVIDER, self.workspace_id, &self.environment)?
+        {
+            let Some(sandbox_id) = sandbox_id_of(&record) else {
+                // A reservation that never learned a sandbox id describes
+                // nothing the control plane can be asked about; the record is
+                // the whole artifact and deleting it is the entire teardown.
+                delete_hosted_record(&path)?;
+                deleted.push(launch_id);
+                continue;
+            };
+            let response = self
+                .invoke(
+                    "delete",
+                    &serde_json::json!({ "sandbox_id": sandbox_id, "wait": wait, "timeout_s": 0 }),
+                )
+                .await?;
+            let data = sidecar::payload(&response);
+            let observed_absent = data
+                .get("observed_absent")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if observed_absent {
+                delete_hosted_record(&path)?;
+                deleted.push(launch_id);
+                continue;
+            }
+            record.delete_requested = true;
+            write_hosted_record(&path, &record)?;
+            unreaped.push(UnreapedSandbox {
+                launch_id,
+                sandbox_id: Some(sandbox_id),
+                sandbox_name: record.sandbox_name.clone(),
+                reason: "the delete was accepted but the sandbox has not been observed gone; the record is kept until a later pass sees its 404".to_owned(),
+            });
+        }
+        Ok(Termination { deleted, unreaped })
+    }
+
+    /// Bump the sandbox's last-activity clock.
+    ///
+    /// Best effort and deliberately infallible: the keepalive protects a
+    /// working session from `auto_stop_interval`, and a read surface that
+    /// failed to *report* because its keepalive failed would be worse than a
+    /// sandbox that stopped an hour early. Its own verb, because an SDK poll
+    /// does not count as activity and a keepalive folded into one would
+    /// silently depend on whether a status read happened to run.
+    pub async fn refresh_activity(&self, record: &HostedRecord) -> bool {
+        let Some(sandbox_id) = sandbox_id_of(record) else {
+            return false;
+        };
+        self.invoke_within(
+            "activity",
+            &serde_json::json!({ "sandbox_id": sandbox_id }),
+            sidecar::status_liveness_deadline(),
+        )
+        .await
+        .is_ok()
+    }
+
     /// Every control-plane call goes through one of these three, so the
     /// credential refusal cannot be forgotten at a call site.
     async fn invoke(&self, verb: &str, request: &serde_json::Value) -> Result<serde_json::Value> {
@@ -587,6 +711,11 @@ impl HostedRuntime for DaytonaRuntime {
     }
 
     async fn observe_sandbox_liveness_for_status(&self, record: &HostedRecord) -> Liveness {
+        // The keepalive rides on the read, and it is a separate call rather
+        // than a flag on the poll: a plain SDK control-plane call does not
+        // count as activity, so `stack status` would otherwise watch a sandbox
+        // idle its way to a stop while reporting it healthy every minute.
+        self.refresh_activity(record).await;
         self.poll_liveness(record, sidecar::status_liveness_deadline())
             .await
     }

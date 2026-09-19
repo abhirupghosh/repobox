@@ -54,6 +54,14 @@ fn a_stopped_sandboxs_record_survives_on_disk_with_its_hostnames() {
         !stop.contains("delete_hosted_record"),
         "`stack down` stops a Daytona sandbox and must leave its record on disk"
     );
+    // The inverse, so the pair cannot both drift: `--delete` is the one
+    // teardown that removes a record, and only on an observed absence.
+    let delete = function_body("pub async fn delete_records");
+    assert!(
+        delete.contains("delete_hosted_record") && delete.contains("observed_absent"),
+        "`stack down --delete` must delete a record only once absence is observed"
+    );
+
     let records = list_hosted_records(&paths, PROVIDER, Uuid::nil(), "feature/daytona").unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(
@@ -231,6 +239,68 @@ print(json.dumps(getattr(module, {name:?})), end='')"
     serde_json::from_slice(&output.stdout).ok()
 }
 
+/// The prune floor, and the reason it is not optional garnish: auto-delete is
+/// disabled, so `stack prune` is the **sole** deletion authority for these
+/// sandboxes. A 29-day-old record is not selected, a 31-day-old one is, and
+/// `--older-than 0h` — which the Xata half of prune legitimately needs —
+/// cannot shorten the floor.
+#[test]
+fn the_prune_floor_is_thirty_days_and_older_than_can_only_lengthen_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = paths(directory.path());
+    let now = chrono::Utc::now();
+
+    for (launch_id, age_days) in [("young", 29_i64), ("old", 31)] {
+        let mut record =
+            HostedRecord::reservation_for(PROVIDER, "rbx-1", Uuid::nil(), "feature/daytona");
+        record.sandbox_id = Some(format!("sb-{launch_id}"));
+        record.launched_at = now - chrono::Duration::try_days(age_days).unwrap();
+        // A disabled wall-clock TTL: `ttl_minutes: 0` is what makes the floor
+        // the only rule left. Without it the reservation's inherited six-hour
+        // `expires_at` would put a week-old sandbox on the chopping block.
+        record.ttl_minutes = Some(0);
+        write_hosted_record(
+            &record_path(&paths, PROVIDER, Uuid::nil(), "feature/daytona", launch_id),
+            &record,
+        )
+        .expect("seed");
+    }
+
+    for older_than in [
+        chrono::Duration::zero(),
+        chrono::Duration::try_days(7).unwrap(),
+    ] {
+        let report = repobox_runtime_daytona::plan_hosted_reap(&paths, older_than, now);
+        let selected = report
+            .planned
+            .iter()
+            .flatten()
+            .filter(|plan| plan.selected)
+            .map(|plan| plan.launch_id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            selected,
+            ["old"],
+            "--older-than {older_than} must not shorten the thirty-day floor"
+        );
+        let old = report
+            .planned
+            .iter()
+            .flatten()
+            .find(|plan| plan.launch_id == "old")
+            .expect("the old record is planned");
+        assert_eq!(old.reason.as_str(), "expired_by_floor");
+    }
+
+    // A floor *longer* than thirty days is the caller's to set, and it applies.
+    let report = repobox_runtime_daytona::plan_hosted_reap(
+        &paths,
+        chrono::Duration::try_days(60).unwrap(),
+        now,
+    );
+    assert!(report.planned.iter().flatten().all(|plan| !plan.selected));
+}
+
 /// A Daytona record must never advertise the six-hour expiry the shared
 /// reservation stamps.
 ///
@@ -267,4 +337,11 @@ fn a_disabled_ttl_reports_as_undated_and_not_as_expiring_in_six_hours() {
         "a sandbox with no wall-clock TTL has no expiry to report"
     );
     assert_eq!(rows[0].expires_at, None);
+
+    // And twelve hours old is nowhere near the thirty-day floor.
+    let report = repobox_runtime_daytona::plan_hosted_reap(&paths, chrono::Duration::zero(), now);
+    assert!(
+        report.planned.iter().flatten().all(|plan| !plan.selected),
+        "a twelve-hour-old sandbox must not be reaped by a six-hour TTL it never had"
+    );
 }

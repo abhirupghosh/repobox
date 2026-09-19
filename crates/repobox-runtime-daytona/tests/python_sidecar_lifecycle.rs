@@ -572,3 +572,74 @@ fn reserve_composes_labels_without_a_credential() {
     assert_eq!(data(&lines)["labels"]["environment"], "feature/wt-7");
     assert!(harness.call_log().is_empty(), "reserve makes no SDK call");
 }
+
+/// Acceptance 9's other half: `activity` calls `refresh_activity` exactly
+/// once, and it is its own verb precisely so a keepalive cannot become an
+/// accidental side effect of a status read.
+#[test]
+fn activity_bumps_the_keepalive_exactly_once() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run("activity", &[], &json!({"sandbox_id": "sb-1"}));
+    assert_eq!(data(&lines)["refreshed"], true);
+    assert_eq!(harness.calls("refresh_activity").len(), 1);
+
+    let gone = harness.run(
+        "activity",
+        &[("DAYTONA_FAKE_ABSENT", "1")],
+        &json!({"sandbox_id": "sb-1"}),
+    );
+    assert_eq!(response(&gone)["kind"], "sandbox_absent");
+}
+
+/// The organization id is reachable only through
+/// `additional_properties["organizationId"]`; `list_organizations` 401s. A
+/// sidecar that read the `snake_case` attribute would get `None` and report
+/// `quota: null` forever, which is why the fake makes that failure loud.
+#[test]
+fn the_quota_verb_resolves_the_org_id_the_one_way_that_works() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run("quota", &[("DAYTONA_FAKE_ORG", "org-live")], &json!({}));
+    assert_eq!(data(&lines)["org_id"], "org-live");
+    assert_eq!(data(&lines)["org_id_source"], "get_current_api_key");
+    let region = &data(&lines)["regions"][0];
+    assert_eq!(region["region_id"], "us");
+    assert_eq!(region["total_cpu_quota"], 250.0);
+    assert_eq!(
+        region["max_disk_per_sandbox"],
+        Value::Null,
+        "a null cap must survive as null: dropping the key would make \"not reported\" \
+         indistinguishable from \"unlimited\""
+    );
+
+    // The env override still wins, and an unresolvable id reports a note
+    // rather than refusing — an unreadable quota is a failure to look.
+    let overridden = harness.run(
+        "quota",
+        &[("DAYTONA_ORGANIZATION_ID", "org-from-env")],
+        &json!({}),
+    );
+    assert_eq!(data(&overridden)["org_id"], "org-from-env");
+    assert_eq!(
+        data(&overridden)["org_id_source"],
+        "DAYTONA_ORGANIZATION_ID"
+    );
+
+    let unresolved = harness.run("quota", &[("DAYTONA_FAKE_API_KEY_401", "1")], &json!({}));
+    assert_eq!(response(&unresolved)["ok"], true, "it must not refuse");
+    assert_eq!(data(&unresolved)["org_id"], Value::Null);
+    assert!(data(&unresolved)["note"].is_string());
+    assert_eq!(data(&unresolved)["regions"].as_array().unwrap().len(), 0);
+
+    let unreadable = harness.run("quota", &[("DAYTONA_FAKE_USAGE_FAIL", "1")], &json!({}));
+    assert_eq!(response(&unreadable)["ok"], true);
+    assert!(
+        data(&unreadable)["note"]
+            .as_str()
+            .unwrap()
+            .contains("unreadable")
+    );
+}

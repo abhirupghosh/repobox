@@ -1082,6 +1082,12 @@ async fn launch_hosted_daytona(
 ) -> Result<()> {
     let runtime = daytona_runtime(context, &table.environment);
     let preflight = runtime.preflight().await?;
+    // Streamed even when it is `null`: "the quota could not be read" is a
+    // fact an agent acts on differently from "the quota was not looked at".
+    output.stream(
+        "hosted_quota",
+        &serde_json::json!({ "quota": preflight.quota_json() }),
+    )?;
     let launch = runtime.launch_or_resume(preflight).await?;
     output.stream(
         "hosted_runtime",
@@ -2399,6 +2405,7 @@ async fn terminate_hosted_modal_stub(
     context: &WorkspaceContext,
     environment: &str,
     force: bool,
+    delete: bool,
 ) -> Result<()> {
     let records = hosted_records_for(context, environment)?;
     let runtimes = hosted_runtimes(context, environment);
@@ -2412,7 +2419,17 @@ async fn terminate_hosted_modal_stub(
         let mut deleted = Vec::new();
         let mut unreaped = Vec::new();
         for runtime in runtimes.holding_records(&records)? {
-            let terminated = runtime.terminate_records(force).await?;
+            // `--delete` is only meaningful for a runtime whose `down` stops.
+            // Routed on the provider the record named, never on argv: a Modal
+            // record in the same environment must still be terminated the one
+            // way Modal can be.
+            let terminated = if delete && runtime.provider() == repobox_runtime_daytona::PROVIDER {
+                daytona_runtime(context, environment)
+                    .delete_records(true)
+                    .await?
+            } else {
+                runtime.terminate_records(force).await?
+            };
             deleted.extend(terminated.deleted);
             unreaped.extend(terminated.unreaped);
         }
@@ -10887,8 +10904,15 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 )
                 || HostedCheckoutLock::owner_unknown(&context.paths, &context.workspace_root);
             if hosted_present {
-                terminate_hosted_modal_stub(cli, output, &context, &environment, args.force)
-                    .await?;
+                terminate_hosted_modal_stub(
+                    cli,
+                    output,
+                    &context,
+                    &environment,
+                    args.force,
+                    args.delete,
+                )
+                .await?;
             }
             let state_path = stack_state_path(&context, &environment);
             let state = match with_stack_lock(&state_path, || read_stack_state(&state_path)) {
