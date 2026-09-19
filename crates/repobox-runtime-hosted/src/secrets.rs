@@ -14,8 +14,14 @@ use crate::supervisor::is_supervisor_control;
 /// Env var carrying the path of the post-allowlist secret tempfile. Never argv.
 pub const SECRET_FILE_ENV: &str = "REPOBOX_MODAL_SECRET_FILE";
 
-/// Exact 23-name certified sandbox allowlist. Drift versus `python/allowlist.py` fails tests.
-pub const SECRET_ALLOWLIST: [&str; 23] = [
+/// Exact 24-name certified sandbox allowlist, unified across hosted runtimes.
+/// Drift versus `python/allowlist.py` fails tests.
+pub const SECRET_ALLOWLIST: [&str; 24] = [
+    // Platform chat's Vercel AI Gateway credential, resolved from Infisical
+    // `/shared`. The repo launcher has carried it since platform chat shipped
+    // and repobox did not, so a repobox-hosted sandbox could not run platform
+    // chat at all — the one name on which the two allowlists disagreed.
+    "VERCEL_AI_GATEWAY_API_KEY",
     "WORKOS_API_KEY",
     "WORKOS_CLIENT_ID",
     "WORKOS_WEBHOOK_SECRET",
@@ -41,9 +47,24 @@ pub const SECRET_ALLOWLIST: [&str; 23] = [
     "NPM_TOKEN",
 ];
 
-const DENY_EXACT: [&str; 8] = [
+/// Control-plane credentials, refused even where a name would otherwise pass.
+///
+/// The rationale is uniform and is not about any one provider: none of these
+/// is needed by anything running *inside* a sandbox, and each one can act on
+/// the control plane that owns it. The Modal token launches and stops
+/// sandboxes; the Daytona key, URL, target, organization id and JWT do the
+/// same for Daytona and are denied before a Daytona driver exists, because the
+/// list is what makes an accidental injection impossible rather than
+/// unlikely. `RAILWAY_`-prefixed names are denied by prefix in
+/// [`is_denied_secret`].
+pub const DENY_EXACT: [&str; 13] = [
     "MODAL_TOKEN_ID",
     "MODAL_TOKEN_SECRET",
+    "DAYTONA_API_KEY",
+    "DAYTONA_API_URL",
+    "DAYTONA_TARGET",
+    "DAYTONA_ORGANIZATION_ID",
+    "DAYTONA_JWT_TOKEN",
     "INFISICAL_UNIVERSAL_AUTH_CLIENT_ID",
     "INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET",
     "INFISICAL_CLIENT_ID",
@@ -553,6 +574,57 @@ mod tests {
         launch_id: &str,
     ) -> PathBuf {
         crate::record::record_path(paths, PROVIDER, workspace_id, environment, launch_id)
+    }
+
+    /// The Rust and Python halves of the three name sets, in one place.
+    ///
+    /// Both halves live in this crate now, so this crate fails on its own
+    /// drift rather than waiting for a provider crate's test to notice.
+    #[test]
+    fn rust_and_python_secret_name_sets_match() {
+        use crate::python::{ALLOWLIST_MODULE, dump_python_value};
+        use crate::secrets::{DENY_EXACT, SECRET_ALLOWLIST};
+        use crate::supervisor::SUPERVISOR_CONTROL_NAMES;
+
+        for (name, expected) in [
+            ("SECRET_ALLOWLIST", SECRET_ALLOWLIST.as_slice()),
+            ("DENY_EXACT", DENY_EXACT.as_slice()),
+            ("SUPERVISOR_CONTROL", SUPERVISOR_CONTROL_NAMES.as_slice()),
+        ] {
+            let mut sorted = expected.to_vec();
+            sorted.sort_unstable();
+            assert_eq!(
+                dump_python_value(ALLOWLIST_MODULE, name),
+                serde_json::to_value(&sorted).expect("serialize the Rust names"),
+                "python/allowlist.py drifted from the Rust {name}"
+            );
+        }
+    }
+
+    /// The two names the unification changed, each proved by behaviour rather
+    /// than by the constant's length.
+    #[test]
+    fn the_unified_allowlist_admits_platform_chat_and_denies_every_daytona_credential() {
+        let bundle = BTreeMap::from([
+            (
+                "VERCEL_AI_GATEWAY_API_KEY".to_owned(),
+                "platform-chat-fixture".to_owned(),
+            ),
+            ("DAYTONA_API_KEY".to_owned(), "denied-key".to_owned()),
+            ("DAYTONA_API_URL".to_owned(), "denied-url".to_owned()),
+            ("DAYTONA_TARGET".to_owned(), "denied-target".to_owned()),
+            (
+                "DAYTONA_ORGANIZATION_ID".to_owned(),
+                "denied-org".to_owned(),
+            ),
+            ("DAYTONA_JWT_TOKEN".to_owned(), "denied-jwt".to_owned()),
+        ]);
+        let overlay = overlay_secret_allowlist(&bundle);
+        assert_eq!(
+            overlay.keys().collect::<Vec<_>>(),
+            vec!["VERCEL_AI_GATEWAY_API_KEY"],
+            "platform chat's credential must reach the sandbox and no Daytona control-plane credential may"
+        );
     }
 
     #[test]

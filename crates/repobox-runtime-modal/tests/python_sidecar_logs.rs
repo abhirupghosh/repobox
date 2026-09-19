@@ -102,7 +102,10 @@ impl Harness {
         command
             .arg(Self::sidecar())
             .arg("logs")
-            .env("PYTHONPATH", self.directory.path())
+            .env(
+                "PYTHONPATH",
+                repobox_runtime_hosted::python::python_path_with_shared(self.directory.path()),
+            )
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("FAKE_CALL_LOG", self.directory.path().join("call.json"))
             .env_remove("FAKE_RETURNCODE")

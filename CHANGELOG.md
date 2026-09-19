@@ -4,6 +4,32 @@ All notable changes to Repobox will be documented here.
 
 ## Unreleased
 
+### Changed
+
+- **Modal behaviour change.** The hosted secret allowlist, the deny list and
+  the host-tree ignore list are now one set each, shared by every hosted
+  runtime, and a Modal launch's behaviour changes with them. The allowlist
+  grows from 23 names to 24: `VERCEL_AI_GATEWAY_API_KEY`, which the repo
+  launcher has carried since platform chat shipped and repobox never had, so a
+  repobox-hosted sandbox could not run platform chat at all. It resolves from
+  Infisical `/shared`, which the workspace manifest already declares ahead of
+  `/api`. The ignore list becomes the **union** of the two that existed:
+  repobox's bake list carried every credential pattern and none of the
+  generated review-artifact directories, the repo launcher's carried the
+  reverse, and each shipped a hole the other had already closed — so
+  `.pr-lens` and `.artifacts` now stay on the host as well. `DENY_EXACT` gains
+  `DAYTONA_API_KEY`, `DAYTONA_API_URL`, `DAYTONA_TARGET`,
+  `DAYTONA_ORGANIZATION_ID` and `DAYTONA_JWT_TOKEN`, before any Daytona driver
+  exists: a control-plane credential that can never be injected is better than
+  one that is merely unlikely to be.
+- The Python halves of those lists (`allowlist.py`, and a new `ignore.py`) move
+  to `repobox-runtime-hosted/python`, and `modal_sidecar.py` and `image.py`
+  import them with **no inline fallback**. Previously a sidecar that could not
+  import `allowlist` silently ran on an inline copy of the list — the exact
+  copy that had already lost `VERCEL_AI_GATEWAY_API_KEY`. A sidecar that
+  cannot import the shared module now refuses, naming what was missing, rather
+  than injecting an environment nobody has audited.
+
 ### Fixed
 
 - `stack prune` and `stack list --remote` now answer a checkout with no Xata

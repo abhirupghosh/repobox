@@ -43,58 +43,23 @@ def fail(message: str, kind: str = "sidecar_failed") -> None:
     raise SystemExit(1)
 
 
-DENY_EXACT = {
-    "MODAL_TOKEN_ID",
-    "MODAL_TOKEN_SECRET",
-    "INFISICAL_UNIVERSAL_AUTH_CLIENT_ID",
-    "INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET",
-    "INFISICAL_CLIENT_ID",
-    "INFISICAL_CLIENT_SECRET",
-    "INFISICAL_TOKEN",
-    "XATA_ORG_API_KEY",
-}
-
+# The allowlist, the supervisor-control names and the deny list come from the
+# shared `allowlist` module and from nowhere else. There is deliberately **no**
+# inline fallback: an inline copy is a second source of truth that stays right
+# until the moment it matters, and the one it replaced had already lost
+# `VERCEL_AI_GATEWAY_API_KEY`. The host puts the module on `PYTHONPATH` in a
+# source checkout and writes it beside this script in a packaged install; if
+# neither worked, the correct answer is to refuse, not to inject an environment
+# nobody has audited.
 try:
-    from allowlist import SUPERVISOR_CONTROL
-except ImportError:
-    SUPERVISOR_CONTROL = {
-        "DEV_LOGIN_ENABLED",
-        "DEV_LOGIN_SECRET",
-        "MINIO_ROOT_PASSWORD",
-        "MINIO_ROOT_USER",
-        "NEURA_MODAL_DB",
-        "NEURA_SANDBOX_DATA_MODE",
-        "NEURA_SANDBOX_STACK",
-    }
-
-try:
-    from allowlist import SECRET_ALLOWLIST
-except ImportError:
-    SECRET_ALLOWLIST = {
-        "WORKOS_API_KEY",
-        "WORKOS_CLIENT_ID",
-        "WORKOS_WEBHOOK_SECRET",
-        "WORKOS_SSO_REDIRECT_URI",
-        "WORKOS_SSO_PROVIDERS",
-        "SESSION_COOKIE_PASSWORD",
-        "INVITATION_TOKEN_HMAC_KEY",
-        "SEED_TOKEN_HMAC_KEY",
-        "BILLING_DEK_MASTER_KEY",
-        "SALESFORCE_OAUTH_STATE_HMAC_KEY",
-        "WORKOS_COOKIE_NAME",
-        "WORKOS_COOKIE_PASSWORD",
-        "NEXT_PUBLIC_WORKOS_REDIRECT_URI",
-        "PEPPER_API_URL",
-        "NEURA_API_BASE_URL",
-        "DEV_LOGIN_EMAIL",
-        "DEV_LOGIN_PASSWORD",
-        "E2E_TEST_EMAIL",
-        "E2E_TEST_PASSWORD",
-        "E2E_TEST_ORG_ID",
-        "HARNESS_REPO_TOKEN",
-        "GITHUB_TOKEN",
-        "NPM_TOKEN",
-    }
+    from allowlist import DENY_EXACT, SECRET_ALLOWLIST, SUPERVISOR_CONTROL
+except ImportError as error:  # pragma: no cover - exercised by a Rust test
+    fail(
+        "the shared hosted allowlist module could not be imported "
+        f"({error}); reinstall repobox rather than running with an "
+        "unaudited secret allowlist",
+        kind="sidecar_failed",
+    )
 
 
 def accepted_from_dict(name: str) -> bool:

@@ -174,6 +174,10 @@ mod tests {
         let sidecar =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/modal_sidecar.py");
         let output = std::process::Command::new("python3")
+            .env(
+                "PYTHONPATH",
+                repobox_runtime_hosted::python::SHARED_PYTHON_DIR,
+            )
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .args([
                 "-c",

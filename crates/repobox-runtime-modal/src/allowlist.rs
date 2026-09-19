@@ -1,18 +1,20 @@
 //! Modal's half of the secret allowlist: the drift tests that pin
-//! `python/allowlist.py` and `python/modal_sidecar.py` to the Rust constants.
+//! `python/modal_sidecar.py` and `python/image.py` to the shared constants.
 //!
-//! The allowlist itself, the deny list, the `.npmrc` refusals, the 0600 bundle
-//! and the orphan sweep are platform's rather than Modal's and live in
-//! [`repobox_runtime_hosted::secrets`]. The two Python files stay here in PR1:
-//! `modal_sidecar.py` imports `allowlist` as a sibling module, so moving the
-//! script out of this crate's `python/` directory would silently drop it onto
-//! its inline fallback copy. PR4 moves both and re-points the import.
+//! The allowlist itself, the deny list, the ignore list, the `.npmrc`
+//! refusals, the 0600 bundle and the orphan sweep are platform's rather than
+//! Modal's and live in [`repobox_runtime_hosted`]. `allowlist.py` and
+//! `ignore.py` moved there too, and neither Python script here carries a
+//! fallback copy of their contents any more: the sidecar imports the shared
+//! module or refuses, which is what makes silent drift impossible rather than
+//! merely unlikely.
 
 #[cfg(test)]
 mod tests {
-    use repobox_runtime_hosted::secrets::SECRET_ALLOWLIST;
+    use repobox_runtime_hosted::secrets::{DENY_EXACT, SECRET_ALLOWLIST};
     use repobox_runtime_hosted::supervisor::SUPERVISOR_CONTROL_NAMES;
     use std::fs;
+    use std::io::BufRead;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -22,9 +24,17 @@ mod tests {
         serde_json::to_value(names).expect("serialize rust names")
     }
 
+    /// The interpreter with the shared modules importable, exactly as the
+    /// production sidecar gets them: `allowlist.py` and `ignore.py` live in
+    /// `repobox-runtime-hosted/python` and neither script carries a fallback
+    /// copy, so a test that did not set this would be testing a file that
+    /// cannot be imported.
     fn python3() -> Command {
         let mut command = Command::new("python3");
-        command.env("PYTHONDONTWRITEBYTECODE", "1");
+        command.env("PYTHONDONTWRITEBYTECODE", "1").env(
+            "PYTHONPATH",
+            repobox_runtime_hosted::python::SHARED_PYTHON_DIR,
+        );
         command
     }
 
@@ -52,20 +62,79 @@ separators=(',', ':'), sort_keys=True), end='')"
         serde_json::from_slice(&output.stdout).expect("python name-set json")
     }
 
+    /// One set of names, reached through the module every sidecar imports.
+    ///
+    /// The shared `allowlist.py` and the sidecar are checked with the same
+    /// expectation, so a sidecar that somehow resolved a different module
+    /// would disagree here rather than at a launch.
     #[test]
     fn rust_and_python_secret_allowlists_match() {
         let expected = serde_json::json!({
+            "DENY_EXACT": sorted_json(&DENY_EXACT),
             "SECRET_ALLOWLIST": sorted_json(&SECRET_ALLOWLIST),
             "SUPERVISOR_CONTROL": sorted_json(&SUPERVISOR_CONTROL_NAMES),
         });
-        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        for script in ["python/allowlist.py", "python/modal_sidecar.py"] {
+        let scripts = [
+            PathBuf::from(repobox_runtime_hosted::python::SHARED_PYTHON_DIR).join("allowlist.py"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/modal_sidecar.py"),
+        ];
+        for script in scripts {
             let dumped = python_name_sets(
-                &manifest.join(script),
-                &["SECRET_ALLOWLIST", "SUPERVISOR_CONTROL"],
+                &script,
+                &["DENY_EXACT", "SECRET_ALLOWLIST", "SUPERVISOR_CONTROL"],
             );
-            assert_eq!(dumped, expected, "{script} drifted from the Rust constants");
+            assert_eq!(
+                dumped,
+                expected,
+                "{} drifted from the Rust constants",
+                script.display()
+            );
         }
+    }
+
+    /// The sidecar must load the **shared** module, and must refuse when it
+    /// cannot — the deferral PR1 left open. Before this, a sidecar that could
+    /// not import `allowlist` fell back to an inline copy and launched with
+    /// whatever allowlist that copy happened to hold; the copy it replaced had
+    /// already lost `VERCEL_AI_GATEWAY_API_KEY`.
+    #[test]
+    fn the_sidecar_refuses_rather_than_running_without_the_shared_allowlist() {
+        let sidecar = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/modal_sidecar.py");
+        let source = fs::read_to_string(&sidecar).expect("read modal_sidecar.py");
+        assert!(
+            !source.contains("WORKOS_API_KEY"),
+            "modal_sidecar.py must carry no inline copy of the allowlist"
+        );
+
+        let empty = tempfile::tempdir().expect("an import path with no allowlist module");
+        let output = Command::new("python3")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("PYTHONPATH", empty.path())
+            .args([sidecar.to_str().expect("utf-8 sidecar path"), "terminate"])
+            .output()
+            .expect("python3 can run the sidecar");
+        assert!(
+            !output.status.success(),
+            "a sidecar with no shared allowlist must refuse, not proceed"
+        );
+        let reported: serde_json::Value = serde_json::from_slice(
+            output
+                .stdout
+                .lines()
+                .next()
+                .expect("a JSONL line")
+                .expect("utf-8")
+                .as_bytes(),
+        )
+        .expect("the refusal is structured");
+        assert_eq!(reported["ok"], false);
+        assert!(
+            reported["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("shared hosted allowlist module"),
+            "the refusal must name what was missing: {reported}"
+        );
     }
 
     #[test]
