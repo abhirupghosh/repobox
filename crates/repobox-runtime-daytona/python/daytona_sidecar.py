@@ -529,6 +529,118 @@ def verb_snapshot_resolve(daytona, request: dict) -> None:
     )
 
 
+def verb_activity(daytona, request: dict) -> None:
+    """Bump the sandbox's last-activity clock.
+
+    Its own verb on purpose. `refresh_activity()` is the documented keepalive
+    for a stack that is all background processes, and the accounting is
+    asymmetric: preview traffic and toolbox calls count as activity, plain SDK
+    control-plane calls do **not**. A keepalive folded into `poll` would
+    silently depend on whether a status read happened to run.
+    """
+    sandbox_id = require_sandbox_id(request)
+    sandbox = get_sandbox(daytona, sandbox_id)
+    if sandbox is None:
+        fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+    try:
+        sandbox.refresh_activity()
+    except BaseException as exc:  # noqa: BLE001
+        if looks_absent(exc):
+            fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+        fail(f"refresh_activity failed: {type(exc).__name__}: {exc}")
+    result({"sandbox_id": sandbox_id, "refreshed": True})
+
+
+def resolve_organization_id(daytona) -> tuple:
+    """(org id, source, note) under API-key auth.
+
+    Measured: with an API key the SDK does not set `X-Daytona-Organization-ID`,
+    and `list_organizations`, `get_organization` and `get_authenticated_user`
+    all return 401. The one path that works is `get_current_api_key()` — and
+    the id arrives in `additional_properties["organizationId"]`, because the
+    generated `ApiKeyList` model has no `organization_id` field and reading the
+    snake_case attribute silently yields `None`.
+    """
+    from_env = os.environ.get("DAYTONA_ORGANIZATION_ID", "").strip()
+    if from_env:
+        return from_env, "DAYTONA_ORGANIZATION_ID", None
+    try:
+        from daytona_api_client import ApiKeysApi
+
+        current = ApiKeysApi(daytona._api_client).get_current_api_key()
+    except BaseException as exc:  # noqa: BLE001 - any failure is "could not look"
+        return None, "unresolved", f"{type(exc).__name__}: {exc}"
+    org_id = (getattr(current, "additional_properties", None) or {}).get(
+        "organizationId"
+    ) or getattr(current, "organization_id", None)
+    if org_id:
+        return str(org_id), "get_current_api_key", None
+    return None, "unresolved", "get_current_api_key carried no organization id"
+
+
+def verb_quota(daytona, request: dict) -> None:
+    """The raw region usage. The arithmetic and the refusal live in Rust.
+
+    An unresolvable org id reports `regions: []` with a note and does **not**
+    fail: an unreadable quota is a failure to look, and the rule that governs
+    absence governs it too.
+    """
+    org_id, source, note = resolve_organization_id(daytona)
+    if org_id is None:
+        result({"regions": [], "org_id": None, "org_id_source": source, "note": note})
+        return
+    try:
+        from daytona_api_client import OrganizationsApi
+
+        overview = OrganizationsApi(daytona._api_client).get_organization_usage_overview(
+            org_id
+        )
+    except BaseException as exc:  # noqa: BLE001
+        result(
+            {
+                "regions": [],
+                "org_id": org_id,
+                "org_id_source": source,
+                "note": f"usage overview unreadable: {type(exc).__name__}: {exc}",
+            }
+        )
+        return
+    fields = (
+        "region_id",
+        "sandbox_class",
+        "total_cpu_quota",
+        "current_cpu_usage",
+        "total_memory_quota",
+        "current_memory_usage",
+        "total_disk_quota",
+        "current_disk_usage",
+        "max_cpu_per_sandbox",
+        "max_memory_per_sandbox",
+        "max_disk_per_sandbox",
+        "max_disk_per_non_ephemeral_sandbox",
+    )
+    regions = []
+    for region in getattr(overview, "region_usage", None) or []:
+        # Copied straight through, `None` included. A null cap means "not
+        # reported" and the caller compares it against the documented ceiling;
+        # dropping the key here would make "not reported" indistinguishable
+        # from "unlimited", which is the exact reading that let a 20 GiB build
+        # reach the control plane and come back 400.
+        row = {}
+        for name in fields:
+            value = getattr(region, name, None)
+            row[name] = str(value) if name in ("region_id", "sandbox_class") and value else value
+        regions.append(row)
+    result(
+        {
+            "regions": regions,
+            "org_id": org_id,
+            "org_id_source": source,
+            "note": None,
+        }
+    )
+
+
 VERBS = {
     "reserve": None,
     "create": verb_create,
@@ -537,6 +649,8 @@ VERBS = {
     "delete": verb_delete,
     "poll": verb_poll,
     "snapshot_resolve": verb_snapshot_resolve,
+    "activity": verb_activity,
+    "quota": verb_quota,
 }
 
 

@@ -278,6 +278,14 @@ pub struct StackDownArgs {
     /// cannot be proven terminated. The sandbox may keep running until its TTL.
     #[arg(long)]
     pub force: bool,
+
+    /// Delete the sandbox instead of stopping it, losing its filesystem.
+    ///
+    /// Only a runtime that *stops* on `down` has anything to opt out of: a
+    /// stopped Daytona sandbox keeps its synced worktree, its built frontend
+    /// bundle and its preview hostname, and the next `stack up` resumes it.
+    #[arg(long)]
+    pub delete: bool,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -306,7 +314,7 @@ pub enum StackCommand {
     Up(StackUpArgs),
     /// Stop the sandbox stack and release its bindings.
     #[command(
-        after_long_help = "EXAMPLES:\n  repobox stack down\n  repobox stack down --environment feature/demo --yes --json\n  repobox stack down --force --json --no-input\n\nSTOP VS DELETE:\n  `down` stops a Daytona sandbox and KEEPS its launch record: the filesystem,\n  the synced worktree and the stable preview hostname all survive, and the next\n  `stack up --runtime daytona` resumes the same sandbox. A Modal sandbox has no\n  stopped state, so `down` always terminates it."
+        after_long_help = "EXAMPLES:\n  repobox stack down\n  repobox stack down --environment feature/demo --yes --json\n  repobox stack down --force --json --no-input\n  repobox stack down --delete --yes --json\n\nSTOP VS DELETE:\n  `down` stops a Daytona sandbox and KEEPS its launch record: the filesystem,\n  the synced worktree and the stable preview hostname all survive, and the next\n  `stack up --runtime daytona` resumes the same sandbox. `--delete` removes it\n  instead and that is not reversible. A Modal sandbox has no stopped state, so\n  `down` always terminates it and `--delete` changes nothing there."
     )]
     Down(StackDownArgs),
     /// Show the resolved binding table and sandbox state.
