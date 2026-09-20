@@ -20,6 +20,22 @@ SUPERVISOR_CONTROL = {
     "NEURA_SANDBOX_STACK",
 }
 
+# The hosting-neutral boot contract: the names a launcher that is not Modal
+# owes the supervisor. Launcher-owned in exactly the same sense as
+# SUPERVISOR_CONTROL and never sourced from Infisical -- SANDBOX_PUBLIC_URL is
+# the origin the sandbox's cookies and its presigned URLs are signed for.
+# Kept equal to the Rust `SUPERVISOR_BOOT_NAMES`; drift fails a parity test.
+SUPERVISOR_BOOT = {
+    "DEV_ALLOWED_ORIGINS",
+    "NEURA_HARNESS_SDK_PATH",
+    "NEURA_PG_MAJOR",
+    "SANDBOX_GIT_SHA",
+    "SANDBOX_HOSTED_PROVIDER",
+    "SANDBOX_MINIO_PUBLIC_URL",
+    "SANDBOX_PUBLIC_URL",
+    "SANDBOX_RESET",
+}
+
 SECRET_ALLOWLIST = {
     # Platform chat's Vercel AI Gateway credential, resolved from Infisical
     # `/shared` so every runtime lane consumes the same canonical secret. The

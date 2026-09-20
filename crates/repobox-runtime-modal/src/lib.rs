@@ -65,17 +65,18 @@ pub use repobox_runtime_hosted::runtime::{
     UnreapedSandbox,
 };
 pub use repobox_runtime_hosted::secrets::{
-    SECRET_ALLOWLIST, SECRET_FILE_ENV, compose_sandbox_env, hosted_frontend_root,
-    insert_database_url, overlay_secret_allowlist, refuse_frontend_npmrc, refuse_npmrc_tree,
+    SECRET_ALLOWLIST, SECRET_FILE_ENV, compose_sandbox_env, insert_database_url,
+    overlay_secret_allowlist, refuse_frontend_npmrc, refuse_npmrc_tree,
 };
 pub use repobox_runtime_hosted::selection::{
     HOSTED_RUNTIME_ALIAS_MODAL, RuntimeResolution, resolve_runtime,
 };
 pub use repobox_runtime_hosted::supervisor::{
-    DevLoginSecretSource, HOSTED_START_SCRIPT, SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED,
+    DevLoginSecretSource, HOSTED_START_SCRIPT, HostedBootContract, SUPERVISOR_BOOT_NAMES,
+    SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_PREPROD_CLONE, SUPERVISOR_DATA_MODE_SEED,
     SUPERVISOR_DB_POSTGRES, SUPERVISOR_DB_XATA, SUPERVISOR_GENERATED_NAMES, SUPERVISOR_STACK_FULL,
-    SeedRole, SupervisorContract, classify_seed_role, is_supervisor_control,
-    is_supervisor_generated, seed_role_for_checkout, supervisor_control_env,
+    SeedRole, SupervisorContract, boot_control_env, classify_seed_role, ensure_start_contract,
+    is_supervisor_control, is_supervisor_generated, seed_role_for_checkout, supervisor_control_env,
 };
 pub use sidecar::{StreamSink as HostedStreamSink, TTL_SECONDS as HOSTED_TTL_SECONDS};
 
@@ -145,7 +146,6 @@ impl TerminateRecorded for ModalTerminator {
     }
 }
 
-const HOSTED_FRONTEND_ROOT_ENV: &str = "NEURA_MODAL_FRONTEND_ROOT";
 /// The bake's stack shape. Same constant the injected `NEURA_SANDBOX_STACK`
 /// carries, so the image and the supervisor can never disagree about it.
 const HOSTED_STACK: &str = SUPERVISOR_STACK_FULL;
@@ -181,20 +181,21 @@ pub struct HostedLaunch {
 }
 
 impl ModalRuntime {
+    /// The frontend root is a parameter rather than a lookup.
+    ///
+    /// It used to be resolved here from `NEURA_MODAL_FRONTEND_ROOT` alone,
+    /// which meant the runtime and the launch path could disagree about which
+    /// frontend a sandbox got — the launch immediately overwrote it through
+    /// `with_bake`. One resolver, `HostedRoots`, now owns the cascade and every
+    /// caller passes its answer in.
     pub fn for_workspace(
         checkout: PathBuf,
         workspace_id: Uuid,
         environment: impl Into<String>,
         paths: RepoboxPaths,
+        frontend_root: PathBuf,
     ) -> Self {
         let environment = environment.into();
-        let frontend_root = hosted_frontend_root(
-            &checkout,
-            std::env::var_os(HOSTED_FRONTEND_ROOT_ENV)
-                .map(PathBuf::from)
-                .as_deref(),
-            None,
-        );
         Self {
             instance: format!("modal:{environment}"),
             checkout,
@@ -479,7 +480,12 @@ impl ModalRuntime {
         // would have the second teardown report `absent` for a lock the first
         // had just cleared. An unproven terminate returns above and keeps it,
         // which is the whole point of that refusal.
-        Ok(Termination { deleted, unreaped })
+        Ok(Termination {
+            deleted,
+            // Modal's teardown terminates; it never stops and keeps a record.
+            stopped: Vec::new(),
+            unreaped,
+        })
     }
 
     /// Best-effort terminate by the recorded sandbox id. `Err` carries a bounded,

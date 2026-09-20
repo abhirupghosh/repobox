@@ -582,6 +582,37 @@ The handling rules are not style preferences:
 
 ---
 
+## Hosted stacks on Daytona
+
+UNTESTED on this page: the blocks below were not executed against the ref in *Freshness*. The
+binding decision is [ADR 0002](decisions/0002-runtime-daytona.md); the operational procedures are
+in [docs/runbooks/](runbooks/).
+
+Daytona is the **default hosted runtime**. Modal is retained: `--runtime modal`, with
+`--hosted modal` kept as a deprecated alias.
+
+```sh
+# UNTESTED. Needs DAYTONA_API_KEY in the environment that runs repobox.
+repobox stack up --runtime daytona --frontend-root ../neura-frontend
+repobox stack up --runtime daytona --harness-root ../neura-harness --data clone
+repobox stack down            # STOPS the sandbox and keeps it resumable
+repobox stack down --delete   # removes it; not reversible
+```
+
+Four things behave differently from a local stack, and each has a runbook:
+
+- **The sandbox is long-lived per worktree.** `stack up` creates once and resumes thereafter,
+  because the preview hostname is compiled into the frontend bundle. See
+  [sandbox lifecycle](runbooks/daytona-sandbox-lifecycle.md).
+- **It is private by default.** The preview host answers 401 without a token; `stack url` mints a
+  per-port signed URL instead. `--public` is create-time and irreversible.
+- **Signing in needs a one-time registration** of the sandbox's callback URI with preprod WorkOS.
+  See [WorkOS redirect URI](runbooks/daytona-workos-redirect.md).
+- **Data comes from a published dump, not the snapshot.** `--data seed` is the default;
+  `--data clone` needs a current object set. See [dump refresh](runbooks/daytona-dump-refresh.md).
+  The base snapshot itself is toolchain-only and is rebuilt only on a pin change — see
+  [snapshot rebuild](runbooks/daytona-snapshot-rebuild.md).
+
 ## Where to go next
 
 - [Sandboxed stacks](features/sandboxed-stacks.md) — the model: binding modes, guards, the data
@@ -596,6 +627,8 @@ The handling rules are not style preferences:
   consuming repo's database dumps follow. A contract ahead of its implementation.
 - [Architecture](architecture.md) — crate boundaries, the Compose and secret boundaries, the hosted
   runtime seam.
+- [Runbooks](runbooks/) — Daytona operations: snapshot rebuild and re-activation, dump refresh,
+  the WorkOS redirect URI, and the sandbox lifecycle.
 
 ## Freshness
 

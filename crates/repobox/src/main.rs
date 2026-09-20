@@ -138,13 +138,17 @@ async fn main() -> ExitCode {
     );
     let cancellation = environment::OperationCancellation::default();
     let result = if let Some(recovery) = interrupt_recovery {
-        run_with_graceful_interruption(
+        // Boxed: this is the whole command tree's future, and `stack up` alone
+        // carries enough locals to put it over clippy's 16 KiB stack budget.
+        // One heap allocation per process, against a future that is awaited
+        // exactly once.
+        Box::pin(run_with_graceful_interruption(
             app::run(cli, &output, &cancellation),
             termination_signal(),
             cancellation.clone(),
             INTERRUPT_CLEANUP_TIMEOUT,
             recovery,
-        )
+        ))
         .await
     } else if authentication_on_interrupt {
         tokio::select! {

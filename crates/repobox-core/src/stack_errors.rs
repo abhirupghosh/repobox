@@ -60,13 +60,24 @@ pub enum StackErrorCode {
     HostedSecretNotAllowlisted,
     HostedNpmrcLiteralCredential,
     HostedStartScriptMissing,
+    HostedStartScriptIncompatible,
+    HostedRootMissing,
     HostedSnapshotMissing,
     HostedSnapshotInactive,
     HostedQuotaExhausted,
+    HostedDataDumpUnsupported,
+    HostedDataDumpUnavailable,
+    HostedDataDumpInvalid,
     HostedNotReadyTimeout,
+    HostedPreviewUnavailable,
+    HostedDesktopUnavailable,
+    HostedDesktopPortUnknown,
     HostedSandboxExited,
+    HostedSupervisorExited,
     HostedSandboxAbsent,
     HostedSandboxStopped,
+    HostedBundleFailed,
+    HostedSyncFailed,
     HostedLogSourceUnknown,
     HostedLogUnavailable,
     HostedOperationUnsupported,
@@ -138,13 +149,24 @@ impl StackErrorCode {
         Self::HostedSecretNotAllowlisted,
         Self::HostedNpmrcLiteralCredential,
         Self::HostedStartScriptMissing,
+        Self::HostedStartScriptIncompatible,
+        Self::HostedRootMissing,
         Self::HostedSnapshotMissing,
         Self::HostedSnapshotInactive,
         Self::HostedQuotaExhausted,
+        Self::HostedDataDumpUnsupported,
+        Self::HostedDataDumpUnavailable,
+        Self::HostedDataDumpInvalid,
         Self::HostedNotReadyTimeout,
+        Self::HostedPreviewUnavailable,
+        Self::HostedDesktopUnavailable,
+        Self::HostedDesktopPortUnknown,
         Self::HostedSandboxExited,
+        Self::HostedSupervisorExited,
         Self::HostedSandboxAbsent,
         Self::HostedSandboxStopped,
+        Self::HostedBundleFailed,
+        Self::HostedSyncFailed,
         Self::HostedLogSourceUnknown,
         Self::HostedLogUnavailable,
         Self::HostedOperationUnsupported,
@@ -218,12 +240,23 @@ impl StackErrorCode {
             Self::HostedSecretNotAllowlisted => "hosted_secret_not_allowlisted",
             Self::HostedNpmrcLiteralCredential => "hosted_npmrc_literal_credential",
             Self::HostedStartScriptMissing => "hosted_start_script_missing",
+            Self::HostedStartScriptIncompatible => "hosted_start_script_incompatible",
+            Self::HostedRootMissing => "hosted_root_missing",
             Self::HostedSnapshotMissing => "hosted_snapshot_missing",
             Self::HostedSnapshotInactive => "hosted_snapshot_inactive",
             Self::HostedQuotaExhausted => "hosted_quota_exhausted",
+            Self::HostedDataDumpUnsupported => "hosted_data_dump_unsupported",
+            Self::HostedDataDumpUnavailable => "hosted_data_dump_unavailable",
+            Self::HostedDataDumpInvalid => "hosted_data_dump_invalid",
             Self::HostedSandboxStopped => "hosted_sandbox_stopped",
+            Self::HostedBundleFailed => "hosted_bundle_failed",
+            Self::HostedSyncFailed => "hosted_sync_failed",
             Self::HostedNotReadyTimeout => "hosted_not_ready_timeout",
+            Self::HostedPreviewUnavailable => "hosted_preview_unavailable",
+            Self::HostedDesktopUnavailable => "hosted_desktop_unavailable",
+            Self::HostedDesktopPortUnknown => "hosted_desktop_port_unknown",
             Self::HostedSandboxExited => "hosted_sandbox_exited",
+            Self::HostedSupervisorExited => "hosted_supervisor_exited",
             Self::HostedSandboxAbsent => "hosted_sandbox_absent",
             Self::HostedLogSourceUnknown => "hosted_log_source_unknown",
             Self::HostedLogUnavailable => "hosted_log_unavailable",
@@ -276,10 +309,18 @@ impl StackErrorCode {
             | Self::HostedSecretNotAllowlisted
             | Self::HostedNpmrcLiteralCredential
             | Self::HostedStartScriptMissing
+            | Self::HostedStartScriptIncompatible
+            | Self::HostedRootMissing
             | Self::DaytonaApiKeyMissing
             | Self::HostedSnapshotMissing
             | Self::HostedSnapshotInactive
             | Self::HostedQuotaExhausted
+            | Self::HostedDataDumpUnsupported
+            | Self::HostedDataDumpUnavailable
+            | Self::HostedDataDumpInvalid
+            | Self::HostedPreviewUnavailable
+            | Self::HostedDesktopUnavailable
+            | Self::HostedDesktopPortUnknown
             | Self::HostedTerminateUnproven
             | Self::HostedRestartUnsupported
             | Self::HostedBranchUnsupported
@@ -309,8 +350,11 @@ impl StackErrorCode {
             | Self::HostedSidecarTimeout
             | Self::HostedNotReadyTimeout
             | Self::HostedSandboxExited
+            | Self::HostedSupervisorExited
             | Self::HostedSandboxAbsent
             | Self::HostedSandboxStopped
+            | Self::HostedBundleFailed
+            | Self::HostedSyncFailed
             | Self::HostedLogUnavailable
             | Self::LocalStateNotReady => ErrorKind::Runtime,
             Self::SecretSourceUnauthorized | Self::ImageRegistryUnauthenticated => {
@@ -485,6 +529,12 @@ impl StackErrorCode {
             Self::HostedStartScriptMissing => {
                 "Add `scripts/modal_neura_start.sh` to the checkout (platform artifact), then retry `repobox stack up --hosted modal`."
             }
+            Self::HostedStartScriptIncompatible => {
+                "Merge platform PR #1516 (or a later `origin/staging`) into the checkout this launch stages so `scripts/modal_neura_start.sh` carries `# repobox-start-contract: 2`, then retry; `repobox stack up --runtime daytona --data seed` is not a way around it, because the marker also gates the harness-from-worktree install."
+            }
+            Self::HostedRootMissing => {
+                "Point the flag named in this message at a git worktree that exists on this host. `--frontend-root` and `--harness-root` are explicit and are never discovered, so a moved or not-yet-cloned checkout is refused here rather than staged as an empty tree."
+            }
             Self::HostedSnapshotMissing => {
                 "Run `repobox stack status --json` to see the snapshot this workspace resolves to, build it with the Daytona snapshot tooling, then retry the launch."
             }
@@ -494,8 +544,35 @@ impl StackErrorCode {
             Self::HostedQuotaExhausted => {
                 "Run `repobox stack down --delete` on a workspace you are finished with to free the CPU, memory, or disk this message names, or ask Daytona support to raise the per-sandbox cap it names, then retry."
             }
+            Self::HostedDataDumpUnsupported => {
+                "Add the six `REPOBOX_R2_*` keys to this repo's Infisical `<env>:/repobox` path (see docs/r2-convention.md), or launch with the seeded data mode instead of the published dump."
+            }
+            Self::HostedDataDumpUnavailable => {
+                "Re-run the dump refresh job for the source environment this message names so `latest.json` and its timestamped directory agree again, then retry; do not fall back to an older dump directory."
+            }
+            Self::HostedDataDumpInvalid => {
+                "Fix the refresh job so `preprod.dump.meta.json` carries exactly the eight RLS gate keys and nothing else, re-publish the dump, then retry."
+            }
+            Self::HostedPreviewUnavailable => {
+                "Run `repobox stack status --json` to read the sandbox's state, `repobox stack up --runtime daytona` to resume it if it is stopped, and retry; if the message names the expiry bounds instead, re-run `repobox stack url` with `--expires` between 60 and 86400 seconds."
+            }
+            Self::HostedDesktopUnavailable => {
+                "Run `repobox stack status --json` to confirm the sandbox is running, then retry `repobox stack url --desktop`, which starts the desktop itself; if computer_use keeps refusing, the sandbox's image has no desktop stack and needs rebuilding from the repobox base snapshot."
+            }
+            Self::HostedDesktopPortUnknown => {
+                "The desktop reported a status but nothing is listening on a noVNC port, so no URL was signed. Retry `repobox stack url --desktop` once -- websockify takes a few seconds to bind -- and if the port list in the message still shows no 6080, read `repobox stack logs --json` and restart the sandbox with `repobox stack down` then `repobox stack up --runtime daytona`."
+            }
+            Self::HostedSupervisorExited => {
+                "The sandbox is healthy and the stack inside it is not. Read `repobox stack logs supervisor` for the phase it died on, fix the cause in the checkout, then `repobox stack up --runtime daytona` again -- a resume re-runs the supervisor over the same filesystem. Do not `stack down --delete` for this: the sandbox is fine."
+            }
             Self::HostedSandboxStopped => {
                 "Run `repobox stack up --runtime daytona` to resume the stopped sandbox this workspace recorded, or `repobox stack down --delete` to remove it; a stopped sandbox still costs disk."
+            }
+            Self::HostedBundleFailed => {
+                "Run `git status` in the worktree the message names to confirm it is a readable git repository, then retry `repobox stack up --runtime daytona`."
+            }
+            Self::HostedSyncFailed => {
+                "Read the apply output in the message, then re-run `repobox stack sync --runtime daytona`; add `--dry-run` first to see which repository, bundle shape and size the next attempt would send."
             }
             Self::HostedSidecarFailed => {
                 "Read the redacted sidecar stderr in the message, fix the reported Modal failure, then retry `repobox stack up --hosted modal`; run `repobox stack down --force` first if a hosted record was left behind."
