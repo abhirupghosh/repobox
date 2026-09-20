@@ -4,6 +4,41 @@ All notable changes to Repobox will be documented here.
 
 ## Unreleased
 
+### Added
+
+- **`stack restart [frontend|api|worker|all]` and `stack sync --restart`, on
+  Daytona.** A sync delivers bytes into a running sandbox and changes nothing it
+  serves: the frontend serves a production Next build through `next start` and
+  the api runs uvicorn without `--reload`, so neither picks up new source on its
+  own. Until now the only way to see a one-line edit was `stack down` plus
+  `stack up` — 85 seconds, and it threw away the warm database, the restored
+  clone and every other service. `stack restart` re-runs the supervisor's own
+  `scripts/modal_neura_restart.sh` inside the sandbox for one service and
+  streams its output as `hosted_log` with `source: "restart"`, bracketed by
+  `hosted_restart_start` and `hosted_restart_done`; `stack sync --restart`
+  restarts the services whose repository that sync actually changed (the
+  frontend root restarts the frontend; the checkout or the harness worktree
+  restarts the api and the worker, which share one Python environment) and
+  reports them in the summary's new `restarted` array, which is always present
+  and empty when nothing was restarted.
+
+  Afterwards the readiness legs that service invalidated are re-run through the
+  same gate `stack up` uses — `/api-health` for the api, `/api-health` and
+  `/sign-in` for the frontend, because release admission short-circuits exactly
+  that route and a rebuild with a stamp mismatch answers 200 on one and 503 on
+  the other forever. The temporal worker binds no port, claims no leg, and signs
+  no preview URL; read `stack logs worker` for it.
+
+  A restart is **not** a relaunch: no `uv sync`, no `bun install`, no
+  `alembic upgrade head`, no re-seed. It needs a supervisor at
+  `# repobox-start-contract: 3`, a floor of its own above the launch's, checked
+  host-side **before** the upload — a revision-2 checkout still launches
+  perfectly, it simply wrote no relaunch snippets. Modal keeps its
+  `hosted_restart_unsupported` refusal: there a sandbox's entrypoint *is* the
+  sandbox. New error code `hosted_restart_failed` (exit 1), carrying the
+  `reason=` the supervisor's script printed and a suggestion that does not send
+  an agent to tear down a sandbox that is still running.
+
 ### Removed
 
 - **The dev-login path is gone from every hosted surface.** Password sign-in
