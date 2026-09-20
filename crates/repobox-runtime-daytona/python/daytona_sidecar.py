@@ -979,11 +979,16 @@ def verb_poll(daytona, request: dict) -> None:
     if sandbox is None:
         fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
     try:
-        # Deliberately `refresh_data()` and not `refresh_activity()`: an SDK
-        # poll does not count as activity, and a keepalive that happened as a
-        # side effect of a status read would silently depend on whether anyone
-        # ran one. The keepalive is the `activity` verb.
+        # `refresh_data()` is the poll; `refresh_activity()` is the keepalive
+        # and stays opt-in, because an SDK poll does not count as activity and
+        # a keepalive that happened as a side effect of a status read would
+        # silently depend on whether anyone ran one. The readiness gate asks
+        # for it explicitly -- it is the one caller that is *waiting* on a boot
+        # long enough for `auto_stop_interval` to matter -- and every other
+        # caller reaches for the `activity` verb.
         sandbox.refresh_data()
+        if bool(request.get("keepalive", False)):
+            sandbox.refresh_activity()
     except BaseException as exc:  # noqa: BLE001 - an unreadable poll is not a death
         if looks_absent(exc):
             fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")

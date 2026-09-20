@@ -34,7 +34,7 @@ use repobox_runtime_compose::{
 use repobox_runtime_daytona::{DaytonaRuntime, DesktopAction, DesktopPortSource};
 use repobox_runtime_hosted::lock::CheckoutLock as HostedCheckoutLock;
 use repobox_runtime_hosted::roots::{HOSTED_FRONTEND_ROOT_ENV, HostedRootRequest, HostedRoots};
-use repobox_runtime_hosted::runtime::{HostedRuntimeRegistry, UnreapedSandbox};
+use repobox_runtime_hosted::runtime::{HostedRuntime, HostedRuntimeRegistry, UnreapedSandbox};
 use repobox_runtime_hosted::selection::resolve_runtime;
 use repobox_runtime_modal::{
     DevLoginSecretSource, GATEWAY_HEALTH_PATH, HostedBootContract, HostedCheckoutLockRelease,
@@ -1343,6 +1343,40 @@ async fn launch_hosted_daytona(
     record.boot_command_id = Some(started.command_id.clone());
     repobox_runtime_modal::write_hosted_record(&launch.record_path, &record)?;
     output.stream("hosted_supervisor_started", &started.to_json())?;
+    let readiness = gate_hosted_daytona_readiness(
+        output,
+        &runtime,
+        &mut record,
+        &launch.record_path,
+        &previews,
+        cancellation,
+    )
+    .await?;
+    // After readiness, not before it: `computer_use.start()` competes with a
+    // cold `bun run build` for the same four cores, and a desktop that came up
+    // first would slow the thing somebody is actually waiting for. A desktop
+    // that refuses is a warning and never a failed launch — the stack is up.
+    let desktop = if options.desktop {
+        match hosted_daytona_desktop(output, &runtime, &record).await {
+            Ok(desktop) => desktop,
+            Err(error) => {
+                output.stream(
+                    "hosted_desktop_unavailable",
+                    &serde_json::json!({ "code": error.code, "message": error.message }),
+                )?;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut table = table.clone();
+    table.hosted_runtime_observed = Some(hosted_runtime_info_from_record(&record, readiness));
+    let table = &table;
+    output.stream(
+        "hosted_stack_ready",
+        &hosted_daytona_ready_event(&record, &previews, desktop.as_ref()),
+    )?;
     let mut result = stack_plan(context, table, "up", Vec::new(), None);
     if launch.record.public {
         result.warnings.push(StackWarning {
@@ -1353,20 +1387,222 @@ async fn launch_hosted_daytona(
             ),
         });
     }
-    result.warnings.push(StackWarning {
-        code: "hosted_stack_booting".to_owned(),
-        message: format!(
-            "the platform supervisor was started in session `{session_id}` and the stack is booting; this build does not yet gate on readiness, so `stack up` returns before anything is serving and `:8080` answers 502 until nginx binds last"
-        ),
-        suggestion: Some(
-            "follow `repobox stack logs --runtime daytona --source supervisor --follow` to watch the boot, and `repobox stack status --json` to read the supervisor's exit code if it stops".to_owned(),
-        ),
-    });
+
     output.stream_mutation(
         &result,
         Some("repobox stack down".to_owned()),
         Some("stop the Daytona sandbox, keeping its filesystem and hostname".to_owned()),
     )
+}
+
+/// Prove the Daytona stack is serving before `stack up` may report success.
+///
+/// Three differences from Modal's gate, all of them forced by the fact that
+/// here the supervisor and the sandbox are different objects.
+///
+/// **The legs probe signed URLs, not the standard hostname.** A private
+/// sandbox's standard host refuses a scripted request, and the credential that
+/// would open it is sandbox-wide — it authenticates the web terminal and the
+/// toolbox API, so holding one for a 45-minute budget is holding a root shell
+/// for 45 minutes. A signed URL is port-scoped and bare-fetchable, so the gate
+/// carries no credential at all beyond the one already in the URL it was
+/// handed. On a `--public` sandbox the standard host is used, because it works
+/// and it does not expire.
+///
+/// **Three legs, not two.** `/sign-in` is gated as well as `/api-health`,
+/// because release admission short-circuits exactly that path: a stamp
+/// mismatch leaves a sandbox answering 200 on one and 503 on the other
+/// forever, and calling that ready is a URL that never loads.
+///
+/// **The supervisor axis rides the liveness poll.** A `started` sandbox whose
+/// boot session exited is `hosted_supervisor_exited` at the first poll rather
+/// than at the end of the budget, and the message carries the tail of the
+/// supervisor's own log — which is the thing that actually says why.
+async fn gate_hosted_daytona_readiness(
+    output: &Output,
+    runtime: &DaytonaRuntime,
+    record: &mut HostedRecord,
+    record_path: &Path,
+    previews: &repobox_runtime_daytona::PreviewSet,
+    cancellation: &OperationCancellation,
+) -> Result<HostedReadiness> {
+    if repobox_runtime_modal::gate_skipped_by_environment() {
+        return Ok(HostedReadiness::NotChecked);
+    }
+    let budget = ReadyBudget::from_environment();
+    let probe = ReadinessProbe::for_provider(budget.request_timeout, RuntimeSelector::Daytona)?;
+    let gated = record.clone();
+    let report = |liveness: &Liveness| {
+        let _ = output.stream("hosted_liveness", &hosted_liveness_event(&gated, liveness));
+    };
+    let liveness = repobox_runtime_daytona::RecordedDaytonaLiveness::new(runtime, &gated, &report);
+    let legs = [
+        (ReadyLeg::Gateway, 8080_u16),
+        (ReadyLeg::Frontend, 8080),
+        (ReadyLeg::Minio, 9000),
+    ];
+    let started = std::time::Instant::now();
+    for (leg, port) in legs {
+        let Some(preview) = previews.get(port) else {
+            continue;
+        };
+        let origin = preview.usable(previews.public);
+        let budget = budget.remaining_after(started.elapsed());
+        let waited = wait_until_ready(
+            &probe,
+            leg,
+            origin,
+            budget,
+            Some(&liveness),
+            |attempt, class| {
+                cancellation.check()?;
+                output.stream(
+                    "hosted_not_ready",
+                    &serde_json::json!({
+                        "leg": leg.label(),
+                        "path": leg.path(),
+                        "http_class": class,
+                        "attempt": attempt,
+                    }),
+                )
+            },
+        )
+        .await;
+        let attempts = match waited {
+            Ok(attempts) => attempts,
+            Err(error) => return Err(explain_daytona_boot_failure(runtime, record, error).await),
+        };
+        output.stream(
+            "hosted_ready",
+            &serde_json::json!({
+                "leg": leg.label(),
+                "path": leg.path(),
+                "http_class": "200",
+                "attempt": attempts,
+            }),
+        )?;
+        if leg == ReadyLeg::Gateway {
+            mark_hosted_record_ready(record_path, record)?;
+        }
+    }
+    Ok(HostedReadiness::Ready)
+}
+
+/// Put the supervisor's last words into the refusal that reports its death.
+///
+/// Only for `hosted_supervisor_exited`, and only ever additive. The exit code
+/// says a boot failed; the tail says which phase — `clone_restored`, the RLS
+/// parity gate, `uv sync`, `bun run build` — and without it every one of those
+/// failures reads the same. A tail that cannot be read is left out silently:
+/// the death is the diagnosis, and replacing it with a complaint about a log
+/// would bury it.
+async fn explain_daytona_boot_failure(
+    runtime: &DaytonaRuntime,
+    record: &HostedRecord,
+    error: RepoboxError,
+) -> RepoboxError {
+    const TAIL_LINES: usize = 40;
+    if error.code != StackErrorCode::HostedSupervisorExited.code() {
+        return error;
+    }
+    let collected = std::sync::Mutex::new(Vec::<String>::new());
+    let outcome = runtime
+        .stream_hosted_logs(
+            record,
+            "supervisor",
+            TAIL_LINES,
+            false,
+            Box::pin(std::future::pending()),
+            &mut |stream: &str, line: &str| {
+                if let Ok(mut lines) = collected.lock() {
+                    lines.push(if stream == "stderr" {
+                        format!("[stderr] {line}")
+                    } else {
+                        line.to_owned()
+                    });
+                }
+                Ok(())
+            },
+        )
+        .await;
+    let lines = collected.into_inner().unwrap_or_default();
+    if outcome.is_err() || lines.is_empty() {
+        return error;
+    }
+    // Already redacted: `stream_hosted_logs` runs the provider's redactor over
+    // every line before it reaches this sink.
+    StackErrorCode::HostedSupervisorExited.error(format!(
+        "{}. The last {} line(s) of its log:\n{}",
+        error.message,
+        lines.len(),
+        lines.join("\n")
+    ))
+}
+
+/// Start the desktop and sign a URL for the port it is really listening on.
+///
+/// The port is probed rather than assumed, because the measured answer is not
+/// the documented one: `x11vnc` runs with `-rfbport 5901` and 5900 exists only
+/// as an IPv6 bind, and signing a URL for a port nothing is listening on
+/// produces a link that fails in a browser with no diagnosis.
+async fn hosted_daytona_desktop(
+    output: &Output,
+    runtime: &DaytonaRuntime,
+    record: &HostedRecord,
+) -> Result<Option<repobox_runtime_daytona::Desktop>> {
+    let desktop = runtime.desktop(record, DesktopAction::Start).await?;
+    let port = desktop.require_novnc_port(&record.sandbox_name)?;
+    output.stream(
+        "hosted_desktop",
+        &serde_json::json!({
+            "status": desktop.status,
+            "novnc_port": port,
+            "novnc_port_source": desktop.novnc_port_source.map(DesktopPortSource::as_str),
+            "vnc_port": desktop.vnc_port,
+            "display": desktop.display,
+        }),
+    )?;
+    Ok(Some(desktop))
+}
+
+/// Everything a caller needs to use the stack that just came up.
+///
+/// The signed URLs are in here and they are credentials for their TTL, which
+/// is why the expiry is on the envelope beside them rather than left to be
+/// discovered: a link that has quietly expired reads as a broken sandbox.
+fn hosted_daytona_ready_event(
+    record: &HostedRecord,
+    previews: &repobox_runtime_daytona::PreviewSet,
+    desktop: Option<&repobox_runtime_daytona::Desktop>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "sandbox_id": record.sandbox_id,
+        "public": previews.public,
+        "token_scope": previews.token_scope(),
+        "expires_at": previews.expires_at(),
+        "expires_in_seconds": previews.expires_in_seconds,
+        "previews": previews
+            .previews
+            .iter()
+            .map(|preview| serde_json::json!({
+                "port": preview.port,
+                "host": preview.host,
+                "entry_url": preview.usable(previews.public),
+            }))
+            .collect::<Vec<_>>(),
+        "desktop": desktop.map(|desktop| serde_json::json!({
+            "novnc_port": desktop.novnc_port,
+            "url": "repobox stack url --runtime daytona --desktop",
+        })),
+        "next": [
+            "repobox stack url --runtime daytona",
+            "repobox stack url --runtime daytona --desktop",
+            "repobox stack sync --runtime daytona",
+            "repobox stack logs --runtime daytona --source supervisor --follow",
+            "repobox stack exec --runtime daytona -- <argv>",
+            "repobox stack down",
+        ],
+    })
 }
 
 /// The sandbox id a write verb needs, or the refusal that names why there is
@@ -2545,6 +2781,7 @@ pub(crate) struct DaytonaLaunchOptions {
     pub(crate) data: HostedDataMode,
     pub(crate) public: bool,
     pub(crate) snapshot: Option<String>,
+    pub(crate) desktop: bool,
 }
 
 impl DaytonaLaunchOptions {
@@ -2558,6 +2795,9 @@ impl DaytonaLaunchOptions {
             data: args.data.unwrap_or(HostedDataMode::Seed),
             public: args.public,
             snapshot: args.snapshot.clone(),
+            // On unless opted out. The founder wants the desktop from day one
+            // and it costs seconds after the stack is already serving.
+            desktop: !args.no_desktop,
         }
     }
 
@@ -2569,6 +2809,7 @@ impl DaytonaLaunchOptions {
             "data": self.data.as_str(),
             "public": self.public,
             "snapshot": self.snapshot,
+            "desktop": self.desktop,
         })
     }
 }
@@ -2589,6 +2830,7 @@ fn refuse_daytona_only_flags(runtime: RuntimeSelector, args: &StackUpArgs) -> Re
         ("--data", args.data.is_some()),
         ("--public", args.public),
         ("--snapshot", args.snapshot.is_some()),
+        ("--no-desktop", args.no_desktop),
     ]
     .into_iter()
     .filter_map(|(flag, present)| present.then_some(flag))
@@ -10662,6 +10904,7 @@ pub(crate) async fn plan_stack_up(
         harness_root: None,
         data: None,
         public: false,
+        no_desktop: false,
         snapshot: None,
         share: None,
     };
@@ -14255,6 +14498,7 @@ services:
             harness_root: None,
             data: None,
             public: false,
+            no_desktop: false,
             snapshot: None,
             share: None,
         }
