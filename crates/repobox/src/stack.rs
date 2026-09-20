@@ -33,14 +33,15 @@ use repobox_runtime_compose::{
 };
 use repobox_runtime_daytona::DaytonaRuntime;
 use repobox_runtime_hosted::lock::CheckoutLock as HostedCheckoutLock;
+use repobox_runtime_hosted::roots::{HOSTED_FRONTEND_ROOT_ENV, HostedRootRequest, HostedRoots};
 use repobox_runtime_hosted::runtime::{HostedRuntimeRegistry, UnreapedSandbox};
 use repobox_runtime_hosted::selection::resolve_runtime;
 use repobox_runtime_modal::{
     DevLoginSecretSource, GATEWAY_HEALTH_PATH, HostedCheckoutLockRelease, HostedRecord, Liveness,
     ModalRuntime, ReadinessProbe, ReadyBudget, ReadyLeg, SUPERVISOR_CONTROL_NAMES,
     SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES, SUPERVISOR_DB_XATA, SeedRole,
-    SupervisorContract, compose_sandbox_env, hosted_frontend_root, hosted_log_path,
-    hosted_log_unavailable, is_supervisor_control, is_supervisor_generated, list_hosted_sandboxes,
+    SupervisorContract, compose_sandbox_env, hosted_log_path, hosted_log_unavailable,
+    is_supervisor_control, is_supervisor_generated, list_hosted_sandboxes,
     mark_hosted_record_ready, observe_readiness, plan_hosted_reap, reap_hosted_records,
     resolve_hosted_log_source, seed_role_for_checkout, supervisor_control_env,
     sweep_orphaned_hosted_secret_files, wait_until_ready,
@@ -49,7 +50,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::cli::{Cli, EnvironmentSelector, StackCommand, StackUpArgs};
+use crate::cli::{Cli, EnvironmentSelector, HostedDataMode, StackCommand, StackUpArgs};
 use crate::credentials::{CredentialStore, derive_stable_secret};
 use crate::environment::OperationCancellation;
 use crate::output::Output;
@@ -1042,6 +1043,10 @@ fn hosted_runtimes(context: &WorkspaceContext, environment: &str) -> HostedRunti
             context.config.workspace.id,
             environment,
             context.paths.clone(),
+            // A read verb answers about a sandbox that already exists, so it
+            // takes the fallback cascade and validates nothing: a frontend
+            // worktree moved since the launch must not stop `stack down`.
+            hosted_roots(context, None).frontend,
         )),
         Box::new(DaytonaRuntime::for_workspace(
             context.workspace_root.clone(),
@@ -1053,7 +1058,6 @@ fn hosted_runtimes(context: &WorkspaceContext, environment: &str) -> HostedRunti
 }
 
 const HOSTED_SECRET_BUNDLE_FILE_ENV: &str = "REPOBOX_MODAL_SECRET_BUNDLE_FILE";
-const HOSTED_FRONTEND_ROOT_ENV: &str = "NEURA_MODAL_FRONTEND_ROOT";
 
 /// One `DaytonaRuntime` for this workspace environment.
 fn daytona_runtime(context: &WorkspaceContext, environment: &str) -> DaytonaRuntime {
@@ -1079,7 +1083,13 @@ async fn launch_hosted_daytona(
     output: &Output,
     context: &WorkspaceContext,
     table: &BindingTable,
+    options: &DaytonaLaunchOptions,
 ) -> Result<()> {
+    // Reported before the sandbox exists, and reported whether or not this
+    // build acts on any of it: an agent that passed `--data clone` needs to
+    // read back what the launch understood, not infer it from a boot that has
+    // not been written yet.
+    output.stream("hosted_launch_options", &options.event())?;
     let runtime = daytona_runtime(context, &table.environment);
     let preflight = runtime.preflight().await?;
     // Streamed even when it is `null`: "the quota could not be read" is a
@@ -1113,7 +1123,7 @@ async fn launch_hosted_daytona(
     let mut result = stack_plan(context, table, "up", Vec::new(), None);
     result.warnings.push(StackWarning {
         code: "hosted_stack_not_booted".to_owned(),
-        message: "the Daytona sandbox is started, but nothing is serving yet: this build does not sync the worktree or start the platform supervisor".to_owned(),
+        message: "the Daytona sandbox is started, but nothing is serving yet: this build does not sync the worktree or start the platform supervisor, so `--frontend-root`, `--harness-root`, `--data`, `--public` and `--snapshot` are recorded on `hosted_launch_options` and not yet acted on".to_owned(),
         suggestion: Some(
             "read `repobox stack status --json` for the sandbox state; its preview hostnames are stable and will answer once a build that boots the stack runs against it".to_owned(),
         ),
@@ -1132,6 +1142,7 @@ async fn launch_hosted_modal_stub(
     output: &Output,
     context: &WorkspaceContext,
     table: &BindingTable,
+    roots: &HostedRoots,
     cancellation: &OperationCancellation,
 ) -> Result<()> {
     let contract = hosted_supervisor_contract(table);
@@ -1143,8 +1154,9 @@ async fn launch_hosted_modal_stub(
         context.config.workspace.id,
         &table.environment,
         context.paths.clone(),
+        roots.frontend.clone(),
     )
-    .with_bake(resolve_hosted_frontend_root(context), &contract.db_mode);
+    .with_bake(roots.frontend.clone(), &contract.db_mode);
     // Every cheap, named refusal — the certified entrypoint and the `.npmrc`
     // walks over both trees — runs before a single declared path is read out
     // of the secret store. The returned token is what the launch consumes, so
@@ -1979,7 +1991,14 @@ async fn hosted_stack_exec(
     Ok(())
 }
 
-fn resolve_hosted_frontend_root(context: &WorkspaceContext) -> PathBuf {
+/// The three host worktrees this invocation stages, resolved once.
+///
+/// `args` is `None` for every surface that is not a launch: a read verb has no
+/// `--frontend-root` to honour and must not refuse because a sibling checkout
+/// moved. On a launch the flags sit above the cascade this function has always
+/// applied, so an exported `NEURA_MODAL_FRONTEND_ROOT` cannot silence an
+/// explicit argument.
+fn hosted_roots(context: &WorkspaceContext, args: Option<&StackUpArgs>) -> HostedRoots {
     let env_override = env::var_os(HOSTED_FRONTEND_ROOT_ENV).map(PathBuf::from);
     let member_path = context
         .config
@@ -1987,11 +2006,85 @@ fn resolve_hosted_frontend_root(context: &WorkspaceContext) -> PathBuf {
         .iter()
         .find(|member| member.name == "frontend")
         .map(|member| member.path.as_path());
-    hosted_frontend_root(
-        &context.workspace_root,
-        env_override.as_deref(),
-        member_path,
-    )
+    HostedRoots::resolve(HostedRootRequest {
+        checkout: &context.workspace_root,
+        frontend_flag: args.and_then(|args| args.frontend_root.as_deref()),
+        frontend_env: env_override.as_deref(),
+        frontend_member: member_path,
+        harness_flag: args.and_then(|args| args.harness_root.as_deref()),
+    })
+}
+
+/// The Daytona-only selections `stack up` parsed, carried to the launch.
+///
+/// Held together rather than passed as four arguments because they are one
+/// statement about the sandbox to create, and because the increments that make
+/// them act — the dump restore, the preview posture, the snapshot lineage —
+/// each read more than one of them.
+#[derive(Clone, Debug)]
+pub(crate) struct DaytonaLaunchOptions {
+    pub(crate) roots: HostedRoots,
+    pub(crate) data: HostedDataMode,
+    pub(crate) public: bool,
+    pub(crate) snapshot: Option<String>,
+}
+
+impl DaytonaLaunchOptions {
+    fn from_args(roots: HostedRoots, args: &StackUpArgs) -> Self {
+        Self {
+            roots,
+            // Absent means `seed`, the mode every hosted launch has used so
+            // far; the flag is an `Option` only so that `--data seed` under a
+            // runtime that cannot honour it is still refused rather than
+            // silently agreed with.
+            data: args.data.unwrap_or(HostedDataMode::Seed),
+            public: args.public,
+            snapshot: args.snapshot.clone(),
+        }
+    }
+
+    /// What the launch reports it was told, before anything acts on it.
+    fn event(&self) -> serde_json::Value {
+        serde_json::json!({
+            "frontend_root": self.roots.frontend,
+            "harness_root": self.roots.harness,
+            "data": self.data.as_str(),
+            "public": self.public,
+            "snapshot": self.snapshot,
+        })
+    }
+}
+
+/// Refuse the Daytona-only selections under any other runtime.
+///
+/// Named one flag at a time, and refused rather than ignored: a `--public`
+/// that parsed under `--runtime modal` and changed nothing would be read as a
+/// public sandbox by whoever passed it. `--frontend-root` is deliberately not
+/// here — it is the flag spelling of a cascade every hosted runtime already
+/// applies.
+fn refuse_daytona_only_flags(runtime: RuntimeSelector, args: &StackUpArgs) -> Result<()> {
+    if runtime == RuntimeSelector::Daytona {
+        return Ok(());
+    }
+    let named = [
+        ("--harness-root", args.harness_root.is_some()),
+        ("--data", args.data.is_some()),
+        ("--public", args.public),
+        ("--snapshot", args.snapshot.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(flag, present)| present.then_some(flag))
+    .collect::<Vec<_>>();
+    if named.is_empty() {
+        return Ok(());
+    }
+    Err(StackErrorCode::HostedOperationUnsupported.error(format!(
+        "`{flags}` {verb} Daytona-only; `--runtime {runtime}` does not accept {pronoun}",
+        flags = named.join("`, `"),
+        verb = if named.len() == 1 { "is" } else { "are" },
+        runtime = runtime.as_str(),
+        pronoun = if named.len() == 1 { "it" } else { "them" },
+    )))
 }
 
 /// Read the manifest's declared secret paths for the hosted sandbox.
@@ -10031,6 +10124,11 @@ pub(crate) async fn plan_stack_up(
         write: false,
         detach: false,
         no_tui: false,
+        frontend_root: None,
+        harness_root: None,
+        data: None,
+        public: false,
+        snapshot: None,
         share: None,
     };
     validate_explicit_mode_flags(&context.config, &args)?;
@@ -10086,6 +10184,11 @@ pub(crate) async fn dispatch_with_workspace_branch(
         StackCommand::Up(args) => {
             let mut args = args;
             let hosted_runtime = take_hosted_runtime(&context.config, &mut args, output)?;
+            // Both refusals are parse-time, so `--dry-run` never previews a
+            // launch these would have stopped: a flag the selected runtime
+            // cannot honour, and a root that is not a worktree on this host.
+            refuse_daytona_only_flags(hosted_runtime.unwrap_or(RuntimeSelector::Local), &args)?;
+            hosted_roots(&context, Some(&args)).validate()?;
             validate_explicit_mode_flags(&context.config, &args)?;
             // Before the environment is resolved, and so before `--dry-run`
             // returns its plan or either launch path spends anything: a plan
@@ -10187,11 +10290,16 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 // trait: launch is the one verb that trait deliberately does
                 // not carry, because Modal bakes a checkout into an image
                 // where Daytona creates once and resumes.
+                let roots = hosted_roots(&context, Some(&args));
                 return match hosted {
                     RuntimeSelector::Daytona => {
-                        launch_hosted_daytona(output, &context, &table).await
+                        let options = DaytonaLaunchOptions::from_args(roots, &args);
+                        launch_hosted_daytona(output, &context, &table, &options).await
                     }
-                    _ => launch_hosted_modal_stub(output, &context, &table, cancellation).await,
+                    _ => {
+                        launch_hosted_modal_stub(output, &context, &table, &roots, cancellation)
+                            .await
+                    }
                 };
             }
             refuse_launch_over_hosted_sandbox(&context, &table.environment, None)?;
@@ -13421,6 +13529,11 @@ services:
             write: false,
             detach: false,
             no_tui: false,
+            frontend_root: None,
+            harness_root: None,
+            data: None,
+            public: false,
+            snapshot: None,
             share: None,
         }
     }

@@ -65,8 +65,8 @@ pub use repobox_runtime_hosted::runtime::{
     UnreapedSandbox,
 };
 pub use repobox_runtime_hosted::secrets::{
-    SECRET_ALLOWLIST, SECRET_FILE_ENV, compose_sandbox_env, hosted_frontend_root,
-    insert_database_url, overlay_secret_allowlist, refuse_frontend_npmrc, refuse_npmrc_tree,
+    SECRET_ALLOWLIST, SECRET_FILE_ENV, compose_sandbox_env, insert_database_url,
+    overlay_secret_allowlist, refuse_frontend_npmrc, refuse_npmrc_tree,
 };
 pub use repobox_runtime_hosted::selection::{
     HOSTED_RUNTIME_ALIAS_MODAL, RuntimeResolution, resolve_runtime,
@@ -145,7 +145,6 @@ impl TerminateRecorded for ModalTerminator {
     }
 }
 
-const HOSTED_FRONTEND_ROOT_ENV: &str = "NEURA_MODAL_FRONTEND_ROOT";
 /// The bake's stack shape. Same constant the injected `NEURA_SANDBOX_STACK`
 /// carries, so the image and the supervisor can never disagree about it.
 const HOSTED_STACK: &str = SUPERVISOR_STACK_FULL;
@@ -181,20 +180,21 @@ pub struct HostedLaunch {
 }
 
 impl ModalRuntime {
+    /// The frontend root is a parameter rather than a lookup.
+    ///
+    /// It used to be resolved here from `NEURA_MODAL_FRONTEND_ROOT` alone,
+    /// which meant the runtime and the launch path could disagree about which
+    /// frontend a sandbox got — the launch immediately overwrote it through
+    /// `with_bake`. One resolver, `HostedRoots`, now owns the cascade and every
+    /// caller passes its answer in.
     pub fn for_workspace(
         checkout: PathBuf,
         workspace_id: Uuid,
         environment: impl Into<String>,
         paths: RepoboxPaths,
+        frontend_root: PathBuf,
     ) -> Self {
         let environment = environment.into();
-        let frontend_root = hosted_frontend_root(
-            &checkout,
-            std::env::var_os(HOSTED_FRONTEND_ROOT_ENV)
-                .map(PathBuf::from)
-                .as_deref(),
-            None,
-        );
         Self {
             instance: format!("modal:{environment}"),
             checkout,

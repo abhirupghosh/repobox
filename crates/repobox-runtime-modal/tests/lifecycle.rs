@@ -377,6 +377,7 @@ fn runtime(root: &std::path::Path, checkout: &std::path::Path, environment: &str
         Uuid::parse_str(WORKSPACE_UUID).unwrap(),
         environment,
         paths(root),
+        checkout.join("../neura-frontend"),
     )
 }
 

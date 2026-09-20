@@ -232,6 +232,7 @@ separators=(',', ':'), sort_keys=True), end='')",
                 state_dir: directory.path().join("state"),
                 cache_dir: directory.path().join("cache"),
             },
+            directory.path().join("frontend"),
         );
         let record = crate::HostedRecord::reservation_for(
             crate::PROVIDER,
