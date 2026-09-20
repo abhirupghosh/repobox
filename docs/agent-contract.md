@@ -97,6 +97,30 @@ All help pages include concrete examples. Long prose is available through `repob
   warning. Its `stack down` **stops** the sandbox and keeps the launch record,
   because a stopped Daytona sandbox keeps its filesystem and its preview
   hostname and the next `stack up` resumes it.
+- `stack up` takes three host worktrees, not one. `--frontend-root PATH` and
+  `--harness-root PATH` name the frontend and harness checkouts this launch
+  stages; both are explicit and neither is discovered. A root a flag names must
+  be a git worktree on this host — a linked worktree's `.git` is a file, and
+  that counts — or the command is refused with `hosted_root_missing` (exit 2)
+  naming the flag, at parse time and on `--dry-run` too. Without
+  `--frontend-root` the existing cascade stands: `NEURA_MODAL_FRONTEND_ROOT`,
+  then the manifest's `frontend` member, then the `neura-frontend` sibling of
+  the checkout — and a root that cascade produced is **not** validated, because
+  a refusal underneath a fallback would change launches that passed no new flag.
+  Without `--harness-root` the sandbox installs `axon-harness` from its pinned
+  tag.
+- `--harness-root`, `--data seed|clone`, `--public` and `--snapshot NAME` are
+  **Daytona-only**. Under any other runtime each is refused by name with
+  `hosted_operation_unsupported` (exit 2) rather than parsed and ignored, so a
+  `--public` that changed nothing can never be read back as a public sandbox.
+  `--frontend-root` is the exception and is accepted everywhere: it is the flag
+  spelling of a cascade every hosted runtime already applies. `--public` is
+  **create-time and irreversible** — the Daytona SDK has no `set_public`, so a
+  sandbox is made public by deleting and recreating it, never by a later call.
+  In this release the four are parsed, validated, and reported on a
+  `hosted_launch_options` event `{frontend_root, harness_root, data, public,
+  snapshot}` before the sandbox is created; nothing acts on them yet, and the
+  launch still ends in the `hosted_stack_not_booted` warning.
 - The read verbs — `stack status`, `url`, `logs`, `exec`, `down`, `restart` —
   take **no** `--runtime`. They dispatch on the launch record's own `provider`,
   because a `--runtime` on a read would let an operator assert a provider the
@@ -858,6 +882,7 @@ The `Agent action` column is each code's catalogue suggestion. Two codes special
 | `hosted_secret_not_allowlisted` | 2 | A secret name is not on the hosted Modal allowlist (or a frontend `.npmrc` env-ref names one that cannot be injected). | Remove the non-allowlisted secret or restore an env-ref whose name is in the hosted SECRET_ALLOWLIST, then retry `repobox stack up --hosted modal`. |
 | `hosted_npmrc_literal_credential` | 2 | The discoverable frontend `.npmrc` has a literal `_authToken`, `_auth`, or `_password` value. | Replace literal `_authToken`/`_auth`/`_password` values in the frontend `.npmrc` with `${NPM_TOKEN}`, then retry `repobox stack up --hosted modal`. |
 | `hosted_start_script_missing` | 2 | The checkout has no `scripts/modal_neura_start.sh`, so the certified hosted image cannot boot. | Add `scripts/modal_neura_start.sh` to the checkout (platform artifact), then retry `repobox stack up --hosted modal`. |
+| `hosted_root_missing` | 2 | A root named with `--frontend-root` or `--harness-root` is not a directory on this host, or is a directory with no `.git` in it. Only a root a flag named is checked: the frontend fallbacks (`NEURA_MODAL_FRONTEND_ROOT`, the manifest `frontend` member, the `neura-frontend` sibling) are left alone, because a refusal underneath them would change launches that passed no new flag. Refused at parse time, so `--dry-run` never previews one. | Point the flag named in this message at a git worktree that exists on this host. `--frontend-root` and `--harness-root` are explicit and are never discovered, so a moved or not-yet-cloned checkout is refused here rather than staged as an empty tree. |
 | `daytona_api_key_missing` | 2 | `--runtime daytona` was selected and no `DAYTONA_API_KEY` is resolvable from the process environment. Refused before any network call, so a `--dry-run` never previews a plan it could not execute, and an SDK 401 traceback never stands in for a named error. | Export `DAYTONA_API_KEY` in the environment that runs repobox (it is never injected into the sandbox and is never read from a `.env` file), then retry `repobox stack up --runtime daytona`. |
 | `hosted_snapshot_missing` | 2 | The snapshot this launch resolves to does not exist on the Daytona account. A listing that could not be read reports as a sidecar failure instead, because a failure to look is not a proof of absence. | Run `repobox stack status --json` to see the snapshot this workspace resolves to, build it with the Daytona snapshot tooling, then retry the launch. |
 | `hosted_snapshot_inactive` | 2 | The snapshot exists but Daytona deactivated it after two weeks of disuse, so it cannot create a sandbox until it is re-activated. Distinct from missing on purpose: its contents are intact. | Re-activate the snapshot this message names in the Daytona dashboard and retry the launch; the snapshot's contents are intact and do not need rebuilding. |

@@ -60,6 +60,7 @@ pub enum StackErrorCode {
     HostedSecretNotAllowlisted,
     HostedNpmrcLiteralCredential,
     HostedStartScriptMissing,
+    HostedRootMissing,
     HostedSnapshotMissing,
     HostedSnapshotInactive,
     HostedQuotaExhausted,
@@ -138,6 +139,7 @@ impl StackErrorCode {
         Self::HostedSecretNotAllowlisted,
         Self::HostedNpmrcLiteralCredential,
         Self::HostedStartScriptMissing,
+        Self::HostedRootMissing,
         Self::HostedSnapshotMissing,
         Self::HostedSnapshotInactive,
         Self::HostedQuotaExhausted,
@@ -218,6 +220,7 @@ impl StackErrorCode {
             Self::HostedSecretNotAllowlisted => "hosted_secret_not_allowlisted",
             Self::HostedNpmrcLiteralCredential => "hosted_npmrc_literal_credential",
             Self::HostedStartScriptMissing => "hosted_start_script_missing",
+            Self::HostedRootMissing => "hosted_root_missing",
             Self::HostedSnapshotMissing => "hosted_snapshot_missing",
             Self::HostedSnapshotInactive => "hosted_snapshot_inactive",
             Self::HostedQuotaExhausted => "hosted_quota_exhausted",
@@ -276,6 +279,7 @@ impl StackErrorCode {
             | Self::HostedSecretNotAllowlisted
             | Self::HostedNpmrcLiteralCredential
             | Self::HostedStartScriptMissing
+            | Self::HostedRootMissing
             | Self::DaytonaApiKeyMissing
             | Self::HostedSnapshotMissing
             | Self::HostedSnapshotInactive
@@ -484,6 +488,9 @@ impl StackErrorCode {
             }
             Self::HostedStartScriptMissing => {
                 "Add `scripts/modal_neura_start.sh` to the checkout (platform artifact), then retry `repobox stack up --hosted modal`."
+            }
+            Self::HostedRootMissing => {
+                "Point the flag named in this message at a git worktree that exists on this host. `--frontend-root` and `--harness-root` are explicit and are never discovered, so a moved or not-yet-cloned checkout is refused here rather than staged as an empty tree."
             }
             Self::HostedSnapshotMissing => {
                 "Run `repobox stack status --json` to see the snapshot this workspace resolves to, build it with the Daytona snapshot tooling, then retry the launch."
