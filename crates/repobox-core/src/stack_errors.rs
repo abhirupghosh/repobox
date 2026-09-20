@@ -68,6 +68,8 @@ pub enum StackErrorCode {
     HostedSandboxExited,
     HostedSandboxAbsent,
     HostedSandboxStopped,
+    HostedBundleFailed,
+    HostedSyncFailed,
     HostedLogSourceUnknown,
     HostedLogUnavailable,
     HostedOperationUnsupported,
@@ -147,6 +149,8 @@ impl StackErrorCode {
         Self::HostedSandboxExited,
         Self::HostedSandboxAbsent,
         Self::HostedSandboxStopped,
+        Self::HostedBundleFailed,
+        Self::HostedSyncFailed,
         Self::HostedLogSourceUnknown,
         Self::HostedLogUnavailable,
         Self::HostedOperationUnsupported,
@@ -225,6 +229,8 @@ impl StackErrorCode {
             Self::HostedSnapshotInactive => "hosted_snapshot_inactive",
             Self::HostedQuotaExhausted => "hosted_quota_exhausted",
             Self::HostedSandboxStopped => "hosted_sandbox_stopped",
+            Self::HostedBundleFailed => "hosted_bundle_failed",
+            Self::HostedSyncFailed => "hosted_sync_failed",
             Self::HostedNotReadyTimeout => "hosted_not_ready_timeout",
             Self::HostedSandboxExited => "hosted_sandbox_exited",
             Self::HostedSandboxAbsent => "hosted_sandbox_absent",
@@ -315,6 +321,8 @@ impl StackErrorCode {
             | Self::HostedSandboxExited
             | Self::HostedSandboxAbsent
             | Self::HostedSandboxStopped
+            | Self::HostedBundleFailed
+            | Self::HostedSyncFailed
             | Self::HostedLogUnavailable
             | Self::LocalStateNotReady => ErrorKind::Runtime,
             Self::SecretSourceUnauthorized | Self::ImageRegistryUnauthenticated => {
@@ -503,6 +511,12 @@ impl StackErrorCode {
             }
             Self::HostedSandboxStopped => {
                 "Run `repobox stack up --runtime daytona` to resume the stopped sandbox this workspace recorded, or `repobox stack down --delete` to remove it; a stopped sandbox still costs disk."
+            }
+            Self::HostedBundleFailed => {
+                "Run `git status` in the worktree the message names to confirm it is a readable git repository, then retry `repobox stack up --runtime daytona`."
+            }
+            Self::HostedSyncFailed => {
+                "Read the apply output in the message, then re-run `repobox stack sync --runtime daytona`; add `--dry-run` first to see which repository, bundle shape and size the next attempt would send."
             }
             Self::HostedSidecarFailed => {
                 "Read the redacted sidecar stderr in the message, fix the reported Modal failure, then retry `repobox stack up --hosted modal`; run `repobox stack down --force` first if a hosted record was left behind."

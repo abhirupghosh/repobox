@@ -13,7 +13,9 @@ against the live API on 2026-09-19:
 6. `.env` never reflects `update_env` — the DTO carries create-time env only;
 7. `list()` is a generator and raises mid-iteration under DAYTONA_FAKE_LIST_FAIL_AT;
 8. the org id is reachable only through `additional_properties["organizationId"]`
-   (see the sibling `daytona_api_client` package).
+   (see the sibling `daytona_api_client` package);
+9. `process.exec` answers with an `exit_code` plus a single interleaved
+   `result` string and no `.stdout`/`.stderr` — only sessions demultiplex.
 """
 from __future__ import annotations
 
@@ -27,6 +29,55 @@ def _log(entry) -> None:
         return
     with open(path, "a", encoding="utf-8") as handle:
         handle.write(json.dumps(entry) + "\n")
+
+
+def _exec_script() -> list:
+    """The queued `(exit_code, result)` answers, one consumed per `exec`.
+
+    DAYTONA_FAKE_EXEC is `code:head:mode` per call, comma-separated; a call
+    past the end of the queue succeeds with a marker line naming
+    DAYTONA_FAKE_EXEC_HEAD. The queue is a FILE rather than process state
+    because the sidecar is one short-lived process per verb, so an in-memory
+    counter would reset between the push and the apply — and because the
+    missing-prerequisite fallback is precisely "the first apply fails and the
+    second one, in a LATER process, must not".
+    """
+    raw = os.environ.get("DAYTONA_FAKE_EXEC", "")
+    return [entry for entry in raw.split(",") if entry]
+
+
+def _exec_response(command):
+    marker = os.environ.get("DAYTONA_FAKE_MARKER", "repobox-bundle-head")
+    if os.environ.get("DAYTONA_FAKE_EXEC_EXIT_ABSENT") == "1":
+        # MEASURED shape: `exit_code` falls back to
+        # `additional_properties["code"]` and can end up None. It must never be
+        # read as zero.
+        return _ExecuteResponse(None, "")
+    cursor_path = os.environ.get("DAYTONA_FAKE_EXEC_CURSOR")
+    index = 0
+    if cursor_path:
+        try:
+            with open(cursor_path, encoding="utf-8") as handle:
+                index = int(handle.read().strip() or 0)
+        except (OSError, ValueError):
+            index = 0
+        with open(cursor_path, "w", encoding="utf-8") as handle:
+            handle.write(str(index + 1))
+    script = _exec_script()
+    if index < len(script):
+        code, _, rest = script[index].partition(":")
+        head, _, mode = rest.partition(":")
+        code = int(code)
+    else:
+        code = 0
+        head = os.environ.get("DAYTONA_FAKE_EXEC_HEAD", "deadbeef")
+        mode = os.environ.get("DAYTONA_FAKE_EXEC_MODE", "clone")
+    if code != 0:
+        # A failing apply prints its git diagnosis and no marker line, which is
+        # what makes "the host must not read a head from a failed apply"
+        # testable.
+        return _ExecuteResponse(code, "fatal: Repository lacks these prerequisite commits\n")
+    return _ExecuteResponse(code, f"Cloning into 'x'...\n{marker} repo {head} {mode}\n")
 
 
 class DaytonaError(Exception):
@@ -95,10 +146,17 @@ class _PreviewLink:
 
 class _Fs:
     def upload_file(self, local, remote, timeout=30 * 60):
-        _log(["upload", str(remote)])
+        # The size is recorded because the streaming overload takes a PATH, and
+        # a test that only saw the destination could not tell an upload of the
+        # bundle from an upload of an empty file.
+        try:
+            size = os.path.getsize(local)
+        except (OSError, TypeError):
+            size = None
+        _log(["upload", str(local), str(remote), size, timeout])
 
     def set_file_permissions(self, path, mode=None, owner=None, group=None):
-        _log(["set_file_permissions", str(path), mode])
+        _log(["set_file_permissions", str(path), mode, owner, group])
 
 
 class _SessionCommand:
@@ -106,10 +164,21 @@ class _SessionCommand:
         self.exit_code = exit_code
 
 
+class _ExecuteResponse:
+    # `process.exec` interleaves stdout and stderr into ONE `result` string with
+    # no separator; only sessions demultiplex. The fake carries the same shape
+    # so a caller that reached for `.stdout` fails here rather than in
+    # production.
+    def __init__(self, exit_code, result):
+        self.exit_code = exit_code
+        self.result = result
+
+
 class _Process:
     def exec(self, command, cwd=None, env=None, timeout=None):
         assert timeout is not None, "server default is 10s; always pass timeout"
         _log(["exec", command, cwd, timeout])
+        return _exec_response(command)
 
     def create_session(self, sid):
         _log(["create_session", sid])
