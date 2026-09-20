@@ -96,7 +96,11 @@ pub struct DaytonaRuntime {
 #[derive(Debug)]
 #[must_use = "a preflight is proof for a launch; dropping it wastes the checks"]
 pub struct DaytonaPreflight {
-    snapshot: String,
+    /// `None` when this launch resolved to a *resume*, which starts a sandbox
+    /// by its recorded id and names no snapshot. `create_sandbox` resolves one
+    /// itself in the rare case the record disappears between the preflight and
+    /// the launch, so the create path can never run without one.
+    snapshot: Option<String>,
     /// `None` when the organization id could not be resolved, or the usage
     /// overview could not be read. An unreadable quota is a **failure to
     /// look**, and a failure to look never refuses.
@@ -104,8 +108,9 @@ pub struct DaytonaPreflight {
 }
 
 impl DaytonaPreflight {
-    pub fn snapshot(&self) -> &str {
-        &self.snapshot
+    /// The snapshot a create will use, or `None` for a resume.
+    pub fn snapshot(&self) -> Option<&str> {
+        self.snapshot.as_deref()
     }
 
     /// The additive `quota` object a plan carries, or JSON `null` with a note
@@ -126,7 +131,9 @@ pub struct DaytonaLaunch {
     /// The distinction is reported rather than smoothed over: a resume keeps
     /// the filesystem and the hostname, and a create does not.
     pub resumed: bool,
-    pub snapshot: String,
+    /// The snapshot the sandbox was created from, or `None` when this launch
+    /// resumed an existing sandbox and never named one.
+    pub snapshot: Option<String>,
 }
 
 impl DaytonaRuntime {
@@ -182,14 +189,18 @@ impl DaytonaRuntime {
     /// control plane's wording instead of a named action.
     pub async fn preflight(&self) -> Result<DaytonaPreflight> {
         Self::require_api_key()?;
-        let requested = snapshot::configured_snapshot();
-        let response = self
-            .invoke(
-                "snapshot_resolve",
-                &serde_json::json!({ "name": requested, "exact": true }),
-            )
-            .await?;
-        let snapshot = snapshot::resolved_name(&requested, &response)?;
+        // The snapshot is resolved only when this launch is going to *create*
+        // one. A resume starts a sandbox by its recorded id and never names a
+        // snapshot, so gating it on one made a long-lived sandbox hostage to the
+        // image it happened to be built from: snapshots deactivate after two
+        // weeks of disuse (§6), which is well inside the life of a sandbox this
+        // design keeps for months, and the operator would be told
+        // `hosted_snapshot_inactive` about a snapshot the resume was never
+        // going to touch.
+        let snapshot = match self.resumable_record()? {
+            Some(_) => None,
+            None => Some(self.resolve_snapshot().await?),
+        };
         // The quota last, because it is the only one of the three that can
         // decline to answer: an unresolvable organization id reports `null`
         // and does not refuse, so a launch never fails for want of a number
@@ -199,6 +210,20 @@ impl DaytonaRuntime {
             Err(_) => None,
         };
         Ok(DaytonaPreflight { snapshot, quota })
+    }
+
+    /// Resolve the configured snapshot, refusing a missing one separately from
+    /// a deactivated one. One listing, and it costs the launch budget nothing
+    /// compared with discovering the same fact inside `create`.
+    async fn resolve_snapshot(&self) -> Result<String> {
+        let requested = snapshot::configured_snapshot();
+        let response = self
+            .invoke(
+                "snapshot_resolve",
+                &serde_json::json!({ "name": requested, "exact": true }),
+            )
+            .await?;
+        snapshot::resolved_name(&requested, &response)
     }
 
     /// Refuse before any network call when the credential is not set.
@@ -231,8 +256,29 @@ impl DaytonaRuntime {
         // each create a sandbox; two that both found the same stopped one would
         // each start it and each rewrite the record. The first is the billing
         // failure, the second loses a hostname set.
-        let lock = CheckoutLock::acquire(&self.paths, &self.checkout, &self.environment)?;
-        let launch = self.launch_or_resume_locked(preflight, &lock).await?;
+        //
+        // The record is read *before* the acquire, and not inside it, because
+        // its `checkout_lock` is what lets this resume reclaim the lock its own
+        // previous launch retained. Under Modal a retained lock is the whole
+        // point — a second `stack up` there is a second billed sandbox. Under
+        // Daytona the sandbox auto-stops after an idle hour and the second
+        // `stack up` is the advertised resume of that same sandbox, so a
+        // retained lock would make the resume reachable only by running
+        // `stack down` first, purely to unlock. Reading first is also what keeps
+        // the reclaim safe: a launch that is still running holds a nonce no
+        // resumable record names yet (see `acquire_reclaiming`).
+        let resumable = self.resumable_record()?;
+        let lock = CheckoutLock::acquire_reclaiming(
+            &self.paths,
+            &self.checkout,
+            &self.environment,
+            resumable
+                .as_ref()
+                .and_then(|(_, _, record)| record.checkout_lock.as_ref()),
+        )?;
+        let launch = self
+            .launch_or_resume_locked(preflight, &lock, resumable)
+            .await?;
         // Only a launch that produced a sandbox retains the lock; every `?`
         // above releases it, which is the "release the checkout lock on a
         // failed create" rule.
@@ -253,8 +299,9 @@ impl DaytonaRuntime {
         &self,
         preflight: DaytonaPreflight,
         lock: &CheckoutLock,
+        resumable: Option<(String, PathBuf, HostedRecord)>,
     ) -> Result<DaytonaLaunch> {
-        if let Some((launch_id, path, mut record)) = self.resumable_record()? {
+        if let Some((launch_id, path, mut record)) = resumable {
             let response = self
                 .invoke(
                     "start",
@@ -270,17 +317,47 @@ impl DaytonaRuntime {
                 .get("repobox_state")
                 .and_then(serde_json::Value::as_str)
                 .and_then(SandboxPhase::from_token);
-            // The control plane accepted the start and the sandbox is still
-            // stopped. Its filesystem and its hostname survive, so this is a
-            // resumable state and not a death — which is exactly why it gets
-            // its own code rather than a generic sidecar failure: the agent's
-            // next move is to retry the resume or to delete deliberately,
-            // never to treat the sandbox as gone.
-            if phase.is_some_and(SandboxPhase::is_resumable) {
-                return Err(StackErrorCode::HostedSandboxStopped.error(format!(
-                    "Daytona sandbox `{}` is still stopped after a start was accepted; its filesystem and preview hostnames are intact and the launch record was kept",
-                    record.sandbox_name
-                )));
+            // A resume succeeds on exactly one phase, and every other phase is
+            // named rather than passed over. The earlier shape refused only the
+            // resumable phases, which meant `failed`, `absent`, `creating` and a
+            // phase this build could not parse all fell through, rewrote the
+            // record and reported a successful resume — a `stack up` that says
+            // it brought a stack back while the sandbox is dead or gone.
+            match phase {
+                Some(SandboxPhase::Running) => {}
+                // The control plane accepted the start and the sandbox is still
+                // stopped. Its filesystem and its hostname survive, so this is a
+                // resumable state and not a death — which is exactly why it gets
+                // its own code rather than a generic sidecar failure: the agent's
+                // next move is to retry the resume or to delete deliberately,
+                // never to treat the sandbox as gone.
+                Some(phase) if phase.is_resumable() => {
+                    return Err(StackErrorCode::HostedSandboxStopped.error(format!(
+                        "Daytona sandbox `{}` is still {} after a start was accepted; its filesystem and preview hostnames are intact and the launch record was kept",
+                        record.sandbox_name,
+                        phase.as_str()
+                    )));
+                }
+                // Absence is its own answer: the record names a sandbox the
+                // control plane no longer has. The record is kept, because
+                // deleting it here would remove the handle `stack prune` needs
+                // to release this checkout's lock.
+                Some(SandboxPhase::Absent) => {
+                    return Err(StackErrorCode::HostedSandboxAbsent.error(format!(
+                        "Daytona reports no sandbox under the recorded id for `{}`; the launch record was kept so `repobox stack prune --older-than 0h` can clear it and release this checkout's lock",
+                        record.sandbox_name
+                    )));
+                }
+                // `failed`, `creating`, and a token this build has no arm for.
+                // One refusal, and it names the phase rather than guessing at
+                // the remedy: `creating` clears by retrying, `failed` does not.
+                other => {
+                    return Err(StackErrorCode::HostedSidecarFailed.error(format!(
+                        "Daytona accepted a start for sandbox `{}` and then reported it as `{}` rather than running; the launch record was kept. Re-run `repobox stack up --runtime daytona` if it is still creating, or `repobox stack down --delete` and launch again if it has failed",
+                        record.sandbox_name,
+                        other.map_or("an unrecognised state", SandboxPhase::as_str)
+                    )));
+                }
             }
             record.delete_requested = false;
             // Re-stamped on every resume: the lock this launch holds is the one
@@ -330,6 +407,15 @@ impl DaytonaRuntime {
         preflight: DaytonaPreflight,
         lock: &CheckoutLock,
     ) -> Result<DaytonaLaunch> {
+        // Normally the preflight already resolved it. It carries `None` only
+        // when the preflight saw a resumable record that has since gone — a
+        // `stack down --delete` racing this launch — so the create resolves one
+        // itself rather than inventing a snapshot name or refusing on a state
+        // that is perfectly recoverable.
+        let snapshot = match preflight.snapshot {
+            Some(snapshot) => snapshot,
+            None => self.resolve_snapshot().await?,
+        };
         let launch_id = Uuid::new_v4().to_string();
         let sandbox_name = format!("rbx-{launch_id}");
         let mut record = HostedRecord::reservation_for(
@@ -384,7 +470,7 @@ impl DaytonaRuntime {
             .invoke_with_secret_file(
                 "create",
                 &serde_json::json!({
-                    "snapshot": preflight.snapshot,
+                    "snapshot": snapshot,
                     "labels": labels,
                     "intervals": lifecycle::create_intervals(),
                     "ephemeral": lifecycle::EPHEMERAL,
@@ -402,10 +488,18 @@ impl DaytonaRuntime {
             .await;
         let created = match created {
             Ok(created) => created,
-            Err(error) => {
-                let _ = delete_hosted_record(&path);
-                return Err(error);
-            }
+            // The record **stays**, for the same reason the missing-`sandbox_id`
+            // branch below keeps it. This is not a create that never happened:
+            // a timeout, a dropped response or a sidecar that died after the
+            // SDK call can all report an error over a sandbox the control plane
+            // already made. Daytona sharpens that: `auto_delete_interval` is
+            // disabled and nothing looks sandboxes up by label in production, so
+            // deleting the only local handle leaves a sandbox that is retained,
+            // billing, and findable only in the dashboard. Compare `reserve`
+            // above, whose error branch does delete the record — `reserve`
+            // composes a label set and makes no network call at all, so an
+            // error there proves no sandbox exists.
+            Err(error) => return Err(error),
         };
         let data = sidecar::payload(&created);
         let Some(sandbox_id) = data
@@ -428,13 +522,31 @@ impl DaytonaRuntime {
             name.clone_into(&mut record.sandbox_name);
         }
         apply_preview_hosts(&mut record, data);
+        // The id is written into the record before the phase is judged, and the
+        // record is written whatever the phase turns out to be: a sandbox the
+        // control plane made is a sandbox somebody has to be able to delete, and
+        // the id is the handle that makes `stack down --delete` possible. Only
+        // then is a non-running phase refused — otherwise a `failed` create
+        // would report a launch that succeeded, which is the same hole the
+        // resume path had.
         write_hosted_record(&path, &record)?;
+        let created_phase = data
+            .get("repobox_state")
+            .and_then(serde_json::Value::as_str)
+            .and_then(SandboxPhase::from_token);
+        if created_phase != Some(SandboxPhase::Running) {
+            return Err(StackErrorCode::HostedSidecarFailed.error(format!(
+                "Daytona created sandbox `{}` and reported it as `{}` rather than running; the launch record was written first, so `repobox stack down --delete` can reach it",
+                record.sandbox_name,
+                created_phase.map_or("an unrecognised state", SandboxPhase::as_str)
+            )));
+        }
         Ok(DaytonaLaunch {
             launch_id,
             record_path: path,
             record,
             resumed: false,
-            snapshot: preflight.snapshot,
+            snapshot: Some(snapshot),
         })
     }
 
