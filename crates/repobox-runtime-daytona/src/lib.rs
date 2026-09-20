@@ -553,6 +553,17 @@ impl DaytonaRuntime {
         let _ = write_hosted_record(path, record);
     }
 
+    /// The record a `stack up` would resume, if any — the launch's own answer,
+    /// exposed so a guard cannot reach a different one.
+    ///
+    /// `latest_record` is the wrong question for anything that reasons about
+    /// what the *next* launch will do: it returns the newest record whether or
+    /// not a launch would resume it, and a record with `delete_requested` set
+    /// is newest right up until the next pass observes the sandbox gone.
+    pub fn resumable_launch_record(&self) -> Result<Option<HostedRecord>> {
+        Ok(self.resumable_record()?.map(|(_, _, record)| record))
+    }
+
     /// The record whose sandbox `stack up` resumes, if this environment has one.
     ///
     /// A record with a `delete_requested` sandbox is deliberately **not**
