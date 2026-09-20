@@ -12,6 +12,8 @@ Repobox v0.1 is a local control plane. Application processes stay on the develop
 | `repobox-provider-planetscale` | Direct PlanetScale HTTPS adapter with OAuth device authorization, Bearer or service-token API auth, revocation, retries, pagination, and typed database/backup/branch/role operations. |
 | `repobox-provider-xata` | Preprod-only Xata HTTPS control-plane adapter for copy-on-write branch lifecycle operations and direct PostgreSQL connection URLs. |
 | `repobox-runtime-hosted` | Provider-neutral half of the hosted sandbox runtimes: the checkout lock, the 0600 launch record, the TTL reap's proof policy, host-side readiness classification, the secret allowlist and bundle, the host-tree ignore list, the shared redactor, the sidecar transport, and the `python/` modules every provider's sidecar imports. |
+| `repobox-runtime-modal` | Modal hosted runtime: image bake, sandbox lifecycle, tunnels, and the Modal sidecar. Consumes the provider-neutral half from `repobox-runtime-hosted`. |
+| `repobox-runtime-daytona` | Daytona hosted runtime — the default hosted runtime (ADR 0002): create-or-resume from a snapshot, sandbox lifecycle and state classification, quota preflight, and the Daytona sidecar. Worktree sync, preview URLs and the desktop follow in later increments. |
 | `repobox-runtime-compose` | Canonical Compose detection, PostgreSQL classification, transient project transformation, runtime control, status, and logs. |
 | `repobox-runtime-native` | Native argv runtime adapter using core runtime contracts and `repobox-process` supervision, process-group control, graceful interruption, and log streaming. |
 
