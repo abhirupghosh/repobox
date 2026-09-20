@@ -1649,6 +1649,15 @@ fn hosted_daytona_ready_event(
 /// resumable. Guarding on the latest would refuse `stack up --public`
 /// immediately after telling the operator to delete and relaunch with it —
 /// a remedy that fails when followed.
+///
+/// **This is a fast path and not the authority.** It reads outside the
+/// checkout lock, so between its answer and the launch's another launch can
+/// record a resumable sandbox, and a read that merely failed is
+/// indistinguishable here from an absence. `launch_or_resume_locked` repeats
+/// the decision under the lock, on the record it is actually about to resume,
+/// and that one is what decides. This exists only so the common case is
+/// refused before a preflight has been spent, and it shares the refusal's one
+/// constructor so the two cannot drift apart.
 fn refuse_public_over_existing_private_sandbox(
     runtime: &DaytonaRuntime,
     requested: bool,
@@ -1662,14 +1671,9 @@ fn refuse_public_over_existing_private_sandbox(
     if record.public {
         return Ok(());
     }
-    Err(StackErrorCode::HostedOperationUnsupported
-        .error(format!(
-            "`--public` cannot be applied to Daytona sandbox `{name}`, which this environment already has and which was created private: `public` is a create-time parameter and the SDK has no `set_public`, so a resume cannot change it",
-            name = record.sandbox_name,
-        ))
-        .with_suggestion(
-            "Run `repobox stack up --runtime daytona` without `--public` to resume the private sandbox, or `repobox stack down --delete` and launch again with `--public` — which discards that sandbox's synced worktrees, its built frontend and its hostname.",
-        ))
+    Err(repobox_runtime_daytona::public_over_private_sandbox(
+        &record,
+    ))
 }
 
 /// The roots a `stack sync` re-stages: the launch's own, when it recorded them.

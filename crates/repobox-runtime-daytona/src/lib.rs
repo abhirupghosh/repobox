@@ -32,9 +32,9 @@ pub mod sync;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use repobox_core::Result;
 use repobox_core::paths::RepoboxPaths;
 use repobox_core::stack_errors::StackErrorCode;
+use repobox_core::{RepoboxError, Result};
 use uuid::Uuid;
 
 use repobox_runtime_hosted::lock::CheckoutLock;
@@ -477,6 +477,20 @@ impl DaytonaRuntime {
                         other.map_or("an unrecognised state", SandboxPhase::as_str)
                     )));
                 }
+            }
+            // The authoritative posture check. `--public` is create-time, so a
+            // resume cannot honour it — and this is the only place that knows,
+            // for certain, that a resume is what is happening: the record has
+            // been selected under the checkout lock and the sandbox has been
+            // confirmed running. A guard outside the lock races this one, so
+            // it is a fast path and this is the decision.
+            //
+            // Refused rather than applied-and-ignored. The alternative is a
+            // sandbox that answers only to a token while the command line that
+            // made it said `--public`, which is the failure an operator finds
+            // out about from a browser rather than from the CLI.
+            if self.public && !record.public {
+                return Err(public_over_private_sandbox(&record));
             }
             record.delete_requested = false;
             // Re-stamped on every resume: the lock this launch holds is the one
@@ -983,6 +997,27 @@ impl repobox_runtime_hosted::ready::LivenessProbe for RecordedDaytonaLiveness<'_
     }
 }
 
+/// `--public` asked for, against a sandbox that already exists and is private.
+///
+/// One constructor, called from two places on purpose. The launch refuses
+/// **inside the checkout lock**, where the record it is about to resume is the
+/// record it actually resumes; `stack up` also refuses before the preflight,
+/// so the common case costs no control-plane call. The early one is a fast
+/// path and never the authority — it reads outside the lock, so between its
+/// answer and the launch's another launch can record a resumable sandbox, and
+/// a read that merely failed must not be allowed to look like an absence.
+/// Only the locked check can be believed, and it is the one that decides.
+pub fn public_over_private_sandbox(record: &HostedRecord) -> RepoboxError {
+    StackErrorCode::HostedOperationUnsupported
+        .error(format!(
+            "`--public` cannot be applied to Daytona sandbox `{name}`, which this environment already has and which was created private: `public` is a create-time parameter and the SDK has no `set_public`, so a resume cannot change it",
+            name = record.sandbox_name,
+        ))
+        .with_suggestion(
+            "Run `repobox stack up --runtime daytona` without `--public` to resume the private sandbox, or `repobox stack down --delete` and launch again with `--public` — which discards that sandbox's synced worktrees, its built frontend and its hostname.",
+        )
+}
+
 /// The non-empty recorded sandbox id, if this record describes a sandbox.
 pub(crate) fn sandbox_id_of(record: &HostedRecord) -> Option<String> {
     record
@@ -1385,6 +1420,33 @@ mod tests {
 
         assert!(runtime.resumable_record().unwrap().is_none());
         assert!(runtime.has_records().unwrap());
+    }
+
+    /// The refusal both posture checks raise, so they cannot drift apart.
+    ///
+    /// The locked one in `launch_or_resume_locked` is the authority and the
+    /// one in `stack.rs` is a fast path that reads outside the lock; two
+    /// hand-written copies of this message would be two answers waiting to
+    /// disagree about what `--public` means.
+    #[test]
+    fn the_public_posture_refusal_names_the_sandbox_and_both_ways_out() {
+        let mut record =
+            HostedRecord::reservation_for(PROVIDER, "sb-private", Uuid::nil(), "feature/daytona");
+        record.sandbox_id = Some("sb-private".to_owned());
+        let error = public_over_private_sandbox(&record);
+        assert_eq!(error.code, "hosted_operation_unsupported");
+        assert_eq!(error.kind.exit_code(), 2);
+        assert!(error.message.contains("sb-private"), "{}", error.message);
+        assert!(
+            error.message.contains("create-time"),
+            "the refusal must say WHY it cannot be applied: {}",
+            error.message
+        );
+        let suggestion = error.suggestion.as_deref().expect("a way out");
+        // Both routes, and what the destructive one costs.
+        assert!(suggestion.contains("without `--public`"), "{suggestion}");
+        assert!(suggestion.contains("stack down --delete"), "{suggestion}");
+        assert!(suggestion.contains("discards"), "{suggestion}");
     }
 
     #[test]
