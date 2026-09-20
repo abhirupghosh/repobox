@@ -1705,7 +1705,7 @@ fn ensure_restart_contract_for(record: &HostedRecord, checkout: &Path) -> Result
     let refuse = |observed: String, remedy: &'static str| {
         StackErrorCode::HostedStartScriptIncompatible
             .error(format!(
-                "platform checkout predates the restart contract; `stack down` + `stack up` instead: the sandbox `{name}` {observed}, and a restart needs a supervisor booted at `# repobox-start-contract: {REQUIRED_RESTART_CONTRACT}` or later. Updating the checkout does not update the supervisor already running in the sandbox.",
+                "this sandbox predates the restart contract; `repobox stack up --runtime daytona` once instead: the sandbox `{name}` {observed}, and a restart needs a supervisor booted at `# repobox-start-contract: {REQUIRED_RESTART_CONTRACT}` or later. Updating the checkout does not update the supervisor already running in the sandbox, and a resume re-runs it over the same filesystem without losing the database.",
                 name = record.sandbox_name,
             ))
             .with_suggestion(remedy)

@@ -443,9 +443,18 @@ fn a_checkout_that_predates_the_restart_contract_is_refused_before_the_sandbox_i
         message.contains("predates the restart contract"),
         "the message must say what is missing rather than name a number: {message}"
     );
+    // The message and the suggestion must prescribe the SAME recovery. They
+    // disagreed once — the message said `stack down` + `stack up` while the
+    // suggestion said one resume — and an agent acting on the message would
+    // have torn down a healthy sandbox to fix a thing a resume fixes.
     assert!(
-        message.contains("stack down") && message.contains("stack up"),
-        "and name the two-command replacement: {message}"
+        message.contains("stack up --runtime daytona") && !message.contains("stack down"),
+        "the message must name the resume, and must not send anyone to a teardown: {message}"
+    );
+    let suggestion = error["error"]["suggestion"].as_str().unwrap_or_default();
+    assert!(
+        suggestion.contains("RESUMES this sandbox") && !suggestion.contains("stack down"),
+        "and the suggestion must say the same thing: {suggestion}"
     );
     assert!(
         fixture.exec_request().is_none(),
