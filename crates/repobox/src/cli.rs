@@ -470,6 +470,19 @@ impl HostedDataMode {
             Self::Clone => "clone",
         }
     }
+
+    /// The supervisor's own spelling of the same mode.
+    ///
+    /// It says `preprod-clone`, naming the environment the rows came from;
+    /// the flag says `clone`, because on the command line the environment is
+    /// already chosen. One translation, here, so nothing else has to know
+    /// there are two words for one thing.
+    pub fn supervisor_token(self) -> &'static str {
+        match self {
+            Self::Seed => repobox_runtime_modal::SUPERVISOR_DATA_MODE_SEED,
+            Self::Clone => repobox_runtime_modal::SUPERVISOR_DATA_MODE_PREPROD_CLONE,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]

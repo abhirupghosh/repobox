@@ -86,6 +86,22 @@ pub async fn invoke_with_secret_file(
     sidecar::invoke_with_secret_file(&DAYTONA_SIDECAR, verb, request, secret_file).await
 }
 
+/// A secret-bearing verb under a deadline of the caller's choosing.
+///
+/// `supervisor_start` needs both halves: it is the only verb that hands the
+/// sandbox a credential bundle, and it must not inherit the control-plane
+/// deadline, which is sized for a cold snapshot pull rather than for two
+/// toolbox round trips.
+pub async fn invoke_with_secret_file_within(
+    verb: &str,
+    request: &serde_json::Value,
+    secret_file: Option<&Path>,
+    deadline: Duration,
+) -> Result<serde_json::Value> {
+    sidecar::invoke_with_secret_file_within(&DAYTONA_SIDECAR, verb, request, secret_file, deadline)
+        .await
+}
+
 /// Drive a verb that answers with a JSONL **stream** rather than one line.
 ///
 /// `exec` and `logs` are the only two. The transport — process group, line

@@ -37,14 +37,14 @@ use repobox_runtime_hosted::roots::{HOSTED_FRONTEND_ROOT_ENV, HostedRootRequest,
 use repobox_runtime_hosted::runtime::{HostedRuntimeRegistry, UnreapedSandbox};
 use repobox_runtime_hosted::selection::resolve_runtime;
 use repobox_runtime_modal::{
-    DevLoginSecretSource, GATEWAY_HEALTH_PATH, HostedCheckoutLockRelease, HostedRecord, Liveness,
-    ModalRuntime, ReadinessProbe, ReadyBudget, ReadyLeg, SUPERVISOR_CONTROL_NAMES,
-    SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES, SUPERVISOR_DB_XATA, SeedRole,
-    SupervisorContract, compose_sandbox_env, hosted_log_path, hosted_log_unavailable,
-    is_supervisor_control, is_supervisor_generated, list_hosted_sandboxes,
-    mark_hosted_record_ready, observe_readiness, plan_hosted_reap, reap_hosted_records,
-    resolve_hosted_log_source, seed_role_for_checkout, supervisor_control_env,
-    sweep_orphaned_hosted_secret_files, wait_until_ready,
+    DevLoginSecretSource, GATEWAY_HEALTH_PATH, HostedBootContract, HostedCheckoutLockRelease,
+    HostedRecord, Liveness, ModalRuntime, ReadinessProbe, ReadyBudget, ReadyLeg,
+    SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES,
+    SUPERVISOR_DB_XATA, SeedRole, SupervisorContract, boot_control_env, compose_sandbox_env,
+    ensure_start_contract, hosted_log_path, hosted_log_unavailable, is_supervisor_control,
+    is_supervisor_generated, list_hosted_sandboxes, mark_hosted_record_ready, observe_readiness,
+    plan_hosted_reap, reap_hosted_records, resolve_hosted_log_source, seed_role_for_checkout,
+    supervisor_control_env, sweep_orphaned_hosted_secret_files, wait_until_ready,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1171,26 +1171,34 @@ fn sync_summary(
     })
 }
 
-/// Create the worktree's Daytona sandbox, or resume the one it already has.
+/// Create the worktree's Daytona sandbox, or resume the one it already has,
+/// stage all three worktrees into it, and start the certified supervisor.
 ///
-/// This stops at "sandbox started, worktrees staged, record written". It
-/// deliberately does not start the supervisor or gate readiness — those are
-/// the next increments — so the mutation says plainly that nothing is serving
-/// yet rather than letting an agent read a started sandbox as a running stack.
+/// The ordering is the whole design and every step of it is a refusal that
+/// should happen before the one after it costs something:
 ///
-/// The sync runs before that warning and not after it, and its failure fails
-/// the launch. A launch that reported success while the sandbox still held
-/// last week's checkout would be worse than one that failed: the preview
-/// hostname answers either way, and only the sha says which.
+/// 1. the start-script contract, read **host-side** off the worktree, so a
+///    checkout that cannot honour `NEURA_HARNESS_SDK_PATH` is refused at
+///    second zero rather than forty minutes into a boot that was quietly
+///    installing the pinned tag instead;
+/// 2. the secret bundle, before the create, because a failed Infisical read
+///    must not leave a billed sandbox behind;
+/// 3. create or resume, then the sync — a launch that reported success while
+///    the sandbox still held last week's checkout would be worse than one that
+///    failed, since the preview hostname answers either way and only the sha
+///    says which;
+/// 4. the dump, for `--data clone` only, verified on the host;
+/// 5. the preview URLs, which are what the supervisor is told its own public
+///    origins are;
+/// 6. the supervisor, in a session this launch names and records.
 ///
-/// No secret bundle is materialized. Nothing inside the sandbox is started, so
-/// there is nothing to consume one, and reading every declared path out of the
-/// vault for a launch that cannot use them would be a cost with no purchase.
+/// Readiness is the next increment's; this one leaves the stack booting.
 async fn launch_hosted_daytona(
     output: &Output,
     context: &WorkspaceContext,
     table: &BindingTable,
     options: &DaytonaLaunchOptions,
+    cancellation: &OperationCancellation,
 ) -> Result<()> {
     // Reported before the sandbox exists, and reported whether or not this
     // build acts on any of it: an agent that passed `--data clone` needs to
@@ -1211,6 +1219,19 @@ async fn launch_hosted_daytona(
             }),
         )?;
     }
+    // Host-side, on the worktree, before a single control-plane call: the
+    // whole value of the marker is that it answers now instead of after a
+    // 46 MiB sync and a cold boot.
+    let start_contract = ensure_start_contract(&options.roots.checkout)?;
+    // The composition this launch will hand the supervisor, including the data
+    // provenance `from_db_mode` cannot know about — Modal bakes no dump, so it
+    // pins `seed`; a runtime that stages one says so here.
+    let contract =
+        hosted_supervisor_contract(table).with_data_mode(options.data.supervisor_token());
+    // Read before the create. An Infisical failure after a sandbox exists is a
+    // billed sandbox nobody asked for.
+    let bundle = hosted_secret_bundle(context, cancellation).await?;
+    let (dev_login_secret, dev_login_source) = hosted_dev_login_secret(context, table)?;
     let runtime = daytona_runtime(context, &table.environment).with_public(options.public);
     let preflight = runtime.preflight().await?;
     // Streamed even when it is `null`: "the quota could not be read" is a
@@ -1256,6 +1277,72 @@ async fn launch_hosted_daytona(
     )
     .await?;
     output.stream("hosted_sync_summary", &sync_summary(&sync, false))?;
+    // `--data clone` only. The credential never enters the sandbox: the host
+    // resolves `latest.json`, verifies the sha256 against the manifest, and
+    // uploads the dump and its eight-key meta file. `--data seed` skips it
+    // entirely, and the supervisor's own refusal for a missing dump is the
+    // backstop rather than the mechanism.
+    if contract.needs_staged_dump() {
+        let dump = repobox_runtime_daytona::fetch_dump(
+            &daytona_sandbox_id(&record)?,
+            &context.config.data.base_environment,
+            repobox_runtime_daytona::dump::DEFAULT_REMOTE_DIR,
+        )
+        .await?;
+        output.stream("hosted_data_dump", &dump.to_json())?;
+    }
+    // The supervisor is told its own public origins rather than left to poll
+    // `/tmp/public-url` for 120 seconds, which is the whole reason the hostname
+    // being derivable before the boot matters. The signed URLs minted in the
+    // same call are what a caller actually opens.
+    let previews = runtime
+        .preview_urls(
+            &record,
+            &repobox_runtime_daytona::lifecycle::STANDARD_PORTS,
+            repobox_runtime_daytona::preview::DEFAULT_EXPIRES_SECONDS,
+        )
+        .await?;
+    let boot = daytona_boot_contract(options, &previews, launch.created)?;
+    let mut control = supervisor_control_env(&contract, dev_login_secret.as_deref());
+    control.extend(boot_control_env(&boot));
+    let sandbox_env = compose_sandbox_env(&bundle.variables, &control)?;
+    let seed_role = seed_role_for_checkout(&options.roots.checkout);
+    output.stream(
+        "hosted_supervisor_contract",
+        &hosted_supervisor_contract_event(
+            &contract,
+            seed_role,
+            &control.keys().cloned().collect::<Vec<_>>(),
+            Some(dev_login_source),
+        ),
+    )?;
+    output.stream(
+        "hosted_boot_plan",
+        &hosted_boot_plan_event(options, &boot, &previews, start_contract, &sandbox_env),
+    )?;
+    // Written as late as possible and unlinked by the guard on every path out,
+    // including the sidecar's own read, which unlinks it too.
+    let secret_file = repobox_runtime_hosted::secrets::HostedSecretFile::write(
+        &context.paths,
+        repobox_runtime_daytona::PROVIDER,
+        &launch.launch_id,
+        &sandbox_env,
+    )?;
+    let session_id = repobox_runtime_daytona::boot_session_id(&launch.launch_id);
+    let started = repobox_runtime_daytona::supervisor_start(
+        &daytona_sandbox_id(&record)?,
+        &session_id,
+        Some(secret_file.path()),
+    )
+    .await?;
+    secret_file.remove();
+    // Recorded only after the start returned both ids, so a record that names
+    // a session is a record whose session exists — which is what the readiness
+    // gate's supervisor axis and every later `stack status` read.
+    record.boot_session_id = Some(started.session_id.clone());
+    record.boot_command_id = Some(started.command_id.clone());
+    repobox_runtime_modal::write_hosted_record(&launch.record_path, &record)?;
+    output.stream("hosted_supervisor_started", &started.to_json())?;
     let mut result = stack_plan(context, table, "up", Vec::new(), None);
     if launch.record.public {
         result.warnings.push(StackWarning {
@@ -1267,10 +1354,12 @@ async fn launch_hosted_daytona(
         });
     }
     result.warnings.push(StackWarning {
-        code: "hosted_stack_not_booted".to_owned(),
-        message: "the Daytona sandbox is started and the host worktrees are staged into it, but nothing is serving yet: this build does not start the platform supervisor, so `--data`, `--public` and `--snapshot` are recorded on `hosted_launch_options` and not yet acted on".to_owned(),
+        code: "hosted_stack_booting".to_owned(),
+        message: format!(
+            "the platform supervisor was started in session `{session_id}` and the stack is booting; this build does not yet gate on readiness, so `stack up` returns before anything is serving and `:8080` answers 502 until nginx binds last"
+        ),
         suggestion: Some(
-            "read `repobox stack status --json` for the sandbox state; its preview hostnames are stable and will answer once a build that boots the stack runs against it, and `repobox stack sync` re-stages the worktrees in the meantime".to_owned(),
+            "follow `repobox stack logs --runtime daytona --source supervisor --follow` to watch the boot, and `repobox stack status --json` to read the supervisor's exit code if it stops".to_owned(),
         ),
     });
     output.stream_mutation(
@@ -1278,6 +1367,120 @@ async fn launch_hosted_daytona(
         Some("repobox stack down".to_owned()),
         Some("stop the Daytona sandbox, keeping its filesystem and hostname".to_owned()),
     )
+}
+
+/// The sandbox id a write verb needs, or the refusal that names why there is
+/// none.
+fn daytona_sandbox_id(record: &HostedRecord) -> Result<String> {
+    record
+        .sandbox_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            StackErrorCode::HostedSandboxAbsent.error(format!(
+                "the launch record for `{}` names no sandbox id",
+                record.sandbox_name
+            ))
+        })
+}
+
+/// The hosting-neutral variables this launch owes the supervisor.
+///
+/// `SANDBOX_PUBLIC_URL` is the **standard** hostname and never the signed one,
+/// and that is a decision rather than a convenience. Measured 2026-09-20: a
+/// signed preview URL sets no cookie at all and does not authorize the standard
+/// host, and its hostname label is a fresh random value on every mint. Baking
+/// it into the sandbox's environment would put an expiring, unregisterable
+/// origin into every absolute link the app emits, every `MinIO` signature and
+/// every identity-provider redirect. The standard hostname is stable across
+/// stop/start because the sandbox id is, which is what an origin has to be.
+///
+/// `SANDBOX_GIT_SHA` comes from the frontend worktree's real `HEAD`, not from
+/// the snapshot commit the sync mints: the stamp is build provenance, and a
+/// stamp naming a commit that exists in no repository is worse than none.
+fn daytona_boot_contract(
+    options: &DaytonaLaunchOptions,
+    previews: &repobox_runtime_daytona::PreviewSet,
+    created: bool,
+) -> Result<HostedBootContract> {
+    let origin = |port: u16, role: &str| {
+        previews
+            .get(port)
+            .map(|preview| preview.host.clone())
+            .ok_or_else(|| {
+                StackErrorCode::HostedPreviewUnavailable.error(format!(
+                    "no preview hostname was published for port {port}, which is the {role} origin the supervisor bakes into every absolute URL it serves; booting without it would produce a stack whose links point nowhere"
+                ))
+            })
+    };
+    let git_sha = repobox_runtime_hosted::bundle::worktree_head(&options.roots.frontend).map_err(
+        |error| {
+            StackErrorCode::HostedBundleFailed.error(format!(
+                "could not read the frontend worktree's HEAD for the release stamp: {error}"
+            ))
+        },
+    )?;
+    Ok(HostedBootContract {
+        provider: repobox_runtime_daytona::PROVIDER.to_owned(),
+        public_url: origin(8080, "gateway")?,
+        minio_public_url: origin(9000, "MinIO presign")?,
+        git_sha,
+        // `1` on every boot over a filesystem a previous boot left behind, `0`
+        // only on a sandbox this launch created. It is not an optimization
+        // either way: in `preprod-clone` the supervisor re-runs its restore on
+        // every boot, and its `CREATE ROLE pepper_app` heredoc runs under
+        // `ON_ERROR_STOP=1`, so a warm boot without the teardown dies on
+        // `role already exists` before it reaches the RLS gate.
+        reset: !created,
+        harness_sdk_path: options
+            .roots
+            .harness
+            .as_ref()
+            .map(|_| repobox_runtime_daytona::boot::HARNESS_SDK_PATH.to_owned()),
+    })
+}
+
+/// What the launch is about to boot, before it boots it.
+///
+/// Every field is a decision an agent would otherwise have to infer from a
+/// 502. `browser_posture` is the one that is not obvious and is the reason it
+/// is on the event: a private sandbox's standard hostname answers 401 to a
+/// scripted request and redirects a browser to Daytona's own login, so the
+/// signed URL is the entry link — and a full browser sign-in flow, which needs
+/// a redirect URI an identity provider has registered, needs `--public`.
+///
+/// Names only, never values: this object is printed and read back.
+fn hosted_boot_plan_event(
+    options: &DaytonaLaunchOptions,
+    boot: &HostedBootContract,
+    previews: &repobox_runtime_daytona::PreviewSet,
+    start_contract: u32,
+    sandbox_env: &BTreeMap<String, String>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "data": options.data.as_str(),
+        "start_contract": start_contract,
+        "checkout_root": options.roots.checkout,
+        "frontend_root": options.roots.frontend,
+        "harness_root": options.roots.harness,
+        "harness_sdk_path": boot.harness_sdk_path,
+        "public_url": boot.public_url,
+        "minio_public_url": boot.minio_public_url,
+        "git_sha": boot.git_sha,
+        "reset": boot.reset,
+        "pg_major": repobox_runtime_hosted::supervisor::HOSTED_PG_MAJOR,
+        "dev_allowed_origins": boot.dev_allowed_origins(),
+        "browser_posture": if previews.public {
+            "public_bare"
+        } else {
+            "private_signed_entry"
+        },
+        "token_scope": previews.token_scope(),
+        "injected_names": sandbox_env.keys().collect::<Vec<_>>(),
+        "injected_count": sandbox_env.len(),
+    })
 }
 
 /// `--detach` is not a parameter here: a Modal sandbox is detached by
@@ -10625,7 +10828,8 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 return match hosted {
                     RuntimeSelector::Daytona => {
                         let options = DaytonaLaunchOptions::from_args(roots, &args);
-                        launch_hosted_daytona(output, &context, &table, &options).await
+                        launch_hosted_daytona(output, &context, &table, &options, cancellation)
+                            .await
                     }
                     _ => {
                         launch_hosted_modal_stub(output, &context, &table, &roots, cancellation)

@@ -12,7 +12,7 @@
 #[cfg(test)]
 mod tests {
     use repobox_runtime_hosted::secrets::{DENY_EXACT, SECRET_ALLOWLIST};
-    use repobox_runtime_hosted::supervisor::SUPERVISOR_CONTROL_NAMES;
+    use repobox_runtime_hosted::supervisor::{SUPERVISOR_BOOT_NAMES, SUPERVISOR_CONTROL_NAMES};
     use std::fs;
     use std::io::BufRead;
     use std::path::{Path, PathBuf};
@@ -73,6 +73,7 @@ separators=(',', ':'), sort_keys=True), end='')"
             "DENY_EXACT": sorted_json(&DENY_EXACT),
             "SECRET_ALLOWLIST": sorted_json(&SECRET_ALLOWLIST),
             "SUPERVISOR_CONTROL": sorted_json(&SUPERVISOR_CONTROL_NAMES),
+            "SUPERVISOR_BOOT": sorted_json(&SUPERVISOR_BOOT_NAMES),
         });
         let scripts = [
             PathBuf::from(repobox_runtime_hosted::python::SHARED_PYTHON_DIR).join("allowlist.py"),
@@ -81,7 +82,12 @@ separators=(',', ':'), sort_keys=True), end='')"
         for script in scripts {
             let dumped = python_name_sets(
                 &script,
-                &["DENY_EXACT", "SECRET_ALLOWLIST", "SUPERVISOR_CONTROL"],
+                &[
+                    "DENY_EXACT",
+                    "SECRET_ALLOWLIST",
+                    "SUPERVISOR_CONTROL",
+                    "SUPERVISOR_BOOT",
+                ],
             );
             assert_eq!(
                 dumped,

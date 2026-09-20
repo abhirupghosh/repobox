@@ -200,6 +200,11 @@ class _Fs:
         # it arrived rather than as it was on disk, because a truncated upload
         # is the failure the dump fetch hashes in-sandbox to catch.
         _log(["upload", str(local), str(remote), len(body), timeout])
+        # DAYTONA_FAKE_UPLOAD_ECHO records the bytes as text, which is how the
+        # supervisor-boot test proves the environment travelled in the FILE and
+        # not in the command string the toolbox stores.
+        if os.environ.get("DAYTONA_FAKE_UPLOAD_ECHO") == "1":
+            _log(["upload_body", str(remote), body.decode("utf-8", "replace")])
 
     def set_file_permissions(self, path, mode=None, owner=None, group=None):
         _log(["set_file_permissions", str(path), mode, owner, group])
