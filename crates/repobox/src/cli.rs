@@ -442,6 +442,15 @@ pub struct StackUpArgs {
     #[arg(long)]
     pub public: bool,
 
+    /// Do not start the sandbox's noVNC desktop. Daytona only. The desktop is
+    /// on by default: it costs a few seconds after the stack is already
+    /// serving, it is what makes a browser-driven check possible against a
+    /// private sandbox, and a launch that refused it would be a second
+    /// command to remember. It never fails a launch -- a desktop that will not
+    /// start is reported and the stack stays up.
+    #[arg(long)]
+    pub no_desktop: bool,
+
     /// Base snapshot to create the sandbox from, overriding
     /// `REPOBOX_DAYTONA_SNAPSHOT` and the built-in default. Daytona only.
     #[arg(long, value_name = "NAME")]
