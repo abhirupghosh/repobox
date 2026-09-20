@@ -152,10 +152,11 @@ repobox job resume EXACT_UUID --yes --json --no-input
 
 The offline v0.1 implementation and test suite are complete. v0.2.0 was the
 first tagged GitHub Release (private while this repository is private), with
-linux/mac x86_64 and arm64 archives; **v0.3.1 is the current cut**, published and
-installed from its own tag on 2026-09-06. The
+linux/mac x86_64 and arm64 archives. **v0.4.0 is the cut this branch
+prepares**; until its tag is published, v0.3.1 remains the newest tag an install
+command can name, and the
 [Releases page](https://github.com/abhirupghosh/repobox/releases) stays the
-source of truth for which tag is current. crates.io
+source of truth for which that is. crates.io
 and Homebrew stay optional until publication credentials exist. A public
 crates.io cut remains gated on rerunning the complete
 [live PlanetScale smoke](docs/live-smoke.md), resolving the OAuth-client
@@ -169,6 +170,15 @@ behind the same seam the initial architecture reserved — no daemon, no hosted
 control plane. E2B and similar providers remain planned rather than shipped.
 See [ADR 0001](docs/decisions/0001-runtime-modal.md) and the
 [golden-dogfood gate](docs/golden-dogfood.md).
+
+A second hosted runtime, Daytona, ships in v0.4.0. Where the Modal path bakes
+the checkout into an image, `stack up --runtime daytona` syncs three host
+worktrees into one long-lived sandbox, boots the certified supervisor and waits
+for a three-leg readiness gate before it exits 0, with `stack sync`,
+`stack restart`, `stack exec`, `stack logs`, signed preview URLs and a noVNC
+desktop on top. `--runtime <local|modal|daytona>` is the grammar that selects
+between them; `--hosted modal` stays as a deprecated alias. See
+[ADR 0002](docs/decisions/0002-runtime-daytona.md).
 
 ## Documentation
 
