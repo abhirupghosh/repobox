@@ -264,6 +264,9 @@ It is backed by an **adversarial test table**: `;rm -rf /`, `$(id)`, backticks, 
 | **`hosted_snapshot_inactive`** | 2 | PR5 | landed |
 | `hosted_sandbox_stopped` | 1 | PR5 | landed |
 | `hosted_quota_exhausted` | 2 | PR5 | landed |
+| `hosted_data_dump_unsupported` | 2 | PR10 | landed |
+| `hosted_data_dump_unavailable` | 2 | PR10 | landed |
+| `hosted_data_dump_invalid` | 2 | PR10 | landed |
 | `hosted_sync_refused` | 2 | PR6 | planned |
 | `hosted_sync_failed` | 1 | PR6 | planned |
 | **`hosted_start_script_incompatible`** | 2 | PR7 | planned |

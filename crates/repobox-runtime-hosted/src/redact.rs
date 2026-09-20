@@ -130,13 +130,20 @@ const NON_CREDENTIAL_ALLOWLIST_NAMES: [&str; 6] = [
 
 /// Names that must never be inside a sandbox or a sidecar's output at all, so
 /// a bare *mention* is enough to drop the line: the host's own control-plane
-/// and secret-store credentials, and the post-allowlist secret tempfile.
-const DENIED_NAME_MARKERS: [&str; 6] = [
+/// and secret-store credentials, the post-allowlist secret tempfile, and the
+/// two halves of the R2 dump credential.
+///
+/// The R2 pair earns the strongest layer: the token is **bucket**-scoped, so it
+/// reaches every other tenant of a shared bucket, and `REPOBOX_R2_ACCESS_KEY_ID`
+/// is invisible to [`name_is_secret_ish`] — it ends in `_ID`, not `_KEY`.
+const DENIED_NAME_MARKERS: [&str; 8] = [
     "MODAL_TOKEN",
     "INFISICAL_",
     "XATA_",
     "RAILWAY_",
     "dev_login",
+    "REPOBOX_R2_ACCESS_KEY_ID",
+    "REPOBOX_R2_SECRET_ACCESS_KEY",
     SECRET_FILE_ENV,
 ];
 
@@ -448,6 +455,7 @@ fn name_is_secret_ish(name: &str) -> bool {
             "PASSPHRASE",
             "APIKEY",
             "API_KEY",
+            "ACCESS_KEY",
             "AUTHORIZATION",
             "CREDENTIAL",
             "SIGNATURE",

@@ -11,9 +11,12 @@ the design document disagreed, the sandbox won.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shlex
 import sys
+import tempfile
 
 # The allowlist, the supervisor-control names and the deny list come from the
 # shared module and from nowhere else. There is deliberately no inline
@@ -876,6 +879,316 @@ def verb_bundle_apply(daytona, request: dict) -> None:
     result({"sandbox_id": sandbox_id, "applied": applied})
 
 
+# --------------------------------------------------------------------------
+# `dump_fetch`: the R2 dump, verified on the host, placed in the sandbox.
+# --------------------------------------------------------------------------
+#
+# The credentials are read from **this process's** environment and never leave
+# it: a sandbox that could reach the bucket itself would hold a bucket-scoped
+# token with read *and* write over every tenant of a shared bucket
+# (`docs/r2-convention.md`). Refusals travel as an `outcome` rather than
+# through `fail()`, whose `kind` the shared transport throws away; `dump.rs`
+# owns the catalog code, as it does for `snapshot_resolve`.
+
+R2_ENV_NAMES = (
+    "REPOBOX_R2_ACCOUNT_ID",
+    "REPOBOX_R2_ENDPOINT",
+    "REPOBOX_R2_BUCKET",
+    "REPOBOX_R2_PREFIX",
+    "REPOBOX_R2_ACCESS_KEY_ID",
+    "REPOBOX_R2_SECRET_ACCESS_KEY",
+)
+
+# The in-sandbox supervisor diffs EVERY key in `meta.json` against the restored
+# database, so a ninth — `sha256` is the one a producer reaches for — is a
+# `FATAL: RLS fingerprint incomplete` after the restore has already run.
+DUMP_GATE_KEYS = frozenset(
+    {
+        "policy_digest",
+        "rls_flags_digest",
+        "policy_count",
+        "unprotected_org_id_tables",
+        "unprotected_org_id_table_list",
+        "rls_without_force_tables",
+        "rls_without_force_table_list",
+        "weak_tenant_policy_list",
+    }
+)
+
+DUMP_OBJECT = "preprod.dump"
+META_OBJECT = "preprod.dump.meta.json"
+MANIFEST_OBJECT = "preprod.dump.manifest.json"
+POINTER_OBJECT = "latest.json"
+DUMP_CHUNK_BYTES = 1024 * 1024
+
+
+class _DumpRefusal(Exception):
+    """A named refusal, carried out of the read path to one report site."""
+
+    def __init__(self, outcome: str, detail: str):
+        super().__init__(detail)
+        self.outcome = outcome
+        self.detail = detail
+
+
+def r2_settings() -> tuple:
+    """The six keys, and the ones missing. Only the NAMES may be reported: a
+    value in a diagnostic is a bucket-scoped credential in a transcript."""
+    values = {name: os.environ.get(name, "").strip() for name in R2_ENV_NAMES}
+    return values, [name for name in R2_ENV_NAMES if not values[name]]
+
+
+def object_is_missing(exc: BaseException) -> bool:
+    """A 404 from the object store, typed rather than string-matched."""
+    response = getattr(exc, "response", None) or {}
+    code = str((response.get("Error") or {}).get("Code") or "")
+    status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+    return code in ("NoSuchKey", "NoSuchBucket", "NotFound", "404") or status == 404
+
+
+def build_object_client(settings: dict):
+    """An S3 client aimed at R2, explicit like the Daytona one. The endpoint is
+    read rather than composed from the account id, which would make a future
+    endpoint change a silent misroute."""
+    try:
+        import boto3
+    except ImportError as exc:
+        fail(f"boto3 unavailable: {exc}", kind="sdk_unavailable")
+    return boto3.client(
+        "s3",
+        endpoint_url=settings["REPOBOX_R2_ENDPOINT"],
+        aws_access_key_id=settings["REPOBOX_R2_ACCESS_KEY_ID"],
+        aws_secret_access_key=settings["REPOBOX_R2_SECRET_ACCESS_KEY"],
+        region_name="auto",
+    )
+
+
+def get_object_body(client, bucket: str, key: str):
+    try:
+        return client.get_object(Bucket=bucket, Key=key)["Body"]
+    except BaseException as exc:  # noqa: BLE001 - classified, then reported
+        if object_is_missing(exc):
+            raise _DumpRefusal(
+                "unavailable", f"the object `{key}` does not exist in the bucket"
+            ) from exc
+        # Type name only: a botocore message can quote the signed request.
+        raise _DumpRefusal(
+            "unavailable",
+            f"the object `{key}` could not be read ({type(exc).__name__})",
+        ) from exc
+
+
+def get_object_json(client, bucket: str, key: str) -> dict:
+    raw = get_object_body(client, bucket, key).read()
+    try:
+        loaded = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise _DumpRefusal(
+            "unavailable", f"the object `{key}` is not valid JSON"
+        ) from exc
+    if not isinstance(loaded, dict):
+        raise _DumpRefusal("unavailable", f"the object `{key}` is not a JSON object")
+    return loaded
+
+
+def download_dump(client, bucket: str, key: str, destination: str) -> tuple:
+    """Stream the dump to a 0600 file, hashing as it lands. `(sha256, size)`.
+    Streamed because the dump is the one artifact with no bound on its size,
+    and hashed on the way in so nothing re-reads a file that could have moved."""
+    body = get_object_body(client, bucket, key)
+    digest = hashlib.sha256()
+    size = 0
+    handle = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(handle, "wb") as sink:
+        while True:
+            chunk = body.read(DUMP_CHUNK_BYTES)
+            if not chunk:
+                break
+            sink.write(chunk)
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def require_text(payload: dict, field: str, key: str) -> str:
+    value = payload.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise _DumpRefusal("unavailable", f"the object `{key}` carries no `{field}`")
+    return value.strip()
+
+
+def check_meta_keys(meta: dict, key: str) -> None:
+    present = set(meta)
+    extra = sorted(present - DUMP_GATE_KEYS)
+    missing = sorted(DUMP_GATE_KEYS - present)
+    if not extra and not missing:
+        return
+    parts = []
+    if extra:
+        parts.append(f"carries {len(extra)} the gate refuses: {', '.join(extra)}")
+    if missing:
+        parts.append(f"is missing {len(missing)}: {', '.join(missing)}")
+    raise _DumpRefusal(
+        "invalid",
+        f"the object `{key}` must hold exactly the eight RLS gate keys but "
+        + " and ".join(parts),
+    )
+
+
+def remote_sha256_and_size(sandbox, remote: str, timeout: int) -> tuple:
+    """What the sandbox says is on its own disk, read with its own tools. A
+    truncated upload restores cleanly and the RLS gate checks policy posture,
+    not row counts, so a return value is not proof that the bytes landed."""
+    quoted = shlex.quote(remote)
+    response = sandbox.process.exec(
+        f"sha256sum {quoted} && stat -c %s {quoted}", timeout=timeout
+    )
+    exit_code = getattr(response, "exit_code", None)
+    output = str(getattr(response, "result", "") or "")
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if exit_code not in (0, None) or len(lines) < 2:
+        raise _DumpRefusal(
+            "unavailable",
+            f"the sandbox could not hash `{remote}` after the upload "
+            f"(exit {exit_code})",
+        )
+    return lines[0].split()[0], lines[-1]
+
+
+def verb_dump_fetch(daytona, request: dict) -> None:
+    """Resolve `latest.json`, verify the dump, and place it in the sandbox."""
+    sandbox_id = require_sandbox_id(request)
+    source_env = str(request.get("source_env") or "preprod").strip() or "preprod"
+    remote_dir = str(request.get("remote_dir") or "/workspace").strip().rstrip("/")
+    remote_dir = remote_dir or "/"
+    # Both budgets come from the request and have no default here: a second
+    # copy in this file would be a second source of truth for how long a
+    # billed sandbox may sit in an upload.
+    upload_timeout = int(request.get("upload_timeout_s") or 0)
+    verify_timeout = int(request.get("verify_timeout_s") or 0)
+    if upload_timeout <= 0 or verify_timeout <= 0:
+        fail("dump_fetch requires a positive upload_timeout_s and verify_timeout_s")
+
+    settings, missing = r2_settings()
+    if missing:
+        result(
+            {
+                "outcome": "unsupported",
+                "missing": missing,
+                "detail": "this repo/env does not carry the six REPOBOX_R2_* keys; "
+                f"{len(missing)} of them are absent from the environment repobox runs in",
+            }
+        )
+        return
+
+    sandbox = get_sandbox(daytona, sandbox_id)
+    if sandbox is None:
+        fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+
+    bucket = settings["REPOBOX_R2_BUCKET"]
+    prefix = settings["REPOBOX_R2_PREFIX"]
+    if not prefix.endswith("/"):
+        prefix = f"{prefix}/"
+    client = build_object_client(settings)
+    scratch = tempfile.mkdtemp(prefix="repobox-dump-")
+    os.chmod(scratch, 0o700)
+    local_dump = os.path.join(scratch, DUMP_OBJECT)
+    local_meta = os.path.join(scratch, META_OBJECT)
+    try:
+        pointer_key = f"{prefix}dumps/{source_env}/{POINTER_OBJECT}"
+        pointer = get_object_json(client, bucket, pointer_key)
+        pointed = require_text(pointer, "path", pointer_key)
+        expected_sha = require_text(pointer, "sha256", pointer_key)
+        # Prefix-relative by the convention, but a producer that wrote a full
+        # key is accepted rather than resolved to a key that cannot exist.
+        base = pointed if pointed.startswith(prefix) else f"{prefix}{pointed.lstrip('/')}"
+        base = base.rstrip("/")
+
+        manifest_key = f"{base}/{MANIFEST_OBJECT}"
+        manifest = get_object_json(client, bucket, manifest_key)
+        manifest_sha = require_text(manifest, "sha256", manifest_key)
+        if manifest_sha != expected_sha:
+            raise _DumpRefusal(
+                "unavailable",
+                f"`{pointer_key}` and `{manifest_key}` name different dumps; the "
+                "pointer was swapped without its directory, so neither describes "
+                "a dump that can be trusted",
+            )
+
+        dump_key = f"{base}/{DUMP_OBJECT}"
+        observed_sha, size_bytes = download_dump(client, bucket, dump_key, local_dump)
+        if observed_sha != manifest_sha:
+            # Rule 2: this hash is the only thing between a silent partial
+            # dump and a sandbox that looks fine and is missing half its rows.
+            raise _DumpRefusal(
+                "unavailable",
+                f"`{dump_key}` hashes to a different value than `{manifest_key}` "
+                "records; do not fall back to an older directory",
+            )
+
+        meta_key = f"{base}/{META_OBJECT}"
+        meta = get_object_json(client, bucket, meta_key)
+        check_meta_keys(meta, meta_key)
+        handle = os.open(local_meta, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(handle, "w", encoding="utf-8") as sink:
+            json.dump(meta, sink, separators=(",", ":"), sort_keys=True)
+
+        remote_dump = f"{remote_dir}/{DUMP_OBJECT}"
+        remote_meta = f"{remote_dir}/{META_OBJECT}"
+        try:
+            sandbox.process.exec(
+                f"mkdir -p {shlex.quote(remote_dir)}", timeout=verify_timeout
+            )
+            sandbox.fs.upload_file(local_dump, remote_dump, timeout=upload_timeout)
+            sandbox.fs.upload_file(local_meta, remote_meta, timeout=upload_timeout)
+        except BaseException as exc:  # noqa: BLE001
+            if looks_absent(exc):
+                fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+            raise _DumpRefusal(
+                "unavailable",
+                f"the dump could not be placed at `{remote_dir}` "
+                f"({type(exc).__name__})",
+            ) from exc
+
+        landed_sha, landed_size = remote_sha256_and_size(
+            sandbox, remote_dump, verify_timeout
+        )
+        if landed_sha != observed_sha or landed_size != str(size_bytes):
+            raise _DumpRefusal(
+                "unavailable",
+                f"the copy at `{remote_dump}` does not match what was verified on "
+                "the host; the upload was partial",
+            )
+
+        result(
+            {
+                "outcome": "fetched",
+                "path": base,
+                "sha256": observed_sha,
+                "dumped_at": str(
+                    manifest.get("dumped_at") or pointer.get("dumped_at") or ""
+                ),
+                "size_bytes": size_bytes,
+                "source_env": source_env,
+                "remote": [remote_dump, remote_meta],
+                "meta_keys": sorted(meta),
+            }
+        )
+    except _DumpRefusal as refusal:
+        result({"outcome": refusal.outcome, "detail": refusal.detail})
+    finally:
+        # Production-adjacent tenant data: it outlives no path out of here.
+        for path in (local_dump, local_meta):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        try:
+            os.rmdir(scratch)
+        except OSError:
+            pass
+
+
 VERBS = {
     "reserve": None,
     "create": verb_create,
@@ -889,6 +1202,7 @@ VERBS = {
     "bundle_push": verb_bundle_push,
     "bundle_apply": verb_bundle_apply,
     "quota": verb_quota,
+    "dump_fetch": verb_dump_fetch,
 }
 
 
