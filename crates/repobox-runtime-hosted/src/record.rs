@@ -157,6 +157,23 @@ pub struct HostedRecord {
     /// Written **after** the supervisor starts, so a record that names a
     /// session is a record whose session exists. `None` on every record
     /// written before the boot shipped, and on a launch that never reached it.
+    /// The host worktrees this launch staged, as it resolved them.
+    ///
+    /// Recorded because `stack sync` has no way to rediscover them and the
+    /// consequences of guessing are silent. `--harness-root` is explicit by
+    /// design — there is no environment fallback and no sibling search,
+    /// because absent means "use the pinned tag", which is a different stack
+    /// rather than a defaulted one. That design is right for a launch and
+    /// wrong for a re-stage: a `stack sync` that re-resolved from scratch
+    /// would quietly stop sending the harness the sandbox is running its SDK
+    /// from, and the next boot would install the pinned tag over it.
+    ///
+    /// `None` on records written before this shipped, and on a launch that
+    /// staged no harness at all.
+    #[serde(default)]
+    pub frontend_root: Option<PathBuf>,
+    #[serde(default)]
+    pub harness_root: Option<PathBuf>,
     #[serde(default)]
     pub boot_session_id: Option<String>,
     #[serde(default)]
@@ -199,6 +216,8 @@ impl HostedRecord {
             auto_delete_minutes: None,
             delete_requested: false,
             synced_commits: BTreeMap::new(),
+            frontend_root: None,
+            harness_root: None,
             boot_session_id: None,
             boot_command_id: None,
         }

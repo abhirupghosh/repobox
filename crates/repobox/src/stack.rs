@@ -1267,6 +1267,11 @@ async fn launch_hosted_daytona(
     // the sandbox holding last week's checkout is worse than one that failed:
     // the preview hostname answers either way, and only the sha says which.
     let mut record = launch.record.clone();
+    // Stamped before the sync, which is what persists the record: `stack sync`
+    // re-stages from here, and the harness root in particular can be
+    // recovered from nowhere else.
+    record.frontend_root = Some(options.roots.frontend.clone());
+    record.harness_root.clone_from(&options.roots.harness);
     let sync = hosted_daytona_sync(
         output,
         &runtime,
@@ -1592,17 +1597,46 @@ fn hosted_daytona_ready_event(
             .collect::<Vec<_>>(),
         "desktop": desktop.map(|desktop| serde_json::json!({
             "novnc_port": desktop.novnc_port,
-            "url": "repobox stack url --runtime daytona --desktop",
+            "url": "repobox stack url --desktop",
         })),
+        // Spelled exactly as the parser accepts them. Only `stack sync` takes
+        // `--runtime`; every other read verb dispatches on the launch record,
+        // and a suggestion carrying a flag that does not parse is worse than
+        // no suggestion — an agent runs it, gets `cli_usage_error`, and has to
+        // rediscover the grammar this envelope existed to hand it.
         "next": [
-            "repobox stack url --runtime daytona",
-            "repobox stack url --runtime daytona --desktop",
+            "repobox stack url",
+            "repobox stack url --desktop",
             "repobox stack sync --runtime daytona",
-            "repobox stack logs --runtime daytona --source supervisor --follow",
-            "repobox stack exec --runtime daytona -- <argv>",
+            "repobox stack logs supervisor --follow",
+            "repobox stack exec -- <argv>",
             "repobox stack down",
         ],
     })
+}
+
+/// The roots a `stack sync` re-stages: the launch's own, when it recorded them.
+///
+/// A re-resolve from scratch is the wrong default here even though it is the
+/// right one for a launch. `--harness-root` has no environment fallback and no
+/// sibling search on purpose — absent means "install the pinned tag", a
+/// different stack rather than a defaulted one — so a sync that re-resolved
+/// would silently drop the harness the sandbox is running its SDK from, and
+/// the next boot would install the tag over the worktree with nothing said.
+///
+/// The record's roots are trusted only as far as they still exist:
+/// [`HostedRoots::validate`] runs on the result either way, so a worktree that
+/// has since been removed is a named refusal rather than an empty tree.
+fn hosted_sync_roots(context: &WorkspaceContext, record: &HostedRecord) -> HostedRoots {
+    let mut roots = hosted_roots(context, None);
+    if let Some(frontend) = &record.frontend_root {
+        roots.frontend.clone_from(frontend);
+        roots.frontend_source = repobox_runtime_hosted::roots::FrontendRootSource::Record;
+    }
+    if record.harness_root.is_some() {
+        roots.harness.clone_from(&record.harness_root);
+    }
+    roots
 }
 
 /// The sandbox id a write verb needs, or the refusal that names why there is
@@ -12177,7 +12211,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
                     phase = phase.as_str(),
                 )));
             }
-            let roots = hosted_roots(&context, None);
+            let roots = hosted_sync_roots(&context, &record);
             let report = hosted_daytona_sync(
                 output,
                 &runtime,
