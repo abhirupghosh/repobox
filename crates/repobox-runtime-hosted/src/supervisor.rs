@@ -21,13 +21,11 @@
 //! repobox resolved and reported on the plan, and cannot drift when the
 //! supervisor changes a default.
 //!
-//! `DEV_LOGIN_SECRET` is the one credential the caller supplies.  A per-launch
-//! random value would be write-only — `start.sh` already mints its own
-//! `openssl rand` fallback, and neither the host nor a later `stack url` could
-//! reconstruct a dev-login URL from it.  The caller therefore passes the
-//! workspace's stable derivation when the manifest declares one, and `None`
-//! only when it cannot be derived, in which case this module falls back to a
-//! per-launch random value that is exactly as unusable as the supervisor's own.
+//! The supervisor mints no sign-in credential.  It once passed the sandbox a
+//! `DEV_LOGIN_SECRET` so a shell caller could reconstruct a dev-login URL;
+//! that route is gone, and password sign-in through the real form is the only
+//! non-SSO path.  The remaining generated names are `MinIO`'s, which the
+//! supervisor would otherwise default to `minioadmin`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -62,9 +60,7 @@ pub const HOSTED_START_SCRIPT: &str = "scripts/modal_neura_start.sh";
 ///
 /// Sorted, because the injected-name list is reported to agents and a stable
 /// order keeps the `hosted_secret_plan` event diffable.
-pub const SUPERVISOR_CONTROL_NAMES: [&str; 7] = [
-    "DEV_LOGIN_ENABLED",
-    "DEV_LOGIN_SECRET",
+pub const SUPERVISOR_CONTROL_NAMES: [&str; 5] = [
     "MINIO_ROOT_PASSWORD",
     "MINIO_ROOT_USER",
     "NEURA_MODAL_DB",
@@ -110,8 +106,7 @@ pub const SUPERVISOR_BOOT_NAMES: [&str; 8] = [
 pub const HOSTED_PG_MAJOR: &str = "18";
 
 /// Control names whose values are credentials rather than composition axes.
-pub const SUPERVISOR_GENERATED_NAMES: [&str; 3] =
-    ["DEV_LOGIN_SECRET", "MINIO_ROOT_PASSWORD", "MINIO_ROOT_USER"];
+pub const SUPERVISOR_GENERATED_NAMES: [&str; 2] = ["MINIO_ROOT_PASSWORD", "MINIO_ROOT_USER"];
 
 pub fn is_supervisor_control(name: &str) -> bool {
     SUPERVISOR_CONTROL_NAMES.contains(&name) || SUPERVISOR_BOOT_NAMES.contains(&name)
@@ -418,38 +413,11 @@ pub fn seed_role_for_checkout(checkout: &Path) -> SeedRole {
         .map_or(SeedRole::Unknown, |script| classify_seed_role(&script))
 }
 
-/// How `DEV_LOGIN_SECRET` was obtained, for the plan and the contract event.
-///
-/// Reported so a later command knows whether the value can be recomputed; the
-/// value itself is never emitted under either source.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DevLoginSecretSource {
-    /// HKDF over the workspace master key — a later command can recompute it.
-    WorkspaceMasterKey,
-    /// No master key was available; the value dies with this process.
-    PerLaunchRandom,
-}
-
-impl DevLoginSecretSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::WorkspaceMasterKey => "workspace_master_key",
-            Self::PerLaunchRandom => "per_launch_random",
-        }
-    }
-}
-
 /// Build the launcher-owned environment for one launch.
 ///
-/// Called once per `stack up`.  `dev_login_secret` is the workspace's stable
-/// derivation when the manifest declares `DEV_LOGIN_SECRET` as a generated
-/// stable secret and the master key is reachable; otherwise a per-launch
-/// random value stands in.  Nothing returned here is ever written to a record,
-/// an event, or a log line.
-pub fn supervisor_control_env(
-    contract: &SupervisorContract,
-    dev_login_secret: Option<&str>,
-) -> BTreeMap<String, String> {
+/// Called once per `stack up`.  Nothing returned here is ever written to a
+/// record, an event, or a log line.
+pub fn supervisor_control_env(contract: &SupervisorContract) -> BTreeMap<String, String> {
     BTreeMap::from([
         ("NEURA_MODAL_DB".to_owned(), contract.db_mode.clone()),
         (
@@ -457,11 +425,6 @@ pub fn supervisor_control_env(
             contract.data_mode.clone(),
         ),
         ("NEURA_SANDBOX_STACK".to_owned(), contract.stack.clone()),
-        ("DEV_LOGIN_ENABLED".to_owned(), "true".to_owned()),
-        (
-            "DEV_LOGIN_SECRET".to_owned(),
-            dev_login_secret.map_or_else(|| random_token(24), str::to_owned),
-        ),
         // `MinIO` refuses access keys shorter than three characters; the prefix
         // also makes a sandbox credential recognizable in a `MinIO` audit log.
         (
@@ -490,7 +453,7 @@ fn random_token(byte_length: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        DevLoginSecretSource, HostedBootContract, SUPERVISOR_BOOT_NAMES, SUPERVISOR_CONTROL_NAMES,
+        HostedBootContract, SUPERVISOR_BOOT_NAMES, SUPERVISOR_CONTROL_NAMES,
         SUPERVISOR_DB_POSTGRES, SUPERVISOR_DB_XATA, SUPERVISOR_GENERATED_NAMES, SeedRole,
         SupervisorContract, boot_control_env, classify_seed_role, ensure_start_contract,
         is_supervisor_control, is_supervisor_generated, random_token, seed_role_for_checkout,
@@ -612,13 +575,12 @@ mod tests {
     fn control_env_covers_every_control_name_for_in_sandbox_postgres() {
         let contract = SupervisorContract::from_db_mode(SUPERVISOR_DB_POSTGRES);
         assert!(contract.uses_in_sandbox_postgres());
-        let env = supervisor_control_env(&contract, None);
+        let env = supervisor_control_env(&contract);
         let names = env.keys().map(String::as_str).collect::<Vec<_>>();
         assert_eq!(names, SUPERVISOR_CONTROL_NAMES.to_vec());
         assert_eq!(env["NEURA_MODAL_DB"], "postgres");
         assert_eq!(env["NEURA_SANDBOX_DATA_MODE"], "seed");
         assert_eq!(env["NEURA_SANDBOX_STACK"], "full");
-        assert_eq!(env["DEV_LOGIN_ENABLED"], "true");
         assert!(env.values().all(|value| !value.is_empty()));
     }
 
@@ -627,38 +589,16 @@ mod tests {
         let contract = SupervisorContract::from_db_mode(SUPERVISOR_DB_XATA);
         assert!(!contract.uses_in_sandbox_postgres());
         assert_eq!(
-            supervisor_control_env(&contract, None)["NEURA_MODAL_DB"],
+            supervisor_control_env(&contract)["NEURA_MODAL_DB"],
             "xata"
-        );
-    }
-
-    #[test]
-    fn a_derived_dev_login_secret_is_used_verbatim_and_stays_stable() {
-        let contract = SupervisorContract::from_db_mode(SUPERVISOR_DB_POSTGRES);
-        let derived = "cGVwcGVyLWRlcml2ZWQtZml4dHVyZS12YWx1ZS1ub3QtYS1zZWNyZXQ=";
-        let first = supervisor_control_env(&contract, Some(derived));
-        let second = supervisor_control_env(&contract, Some(derived));
-        assert_eq!(first["DEV_LOGIN_SECRET"], derived);
-        // Stable across launches: a later command can recompute it, which a
-        // per-launch random value would make impossible.
-        assert_eq!(first["DEV_LOGIN_SECRET"], second["DEV_LOGIN_SECRET"]);
-        // The MinIO credentials stay per launch either way.
-        assert_ne!(first["MINIO_ROOT_PASSWORD"], second["MINIO_ROOT_PASSWORD"]);
-        assert_eq!(
-            DevLoginSecretSource::WorkspaceMasterKey.as_str(),
-            "workspace_master_key"
-        );
-        assert_eq!(
-            DevLoginSecretSource::PerLaunchRandom.as_str(),
-            "per_launch_random"
         );
     }
 
     #[test]
     fn generated_credentials_are_fresh_per_launch_and_long_enough() {
         let contract = SupervisorContract::from_db_mode(SUPERVISOR_DB_POSTGRES);
-        let first = supervisor_control_env(&contract, None);
-        let second = supervisor_control_env(&contract, None);
+        let first = supervisor_control_env(&contract);
+        let second = supervisor_control_env(&contract);
         for name in SUPERVISOR_GENERATED_NAMES {
             assert_ne!(
                 first[name], second[name],
@@ -666,7 +606,6 @@ mod tests {
             );
         }
         // 24 bytes hex-encoded, plus the `rbx` prefix on the access key.
-        assert_eq!(first["DEV_LOGIN_SECRET"].len(), 48);
         assert_eq!(first["MINIO_ROOT_PASSWORD"].len(), 48);
         assert_eq!(first["MINIO_ROOT_USER"].len(), 19);
         // The axes are pure functions of the contract, not random.
@@ -815,7 +754,7 @@ mod tests {
         assert_eq!(cloned.data_mode, "preprod-clone");
         assert!(cloned.needs_staged_dump());
         assert_eq!(
-            supervisor_control_env(&cloned, None)["NEURA_SANDBOX_DATA_MODE"],
+            supervisor_control_env(&cloned)["NEURA_SANDBOX_DATA_MODE"],
             "preprod-clone"
         );
     }

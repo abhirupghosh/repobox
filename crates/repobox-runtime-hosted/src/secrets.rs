@@ -14,9 +14,9 @@ use crate::supervisor::is_supervisor_control;
 /// Env var carrying the path of the post-allowlist secret tempfile. Never argv.
 pub const SECRET_FILE_ENV: &str = "REPOBOX_MODAL_SECRET_FILE";
 
-/// Exact 24-name certified sandbox allowlist, unified across hosted runtimes.
+/// Exact 22-name certified sandbox allowlist, unified across hosted runtimes.
 /// Drift versus `python/allowlist.py` fails tests.
-pub const SECRET_ALLOWLIST: [&str; 24] = [
+pub const SECRET_ALLOWLIST: [&str; 22] = [
     // Platform chat's Vercel AI Gateway credential, resolved from Infisical
     // `/shared`. The repo launcher has carried it since platform chat shipped
     // and repobox did not, so a repobox-hosted sandbox could not run platform
@@ -37,8 +37,6 @@ pub const SECRET_ALLOWLIST: [&str; 24] = [
     "NEXT_PUBLIC_WORKOS_REDIRECT_URI",
     "PEPPER_API_URL",
     "NEURA_API_BASE_URL",
-    "DEV_LOGIN_EMAIL",
-    "DEV_LOGIN_PASSWORD",
     "E2E_TEST_EMAIL",
     "E2E_TEST_PASSWORD",
     "E2E_TEST_ORG_ID",
@@ -790,16 +788,12 @@ mod tests {
             ("MODAL_TOKEN_ID".to_owned(), "denied-modal-id".to_owned()),
             ("UNRELATED".to_owned(), "dropped-fixture".to_owned()),
         ]);
-        let control = supervisor_control_env(
-            &SupervisorContract::from_db_mode(SUPERVISOR_DB_POSTGRES),
-            None,
-        );
+        let control =
+            supervisor_control_env(&SupervisorContract::from_db_mode(SUPERVISOR_DB_POSTGRES));
         let environment = compose_sandbox_env(&bundle, &control).expect("compose sandbox env");
         assert_eq!(
             names_only(&environment),
             [
-                "DEV_LOGIN_ENABLED",
-                "DEV_LOGIN_SECRET",
                 "MINIO_ROOT_PASSWORD",
                 "MINIO_ROOT_USER",
                 "NEURA_MODAL_DB",
@@ -819,10 +813,8 @@ mod tests {
         for name in SUPERVISOR_CONTROL_NAMES {
             bundle.insert(name.to_owned(), format!("vault-supplied-{name}"));
         }
-        let control = supervisor_control_env(
-            &SupervisorContract::from_db_mode(SUPERVISOR_DB_POSTGRES),
-            None,
-        );
+        let control =
+            supervisor_control_env(&SupervisorContract::from_db_mode(SUPERVISOR_DB_POSTGRES));
         let environment = compose_sandbox_env(&bundle, &control).expect("compose sandbox env");
         for name in SUPERVISOR_CONTROL_NAMES {
             assert_eq!(
