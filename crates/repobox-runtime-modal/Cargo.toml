@@ -14,8 +14,8 @@ exclude = ["python/__pycache__", "python/**/*.pyc"]
 async-trait.workspace = true
 chrono.workspace = true
 hex.workspace = true
-repobox-core = { path = "../repobox-core", version = "0.3.1" }
-repobox-runtime-hosted = { path = "../repobox-runtime-hosted", version = "0.3.1" }
+repobox-core = { path = "../repobox-core", version = "0.4.0" }
+repobox-runtime-hosted = { path = "../repobox-runtime-hosted", version = "0.4.0" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
