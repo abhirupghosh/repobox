@@ -1,25 +1,27 @@
-//! Host-side capture of a dirty worktree as a git commit.
+//! Host-side `git bundle` capture of a dirty worktree.
 //!
 //! A hosted sandbox needs the developer's *uncommitted* tree, and it needs it
 //! as a real repository: `git rev-parse HEAD` has to answer, the frontend
 //! release stamper reads it, and an agent inside the sandbox expects
 //! `git diff` to mean something. A tarball gives none of that and needs a
-//! hand-rolled deletion manifest to re-sync; a git bundle gives all of it, and
+//! hand-rolled deletion manifest to re-sync; a bundle gives all of it, and
 //! re-sync is `git fetch`.
 //!
-//! A bundle carries only *committed* content, so this module manufactures a
-//! commit for the dirty tree — without touching the user's repository at all.
-//! A side `GIT_DIR` whose `objects/info/alternates` points back at the real
-//! object store, a side `GIT_INDEX_FILE`, and `commit-tree`, which writes no
-//! reflog and moves no ref. The user's index, `HEAD`, refs, reflog and object
-//! count are byte-identical afterwards; the tests assert it.
+//! The cost is that a bundle carries only *committed* content, so this module
+//! manufactures a commit for the dirty tree — without touching the user's
+//! repository at all. A side `GIT_DIR` whose `objects/info/alternates` points
+//! back at the real object store, a side `GIT_INDEX_FILE`, and `commit-tree`,
+//! which writes no reflog and moves no ref. The user's index, `HEAD`, refs,
+//! reflog and object count are byte-identical afterwards; the tests assert it.
 //!
-//! One correction from the live probe run (`11-risk-probes.md`, experiment 2)
-//! is load-bearing here and documented where it is applied: the `git add -A`
-//! exit-1 wart, in [`filter_excludes`]. The bundles themselves, and the
-//! in-sandbox script that applies them, build on this module.
+//! Three corrections from the live probe run (`11-risk-probes.md`, experiment
+//! 2) are load-bearing, each documented where it is applied: the `git add -A`
+//! exit-1 wart ([`filter_excludes`]), the `git bundle verify` exit code that
+//! is 1 rather than 64 ([`APPLY_PREREQUISITE_MISSING`]), and the fetch that
+//! cannot target the checked-out `snap` branch ([`apply_script`]). A fourth
+//! correction, found by this module's own tests, is in [`reparent`].
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -42,6 +44,31 @@ pub const BUNDLE_ERROR_CODE: &str = "hosted_bundle_failed";
 /// The single ref every bundle carries. Named, because `git bundle create`
 /// refuses a raw sha with `fatal: Refusing to create empty bundle.`
 pub const SNAPSHOT_REF: &str = "refs/heads/snap";
+
+/// [`apply_script`] exit code meaning "the sandbox lacks the prerequisite".
+/// The host's whole recovery is to rebuild standalone and retry once; there is
+/// no state to reconcile.
+pub const APPLY_PREREQUISITE_MISSING: i32 = 64;
+
+/// [`apply_script`] exit code for a verify that failed for any *other* reason.
+/// Separate on purpose: raw `git bundle verify` returns 1 for both, and
+/// collapsing them would misclassify "not a repository" as a stale
+/// prerequisite and re-send 46 MiB.
+pub const APPLY_VERIFY_FAILED: i32 = 65;
+
+/// Prefix of the one line [`apply_script`] prints for the caller to parse.
+/// Daytona's `process.exec` interleaves stdout and stderr with no separator,
+/// so the landed commit has to be greppable rather than positional.
+pub const APPLY_HEAD_MARKER: &str = "repobox-bundle-head";
+
+/// The sandbox's interactive user. `process.exec` runs as root, so a checkout
+/// it creates lands `root:root` and the web terminal's `daytona` user gets
+/// `fatal: detected dubious ownership` — measured, not theorised.
+const SANDBOX_OWNER: &str = "daytona:daytona";
+
+/// The stderr text that distinguishes a missing prerequisite from every other
+/// `git bundle verify` failure.
+const PREREQUISITE_MISSING: &str = "Repository lacks these prerequisite commits";
 
 /// Identity and timestamps for the synthesised commit.
 ///
@@ -73,6 +100,13 @@ pub enum BundleError {
     },
     /// A filesystem operation failed, named by what it was trying to do.
     Io { context: String, source: String },
+    /// The prerequisite is the snapshot commit itself: the sandbox already has
+    /// this exact tree, and `git bundle create` would refuse an empty bundle.
+    /// The caller's correct response is to skip the apply, not to retry.
+    NothingToTransfer { commit: String },
+    /// The snapshot store backing the commit is gone — swept, or on a
+    /// `/tmp` that was cleared between the snapshot and the bundle.
+    StoreGone { path: PathBuf },
 }
 
 impl BundleError {
@@ -102,6 +136,15 @@ impl fmt::Display for BundleError {
                 write!(formatter, "`{argv}` exited {status}: {}", stderr.trim())
             }
             Self::Io { context, source } => write!(formatter, "{context}: {source}"),
+            Self::NothingToTransfer { commit } => write!(
+                formatter,
+                "the sandbox is already at {commit}; there is nothing to bundle"
+            ),
+            Self::StoreGone { path } => write!(
+                formatter,
+                "the snapshot object store {} no longer exists",
+                path.display()
+            ),
         }
     }
 }
@@ -186,14 +229,15 @@ fn store_key(root: &Path) -> String {
 ///
 /// `commit` equals `head` exactly when the staged tree matches `HEAD`'s tree
 /// after the ignore-pattern exclusions — a clean tree, or one dirty only in
-/// excluded paths. That case is worth distinguishing because it keeps the
-/// sandbox's sha equal to the real one.
+/// excluded paths. That case is worth distinguishing because it makes the thin
+/// bundle trivially small and keeps the sandbox's sha equal to the real one.
 #[derive(Debug)]
 pub struct SnapshotCommit {
     /// The commit to bundle.
     pub commit: String,
     /// The worktree's real `HEAD`, which is what `SANDBOX_GIT_SHA` should
-    /// carry. It is not always `commit`.
+    /// carry. Not always `commit`, and for a standalone bundle never the sha
+    /// the sandbox lands on.
     pub head: String,
     /// `HEAD`'s branch, or `HEAD` when detached. Message material only.
     pub branch: String,
@@ -201,7 +245,8 @@ pub struct SnapshotCommit {
     pub tree_dirty: bool,
     /// The repository's short name, as passed to [`snapshot_commit`].
     pub name: String,
-    /// The snapshot commit's message.
+    /// The snapshot commit's message, reused verbatim when the standalone
+    /// shape re-commits the same tree without a parent.
     pub message: String,
     store: SnapshotStore,
 }
@@ -215,10 +260,85 @@ impl SnapshotCommit {
     pub fn store(&self) -> &Path {
         &self.store.path
     }
+
+    /// The spec for bundling this snapshot. `prerequisite` is the commit the
+    /// sandbox is known to have, from the launch record's `synced_commits` and
+    /// never a guess; `None` asks for the standalone shape.
+    pub fn spec(&self, root: &Path, prerequisite: Option<String>) -> BundleSpec {
+        BundleSpec {
+            root: root.to_path_buf(),
+            name: self.name.clone(),
+            commit: self.commit.clone(),
+            tree_dirty: self.tree_dirty,
+            message: self.message.clone(),
+            prerequisite,
+            store: self.store().to_path_buf(),
+        }
+    }
+}
+
+/// What to bundle, and in which of the two shapes.
+#[derive(Clone, Debug)]
+pub struct BundleSpec {
+    /// The worktree the snapshot was taken from. Reporting only.
+    pub root: PathBuf,
+    /// The repository's short name — `platform`, `neura-frontend` — used
+    /// for the file name and for the apply script's marker line.
+    pub name: String,
+    /// The snapshot commit.
+    pub commit: String,
+    /// Carried through from [`SnapshotCommit`].
+    pub tree_dirty: bool,
+    /// The snapshot commit's message; the standalone shape reuses it.
+    pub message: String,
+    /// `Some` selects the thin shape, `None` the standalone one.
+    pub prerequisite: Option<String>,
+    /// The snapshot store holding `commit`'s objects, from
+    /// [`SnapshotCommit::spec`].
+    pub store: PathBuf,
+}
+
+/// Which of the two shapes a bundle was built in. There is no third: `git
+/// bundle` has no `--depth`, and full history costs 332 MiB across the three
+/// platform repositories for history nobody asked for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BundleShape {
+    /// A parentless single-commit snapshot: ~46 MiB for all three repos, and
+    /// the only shape that works against a sandbox with no prior history.
+    /// Its commit sha is a snapshot identity, *not* the upstream `HEAD`.
+    Standalone,
+    /// `^prerequisite..snap`: ~5 MiB for all three repos, under half a second.
+    /// The snapshot commit is re-parented onto the prerequisite when it does
+    /// not already descend from it — see [`reparent`] for why skipping that
+    /// produces a silently full-history bundle.
+    Thin,
+}
+
+/// A bundle on disk, mode `0600`.
+#[derive(Clone, Debug)]
+pub struct BundleFile {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub shape: BundleShape,
+    /// The commit the sandbox lands on. For [`BundleShape::Standalone`] this
+    /// is the orphan commit, not [`BundleSpec::commit`]. Record *this* as the
+    /// next prerequisite.
+    pub commit: String,
+    pub prerequisite: Option<String>,
+}
+
+/// Where a provider's bundles live: beside its secret bundles under the cache
+/// dir, so one sweep covers the directory.
+pub fn bundle_directory(paths: &RepoboxPaths, provider: &str) -> PathBuf {
+    paths
+        .cache_dir
+        .join("hosted")
+        .join(provider)
+        .join("bundles")
 }
 
 /// Where the durable snapshot stores live. Under the cache dir rather than the
-/// state dir: losing one costs a larger transfer later, never correctness.
+/// state dir: losing one costs a larger bundle, never correctness.
 pub fn snapshot_store_base(paths: &RepoboxPaths) -> PathBuf {
     paths.cache_dir.join("hosted").join("snapshots")
 }
@@ -288,6 +408,88 @@ pub fn snapshot_commit_in(root: &Path, name: &str, base: &Path) -> BundleResult<
     })
 }
 
+/// Write the bundle for `spec` into `out_dir` as `<name>-<short>.bundle`.
+///
+/// The shape follows [`BundleSpec::prerequisite`]. In the standalone shape the
+/// snapshot's tree is re-committed *without a parent* first, because bundling
+/// a parented commit with no prerequisite would drag the entire history in.
+pub fn create_bundle(spec: &BundleSpec, out_dir: &Path) -> BundleResult<BundleFile> {
+    if spec.prerequisite.as_deref() == Some(spec.commit.as_str()) {
+        return Err(BundleError::NothingToTransfer {
+            commit: spec.commit.clone(),
+        });
+    }
+    if !spec.store.is_dir() {
+        return Err(BundleError::StoreGone {
+            path: spec.store.clone(),
+        });
+    }
+    let env = store_env(&spec.store, &spec.root);
+    let (shape, commit) = if let Some(prerequisite) = &spec.prerequisite {
+        (BundleShape::Thin, reparent(spec, &env, prerequisite)?)
+    } else {
+        let tree = git_capture(
+            &spec.root,
+            &env,
+            &["rev-parse", &format!("{}^{{tree}}", spec.commit)],
+        )?;
+        let orphan = git_capture(
+            &spec.root,
+            &env,
+            &["commit-tree", &tree, "-m", &spec.message],
+        )?;
+        (BundleShape::Standalone, orphan)
+    };
+    git_capture(&spec.root, &env, &["update-ref", SNAPSHOT_REF, &commit])?;
+
+    fs::create_dir_all(out_dir)
+        .map_err(|error| BundleError::io("create the bundle directory", &error))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(out_dir, fs::Permissions::from_mode(0o700));
+    }
+    let path = out_dir.join(format!("{}-{}.bundle", spec.name, short(&commit)));
+    let _ = fs::remove_file(&path);
+    let display = path.display().to_string();
+    let mut args = vec!["bundle", "create", display.as_str()];
+    let exclusion = spec
+        .prerequisite
+        .as_ref()
+        .map(|prereq| format!("^{prereq}"));
+    if let Some(exclusion) = exclusion.as_deref() {
+        args.push(exclusion);
+    }
+    args.push(SNAPSHOT_REF);
+    git_capture(&spec.root, &env, &args)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .map_err(|error| BundleError::io("restrict the bundle to 0600", &error))?;
+    }
+    let bytes = fs::metadata(&path)
+        .map_err(|error| BundleError::io("stat the bundle", &error))?
+        .len();
+    Ok(BundleFile {
+        path,
+        bytes,
+        shape,
+        commit,
+        prerequisite: spec.prerequisite.clone(),
+    })
+}
+
+/// Delete bundles older than `older_than`. Best effort, like every sweep in
+/// this crate: a sweep failure must never fail a launch. Age alone decides,
+/// unlike the secret-bundle sweep, because a bundle is inert once uploaded —
+/// reaping a live one costs a rebuild, not a broken launch.
+pub fn sweep_bundles(dir: &Path, older_than: Duration) -> usize {
+    sweep(dir, older_than, |path| {
+        path.extension().and_then(OsStr::to_str) == Some("bundle")
+    })
+}
+
 /// Delete whole snapshot stores untouched for `older_than`.
 ///
 /// Granularity is the store, never an object inside it: pruning objects would
@@ -329,6 +531,103 @@ fn sweep(dir: &Path, older_than: Duration, selects: impl Fn(&Path) -> bool) -> u
         }
     }
     swept
+}
+
+/// The in-sandbox shell text that applies `bundle_remote` to `dest`.
+///
+/// Clone on a cold dest, fetch-and-reset on a warm one. Deliberately absent:
+/// `git clean`. `.venv` and `node_modules` surviving a warm reboot is the
+/// property that makes a long-lived per-worktree sandbox worth having — the
+/// backend is healthy at +15 s warm against minutes cold.
+///
+/// **Ownership.** `process.exec` runs as root while the sandbox's interactive
+/// user is `daytona` (uid 1000), so a checkout this script creates is unusable
+/// from the web terminal. `git config --global --add safe.directory` — the
+/// first suggested fix — writes `/root/.gitconfig` and does nothing for
+/// `daytona`, so this does two things instead: `chown` to `daytona`, which
+/// also lets that user *write*, and a `--system` `safe.directory` entry, which
+/// keeps root's own later `git` calls working against the now daytona-owned
+/// tree. Both are guarded on `id -u`, so the script runs unprivileged in tests
+/// as a no-op.
+pub fn apply_script(repo: &str, bundle_remote: &str, dest: &str) -> String {
+    let repo = shell_quote(repo);
+    let bundle = shell_quote(bundle_remote);
+    let dest = shell_quote(dest);
+    let owner = shell_quote(SANDBOX_OWNER);
+    format!(
+        r#"set -eu
+REPO={repo}
+BUNDLE={bundle}
+DEST={dest}
+if [ "$(id -u)" = 0 ]; then
+  git config --system --get-all safe.directory 2>/dev/null | grep -qxF "$DEST" \
+    || git config --system --add safe.directory "$DEST"
+fi
+if [ -d "$DEST/.git" ]; then
+  if ! verify=$(git -C "$DEST" bundle verify "$BUNDLE" 2>&1 >/dev/null); then
+    printf '%s\n' "$verify" >&2
+    case "$verify" in
+      *'{PREREQUISITE_MISSING}'*) exit {APPLY_PREREQUISITE_MISSING} ;;
+      *) exit {APPLY_VERIFY_FAILED} ;;
+    esac
+  fi
+  git -C "$DEST" fetch --no-tags "$BUNDLE" '{SNAPSHOT_REF}'
+  git -C "$DEST" reset --hard FETCH_HEAD
+else
+  git clone --branch snap "$BUNDLE" "$DEST"
+fi
+if [ "$(id -u)" = 0 ]; then
+  chown -R {owner} "$DEST" 2>/dev/null || true
+fi
+printf '{APPLY_HEAD_MARKER} %s %s\n' "$REPO" "$(git -C "$DEST" rev-parse HEAD)"
+"#
+    )
+}
+
+/// Guarantee the snapshot commit descends from the prerequisite.
+///
+/// Not a nicety; it cost a test to find. `git bundle create ^P R` derives its
+/// prerequisite list from the *boundary* of `rev-list ^P R`. When `P` shares
+/// no ancestry with `R` there is no boundary, so git records **no prerequisite
+/// at all** and quietly writes a full-history bundle — larger than the
+/// standalone shape, and passing `git bundle verify` in a repository that has
+/// never seen `P`. Nothing fails; the 5 MiB warm re-boot silently becomes a
+/// full-history one.
+///
+/// That is the normal case after a standalone boot, whose shape lands a
+/// *parentless* commit in the sandbox. So when the prerequisite is not already
+/// an ancestor, the same tree is re-committed onto it. The tree is unchanged,
+/// so git still packs only what actually changed.
+fn reparent(
+    spec: &BundleSpec,
+    env: &[(OsString, OsString)],
+    prerequisite: &str,
+) -> BundleResult<String> {
+    let ancestry = git_output(
+        &spec.root,
+        env,
+        &["merge-base", "--is-ancestor", prerequisite, &spec.commit],
+    )?;
+    if ancestry.status.success() {
+        return Ok(spec.commit.clone());
+    }
+    let tree = git_capture(
+        &spec.root,
+        env,
+        &["rev-parse", &format!("{}^{{tree}}", spec.commit)],
+    )?;
+    git_capture(
+        &spec.root,
+        env,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            prerequisite,
+            "-m",
+            &spec.message,
+        ],
+    )
 }
 
 /// `git add -A` with the ignore list as exclude pathspecs.
@@ -473,4 +772,10 @@ fn git_capture(root: &Path, env: &[(OsString, OsString)], args: &[&str]) -> Bund
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Single-quote for `sh`. The inputs are host-controlled paths today, but they
+/// reach a shell, and "host-controlled" is a property that erodes.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
 }
