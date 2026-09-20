@@ -496,10 +496,18 @@ def verb_recover(daytona, request: dict) -> None:
     launch_id = str(request.get("launch_id") or "").strip()
     if not launch_id:
         fail("recover requires the launch_id its reservation was labelled with")
+    # Filtered server-side, not drained client-side. `Daytona.list()` with no
+    # query walks every sandbox in the organization — every teammate's, every
+    # environment's — to find one label, which is a page of API calls and a
+    # rate limit this host would hit on behalf of a recovery that wants exactly
+    # one row. The local comparison below stays: the server filter is an
+    # optimization and the label match is the rule.
+    from daytona import ListSandboxesQuery
+
     try:
         candidates = [
             sandbox
-            for sandbox in daytona.list()
+            for sandbox in daytona.list(ListSandboxesQuery(labels={"launch_id": launch_id}))
             if str(getattr(sandbox, "labels", {}).get("launch_id", "")) == launch_id
         ]
     except BaseException as exc:  # noqa: BLE001 - a failure to look is an answer

@@ -1687,3 +1687,32 @@ fn stopping_the_desktop_reports_no_port_to_sign() {
         "a stop has nothing to probe for"
     );
 }
+
+/// `recover` asks the control plane for the one label it wants.
+///
+/// `Daytona.list()` with no query walks every sandbox in the organization —
+/// every teammate's, every environment's — to find one label. It is also a
+/// generator, so the drain is lazy and open-ended rather than one bounded
+/// page. The recovery wants exactly one row and now asks for exactly one.
+#[test]
+fn recover_filters_the_listing_server_side_by_the_launch_label() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "recover",
+        &[(
+            "DAYTONA_FAKE_SANDBOXES",
+            "sb-other=launch-b,sb-mine=launch-a",
+        )],
+        &json!({"launch_id": "launch-a"}),
+    );
+    let data = &lines.last().unwrap()["data"];
+    assert_eq!(data["found"], true);
+    assert_eq!(data["sandbox_id"], "sb-mine");
+    assert_eq!(
+        harness.calls("list")[0][1],
+        json!({"launch_id": "launch-a"}),
+        "the launch label must reach the control plane as a query, not a client-side filter"
+    );
+}
