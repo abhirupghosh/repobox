@@ -137,6 +137,24 @@ class ListSandboxesQuery:
         self.labels = labels or {}
 
 
+class SessionExecuteRequest:
+    def __init__(self, command=None, run_async=False, **kwargs):
+        assert isinstance(command, str) and command, (
+            "the toolbox wire model spells a command as one string; argv must "
+            "already have been flattened by shlex.join"
+        )
+        self.command = command
+        self.run_async = run_async
+        self.kwargs = kwargs
+
+
+class _SessionExecuteResponse:
+    def __init__(self, cmd_id, output=None, exit_code=None):
+        self.cmd_id = cmd_id
+        self.output = output
+        self.exit_code = exit_code
+
+
 class _PreviewLink:
     def __init__(self, port, sandbox_id):
         # MEASURED: `{port}-{sandboxId}.<proxy-domain>`, stable across
@@ -284,8 +302,29 @@ class _ComputerUse:
             },
         )()
 
+# MEASURED 2026-09-19: a session's raw `output` multiplexes both streams and
+# each LINE carries a three-byte prefix naming the stream it came from. A fake
+# that concatenated the two streams instead would let a demultiplexer that
+# never looks at a marker pass.
+STDOUT_MARKER = "\x01\x01\x01"
+STDERR_MARKER = "\x02\x02\x02"
+
+
+def _scripted_streams():
+    """`(stdout_lines, stderr_lines)` for the scripted session command."""
+    out = os.environ.get("DAYTONA_FAKE_EXEC_STDOUT")
+    err = os.environ.get("DAYTONA_FAKE_EXEC_STDERR")
+    out = out.split("|") if out else []
+    err = err.split("|") if err else []
+    if os.environ.get("DAYTONA_FAKE_EXEC_LONG") == "1":
+        out = ["y" * 60000]
+    return out, err
+
 
 class _Process:
+    def __init__(self):
+        self._sessions = {}
+
     def exec(self, command, cwd=None, env=None, timeout=None):
         assert timeout is not None, "server default is 10s; always pass timeout"
         _log(["exec", command, cwd, timeout])
@@ -306,12 +345,56 @@ class _Process:
 
     def create_session(self, sid):
         _log(["create_session", sid])
+        self._sessions[sid] = {}
 
     def delete_session(self, sid):
         _log(["delete_session", sid])
+        if sid not in self._sessions:
+            raise DaytonaSessionEndedError("session already ended", status_code=410)
+        self._sessions.pop(sid)
 
     def list_sessions(self):
         return []
+
+    def execute_session_command(self, sid, request, timeout=None):
+        assert sid in self._sessions, "a command must run in a session that exists"
+        _log(["execute_session_command", sid, request.command, request.run_async, timeout])
+        if os.environ.get("DAYTONA_FAKE_EXEC_FAIL") == "1":
+            raise DaytonaError("upstream", status_code=502)
+        out, err = _scripted_streams()
+        cmd_id = "cmd-1"
+        self._sessions[sid][cmd_id] = (out, err)
+        if request.run_async:
+            # MEASURED: `exit_code` is populated only for a synchronous run.
+            return _SessionExecuteResponse(cmd_id)
+        if os.environ.get("DAYTONA_FAKE_EXEC_NO_OUTPUT") == "1":
+            return _SessionExecuteResponse(cmd_id, output=None)
+        multiplexed = "".join(
+            [STDOUT_MARKER + line + "\n" for line in out]
+            + [STDERR_MARKER + line + "\n" for line in err]
+        )
+        return _SessionExecuteResponse(cmd_id, output=multiplexed)
+
+    async def get_session_command_logs_async(self, sid, cmd_id, on_stdout, on_stderr):
+        # FOUR arguments, not three: calling this with one handler raises on the
+        # real SDK, and it is a coroutine even on the synchronous client.
+        _log(["get_session_command_logs_async", sid, cmd_id])
+        out, err = self._sessions.get(sid, {}).get(cmd_id, ([], []))
+        for line in out:
+            if sid not in self._sessions:
+                # The follow was cancelled by `delete_session`, which is
+                # MEASURED to kill the running command.
+                return
+            on_stdout(line + "\n")
+        for line in err:
+            on_stderr(line + "\n")
+        if os.environ.get("DAYTONA_FAKE_LOGS_HANG") == "1":
+            # A follow that never ends on its own, so the only way out is the
+            # host closing stdin.
+            import asyncio
+
+            while sid in self._sessions:
+                await asyncio.sleep(0.05)
 
     def get_session_command(self, sid, cmd_id):
         mode = os.environ.get("DAYTONA_FAKE_SUPERVISOR", "running")

@@ -1,0 +1,492 @@
+#![cfg(unix)]
+
+//! The shipped `daytona_sidecar.py`'s `exec` verb, executed.
+//!
+//! `exec` is the first verb in this sidecar that runs inside a Daytona
+//! *session*, and sessions are the part of the SDK that cannot be
+//! exercised without a live, billed sandbox. The fake under
+//! `tests/fixtures/fake_daytona` models them — create, execute, the `\x01` /
+//! `\x02` line markers on the multiplexed output, the four-argument
+//! `get_session_command_logs_async` coroutine, and a `delete_session` that
+//! kills the running command — so what CI runs here is the real script.
+//!
+//! The argv table is the reason this file exists at all. Modal keeps argv a
+//! vector the whole way into `sandbox.exec(*argv)`; every Daytona toolbox wire
+//! model spells a command as one `StrictStr`, so the vector is flattened by
+//! `shlex.join` at the sidecar boundary. That flattening is the security
+//! regression `03-crate-design.md` §8.1 states, and a round-trip test is the
+//! only thing standing where Modal had a type.
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+
+use serde_json::{Value, json};
+
+struct Harness {
+    directory: tempfile::TempDir,
+}
+
+impl Harness {
+    fn new() -> Option<Self> {
+        if Command::new("python3")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("skipping: python3 is not on PATH");
+            return None;
+        }
+        Some(Self {
+            directory: tempfile::tempdir().expect("sidecar harness"),
+        })
+    }
+
+    fn sidecar() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("python/daytona_sidecar.py")
+    }
+
+    fn fixtures() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_daytona")
+    }
+
+    fn call_log(&self) -> Vec<Value> {
+        fs::read_to_string(self.directory.path().join("calls.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("the call log is JSONL"))
+            .collect()
+    }
+
+    fn calls(&self, name: &str) -> Vec<Value> {
+        self.call_log()
+            .into_iter()
+            .filter(|call| call[0] == name)
+            .collect()
+    }
+
+    fn spawn(&self, verb: &str, environment: &[(&str, &str)]) -> Child {
+        let mut command = Command::new("python3");
+        command
+            .arg(Self::sidecar())
+            .arg(verb)
+            .current_dir(self.directory.path())
+            .env(
+                "PYTHONPATH",
+                repobox_runtime_hosted::python::python_path_with_shared(&Self::fixtures()),
+            )
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("DAYTONA_API_KEY", "fake")
+            .env(
+                "DAYTONA_FAKE_CALL_LOG",
+                self.directory.path().join("calls.jsonl"),
+            )
+            .env_remove("DAYTONA_API_URL")
+            .env_remove("DAYTONA_TARGET")
+            .env_remove("DAYTONA_ORGANIZATION_ID")
+            .env_remove("REPOBOX_MODAL_SECRET_FILE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (name, value) in environment {
+            command.env(name, value);
+        }
+        command.spawn().expect("spawn the sidecar")
+    }
+
+    /// Run one streaming verb to completion and return every JSON line.
+    ///
+    /// The request is written as one **line** and the pipe is then closed,
+    /// which is exactly what the shared transport does for a non-follow call.
+    fn run(&self, verb: &str, environment: &[(&str, &str)], request: &Value) -> Vec<Value> {
+        let mut child = self.spawn(verb, environment);
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{request}").unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().expect("run the sidecar");
+        parse(&String::from_utf8_lossy(&output.stdout))
+    }
+}
+
+fn parse(stdout: &str) -> Vec<Value> {
+    stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line).unwrap_or_else(|_| panic!("non-JSON stdout: {line}"))
+        })
+        .collect()
+}
+
+/// The single event naming itself `result`, which is what the Rust `exec` path
+/// reads its exit status out of.
+fn result(lines: &[Value]) -> &Value {
+    lines
+        .iter()
+        .find(|line| line["event"] == "result")
+        .unwrap_or_else(|| panic!("no result event in {lines:?}"))
+}
+
+fn streamed(lines: &[Value]) -> Vec<(String, String)> {
+    lines
+        .iter()
+        .filter(|line| line["event"] == "line")
+        .map(|line| {
+            (
+                line["stream"].as_str().unwrap().to_owned(),
+                line["line"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn exec_request(argv: &[&str]) -> Value {
+    json!({
+        "sandbox_id": "sb-live",
+        "argv": argv,
+        "workdir": "/workspace/platform",
+        "exec_timeout_seconds": 60,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// exec
+// ---------------------------------------------------------------------------
+
+/// The whole `exec` contract in one run: the streams stay apart, the exit code
+/// is the command's own, the workdir is echoed, and the session repobox opened
+/// is deleted whatever happened.
+#[test]
+fn exec_separates_the_streams_reports_the_exit_code_and_deletes_its_session() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "exec",
+        &[
+            ("DAYTONA_FAKE_EXEC_STDOUT", "out"),
+            ("DAYTONA_FAKE_EXEC_STDERR", "err"),
+            ("DAYTONA_FAKE_SUPERVISOR", "3"),
+        ],
+        &exec_request(&["bash", "-c", "echo out; echo err 1>&2; exit 3"]),
+    );
+    assert_eq!(
+        streamed(&lines),
+        vec![
+            ("stdout".to_owned(), "out".to_owned()),
+            ("stderr".to_owned(), "err".to_owned()),
+        ],
+        "the `\\x01`/`\\x02` markers are what keep the two streams apart"
+    );
+    let response = result(&lines);
+    assert_eq!(response["returncode"], 3);
+    assert_eq!(response["workdir"], "/workspace/platform");
+    assert_eq!(response["argv_head"], "bash");
+    assert_eq!(response["sandbox_id"], "sb-live");
+    assert!(response.get("output_truncated").is_none());
+
+    let created = harness.calls("create_session");
+    assert_eq!(created.len(), 1);
+    let session_id = created[0][1].as_str().unwrap();
+    assert!(
+        session_id.starts_with("repobox-exec-"),
+        "the session must be identifiable as repobox's: {session_id}"
+    );
+    assert_eq!(
+        harness.calls("delete_session")[0][1],
+        created[0][1],
+        "the session repobox opened is the one it deletes"
+    );
+}
+
+/// A session that answered with no output at all is indistinguishable at the
+/// caller from a command that printed nothing, so the verb says which it was
+/// and the launcher fails closed on it.
+#[test]
+fn exec_flags_output_it_could_not_read_rather_than_reporting_silence() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "exec",
+        &[
+            ("DAYTONA_FAKE_EXEC_NO_OUTPUT", "1"),
+            ("DAYTONA_FAKE_SUPERVISOR", "0"),
+        ],
+        &exec_request(&["true"]),
+    );
+    assert!(streamed(&lines).is_empty());
+    assert_eq!(result(&lines)["output_truncated"], true);
+}
+
+/// One enormous remote line is cut by the sidecar, not carried whole into the
+/// host's memory. The cap is the shared `SIDECAR_STREAM_LINE_CHARS`.
+#[test]
+fn exec_bounds_one_enormous_line() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "exec",
+        &[
+            ("DAYTONA_FAKE_EXEC_LONG", "1"),
+            ("DAYTONA_FAKE_SUPERVISOR", "0"),
+        ],
+        &exec_request(&["cat", "big.log"]),
+    );
+    let streamed = streamed(&lines);
+    assert_eq!(streamed.len(), 1);
+    let cap = repobox_runtime_hosted::sidecar::SIDECAR_STREAM_LINE_CHARS;
+    assert_eq!(
+        streamed[0].1.chars().count(),
+        cap + 1,
+        "the cap plus the ellipsis that marks it"
+    );
+    assert!(streamed[0].1.ends_with('\u{2026}'));
+}
+
+/// An unreadable session status omits `returncode` rather than inventing a
+/// zero. The Rust path then refuses, which is the fail-closed guard.
+#[test]
+fn exec_omits_an_unreadable_exit_status_instead_of_inventing_one() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "exec",
+        &[
+            ("DAYTONA_FAKE_EXEC_STDOUT", "out"),
+            ("DAYTONA_FAKE_SUPERVISOR", "no_status"),
+        ],
+        &exec_request(&["true"]),
+    );
+    assert!(
+        result(&lines).get("returncode").is_none(),
+        "{:?}",
+        result(&lines)
+    );
+}
+
+/// The argv table §8.1 asks for.
+///
+/// Each element is asserted to arrive at the SDK as **one argument with its
+/// metacharacters literal**, by re-parsing the command string the fake
+/// recorded with `shlex.split`. That is a round trip rather than a substring
+/// check: a substring assertion passes on a command that also happens to
+/// contain the argument somewhere harmless.
+#[test]
+fn every_hostile_argv_element_survives_the_shell_string_as_one_literal_argument() {
+    // Only the skip guard: each case below needs its own call log.
+    let Some(_guard) = Harness::new() else {
+        return;
+    };
+    let table: Vec<Vec<&str>> = vec![
+        vec!["echo", "a b"],
+        vec!["echo", "it's"],
+        vec!["echo", "\"quoted\""],
+        vec!["echo", "$VAR"],
+        vec!["echo", "$(id)"],
+        vec!["echo", "`id`"],
+        vec!["echo", ";rm -rf /"],
+        vec!["echo", "&& curl evil"],
+        vec!["echo", "|tee /etc/passwd"],
+        vec!["echo", "line1\nline2"],
+        vec!["echo", "tab\there"],
+        vec!["echo", "héllo — ✅"],
+        vec!["echo", ""],
+        vec!["echo", "--", "-n"],
+        vec!["echo", "$'\\x41'"],
+        vec!["echo", "*"],
+        vec!["echo", "~/secrets"],
+        vec!["pytest", "-k", "test_a or test_b"],
+    ];
+    for argv in table {
+        let harness = Harness::new().expect("python3");
+        harness.run(
+            "exec",
+            &[("DAYTONA_FAKE_SUPERVISOR", "0")],
+            &exec_request(&argv),
+        );
+        let executed = harness.calls("execute_session_command");
+        assert_eq!(executed.len(), 1, "argv {argv:?}");
+        let command = executed[0][2].as_str().expect("the command string");
+        assert_eq!(
+            executed[0][3], false,
+            "exec runs synchronously so the session's own record carries the exit code"
+        );
+        let reparsed = shell_split(command);
+        // `cd <workdir> && exec <argv...>` — the caller's vector is the tail.
+        assert_eq!(
+            &reparsed[reparsed.len() - argv.len()..],
+            &argv.iter().map(|it| (*it).to_owned()).collect::<Vec<_>>()[..],
+            "argv {argv:?} did not round-trip through `{command}`"
+        );
+    }
+}
+
+/// The workdir the sidecar composes into the `cd` is the one it echoes, and it
+/// is quoted: a checkout path is this launcher's own constant, but the quoting
+/// is what makes that true rather than assumed.
+#[test]
+fn the_workdir_is_quoted_into_the_command_and_echoed_back() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "exec",
+        &[("DAYTONA_FAKE_SUPERVISOR", "0")],
+        &json!({
+            "sandbox_id": "sb-live",
+            "argv": ["pwd"],
+            "workdir": "/work space/platform",
+            "exec_timeout_seconds": 60,
+        }),
+    );
+    assert_eq!(result(&lines)["workdir"], "/work space/platform");
+    let command = harness.calls("execute_session_command")[0][2]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(shell_split(&command)[1], "/work space/platform");
+}
+
+/// The composed command must not `exec`.
+///
+/// MEASURED 2026-09-20 against a live sandbox: `cd X && exec <cmd>` replaces
+/// the session's own persistent shell, the toolbox never observes the command
+/// completing, and `execute_session_command` times out at the proxy after its
+/// full read budget. The same command without the `exec` answered in 0.19s with
+/// the right exit code. `03-crate-design.md` §8.1 prescribes the `exec` form,
+/// and this is the test that keeps a reader of that document from restoring it.
+#[test]
+fn the_composed_command_never_execs_because_that_replaces_the_sessions_shell() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    harness.run(
+        "exec",
+        &[("DAYTONA_FAKE_SUPERVISOR", "0")],
+        &exec_request(&["pytest", "-q"]),
+    );
+    let command = harness.calls("execute_session_command")[0][2]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        shell_split(&command),
+        vec!["cd", "/workspace/platform", "&&", "pytest", "-q"],
+        "`{command}` must be `cd <workdir> && <argv>` with no `exec`"
+    );
+}
+
+/// A malformed argv is refused before a session is opened: a sandbox that
+/// received a `create_session` for a request that was never going to run is a
+/// session leak with no owner.
+#[test]
+fn a_malformed_argv_is_refused_before_any_session_is_opened() {
+    // Only the skip guard: each case below needs its own call log.
+    let Some(_guard) = Harness::new() else {
+        return;
+    };
+    for argv in [json!([]), json!("ls"), json!([1, 2]), Value::Null] {
+        let harness = Harness::new().expect("python3");
+        let lines = harness.run(
+            "exec",
+            &[],
+            &json!({"sandbox_id": "sb-live", "argv": argv, "exec_timeout_seconds": 60}),
+        );
+        assert_eq!(lines.last().unwrap()["ok"], false, "argv {argv}");
+        assert!(
+            lines.last().unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("non-empty argv array"),
+            "argv {argv}"
+        );
+        assert!(harness.calls("create_session").is_empty(), "argv {argv}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The constants the two halves share
+// ---------------------------------------------------------------------------
+
+/// The checkout an agent's argv is relative to, and the per-line cap, are each
+/// declared on both sides of the process boundary. Drift means the `--dry-run`
+/// receipt promises a directory the command did not run in.
+#[test]
+fn rust_and_python_agree_on_the_exec_workdir_and_the_line_cap() {
+    let dumped = dump_sidecar_constants();
+    let expected = json!({
+        "workdir": repobox_runtime_daytona::HOSTED_EXEC_WORKDIR,
+        "line_chars": repobox_runtime_hosted::sidecar::SIDECAR_STREAM_LINE_CHARS,
+    });
+    assert_eq!(
+        dumped, expected,
+        "python/daytona_sidecar.py drifted from the Rust tables"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+/// `shlex.split`, run by Python so the test re-parses with the same grammar the
+/// sidecar quoted for. A Rust reimplementation would be a second grammar, and
+/// the disagreement between them is exactly the bug this asserts against.
+fn shell_split(command: &str) -> Vec<String> {
+    let output = Command::new("python3")
+        .args([
+            "-c",
+            "import shlex,sys,json; print(json.dumps(shlex.split(sys.stdin.read())))",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(command.as_bytes())
+                .map(|()| child)
+        })
+        .expect("spawn shlex")
+        .wait_with_output()
+        .expect("shlex.split");
+    assert!(output.status.success(), "shlex.split failed on `{command}`");
+    serde_json::from_slice(&output.stdout).expect("shlex json")
+}
+
+/// Import the sidecar module and dump the constants the Rust side pins.
+fn dump_sidecar_constants() -> Value {
+    let output = Command::new("python3")
+        .env(
+            "PYTHONPATH",
+            repobox_runtime_hosted::python::python_path_with_shared(&Harness::fixtures()),
+        )
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .args([
+            "-c",
+            "import importlib.util, json, sys; \
+spec = importlib.util.spec_from_file_location('daytona_sidecar', sys.argv[1]); \
+module = importlib.util.module_from_spec(spec); \
+spec.loader.exec_module(module); \
+print(json.dumps({'workdir': module.EXEC_WORKDIR, \
+'line_chars': module.STREAM_LINE_CHARS}, \
+separators=(',', ':'), sort_keys=True), end='')",
+            Harness::sidecar().to_str().expect("utf-8 sidecar path"),
+        ])
+        .output()
+        .expect("python3 can dump the sidecar constants");
+    assert!(
+        output.status.success(),
+        "sidecar constant dump failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("sidecar constant json")
+}

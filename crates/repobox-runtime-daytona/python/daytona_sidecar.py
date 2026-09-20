@@ -17,6 +17,8 @@ import os
 import shlex
 import sys
 import tempfile
+import threading
+import uuid
 
 # The allowlist, the supervisor-control names and the deny list come from the
 # shared module and from nowhere else. There is deliberately no inline
@@ -30,8 +32,16 @@ except ImportError as error:  # pragma: no cover - exercised by a Rust test
     _IMPORT_ERROR = error
 
 
+_EMIT_LOCK = threading.Lock()
+
+
 def emit(payload: dict) -> None:
-    print(json.dumps(payload, separators=(",", ":")), flush=True)
+    # `logs` emits from an asyncio event loop while the cancel watcher runs on
+    # its own thread, so the writes are serialized: a half-written JSONL line
+    # is a parse failure the launcher reads as a missing toolchain.
+    line = json.dumps(payload, separators=(",", ":"))
+    with _EMIT_LOCK:
+        print(line, flush=True)
 
 
 def fail(message: str, kind: str = "sidecar_failed") -> None:
@@ -260,8 +270,274 @@ def supervisor_axis(sandbox, session_id, command_id) -> dict:
         return {"status": "unknown", "exit_code": None}
 
 
-def read_request() -> dict:
-    raw = sys.stdin.read()
+# ---------------------------------------------------------------------------
+# The two streaming verbs: `exec` and `logs`.
+#
+# Both run inside a Daytona *session*, which is the only surface that separates
+# stdout from stderr and surfaces a real exit code (`11-risk-probes.md`
+# experiment 5). `process.exec` does neither: it collapses both streams into one
+# buffered string, so it is reserved for the launcher's own short commands and
+# never for a caller's `stack exec`.
+# ---------------------------------------------------------------------------
+
+# Where the certified image mounts the workspace checkout, and the directory an
+# agent's argv is written relative to. Echoed back on the `result` event so the
+# launcher can refuse a command that ran somewhere else.
+EXEC_WORKDIR = "/workspace/platform"
+
+# Bound on one emitted line, in characters. Equal to `modal_sidecar.py`'s
+# `STREAM_LINE_CHARS` and to the host's `SIDECAR_STREAM_LINE_CHARS`, and
+# deliberately wider than the 8000-character display bound so the host's secret
+# classifier sees a whole line before anything truncates it for display.
+STREAM_LINE_CHARS = 20_000
+
+# MEASURED 2026-09-19: a session's raw `output` multiplexes both streams, and
+# each LINE carries a three-byte prefix naming the stream it came from.
+# `r.output == '\x01\x01\x01out\n\x02\x02\x02err\n'`.
+STDOUT_MARKER = "\x01\x01\x01"
+STDERR_MARKER = "\x02\x02\x02"
+
+# Which verbs leave stdin open after their request line. See `read_request`.
+STREAMING_VERBS = ("exec",)
+
+
+def bounded_line(line: str) -> str:
+    """One emitted line, capped. The cap is this process's, not the vendor's.
+
+    The "cat incident" (`01-boot-contract.md` §7) was a single enormous line
+    read whole into memory. The SDK drains the WebSocket and calls the handlers
+    inline, so backpressure is natural here and no queue is needed — but the
+    per-line cap is a property of the host process and is kept regardless.
+    """
+    line = line.rstrip("\r\n")
+    if len(line) > STREAM_LINE_CHARS:
+        return line[:STREAM_LINE_CHARS] + "…"
+    return line
+
+
+def demultiplex_session_output(raw: str):
+    """Split a session's multiplexed `output` into `(stream, line)` pairs.
+
+    Parsing the markers rather than making a second round trip for
+    `get_session_command_logs`: the synchronous execute already returned the
+    whole thing, and a second call is one more chance to read a session that a
+    concurrent teardown has already removed.
+
+    A line with no marker keeps the stream the previous line had, which is what
+    a server that stopped multiplexing would produce; the first such line is
+    stdout, because an unmarked stream is the one `process.exec` returns and
+    that one is stdout.
+    """
+    pairs = []
+    stream = "stdout"
+    for segment in str(raw or "").split("\n"):
+        while True:
+            if segment.startswith(STDOUT_MARKER):
+                stream, segment = "stdout", segment[len(STDOUT_MARKER):]
+                continue
+            if segment.startswith(STDERR_MARKER):
+                stream, segment = "stderr", segment[len(STDERR_MARKER):]
+                continue
+            break
+        if segment:
+            pairs.append((stream, bounded_line(segment)))
+    return pairs
+
+
+def normalized_returncode(returncode):
+    """A remote wait status the launcher can use as its own process exit code.
+
+    Ported unchanged from `modal_sidecar.py`, including its refusal to invent
+    one: `None` means the status was unreadable, the key is omitted, and the
+    launcher's fail-closed guard runs. Inventing a 1 there would have an agent
+    read `exit 1` plus a `result` receipt and conclude its test suite failed
+    when the truth is that nothing could be read. `bool` is an `int` in Python
+    and is not a wait status, so it is refused too.
+    """
+    if isinstance(returncode, bool) or not isinstance(returncode, int):
+        return None
+    if returncode < 0:
+        returncode = 128 + (-returncode)
+    if returncode < 0 or returncode > 255:
+        return 1
+    return returncode
+
+
+def session_command(argv, workdir: str, env: dict) -> str:
+    """The one argv-vector-to-shell-string point in repobox.
+
+    `SessionExecuteRequest.command` is a `StrictStr` and there is no argv field
+    anywhere in the toolbox wire models, so the vector repobox carries the whole
+    way down has to be flattened exactly once, at the last possible moment, in
+    the one place that has to do it. `shlex.join` is that point and there is no
+    other: quoting in Rust would mean two implementations of shell quoting and a
+    JSON payload that is already a shell string.
+
+    The workdir is quoted the same way. There is deliberately **no** `exec`
+    before the command: MEASURED 2026-09-20, `cd X && exec <cmd>` in a session
+    replaces the session's own persistent shell, the toolbox never observes the
+    command completing, and `execute_session_command` times out at the proxy
+    after its full read budget — 30s of a 30s budget, reproduced twice, against
+    a command that takes 0.19s without it. `cd X && <cmd>` returns the command's
+    own exit code (3 for a command that exits 3, on both the synchronous
+    response and `get_session_command`), so the `exec` bought nothing and cost
+    the whole verb. `03-crate-design.md` §8.1 prescribes the `exec` form; it is
+    wrong for a session.
+    """
+    prefix = []
+    for name in sorted(env):
+        if not name or "=" in name or not name.replace("_", "").isalnum():
+            fail(f"exec refuses an unusable environment variable name: {name!r}")
+        prefix.append(f"{name}={env[name]}")
+    if prefix:
+        return (
+            f"cd {shlex.quote(workdir)} && env "
+            f"{shlex.join(prefix)} {shlex.join(argv)}"
+        )
+    return f"cd {shlex.quote(workdir)} && {shlex.join(argv)}"
+
+
+def require_argv(request: dict):
+    argv = request.get("argv")
+    if (
+        not isinstance(argv, list)
+        or not argv
+        or not all(isinstance(item, str) for item in argv)
+    ):
+        fail("exec requires a non-empty argv array of strings")
+    return argv
+
+
+def exec_env(request: dict) -> dict:
+    env = request.get("env") or {}
+    if not isinstance(env, dict):
+        fail("exec env must be an object of strings")
+    # No secret ever rides this path. The sandbox already holds the environment
+    # its launch injected, and the audit's finding was precisely a `stack exec`
+    # that carried the full preprod bundle from the host.
+    return {str(key): str(value) for key, value in env.items()}
+
+
+def open_session(sandbox, prefix: str) -> str:
+    session_id = f"repobox-{prefix}-{uuid.uuid4()}"
+    try:
+        sandbox.process.create_session(session_id)
+    except BaseException as exc:  # noqa: BLE001 - report, never guess
+        fail(f"{prefix} could not create a session: {type(exc).__name__}: {exc}")
+    return session_id
+
+
+def close_session(sandbox, session_id: str) -> None:
+    """Delete the session repobox created. Idempotent, and never fatal.
+
+    MEASURED: `delete_session` does kill a running command, which is what makes
+    it the follow-cancel. A session that has already ended raises, and that
+    means the command finished first — not that anything failed.
+    """
+    try:
+        sandbox.process.delete_session(session_id)
+    except BaseException:  # noqa: BLE001 - already gone is success
+        pass
+
+
+def session_exit_code(sandbox, session_id: str, command_id):
+    """The command's exit code, read back from the session record.
+
+    `exit_code` is only populated on `SessionExecuteResponse` for a synchronous
+    run, so the async path has to read it here. An unreadable status returns
+    `None` and the caller omits the key: the sidecar does not fabricate an exit
+    code.
+    """
+    try:
+        command = sandbox.process.get_session_command(session_id, str(command_id))
+    except BaseException:  # noqa: BLE001 - an unreadable status is not a zero
+        return None
+    return normalized_returncode(getattr(command, "exit_code", None))
+
+
+def verb_exec(daytona, request: dict) -> None:
+    """Run a caller's argv in the sandbox and stream what it printed.
+
+    The envelope is `modal_sidecar.py`'s, event for event, so the Rust `exec`
+    path is a port rather than a second implementation: `line` events carrying
+    `{stream, line}`, then one `result` carrying `{sandbox_id, argv_head,
+    workdir, returncode}` and `output_truncated` when output was lost.
+    """
+    argv = require_argv(request)
+    sandbox_id = require_sandbox_id(request)
+    workdir = str(request.get("workdir") or EXEC_WORKDIR)
+    env = exec_env(request)
+    try:
+        timeout_s = int(request.get("exec_timeout_seconds") or 3600)
+    except (TypeError, ValueError):
+        fail("exec_timeout_seconds must be an integer")
+    sandbox = get_sandbox(daytona, sandbox_id)
+    if sandbox is None:
+        fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+    from daytona import SessionExecuteRequest
+
+    session_id = open_session(sandbox, "exec")
+    started = None
+    truncated = False
+    try:
+        try:
+            started = sandbox.process.execute_session_command(
+                session_id,
+                SessionExecuteRequest(
+                    command=session_command(argv, workdir, env),
+                    run_async=False,
+                ),
+                timeout=timeout_s,
+            )
+        except BaseException as exc:  # noqa: BLE001 - report, never guess
+            fail(f"exec failed: {type(exc).__name__}: {exc}")
+        raw = getattr(started, "output", None)
+        if raw is None:
+            # A response that carries no output is indistinguishable at the
+            # caller from a command that printed nothing, so say which it was.
+            truncated = True
+            raw = ""
+        for stream, line in demultiplex_session_output(raw):
+            emit({
+                "ok": True,
+                "verb": "exec",
+                "event": "line",
+                "stream": stream,
+                "line": line,
+            })
+        returncode = session_exit_code(sandbox, session_id, getattr(started, "cmd_id", None))
+        if returncode is None:
+            returncode = normalized_returncode(getattr(started, "exit_code", None))
+    finally:
+        close_session(sandbox, session_id)
+    payload = {
+        "ok": True,
+        "verb": "exec",
+        # The launcher reads a stream of events, so the last one has to name
+        # itself: without this it is indistinguishable from a `line`.
+        "event": "result",
+        "sandbox_id": sandbox_id,
+        "argv_head": argv[0],
+        # Echoed so the launcher can verify the promise it printed in the
+        # preview rather than assume it across a process boundary.
+        "workdir": workdir,
+    }
+    if returncode is not None:
+        payload["returncode"] = returncode
+    if truncated:
+        payload["output_truncated"] = True
+    emit(payload)
+
+
+def read_request(verb: str) -> dict:
+    """One JSON request from stdin.
+
+    Every buffered verb reads to EOF, which is the shape the launcher has
+    always written. A streaming verb reads exactly one line and leaves the pipe
+    open, because for a follow the rest of stdin is the cancel channel
+    (`repobox-runtime-hosted/src/sidecar.rs`'s stdin-as-cancel convention).
+    """
+    raw = sys.stdin.readline() if verb in STREAMING_VERBS else sys.stdin.read()
     try:
         return json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -1520,6 +1796,7 @@ VERBS = {
     "dump_fetch": verb_dump_fetch,
     "preview": verb_preview,
     "desktop": verb_desktop,
+    "exec": verb_exec,
 }
 
 
@@ -1529,7 +1806,7 @@ def main() -> None:
     verb = sys.argv[1]
     if verb not in VERBS:
         fail(f"unsupported sidecar verb: {verb}")
-    request = read_request()
+    request = read_request(verb)
     if verb == "reserve":
         # No network: `reserve` only composes the label set, so it must answer
         # on a host with no credential at all.
