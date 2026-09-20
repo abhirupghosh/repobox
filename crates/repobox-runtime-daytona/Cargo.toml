@@ -1,0 +1,30 @@
+[package]
+name = "repobox-runtime-daytona"
+description = "Daytona hosted runtime adapter for Repobox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+# `spike/` is the Python reference implementation the crate was ported from. It
+# is a scratch artifact, not a build input, and packaging it would ship a second
+# copy of every rule this crate encodes.
+exclude = ["python/__pycache__", "python/**/*.pyc", "spike/**", "image/**"]
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+repobox-core = { path = "../repobox-core", version = "0.3.1" }
+repobox-runtime-hosted = { path = "../repobox-runtime-hosted", version = "0.3.1" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

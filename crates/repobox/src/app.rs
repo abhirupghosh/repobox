@@ -271,8 +271,8 @@ async fn stack_command_with_factory(
         let workspace = crate::stack::WorkspaceContext::load(repository)?;
         if let StackCommand::Up(args) = &command {
             let mut peek = args.clone();
-            let hosted = crate::stack::take_hosted_runtime(&workspace.config, &mut peek)?;
-            if hosted == Some(repobox_runtime_modal::HostedRuntimeSelector::Modal) && !cli.dry_run {
+            let hosted = crate::stack::take_hosted_runtime(&workspace.config, &mut peek, output)?;
+            if hosted.is_some() && !cli.dry_run {
                 return Box::pin(crate::stack::dispatch(
                     cli,
                     output,

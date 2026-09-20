@@ -1,0 +1,8 @@
+# The Python reference implementation this crate was ported from. A scratch
+# artifact, not a build input: committing it would ship a second copy of every
+# rule the crate encodes, and the copy nobody runs is the one that goes stale.
+#
+# `image/` is deliberately NOT ignored — it is the source the
+# `neura-base-*` snapshot is built from, and a snapshot whose Dockerfile
+# lives only on one laptop is a snapshot nobody else can rebuild.
+/spike/

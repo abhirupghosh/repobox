@@ -43,7 +43,7 @@ pub struct CheckoutLockOwner {
 /// path `release` and `Drop` use.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CheckoutLockRef {
-    /// File name of the lock under `{state_dir}/hosted/modal/locks`. A hash of
+    /// File name of the lock under `{state_dir}/hosted/locks`. A hash of
     /// the canonical checkout path, so it names the lock without recording the
     /// checkout path itself.
     pub fingerprint: String,
@@ -66,7 +66,7 @@ impl CheckoutLockRef {
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
         (fingerprint_is_a_digest && !self.nonce.is_empty())
-            .then(|| locks_dir(paths).join(&self.fingerprint))
+            .then(|| lock_file(paths, &self.fingerprint))
     }
 }
 
@@ -158,6 +158,67 @@ pub struct CheckoutLock {
 
 impl CheckoutLock {
     pub fn acquire(paths: &RepoboxPaths, checkout: &Path, environment: &str) -> Result<Self> {
+        Self::try_acquire(paths, checkout, environment)?
+            .ok_or_else(|| Self::held_error(&lock_path(paths, checkout)))
+    }
+
+    /// Acquire, reclaiming the lock a *completed* launch of ours retained.
+    ///
+    /// `acquire` alone is correct for a runtime whose `stack up` always creates:
+    /// the retained lock is what stops a second launch billing a second sandbox.
+    /// It is wrong for a runtime whose `stack up` **resumes**. A Daytona sandbox
+    /// is long-lived per worktree and auto-stops after an idle hour without
+    /// telling anyone; the next `stack up --runtime daytona` is supposed to
+    /// start that same sandbox, but the lock the first launch retained is still
+    /// on disk, so the resume was refused `hosted_checkout_lock_held` before it
+    /// could read the record. The advertised resume flow needed a `stack down`
+    /// first, purely to unlock — which is not a workaround an operator should
+    /// have to know, and `stack down --delete` a keystroke away from it.
+    ///
+    /// `recorded` is the `checkout_lock` of the launch record this caller
+    /// already decided it is resuming. The reclaim happens only when the lock on
+    /// disk is **exactly** the lock that record names, nonce included, and it
+    /// goes through `remove_if_mine` — the same nonce-checked critical section
+    /// every other removal uses — so the module still has one removal path.
+    ///
+    /// Why that predicate is safe against a concurrent launch. A launch that is
+    /// still running holds a nonce no *resumable* record names: a create stamps
+    /// its reservation before calling the control plane, but a reservation has
+    /// no `sandbox_id`, so no caller offers it here; and a resume publishes a
+    /// fresh nonce and only writes it into the record once the sandbox is back.
+    /// The caller therefore reads the record before acquiring, which is what
+    /// keeps the offered nonce one launch behind a live one. The residual
+    /// window — a second `stack up` that reads the record in the moment between
+    /// a successful resume's record write and its process exiting — costs a
+    /// duplicate *resume*, which is idempotent, and never a duplicate create.
+    pub fn acquire_reclaiming(
+        paths: &RepoboxPaths,
+        checkout: &Path,
+        environment: &str,
+        recorded: Option<&CheckoutLockRef>,
+    ) -> Result<Self> {
+        if let Some(lock) = Self::try_acquire(paths, checkout, environment)? {
+            return Ok(lock);
+        }
+        let path = lock_path(paths, checkout);
+        let reclaimable = recorded
+            .filter(|reference| reference.resolve(paths).as_deref() == Some(path.as_path()));
+        if let Some(reference) = reclaimable
+            && remove_if_mine(&path, &reference.nonce, None)?.removed()
+            && let Some(lock) = Self::try_acquire(paths, checkout, environment)?
+        {
+            return Ok(lock);
+        }
+        Err(Self::held_error(&path))
+    }
+
+    /// The acquire itself. `Ok(None)` is "somebody else holds it" and is the
+    /// only outcome the two public entry points treat differently.
+    fn try_acquire(
+        paths: &RepoboxPaths,
+        checkout: &Path,
+        environment: &str,
+    ) -> Result<Option<Self>> {
         let path = lock_path(paths, checkout);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(lock_io)?;
@@ -197,14 +258,12 @@ impl CheckoutLock {
         let _ = fs::remove_file(&staging);
 
         match linked {
-            Ok(()) => Ok(Self {
+            Ok(()) => Ok(Some(Self {
                 path,
                 armed: true,
                 nonce,
-            }),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                Err(Self::held_error(&path))
-            }
+            })),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(None),
             Err(error) => Err(lock_io(error)),
         }
     }
@@ -229,7 +288,7 @@ impl CheckoutLock {
             ),
         };
         StackErrorCode::HostedCheckoutLockHeld.error(format!(
-            "another hosted Modal launch{held_by}already holds the checkout lock for this worktree ({}).{recovery}",
+            "another hosted launch{held_by}already holds the checkout lock for this worktree ({}).{recovery}",
             path.display()
         ))
     }
@@ -565,15 +624,45 @@ fn remove_lock_file(path: &Path) -> Result<()> {
     }
 }
 
+/// `{state_dir}/hosted/locks` — provider-free, one lock per checkout.
+///
+/// The lock is keyed on a realpath fingerprint of the *worktree*, not on a
+/// provider: two runtimes launching from one checkout is exactly the
+/// concurrency it exists to forbid, so a second per-provider lock directory
+/// would silently permit it.
 fn locks_dir(paths: &RepoboxPaths) -> PathBuf {
-    paths.state_dir.join("hosted/modal/locks")
+    paths.state_dir.join("hosted").join("locks")
+}
+
+/// Where locks lived before the relocation: `{state_dir}/hosted/modal/locks`.
+fn legacy_locks_dir(paths: &RepoboxPaths) -> PathBuf {
+    paths.state_dir.join("hosted").join("modal").join("locks")
+}
+
+/// The file a lock with this fingerprint occupies *right now*.
+///
+/// A lock already published under the old provider-scoped path belongs to a
+/// launch that may still be running, and moving it out from under that launch
+/// would let the next `stack up` bill a second sandbox. So every reader —
+/// `is_held`, `state`, `path_for`, a record's `CheckoutLockRef`, and `acquire`
+/// itself — prefers the old path while a file is sitting there, and the
+/// relocation happens on the next successful acquire, which by definition runs
+/// only once no lock is held at either path.
+fn lock_file(paths: &RepoboxPaths, fingerprint: &str) -> PathBuf {
+    let legacy = legacy_locks_dir(paths).join(fingerprint);
+    if legacy.exists() {
+        legacy
+    } else {
+        locks_dir(paths).join(fingerprint)
+    }
 }
 
 fn lock_path(paths: &RepoboxPaths, checkout: &Path) -> PathBuf {
     let canonical = fs::canonicalize(checkout).unwrap_or_else(|_| checkout.to_path_buf());
-    locks_dir(paths).join(hex::encode(Sha256::digest(
-        canonical.to_string_lossy().as_bytes(),
-    )))
+    lock_file(
+        paths,
+        &hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes())),
+    )
 }
 
 fn lock_io(error: io::Error) -> RepoboxError {
@@ -587,8 +676,12 @@ fn lock_io(error: io::Error) -> RepoboxError {
 
 #[cfg(test)]
 mod tests {
-    use super::{CheckoutLock, CheckoutLockRelease, guard_path, lock_path, read_owner};
+    use super::{
+        CheckoutLock, CheckoutLockRelease, guard_path, legacy_locks_dir, lock_path, locks_dir,
+        read_owner,
+    };
     use repobox_core::paths::RepoboxPaths;
+    use repobox_core::stack_errors::StackErrorCode;
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -606,6 +699,191 @@ mod tests {
         fs::create_dir_all(&checkout).unwrap();
         let paths = paths(directory.path());
         (directory, paths, checkout)
+    }
+
+    /// Publish a lock at the pre-relocation `hosted/modal/locks` path, the way
+    /// a launch from a build before PR2 left it.
+    fn seed_legacy_lock(paths: &RepoboxPaths, checkout: &Path, environment: &str) -> PathBuf {
+        let current = lock_path(paths, checkout);
+        let fingerprint = current.file_name().unwrap().to_owned();
+        CheckoutLock::acquire(paths, checkout, environment)
+            .expect("acquire at the current path")
+            .retain();
+        let legacy = legacy_locks_dir(paths).join(&fingerprint);
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::rename(locks_dir(paths).join(&fingerprint), &legacy).unwrap();
+        legacy
+    }
+
+    /// The bug Greptile found on PR 295: a Daytona sandbox auto-stops after an
+    /// idle hour, and the next `stack up --runtime daytona` is meant to resume
+    /// it — but the lock the first launch retained was still there, so the
+    /// resume was refused `hosted_checkout_lock_held` before it could even read
+    /// the record. Plain `acquire` still refuses, which is the Modal contract;
+    /// `acquire_reclaiming` given the record's own lock reference takes it back.
+    #[test]
+    fn a_resume_reclaims_the_lock_its_own_previous_launch_retained() {
+        let (_directory, paths, checkout) = fixture();
+        let first = CheckoutLock::acquire(&paths, &checkout, "feature/one").expect("first acquire");
+        let recorded = first.identity();
+        first.retain();
+
+        let refused = CheckoutLock::acquire(&paths, &checkout, "feature/one")
+            .expect_err("a retained lock still refuses a plain acquire");
+        assert_eq!(refused.code, StackErrorCode::HostedCheckoutLockHeld.code());
+
+        let resumed =
+            CheckoutLock::acquire_reclaiming(&paths, &checkout, "feature/one", Some(&recorded))
+                .expect("the resume reclaims the lock its own record names");
+        assert_ne!(
+            resumed.identity().nonce,
+            recorded.nonce,
+            "the reclaim republishes a fresh nonce; reusing the old one would let \
+             a teardown for the previous launch release this one"
+        );
+        assert_eq!(
+            read_owner(&lock_path(&paths, &checkout))
+                .expect("owner")
+                .nonce,
+            resumed.identity().nonce,
+            "the on-disk lock is the new one"
+        );
+    }
+
+    /// The reclaim is not "resume may always take the lock". It is keyed on the
+    /// exact nonce the record names, which is what keeps a launch that is still
+    /// running safe: its nonce is not yet in any resumable record.
+    #[test]
+    fn a_reclaim_refuses_every_lock_the_record_does_not_name() {
+        let (_directory, paths, checkout) = fixture();
+        let live = CheckoutLock::acquire(&paths, &checkout, "feature/one").expect("acquire");
+        let live_nonce = live.identity().nonce.clone();
+        let mut stale = live.identity();
+        // Derived from the live one rather than written as a literal, so the
+        // test says "some other launch's nonce" rather than naming a constant
+        // a reader has to check is different.
+        stale.nonce = format!("{live_nonce}-from-an-earlier-launch");
+        live.retain();
+
+        for recorded in [None, Some(&stale)] {
+            let refused =
+                CheckoutLock::acquire_reclaiming(&paths, &checkout, "feature/one", recorded)
+                    .expect_err("a lock the record does not name is not reclaimable");
+            assert_eq!(refused.code, StackErrorCode::HostedCheckoutLockHeld.code());
+        }
+        assert_eq!(
+            read_owner(&lock_path(&paths, &checkout))
+                .expect("the lock survived every refused reclaim")
+                .nonce,
+            live_nonce,
+        );
+    }
+
+    /// A reference whose fingerprint names a *different* checkout must not
+    /// reach this checkout's lock. `resolve` already refuses to join a
+    /// malformed fingerprint onto the locks directory; this pins that the
+    /// reclaim compares the resolved path rather than trusting the nonce alone.
+    #[test]
+    fn a_reclaim_refuses_a_reference_fingerprinted_for_another_checkout() {
+        let (directory, paths, checkout) = fixture();
+        let other = directory.path().join("other-checkout");
+        fs::create_dir_all(&other).unwrap();
+
+        let here = CheckoutLock::acquire(&paths, &checkout, "feature/one").expect("acquire here");
+        let mut foreign = here.identity();
+        foreign.fingerprint = lock_path(&paths, &other)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        here.retain();
+
+        let refused =
+            CheckoutLock::acquire_reclaiming(&paths, &checkout, "feature/one", Some(&foreign))
+                .expect_err("a reference for another checkout reclaims nothing");
+        assert_eq!(refused.code, StackErrorCode::HostedCheckoutLockHeld.code());
+        assert!(
+            lock_path(&paths, &checkout).exists(),
+            "the lock this checkout holds is untouched"
+        );
+    }
+
+    /// A developer with a live Modal launch must not lose its lock to the
+    /// relocation: every reader follows the old path while a file sits there.
+    #[test]
+    fn a_lock_at_the_old_provider_path_is_still_the_lock() {
+        let (_directory, paths, checkout) = fixture();
+        let legacy = seed_legacy_lock(&paths, &checkout, "feature/one");
+
+        assert_eq!(lock_path(&paths, &checkout), legacy);
+        assert!(CheckoutLock::is_held(&paths, &checkout));
+        assert!(CheckoutLock::is_held_by(&paths, &checkout, "feature/one"));
+        assert!(!CheckoutLock::owner_unknown(&paths, &checkout));
+        assert_eq!(CheckoutLock::path_for(&paths, &checkout), legacy);
+        // And it still excludes a second launch, which is the whole point.
+        assert_eq!(
+            CheckoutLock::acquire(&paths, &checkout, "feature/two")
+                .unwrap_err()
+                .code,
+            StackErrorCode::HostedCheckoutLockHeld.code()
+        );
+    }
+
+    /// The relocation happens on the next successful acquire — which by
+    /// definition runs only once no lock is held at either path, so it never
+    /// moves a lock out from under a launch that is still running.
+    #[test]
+    fn releasing_an_old_lock_migrates_the_next_acquire_to_the_new_path() {
+        let (_directory, paths, checkout) = fixture();
+        let legacy = seed_legacy_lock(&paths, &checkout, "feature/one");
+
+        assert_eq!(
+            CheckoutLock::release_checkout_owned_by(&paths, &checkout, "feature/one", false)
+                .unwrap(),
+            CheckoutLockRelease::Released
+        );
+        assert!(!legacy.exists());
+
+        let migrated = CheckoutLock::acquire(&paths, &checkout, "feature/two").expect("acquire");
+        let path = lock_path(&paths, &checkout);
+        assert_eq!(path.parent().unwrap(), locks_dir(&paths));
+        assert!(read_owner(&path).is_some_and(|owner| owner.environment == "feature/two"));
+        migrated.release().unwrap();
+    }
+
+    /// A record written before the relocation names its lock by fingerprint
+    /// alone, so the reap has to resolve it against the old path too.
+    #[test]
+    fn a_recorded_reference_resolves_to_the_old_path() {
+        let (_directory, paths, checkout) = fixture();
+        let legacy = seed_legacy_lock(&paths, &checkout, "feature/one");
+        let nonce = read_owner(&legacy).unwrap().nonce;
+        let reference = super::CheckoutLockRef {
+            fingerprint: legacy.file_name().unwrap().to_str().unwrap().to_owned(),
+            nonce,
+        };
+
+        assert_eq!(reference.resolve(&paths), Some(legacy.clone()));
+        assert_eq!(
+            CheckoutLock::release_recorded(&paths, &reference).unwrap(),
+            Some(CheckoutLockRelease::Released)
+        );
+        assert!(!legacy.exists());
+    }
+
+    /// With no legacy lock present, a lock is published under the
+    /// provider-free directory — one lock per checkout, whichever runtime
+    /// takes it out.
+    #[test]
+    fn a_new_lock_is_published_under_the_provider_free_directory() {
+        let (_directory, paths, checkout) = fixture();
+        let lock = CheckoutLock::acquire(&paths, &checkout, "feature/one").expect("acquire");
+        assert_eq!(
+            lock_path(&paths, &checkout).parent().unwrap(),
+            locks_dir(&paths)
+        );
+        assert!(!legacy_locks_dir(&paths).exists());
+        lock.release().unwrap();
     }
 
     /// Simulate the actor the guard cannot serialize — a stale pre-fix binary,

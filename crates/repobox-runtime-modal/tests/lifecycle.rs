@@ -25,7 +25,12 @@ fn hosted_record_is_written_mode_0600() {
     let directory = tempfile::tempdir().unwrap();
     let paths = paths(directory.path());
     let workspace_id = Uuid::new_v4();
-    let record = HostedRecord::reservation("rbx-test", workspace_id, "feature/modal");
+    let record = HostedRecord::reservation_for(
+        repobox_runtime_modal::PROVIDER,
+        "rbx-test",
+        workspace_id,
+        "feature/modal",
+    );
     let path = record_path(&paths, workspace_id, "feature/modal", "launch-1");
     write_hosted_record(&path, &record).expect("write record");
     assert_eq!(
@@ -349,7 +354,12 @@ fn an_unknown_owner_lock_directs_recovery_to_force() {
 /// `expires_at` and `ttl_seconds` describe one TTL, not two hand-kept copies.
 #[test]
 fn record_expiry_is_derived_from_the_ttl_constant() {
-    let record = HostedRecord::reservation("rbx-test", Uuid::nil(), "feature/modal");
+    let record = HostedRecord::reservation_for(
+        repobox_runtime_modal::PROVIDER,
+        "rbx-test",
+        Uuid::nil(),
+        "feature/modal",
+    );
     assert_eq!(
         record.ttl_seconds,
         repobox_runtime_modal::HOSTED_TTL_SECONDS
@@ -380,7 +390,8 @@ fn a_failed_launch_releases_the_lock_it_actually_published() {
     fs::create_dir_all(&checkout).unwrap();
     let paths = paths(directory.path());
     let lock = HostedCheckoutLock::acquire(&paths, &checkout, "feature/modal").expect("lock");
-    let mut record = HostedRecord::reservation(
+    let mut record = HostedRecord::reservation_for(
+        repobox_runtime_modal::PROVIDER,
         "rbx-exited",
         Uuid::parse_str(WORKSPACE_UUID).unwrap(),
         "feature/modal",
@@ -411,7 +422,8 @@ fn a_failed_launch_never_releases_a_replacement_launchs_lock() {
 
     // The dying launch takes a lock and records its identity.
     let first = HostedCheckoutLock::acquire(&paths, &checkout, "feature/modal").expect("lock");
-    let mut record = HostedRecord::reservation(
+    let mut record = HostedRecord::reservation_for(
+        repobox_runtime_modal::PROVIDER,
         "rbx-exited",
         Uuid::parse_str(WORKSPACE_UUID).unwrap(),
         "feature/modal",
@@ -455,7 +467,8 @@ fn a_launch_that_cannot_name_its_lock_releases_nothing() {
     HostedCheckoutLock::acquire(&paths, &checkout, "feature/modal")
         .expect("lock")
         .retain();
-    let record = HostedRecord::reservation(
+    let record = HostedRecord::reservation_for(
+        repobox_runtime_modal::PROVIDER,
         "rbx-legacy",
         Uuid::parse_str(WORKSPACE_UUID).unwrap(),
         "feature/modal",

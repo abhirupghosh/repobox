@@ -592,6 +592,8 @@ The handling rules are not style preferences:
   reference and the shipped Neura-shaped manifest.
 - [Adoption standard](adoption-standard.md) — what a *consuming* repo's `TESTING-WITH-REPOBOX.md`
   must contain, including the §4 limitations table this page defers to.
+- [R2 artifact convention](r2-convention.md) — the `/repobox` keys, object layout and rules a
+  consuming repo's database dumps follow. A contract ahead of its implementation.
 - [Architecture](architecture.md) — crate boundaries, the Compose and secret boundaries, the hosted
   runtime seam.
 

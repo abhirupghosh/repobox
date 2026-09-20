@@ -291,7 +291,7 @@ fn a_dry_run_refuses_a_member_checkout_that_does_not_exist() {
     let fixture = Fixture::new();
     fixture.declare_missing_member();
 
-    let output = fixture.up(&["--hosted", "modal", "--local", "postgres", "--dry-run"]);
+    let output = fixture.up(&["--runtime", "modal", "--local", "postgres", "--dry-run"]);
 
     assert_member_refusal(&output);
     assert!(
@@ -309,7 +309,7 @@ fn a_hosted_launch_refuses_before_it_creates_a_sandbox() {
     let fixture = Fixture::new();
     fixture.declare_missing_member();
 
-    let output = fixture.up(&["--hosted", "modal", "--local", "postgres"]);
+    let output = fixture.up(&["--runtime", "modal", "--local", "postgres"]);
 
     assert_member_refusal(&output);
     let stream = stream(&output);
@@ -352,7 +352,7 @@ fn a_member_whose_checkout_exists_is_not_refused() {
     let fixture = Fixture::new();
     fixture.declare_present_member();
 
-    let output = fixture.up(&["--hosted", "modal", "--local", "postgres", "--dry-run"]);
+    let output = fixture.up(&["--runtime", "modal", "--local", "postgres", "--dry-run"]);
 
     assert!(
         output.status.success(),
@@ -373,7 +373,7 @@ fn a_member_whose_checkout_exists_is_not_refused() {
 fn a_manifest_whose_only_member_is_the_checkout_is_untouched() {
     let fixture = Fixture::new();
 
-    let output = fixture.up(&["--hosted", "modal", "--local", "postgres", "--dry-run"]);
+    let output = fixture.up(&["--runtime", "modal", "--local", "postgres", "--dry-run"]);
 
     assert!(
         output.status.success(),
@@ -410,7 +410,7 @@ fn a_parent_segment_after_a_symlink_is_resolved_by_the_filesystem() {
     )
     .unwrap();
 
-    let output = fixture.up(&["--hosted", "modal", "--local", "postgres", "--dry-run"]);
+    let output = fixture.up(&["--runtime", "modal", "--local", "postgres", "--dry-run"]);
 
     assert!(
         output.status.success(),

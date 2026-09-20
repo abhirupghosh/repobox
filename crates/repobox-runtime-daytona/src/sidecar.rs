@@ -1,0 +1,131 @@
+//! Daytona's sidecar: the [`SidecarSpec`] that aims the shared transport at
+//! `python/daytona_sidecar.py`, and thin wrappers so the rest of this crate
+//! calls `invoke(verb, …)` rather than threading the spec by hand.
+//!
+//! The transport itself — process group, deadlines, line caps, JSONL framing —
+//! and the redactor live in `repobox-runtime-hosted`.
+
+use std::path::Path;
+use std::time::Duration;
+
+use repobox_core::Result;
+use repobox_runtime_hosted::sidecar::{self, SidecarSpec};
+
+const SIDECAR_PATH_ENV: &str = "REPOBOX_DAYTONA_SIDECAR";
+const EMBEDDED_SIDECAR: &str = include_str!("../python/daytona_sidecar.py");
+const EMBEDDED_EXTRAS: &[(&str, &str)] = &[
+    (
+        repobox_runtime_hosted::python::SHARED_PYTHON_FILES[0].0,
+        repobox_runtime_hosted::python::SHARED_PYTHON_FILES[0].1,
+    ),
+    (
+        repobox_runtime_hosted::python::SHARED_PYTHON_FILES[1].0,
+        repobox_runtime_hosted::python::SHARED_PYTHON_FILES[1].1,
+    ),
+];
+
+/// Operator override for the sidecar deadline, in whole seconds.
+const SIDECAR_TIMEOUT_ENV: &str = "REPOBOX_DAYTONA_SIDECAR_TIMEOUT_SECONDS";
+/// Operator override for the *remote* command's budget, in whole seconds.
+/// Unused until PR8 ships `exec`; named here because [`SidecarSpec`] requires
+/// it and a shared variable would make a launch budget cap a test suite.
+const EXEC_TIMEOUT_ENV: &str = "REPOBOX_DAYTONA_EXEC_TIMEOUT_SECONDS";
+
+/// The credential this runtime refuses to start without.
+///
+/// Read from the process environment only. The sidecar passes an explicit
+/// `DaytonaConfig` precisely so the SDK never reads it from a `.env` in a
+/// developer's worktree, and it is on the shared deny list so it never travels
+/// into a sandbox.
+pub const API_KEY_ENV: &str = "DAYTONA_API_KEY";
+
+/// Everything the shared transport needs in order to be Daytona's.
+pub const DAYTONA_SIDECAR: SidecarSpec = SidecarSpec {
+    label: "Daytona",
+    path_env: SIDECAR_PATH_ENV,
+    timeout_env: SIDECAR_TIMEOUT_ENV,
+    exec_timeout_env: EXEC_TIMEOUT_ENV,
+    package: "daytona",
+    python_version: "3.12",
+    script_file_name: "daytona_sidecar.py",
+    script_stem: "daytona_sidecar",
+    source_python_dir: concat!(env!("CARGO_MANIFEST_DIR"), "/python"),
+    cache_dir_name: "daytona-sidecar",
+    embedded_script: EMBEDDED_SIDECAR,
+    // `allowlist.py` and `ignore.py` are the shared modules the sidecar
+    // imports, written beside the materialized script so a packaged install —
+    // where `repobox-runtime-hosted/python` does not exist to be put on
+    // PYTHONPATH — resolves the same modules rather than an inline copy. There
+    // is no inline copy to resolve.
+    embedded_extras: EMBEDDED_EXTRAS,
+};
+
+pub async fn invoke(verb: &str, request: &serde_json::Value) -> Result<serde_json::Value> {
+    sidecar::invoke(&DAYTONA_SIDECAR, verb, request).await
+}
+
+pub async fn invoke_within(
+    verb: &str,
+    request: &serde_json::Value,
+    deadline: Duration,
+) -> Result<serde_json::Value> {
+    sidecar::invoke_within(&DAYTONA_SIDECAR, verb, request, deadline).await
+}
+
+pub async fn invoke_with_secret_file(
+    verb: &str,
+    request: &serde_json::Value,
+    secret_file: Option<&Path>,
+) -> Result<serde_json::Value> {
+    sidecar::invoke_with_secret_file(&DAYTONA_SIDECAR, verb, request, secret_file).await
+}
+
+/// The bound a read surface's liveness poll runs under.
+pub fn status_liveness_deadline() -> Duration {
+    sidecar::status_liveness_deadline(&DAYTONA_SIDECAR)
+}
+
+/// A verb's `data` object, or the whole response for a sidecar that answered
+/// in the flat shape.
+///
+/// One reader, so no call site has to remember which verbs wrap their answer.
+pub fn payload(response: &serde_json::Value) -> &serde_json::Value {
+    response.get("data").unwrap_or(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Daytona's overrides must not be Modal's: an operator who raised the
+    /// Modal launch budget for a cold bake has said nothing about Daytona, and
+    /// a shared variable would silently move both.
+    #[test]
+    fn every_override_variable_is_daytonas_own() {
+        for name in [
+            SIDECAR_PATH_ENV,
+            SIDECAR_TIMEOUT_ENV,
+            EXEC_TIMEOUT_ENV,
+            API_KEY_ENV,
+        ] {
+            assert!(
+                name.contains("DAYTONA"),
+                "{name} must name Daytona, not a shared or Modal variable"
+            );
+        }
+        assert_eq!(DAYTONA_SIDECAR.package, "daytona");
+        assert_eq!(DAYTONA_SIDECAR.script_file_name, "daytona_sidecar.py");
+    }
+
+    #[test]
+    fn payload_reads_the_wrapped_and_the_flat_shape() {
+        assert_eq!(
+            payload(&serde_json::json!({"data": {"sandbox_id": "sb-1"}}))["sandbox_id"],
+            "sb-1"
+        );
+        assert_eq!(
+            payload(&serde_json::json!({"sandbox_id": "sb-1"}))["sandbox_id"],
+            "sb-1"
+        );
+    }
+}

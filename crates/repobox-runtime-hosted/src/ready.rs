@@ -1,4 +1,4 @@
-//! Host-side readiness observation for a hosted Modal sandbox (ADR 0001 §5).
+//! Host-side readiness observation for a hosted sandbox (ADR 0001 §5).
 //!
 //! Certified physics: a sandbox cannot reliably reach its own public tunnel
 //! (placement-dependent TCP refusal, platform#725), so readiness is only ever
@@ -10,6 +10,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+use repobox_core::runtime_selector::RuntimeSelector;
 use repobox_core::stack::{BindingHealth, HostedReadiness};
 use repobox_core::stack_errors::StackErrorCode;
 use repobox_core::{ErrorKind, RepoboxError, Result};
@@ -196,12 +197,27 @@ fn read_flag(name: &str) -> Option<bool> {
 
 /// A host-side HTTP prober. One client is reused for every attempt so the
 /// TLS handshake is not repaid on each poll.
+///
+/// It also carries the provider whose gate it is driving, because the two
+/// refusals this module formats name a sandbox and there is now more than one
+/// kind. The label rides on the probe rather than on `wait_until_ready`'s
+/// argument list so the gate's call sites — and the readiness tests pinned to
+/// their wording — do not change arity for a field only the message reads.
 pub struct ReadinessProbe {
     client: reqwest::Client,
+    provider: &'static str,
 }
 
 impl ReadinessProbe {
+    /// A probe for Modal's gate. Modal is the default because it is the only
+    /// runtime whose gate exists today; PR5 gives Daytona's gate its own
+    /// [`ReadinessProbe::for_provider`] rather than inheriting this one.
     pub fn new(request_timeout: Duration) -> Result<Self> {
+        Self::for_provider(request_timeout, RuntimeSelector::Modal)
+    }
+
+    /// A probe whose refusals name `provider`.
+    pub fn for_provider(request_timeout: Duration, provider: RuntimeSelector) -> Result<Self> {
         let client = reqwest::Client::builder()
             .timeout(request_timeout)
             .build()
@@ -218,7 +234,15 @@ impl ReadinessProbe {
                     "Retry the command; if it persists, the host's TLS or DNS configuration is broken.",
                 )
             })?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            provider: provider.display_name(),
+        })
+    }
+
+    /// The provider name this probe's refusals use.
+    pub fn provider(&self) -> &'static str {
+        self.provider
     }
 
     /// Classify one probe the way ADR 0001 §5 requires: `000` for any
@@ -472,6 +496,7 @@ where
                 observed_at = Some(tokio::time::Instant::now());
                 if let Liveness::Exited { exit_code } = observed {
                     return Err(sandbox_exited(
+                        probe.provider(),
                         leg,
                         attempt,
                         &class,
@@ -496,6 +521,7 @@ where
     // a 45-minute gate as a few seconds.
     let waited = budget.total.saturating_sub(budget.budget) + started.elapsed();
     Err(not_ready_timeout(
+        probe.provider(),
         leg,
         budget,
         attempt,
@@ -511,6 +537,7 @@ where
 /// launch really did create a billed sandbox and really did leave a record, so
 /// this is a failed operation, not a misuse of the CLI.
 fn sandbox_exited(
+    provider: &str,
     leg: ReadyLeg,
     attempts: u32,
     last_class: &str,
@@ -519,7 +546,7 @@ fn sandbox_exited(
 ) -> repobox_core::RepoboxError {
     let named = sandbox_id.map(|id| format!(" `{id}`")).unwrap_or_default();
     StackErrorCode::HostedSandboxExited.error(format!(
-        "the hosted Modal sandbox{named} exited ({}) while the host-side readiness gate was waiting for HTTP 200 on {} ({} probe(s), last class {last_class}); its launch record was kept so `repobox stack logs`, `repobox stack status` and `repobox stack down` can still reach it",
+        "the hosted {provider} sandbox{named} exited ({}) while the host-side readiness gate was waiting for HTTP 200 on {} ({} probe(s), last class {last_class}); its launch record was kept so `repobox stack logs`, `repobox stack status` and `repobox stack down` can still reach it",
         describe_exit_code(exit_code),
         leg.path(),
         attempts,
@@ -534,6 +561,7 @@ fn sandbox_exited(
 /// the entrypoint had died 80 seconds in. The liveness clause now comes from an
 /// actual observation, or says plainly that none was made.
 fn not_ready_timeout(
+    provider: &str,
     leg: ReadyLeg,
     budget: ReadyBudget,
     attempts: u32,
@@ -542,7 +570,7 @@ fn not_ready_timeout(
     liveness: &Liveness,
 ) -> repobox_core::RepoboxError {
     StackErrorCode::HostedNotReadyTimeout.error(format!(
-        "hosted Modal {} never answered HTTP 200 on {} after {attempts} host-side probe(s) over {}s of the {}s readiness budget (last class {last_class}); {}, and its launch record was kept",
+        "hosted {provider} {} never answered HTTP 200 on {} after {attempts} host-side probe(s) over {}s of the {}s readiness budget (last class {last_class}); {}, and its launch record was kept",
         leg.label(),
         leg.path(),
         waited.as_secs(),
