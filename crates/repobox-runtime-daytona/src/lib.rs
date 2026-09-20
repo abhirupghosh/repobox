@@ -17,6 +17,7 @@
 //! (PR6), start the supervisor or gate readiness (PR7), exec (PR8), publish a
 //! preview URL (PR9) or build a snapshot (PR10).
 
+pub mod boot;
 pub mod desktop;
 pub mod dump;
 pub mod exec;
@@ -46,6 +47,7 @@ use repobox_runtime_hosted::runtime::{
 };
 use repobox_runtime_hosted::sidecar::StreamSink;
 
+pub use boot::{SupervisorStarted, boot_session_id, supervisor_start};
 pub use desktop::{Desktop, DesktopAction, DesktopPortSource};
 pub use dump::{DumpFetched, R2_ENV_NAMES, fetch_dump};
 pub use exec::HOSTED_EXEC_WORKDIR;
@@ -152,6 +154,15 @@ pub struct DaytonaLaunch {
     /// The distinction is reported rather than smoothed over: a resume keeps
     /// the filesystem and the hostname, and a create does not.
     pub resumed: bool,
+    /// `true` when this launch **created** the sandbox.
+    ///
+    /// Not the negation of `resumed`, and the boot depends on the difference.
+    /// `resumed` is the sidecar's answer to "was it stopped when I got here",
+    /// so it is `false` for a create *and* for a sandbox that was already
+    /// running — two cases whose filesystems are opposite. Only a created
+    /// sandbox has a cold `/tmp`, and only a cold `/tmp` may boot without the
+    /// supervisor's teardown.
+    pub created: bool,
     /// The snapshot the sandbox was created from, or `None` when this launch
     /// resumed an existing sandbox and never named one.
     pub snapshot: Option<String>,
@@ -482,6 +493,7 @@ impl DaytonaRuntime {
                     .get("resumed")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(true),
+                created: false,
                 snapshot: preflight.snapshot,
             });
         }
@@ -721,6 +733,7 @@ impl DaytonaRuntime {
             record_path: path,
             record,
             resumed: false,
+            created: true,
             snapshot: Some(snapshot),
         })
     }

@@ -52,7 +52,12 @@ def fail(message: str, kind: str = "sidecar_failed") -> None:
 # neither worked, the correct answer is to refuse, not to inject an environment
 # nobody has audited.
 try:
-    from allowlist import DENY_EXACT, SECRET_ALLOWLIST, SUPERVISOR_CONTROL
+    from allowlist import (
+        DENY_EXACT,
+        SECRET_ALLOWLIST,
+        SUPERVISOR_BOOT,
+        SUPERVISOR_CONTROL,
+    )
 except ImportError as error:  # pragma: no cover - exercised by a Rust test
     fail(
         "the shared hosted allowlist module could not be imported "
@@ -69,6 +74,7 @@ def accepted_from_dict(name: str) -> bool:
         name == "DATABASE_URL"
         or name in SECRET_ALLOWLIST
         or name in SUPERVISOR_CONTROL
+        or name in SUPERVISOR_BOOT
     )
 
 

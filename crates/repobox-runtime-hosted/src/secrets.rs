@@ -563,12 +563,13 @@ mod tests {
     fn rust_and_python_secret_name_sets_match() {
         use crate::python::{ALLOWLIST_MODULE, dump_python_value};
         use crate::secrets::{DENY_EXACT, SECRET_ALLOWLIST};
-        use crate::supervisor::SUPERVISOR_CONTROL_NAMES;
+        use crate::supervisor::{SUPERVISOR_BOOT_NAMES, SUPERVISOR_CONTROL_NAMES};
 
         for (name, expected) in [
             ("SECRET_ALLOWLIST", SECRET_ALLOWLIST.as_slice()),
             ("DENY_EXACT", DENY_EXACT.as_slice()),
             ("SUPERVISOR_CONTROL", SUPERVISOR_CONTROL_NAMES.as_slice()),
+            ("SUPERVISOR_BOOT", SUPERVISOR_BOOT_NAMES.as_slice()),
         ] {
             let mut sorted = expected.to_vec();
             sorted.sort_unstable();
