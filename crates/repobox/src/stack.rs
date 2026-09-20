@@ -1361,6 +1361,7 @@ async fn launch_hosted_daytona(
             &contract,
             seed_role,
             &control.keys().cloned().collect::<Vec<_>>(),
+            true,
         ),
     )?;
     output.stream(
@@ -2024,7 +2025,7 @@ async fn launch_hosted_modal_stub(
     )?;
     output.stream(
         "hosted_supervisor_contract",
-        &hosted_supervisor_contract_event(&contract, seed_role, &control_names),
+        &hosted_supervisor_contract_event(&contract, seed_role, &control_names, true),
     )?;
     output.stream(
         "hosted_checkout_lock",
@@ -3253,11 +3254,27 @@ fn hosted_supervisor_contract(table: &BindingTable) -> SupervisorContract {
     SupervisorContract::from_db_mode(hosted_db_mode(table))
 }
 
+/// The only value `dev_login_secret_source` can now take on a launch.
+///
+/// The field reported whether `DEV_LOGIN_SECRET` was derived from the
+/// workspace master key or randomized per launch. The dev-login route it
+/// belonged to was removed on 2026-09-20 and no such credential is minted any
+/// more, so there is nothing left to distinguish.
+///
+/// The key is **kept and pinned to this value** rather than dropped, because
+/// `docs/agent-contract.md` makes `schema_version: 1` an additive-only
+/// boundary and says field removal requires a major version. Widening a value
+/// set is additive; removing a documented key is not. It is emitted on a
+/// launch exactly as before and stays absent on the `--dry-run` preview, which
+/// is the shape consumers already handle. Delete it at the next major version.
+const DEV_LOGIN_SECRET_SOURCE_NONE: &str = "none";
+
 /// The secret-free `hosted_supervisor_contract` payload.
 ///
 /// Shared by the dry-run preview and the launch so an agent reads the same
-/// axes before and after spending.
-/// `seed_role` is what the checkout's supervisor script shows about the role
+/// axes before and after spending. `launched` distinguishes the two, and
+/// controls only the deprecated `dev_login_secret_source` key — see that
+/// constant. `seed_role` is what the checkout's supervisor script shows about the role
 /// the app will hold after seeding — the one supervisor-side property that
 /// decides whether the sandbox can answer `200`. It is a report, not a
 /// verdict: `unknown` means the host cannot tell from the checkout.
@@ -3265,14 +3282,22 @@ fn hosted_supervisor_contract_event(
     contract: &SupervisorContract,
     seed_role: SeedRole,
     control_names: &[String],
+    launched: bool,
 ) -> serde_json::Value {
-    serde_json::json!({
+    let mut data = serde_json::json!({
         "db_mode": contract.db_mode,
         "data_mode": contract.data_mode,
         "stack": contract.stack,
         "seed_role": seed_role.as_str(),
         "control_names": control_names,
-    })
+    });
+    if launched && let Some(object) = data.as_object_mut() {
+        object.insert(
+            "dev_login_secret_source".to_owned(),
+            serde_json::Value::String(DEV_LOGIN_SECRET_SOURCE_NONE.to_owned()),
+        );
+    }
+    data
 }
 
 /// Say out loud that a declared divergence collapses inside one sandbox.
@@ -11178,7 +11203,12 @@ pub(crate) async fn dispatch_with_workspace_branch(
                         .collect::<Vec<_>>();
                     output.stream(
                         "hosted_supervisor_contract",
-                        &hosted_supervisor_contract_event(contract, seed_role, &control_names),
+                        &hosted_supervisor_contract_event(
+                            contract,
+                            seed_role,
+                            &control_names,
+                            false,
+                        ),
                     )?;
                 }
                 output.stream(

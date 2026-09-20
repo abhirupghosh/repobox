@@ -409,6 +409,13 @@ fn manifest_declared_paths_reach_the_sandbox_with_the_supervisor_contract() {
     assert_eq!(contract["data"]["db_mode"], "postgres");
     assert_eq!(contract["data"]["data_mode"], "seed");
     assert_eq!(contract["data"]["stack"], "full");
+    // Deprecated, and pinned to its one remaining value. No dev-login credential
+    // is minted any more, but `schema_version: 1` is additive-only and field
+    // removal requires a major version, so the key is kept until then.
+    assert_eq!(
+        contract["data"]["dev_login_secret_source"], "none",
+        "a launch still carries the deprecated key, pinned to none"
+    );
     // The audit's exact regression: a `/shared` required key reaching the box.
     let create = Fixture::sidecar_log(&sidecar)
         .into_iter()
