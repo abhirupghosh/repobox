@@ -71,7 +71,11 @@ pub const APPLY_HEAD_MARKER: &str = "repobox-bundle-head";
 /// The sandbox's interactive user. `process.exec` runs as root, so a checkout
 /// it creates lands `root:root` and the web terminal's `daytona` user gets
 /// `fatal: detected dubious ownership` — measured, not theorised.
-const SANDBOX_OWNER: &str = "daytona:daytona";
+///
+/// Public because the apply script is not the only thing that has to know it:
+/// a file the sync uploads *after* the apply lands outside the chown below,
+/// and the sync repairs its ownership with this same name.
+pub const SANDBOX_USER: &str = "daytona";
 
 /// The stderr text that distinguishes a missing prerequisite from every other
 /// `git bundle verify` failure.
@@ -558,7 +562,7 @@ pub fn apply_script(repo: &str, bundle_remote: &str, dest: &str) -> String {
     let repo = shell_quote(repo);
     let bundle = shell_quote(bundle_remote);
     let dest = shell_quote(dest);
-    let owner = shell_quote(SANDBOX_OWNER);
+    let owner = shell_quote(&format!("{SANDBOX_USER}:{SANDBOX_USER}"));
     format!(
         r#"set -eu
 REPO={repo}

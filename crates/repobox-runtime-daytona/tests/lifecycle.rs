@@ -105,6 +105,43 @@ fn the_additive_record_fields_default_on_an_older_record() {
     assert!(!record.delete_requested);
     assert_eq!(record.ttl_minutes, None);
     assert_eq!(record.auto_stop_minutes, None);
+    assert!(
+        record.synced_commits.is_empty(),
+        "a record written before the sync shipped names no prerequisite, which is what makes its next boot standalone"
+    );
+}
+
+/// `synced_commits` survives a write and a read, because it is the only
+/// source for a thin bundle's prerequisite: a field that silently did not
+/// round-trip would make every boot standalone — 46 MiB instead of 5 MiB —
+/// with nothing reporting that it happened.
+#[test]
+fn the_synced_commits_map_round_trips_through_a_record_on_disk() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = paths(directory.path());
+    let path = seed(&paths, "launch-sync");
+
+    let mut record = list_hosted_records(&paths, PROVIDER, Uuid::nil(), "feature/daytona")
+        .unwrap()
+        .remove(0)
+        .2;
+    record
+        .synced_commits
+        .insert("platform".to_owned(), "a".repeat(40));
+    record
+        .synced_commits
+        .insert("neura-frontend".to_owned(), "b".repeat(40));
+    write_hosted_record(&path, &record).unwrap();
+
+    let reread = list_hosted_records(&paths, PROVIDER, Uuid::nil(), "feature/daytona")
+        .unwrap()
+        .remove(0)
+        .2;
+    assert_eq!(reread.synced_commits, record.synced_commits);
+    assert_eq!(
+        reread.synced_commits.get("platform").map(String::as_str),
+        Some("a".repeat(40).as_str())
+    );
 }
 
 /// Every Daytona state the sidecar knows collapses to one of the six phases
