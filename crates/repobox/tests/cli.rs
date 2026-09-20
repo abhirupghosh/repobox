@@ -1905,6 +1905,234 @@ fn live_stack_up_runtime_daytona_without_a_credential_refuses_by_name() {
     }
 }
 
+/// Every Daytona-only flag is refused by name under another runtime, at parse
+/// time, rather than parsed and ignored. A `--public` that changed nothing
+/// would be read back by whoever passed it as a public sandbox.
+#[test]
+fn live_stack_up_refuses_daytona_only_flags_under_modal() {
+    let directory = hosted_workspace();
+    for (flag, value) in [
+        ("--harness-root", Some("/tmp/harness")),
+        ("--data", Some("clone")),
+        ("--public", None),
+        ("--snapshot", Some("some-snapshot")),
+    ] {
+        for extra in [vec![], vec!["--dry-run"]] {
+            let mut argv = vec!["stack", "up", "--runtime", "modal", flag];
+            argv.extend(value);
+            argv.extend([
+                "--local",
+                "postgres",
+                "--environment",
+                "feature/modal",
+                "--yes",
+                "--json",
+                "--no-input",
+            ]);
+            argv.extend(extra.iter().copied());
+            let output = isolated_hosted_command(directory.path())
+                .args(&argv)
+                .output()
+                .unwrap();
+            assert!(output.stdout.is_empty(), "{argv:?} must not emit a plan");
+            let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
+            let envelope: serde_json::Value =
+                serde_json::from_str(stderr.lines().last().expect("an envelope")).unwrap();
+            assert_stack_error(
+                output.status.code().expect("process exited normally"),
+                &envelope,
+                2,
+                repobox_core::stack_errors::StackErrorCode::HostedOperationUnsupported,
+            );
+            assert!(
+                envelope["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains(flag)),
+                "the refusal must name the flag: {envelope}"
+            );
+        }
+    }
+}
+
+/// The other half of the matrix: under `--runtime daytona` the same flags
+/// parse. Checked on `--dry-run`, which returns before anything is created, so
+/// the test proves the grammar without a control plane.
+#[test]
+fn live_stack_up_accepts_daytona_only_flags_under_daytona() {
+    let directory = hosted_workspace();
+    let harness = directory.path().join("harness");
+    std::fs::create_dir_all(harness.join(".git")).unwrap();
+    let output = isolated_hosted_command(directory.path())
+        .env("DAYTONA_API_KEY", "dt-not-used-on-a-dry-run")
+        .args([
+            "stack",
+            "up",
+            "--runtime",
+            "daytona",
+            "--harness-root",
+            harness.to_str().unwrap(),
+            "--data",
+            "clone",
+            "--public",
+            "--snapshot",
+            "some-snapshot",
+            "--local",
+            "postgres",
+            "--environment",
+            "feature/modal",
+            "--dry-run",
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "daytona must accept its own flags: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(hosted_record_files(directory.path()).is_empty());
+}
+
+/// `--data` takes exactly `seed` or `clone`, and clap names both in the error
+/// rather than leaving an agent to guess the vocabulary.
+#[test]
+fn live_stack_up_data_mode_rejects_an_unknown_token() {
+    let directory = hosted_workspace();
+    let output = isolated_hosted_command(directory.path())
+        .args([
+            "stack",
+            "up",
+            "--runtime",
+            "daytona",
+            "--data",
+            "restore",
+            "--dry-run",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
+    assert!(
+        stderr.contains("seed") && stderr.contains("clone"),
+        "the usage error must list both modes: {stderr}"
+    );
+}
+
+/// `--data seed` is the default value, and it is still refused under Modal.
+/// The flag is an `Option` precisely so that "asked for the default" and "said
+/// nothing" are distinguishable, because only the first is a claim about a
+/// runtime that cannot honour it.
+#[test]
+fn live_stack_up_refuses_even_the_default_data_mode_under_modal() {
+    let directory = hosted_workspace();
+    let output = isolated_hosted_command(directory.path())
+        .args([
+            "stack",
+            "up",
+            "--runtime",
+            "modal",
+            "--data",
+            "seed",
+            "--local",
+            "postgres",
+            "--environment",
+            "feature/modal",
+            "--dry-run",
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
+    let envelope: serde_json::Value =
+        serde_json::from_str(stderr.lines().last().expect("an envelope")).unwrap();
+    assert_stack_error(
+        output.status.code().expect("process exited normally"),
+        &envelope,
+        2,
+        repobox_core::stack_errors::StackErrorCode::HostedOperationUnsupported,
+    );
+}
+
+/// `--frontend-root` is accepted under Modal — it is the flag spelling of the
+/// cascade Modal already applies — but a path that is not a worktree is
+/// refused before the plan, naming the flag.
+#[test]
+fn live_stack_up_refuses_a_frontend_root_that_is_not_a_worktree() {
+    let directory = hosted_workspace();
+    let absent = directory.path().join("no-such-frontend");
+    let output = isolated_hosted_command(directory.path())
+        .args([
+            "stack",
+            "up",
+            "--runtime",
+            "modal",
+            "--frontend-root",
+            absent.to_str().unwrap(),
+            "--local",
+            "postgres",
+            "--environment",
+            "feature/modal",
+            "--dry-run",
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.stdout.is_empty(), "no plan for a missing root");
+    let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
+    let envelope: serde_json::Value =
+        serde_json::from_str(stderr.lines().last().expect("an envelope")).unwrap();
+    assert_stack_error(
+        output.status.code().expect("process exited normally"),
+        &envelope,
+        2,
+        repobox_core::stack_errors::StackErrorCode::HostedRootMissing,
+    );
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("--frontend-root")),
+        "the refusal must name the flag: {envelope}"
+    );
+}
+
+/// A launch that passes no new flag is untouched: the fallback cascade may
+/// point at a `neura-frontend` sibling that does not exist on this host,
+/// and that has never been this command's refusal to make.
+#[test]
+fn live_stack_up_does_not_validate_a_root_no_flag_named() {
+    let directory = hosted_workspace();
+    let output = isolated_hosted_command(directory.path())
+        .args([
+            "stack",
+            "up",
+            "--runtime",
+            "modal",
+            "--local",
+            "postgres",
+            "--environment",
+            "feature/modal",
+            "--dry-run",
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "a derived root must not refuse: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// `--runtime modal --branch postgres` maps to `db_mode=xata`, which bakes an
 /// image with no `PostgreSQL` while nothing provisions Xata or injects
 /// `DATABASE_URL`. It must be refused at plan time, before any sandbox exists,

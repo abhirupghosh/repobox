@@ -129,6 +129,55 @@ pub struct HostedRecord {
     /// this set and the next pass's 404 is what deletes it.
     #[serde(default)]
     pub delete_requested: bool,
+    /// `{repository name: the commit that repository is at inside the sandbox}`.
+    ///
+    /// The only source for a thin bundle's prerequisite, and it must stay that
+    /// way. A thin bundle is `^prerequisite..snap` and is correct only if the
+    /// sandbox really holds that commit; deriving the prerequisite from the
+    /// worktree's own history instead would send a 5 MiB bundle to a sandbox
+    /// that has never seen its base, and `git bundle verify` would be the
+    /// first thing to notice.
+    ///
+    /// Empty on a record written before the sync shipped, and on a freshly
+    /// created sandbox — which is exactly what makes a first boot standalone.
+    /// Entries are the commits the sandbox *reported* after each apply, not
+    /// the ones the host expected to send.
+    #[serde(default)]
+    pub synced_commits: BTreeMap<String, String>,
+    /// The session and command this launch started the supervisor in.
+    ///
+    /// The pair is the whole supervisor axis: the sandbox being `started` says
+    /// nothing about whether the stack inside it is alive, because nginx binds
+    /// last and a supervisor that died at any earlier step leaves `:8080`
+    /// answering 502 forever while the control plane reports a healthy
+    /// sandbox. `get_session_command(session, command).exit_code` is what
+    /// separates `running` from `exited(code)`, and these two fields are the
+    /// only way a later `stack status` finds the session to ask about.
+    ///
+    /// Written **after** the supervisor starts, so a record that names a
+    /// session is a record whose session exists. `None` on every record
+    /// written before the boot shipped, and on a launch that never reached it.
+    /// The host worktrees this launch staged, as it resolved them.
+    ///
+    /// Recorded because `stack sync` has no way to rediscover them and the
+    /// consequences of guessing are silent. `--harness-root` is explicit by
+    /// design — there is no environment fallback and no sibling search,
+    /// because absent means "use the pinned tag", which is a different stack
+    /// rather than a defaulted one. That design is right for a launch and
+    /// wrong for a re-stage: a `stack sync` that re-resolved from scratch
+    /// would quietly stop sending the harness the sandbox is running its SDK
+    /// from, and the next boot would install the pinned tag over it.
+    ///
+    /// `None` on records written before this shipped, and on a launch that
+    /// staged no harness at all.
+    #[serde(default)]
+    pub frontend_root: Option<PathBuf>,
+    #[serde(default)]
+    pub harness_root: Option<PathBuf>,
+    #[serde(default)]
+    pub boot_session_id: Option<String>,
+    #[serde(default)]
+    pub boot_command_id: Option<String>,
 }
 
 impl HostedRecord {
@@ -166,6 +215,11 @@ impl HostedRecord {
             auto_archive_minutes: None,
             auto_delete_minutes: None,
             delete_requested: false,
+            synced_commits: BTreeMap::new(),
+            frontend_root: None,
+            harness_root: None,
+            boot_session_id: None,
+            boot_command_id: None,
         }
     }
 

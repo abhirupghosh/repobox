@@ -17,17 +17,24 @@
 //! (PR6), start the supervisor or gate readiness (PR7), exec (PR8), publish a
 //! preview URL (PR9) or build a snapshot (PR10).
 
+pub mod boot;
+pub mod desktop;
+pub mod dump;
+pub mod exec;
 pub mod lifecycle;
+pub mod logs;
+pub mod preview;
 pub mod quota;
 pub mod sidecar;
 pub mod snapshot;
+pub mod sync;
 
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use repobox_core::Result;
 use repobox_core::paths::RepoboxPaths;
 use repobox_core::stack_errors::StackErrorCode;
+use repobox_core::{RepoboxError, Result};
 use uuid::Uuid;
 
 use repobox_runtime_hosted::lock::CheckoutLock;
@@ -40,7 +47,14 @@ use repobox_runtime_hosted::runtime::{
 };
 use repobox_runtime_hosted::sidecar::StreamSink;
 
+pub use boot::{SupervisorStarted, boot_session_id, supervisor_start};
+pub use desktop::{Desktop, DesktopAction, DesktopPortSource};
+pub use dump::{DumpFetched, R2_ENV_NAMES, fetch_dump};
+pub use exec::HOSTED_EXEC_WORKDIR;
 pub use lifecycle::{SandboxPhase, SupervisorStatus, looks_absent};
+pub use preview::{
+    DEFAULT_EXPIRES_SECONDS, MAX_EXPIRES_SECONDS, MIN_EXPIRES_SECONDS, Preview, PreviewSet,
+};
 pub use quota::{CapSource, QuotaVerdict, SandboxShape, judge as judge_quota};
 pub use sidecar::API_KEY_ENV;
 pub use snapshot::{DEFAULT_SNAPSHOT, SNAPSHOT_ENV};
@@ -85,6 +99,15 @@ pub struct DaytonaRuntime {
     workspace_id: Uuid,
     environment: String,
     paths: RepoboxPaths,
+    /// Whether a sandbox this runtime **creates** opts its previews out of
+    /// authentication.
+    ///
+    /// Only a create reads it. `public` is a create-time parameter and the SDK
+    /// has no `set_public`, so a resume cannot change the posture of the
+    /// sandbox it resumes and must not pretend to: the record keeps whatever
+    /// the create recorded, and `stack url` re-reads the control plane's own
+    /// answer rather than either of them.
+    public: bool,
 }
 
 /// Proof that [`DaytonaRuntime::preflight`] ran and refused nothing.
@@ -131,6 +154,15 @@ pub struct DaytonaLaunch {
     /// The distinction is reported rather than smoothed over: a resume keeps
     /// the filesystem and the hostname, and a create does not.
     pub resumed: bool,
+    /// `true` when this launch **created** the sandbox.
+    ///
+    /// Not the negation of `resumed`, and the boot depends on the difference.
+    /// `resumed` is the sidecar's answer to "was it stopped when I got here",
+    /// so it is `false` for a create *and* for a sandbox that was already
+    /// running — two cases whose filesystems are opposite. Only a created
+    /// sandbox has a cold `/tmp`, and only a cold `/tmp` may boot without the
+    /// supervisor's teardown.
+    pub created: bool,
     /// The snapshot the sandbox was created from, or `None` when this launch
     /// resumed an existing sandbox and never named one.
     pub snapshot: Option<String>,
@@ -150,7 +182,19 @@ impl DaytonaRuntime {
             workspace_id,
             environment,
             paths,
+            public: false,
         }
+    }
+
+    /// Opt this launch's *new* sandbox out of preview authentication.
+    ///
+    /// Irreversible, and irreversible in a way worth spelling out at the seam:
+    /// there is no `set_public` on `Sandbox`, so a sandbox is made public by
+    /// deleting it and creating another one. A resume ignores this.
+    #[must_use]
+    pub fn with_public(mut self, public: bool) -> Self {
+        self.public = public;
+        self
     }
 
     pub fn environment(&self) -> &str {
@@ -286,6 +330,81 @@ impl DaytonaRuntime {
         Ok(launch)
     }
 
+    /// Stage every root into this record's sandbox, and persist what landed.
+    ///
+    /// The record is written **after** the sync rather than before it, and
+    /// only on success, because `synced_commits` is a claim about what the
+    /// sandbox holds. Writing it optimistically would make the next boot send
+    /// a thin bundle against a prerequisite that never arrived — recoverable,
+    /// since the sandbox refuses it and the host rebuilds standalone, but a
+    /// 46 MiB recovery for a lie the host told itself.
+    ///
+    /// A `--dry-run` sync writes nothing at all: it made no sidecar call, so
+    /// there is nothing it could honestly record.
+    pub async fn sync_worktrees(
+        &self,
+        record: &mut HostedRecord,
+        record_path: &Path,
+        roots: &repobox_runtime_hosted::roots::HostedRoots,
+        dry_run: bool,
+        sink: sync::SyncSink<'_>,
+    ) -> Result<sync::SyncReport> {
+        Self::require_api_key()?;
+        let sandbox_id = sandbox_id_of(record).ok_or_else(|| {
+            StackErrorCode::HostedSandboxAbsent.error(format!(
+                "the launch record for `{}` names no sandbox id, so there is nothing to sync into",
+                record.sandbox_name
+            ))
+        })?;
+        let report = sync::sync_worktrees(
+            sync::SyncRequest {
+                sandbox_id: &sandbox_id,
+                roots,
+                paths: &self.paths,
+                synced_commits: &record.synced_commits,
+                dry_run,
+            },
+            &sync::SidecarTransport,
+            sink,
+        )
+        .await?;
+        if !dry_run {
+            record.synced_commits = report.synced_commits.clone();
+            write_hosted_record(record_path, record)?;
+        }
+        Ok(report)
+    }
+
+    /// The phase the control plane reports for this record's sandbox.
+    ///
+    /// A verb that is about to *write* into a sandbox has to know it is
+    /// running, and a record cannot answer that: it is written at launch and
+    /// the control plane stops a sandbox after an idle hour without telling
+    /// anyone. An unrecognised token is refused rather than assumed, because
+    /// inventing `running` here is how a sync reports success against a
+    /// sandbox that is archived.
+    pub async fn sandbox_phase(&self, record: &HostedRecord) -> Result<SandboxPhase> {
+        let sandbox_id = sandbox_id_of(record).ok_or_else(|| {
+            StackErrorCode::HostedSandboxAbsent.error(format!(
+                "the launch record for `{}` names no sandbox id",
+                record.sandbox_name
+            ))
+        })?;
+        let response = self
+            .invoke("poll", &serde_json::json!({ "sandbox_id": sandbox_id }))
+            .await?;
+        sidecar::payload(&response)
+            .get("repobox_state")
+            .and_then(serde_json::Value::as_str)
+            .and_then(SandboxPhase::from_token)
+            .ok_or_else(|| {
+                StackErrorCode::HostedSidecarFailed.error(format!(
+                    "Daytona reported a state this build has no arm for while polling sandbox `{}`; nothing was concluded about it",
+                    record.sandbox_name
+                ))
+            })
+    }
+
     /// Whether this checkout holds a hosted launch lock at all.
     pub fn checkout_lock_held(&self) -> bool {
         CheckoutLock::is_held(&self.paths, &self.checkout)
@@ -302,6 +421,25 @@ impl DaytonaRuntime {
         resumable: Option<(String, PathBuf, HostedRecord)>,
     ) -> Result<DaytonaLaunch> {
         if let Some((launch_id, path, mut record)) = resumable {
+            // The authoritative posture check, and it happens BEFORE the
+            // start. `--public` is create-time, so a resume cannot honour it,
+            // and this is the first point that knows a resume is what is
+            // happening: the record has been selected under the checkout lock.
+            //
+            // Placing it after the start — as the first version did — spends a
+            // control-plane call and leaves the sandbox RUNNING behind a
+            // refusal, with the lock released on the way out. A launch that
+            // refuses must cost nothing, and a sandbox nobody asked to be
+            // running is exactly the thing this runtime's teardown semantics
+            // make hard to notice.
+            //
+            // Refused rather than applied-and-ignored: the alternative is a
+            // sandbox that answers only to a token while the command line that
+            // made it said `--public`, which an operator finds out about from
+            // a browser rather than from the CLI.
+            if self.public && !record.public {
+                return Err(public_over_private_sandbox(&record));
+            }
             let response = self
                 .invoke(
                     "start",
@@ -374,6 +512,7 @@ impl DaytonaRuntime {
                     .get("resumed")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(true),
+                created: false,
                 snapshot: preflight.snapshot,
             });
         }
@@ -433,6 +572,17 @@ impl DaytonaRuntime {
         let _ = write_hosted_record(path, record);
     }
 
+    /// The record a `stack up` would resume, if any — the launch's own answer,
+    /// exposed so a guard cannot reach a different one.
+    ///
+    /// `latest_record` is the wrong question for anything that reasons about
+    /// what the *next* launch will do: it returns the newest record whether or
+    /// not a launch would resume it, and a record with `delete_requested` set
+    /// is newest right up until the next pass observes the sandbox gone.
+    pub fn resumable_launch_record(&self) -> Result<Option<HostedRecord>> {
+        Ok(self.resumable_record()?.map(|(_, _, record)| record))
+    }
+
     /// The record whose sandbox `stack up` resumes, if this environment has one.
     ///
     /// A record with a `delete_requested` sandbox is deliberately **not**
@@ -485,6 +635,11 @@ impl DaytonaRuntime {
         // dies mid-create leaves the record behind by design, and that record
         // is the only handle a later prune has on the lock this launch holds.
         record.checkout_lock = Some(lock.identity());
+        // Stamped on the reservation for the same reason the lock is: if the
+        // create half-succeeds, the record left behind has to describe the
+        // posture the sandbox was asked for, because nothing can change it
+        // afterwards.
+        record.public = self.public;
         let path = record::record_path(
             &self.paths,
             PROVIDER,
@@ -527,7 +682,7 @@ impl DaytonaRuntime {
                     "labels": labels,
                     "intervals": lifecycle::create_intervals(),
                     "ephemeral": lifecycle::EPHEMERAL,
-                    "public": false,
+                    "public": self.public,
                     "ports": lifecycle::STANDARD_PORTS,
                     "timeout_s": 0,
                 }),
@@ -608,6 +763,7 @@ impl DaytonaRuntime {
             record_path: path,
             record,
             resumed: false,
+            created: true,
             snapshot: Some(snapshot),
         })
     }
@@ -690,7 +846,11 @@ impl DaytonaRuntime {
                 reason: "the delete was accepted but the sandbox has not been observed gone; the record is kept until a later pass sees its 404".to_owned(),
             });
         }
-        Ok(Termination { deleted, unreaped })
+        Ok(Termination {
+            deleted,
+            stopped: Vec::new(),
+            unreaped,
+        })
     }
 
     /// Bump the sandbox's last-activity clock.
@@ -746,13 +906,42 @@ impl DaytonaRuntime {
         record: &HostedRecord,
         deadline: std::time::Duration,
     ) -> Liveness {
+        self.poll_liveness_with_axis(record, deadline, false).await
+    }
+
+    /// One `poll`, optionally carrying the supervisor axis and the keepalive.
+    ///
+    /// Both ride the same round trip on purpose. The axis is only meaningful
+    /// while a launch is waiting on a boot it started, and the keepalive is
+    /// only load-bearing there too: `auto_stop_interval` fires on an idle
+    /// sandbox whatever is running inside it, an SDK control-plane call does
+    /// not count as activity, and a cold boot that includes a `bun run build`
+    /// is a long time to be invisible to the thing that stops you.
+    ///
+    /// `03-crate-design.md` §7.5 rule 4 asks for the keepalive on a `000`
+    /// class specifically. It is unconditional here instead, because the
+    /// readiness loop polls liveness at most every 30 s against a 60-minute
+    /// window — so the cheaper, class-free rule is already far inside the
+    /// margin, and it removes a dependency on which class a probe happened to
+    /// return.
+    async fn poll_liveness_with_axis(
+        &self,
+        record: &HostedRecord,
+        deadline: std::time::Duration,
+        keepalive: bool,
+    ) -> Liveness {
         let Some(sandbox_id) = sandbox_id_of(record) else {
             return Liveness::NotChecked;
         };
         match self
             .invoke_within(
                 "poll",
-                &serde_json::json!({ "sandbox_id": sandbox_id }),
+                &serde_json::json!({
+                    "sandbox_id": sandbox_id,
+                    "session_id": record.boot_session_id,
+                    "command_id": record.boot_command_id,
+                    "keepalive": keepalive,
+                }),
                 deadline,
             )
             .await
@@ -765,8 +954,77 @@ impl DaytonaRuntime {
     }
 }
 
+/// The readiness gate's view of one recorded Daytona sandbox.
+///
+/// Two axes, one round trip. The sandbox axis answers "is the machine there",
+/// which is what Modal's probe answers too; the supervisor axis answers "is
+/// the stack on it alive", which Modal has no equivalent for because there the
+/// supervisor **is** the sandbox. Keeping them separate is the whole point:
+/// nginx binds last, so between those two answers lies every boot that left
+/// `:8080` at 502 forever while the control plane reported perfect health.
+pub struct RecordedDaytonaLiveness<'a> {
+    runtime: &'a DaytonaRuntime,
+    record: &'a HostedRecord,
+    on_observe: &'a (dyn Fn(&Liveness) + Sync),
+}
+
+impl<'a> RecordedDaytonaLiveness<'a> {
+    pub fn new(
+        runtime: &'a DaytonaRuntime,
+        record: &'a HostedRecord,
+        on_observe: &'a (dyn Fn(&Liveness) + Sync),
+    ) -> Self {
+        Self {
+            runtime,
+            record,
+            on_observe,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl repobox_runtime_hosted::ready::LivenessProbe for RecordedDaytonaLiveness<'_> {
+    async fn observe(&self, deadline: std::time::Duration) -> Liveness {
+        let liveness = self
+            .runtime
+            .poll_liveness_with_axis(self.record, deadline, true)
+            .await;
+        (self.on_observe)(&liveness);
+        liveness
+    }
+
+    fn sandbox_id(&self) -> Option<&str> {
+        self.record
+            .sandbox_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    }
+}
+
+/// `--public` asked for, against a sandbox that already exists and is private.
+///
+/// One constructor, called from two places on purpose. The launch refuses
+/// **inside the checkout lock**, where the record it is about to resume is the
+/// record it actually resumes; `stack up` also refuses before the preflight,
+/// so the common case costs no control-plane call. The early one is a fast
+/// path and never the authority — it reads outside the lock, so between its
+/// answer and the launch's another launch can record a resumable sandbox, and
+/// a read that merely failed must not be allowed to look like an absence.
+/// Only the locked check can be believed, and it is the one that decides.
+pub fn public_over_private_sandbox(record: &HostedRecord) -> RepoboxError {
+    StackErrorCode::HostedOperationUnsupported
+        .error(format!(
+            "`--public` cannot be applied to Daytona sandbox `{name}`, which this environment already has and which was created private: `public` is a create-time parameter and the SDK has no `set_public`, so a resume cannot change it",
+            name = record.sandbox_name,
+        ))
+        .with_suggestion(
+            "Run `repobox stack up --runtime daytona` without `--public` to resume the private sandbox, or `repobox stack down --delete` and launch again with `--public` — which discards that sandbox's synced worktrees, its built frontend and its hostname.",
+        )
+}
+
 /// The non-empty recorded sandbox id, if this record describes a sandbox.
-fn sandbox_id_of(record: &HostedRecord) -> Option<String> {
+pub(crate) fn sandbox_id_of(record: &HostedRecord) -> Option<String> {
     record
         .sandbox_id
         .as_deref()
@@ -783,6 +1041,12 @@ fn sandbox_id_of(record: &HostedRecord) -> Option<String> {
 /// shell access.
 fn apply_preview_hosts(record: &mut HostedRecord, data: &serde_json::Value) {
     record.ports = lifecycle::STANDARD_PORTS.to_vec();
+    // The control plane's answer wins over the launch flag whenever it gives
+    // one: `public` is immutable after create, so a record that disagreed with
+    // the sandbox would be a posture nobody could correct.
+    if let Some(public) = data.get("public").and_then(serde_json::Value::as_bool) {
+        record.public = public;
+    }
     let Some(hosts) = data
         .get("preview_hosts")
         .and_then(serde_json::Value::as_object)
@@ -822,11 +1086,35 @@ fn liveness_from_poll(data: &serde_json::Value) -> Liveness {
         };
     };
     match phase {
-        SandboxPhase::Running | SandboxPhase::Creating => Liveness::Running,
+        SandboxPhase::Running | SandboxPhase::Creating => supervisor_liveness(data),
         SandboxPhase::Absent
         | SandboxPhase::Stopped
         | SandboxPhase::Archived
         | SandboxPhase::Failed => Liveness::Exited { exit_code: None },
+    }
+}
+
+/// The supervisor axis of a running sandbox, or `Running` when there is none.
+///
+/// Read only for a sandbox the control plane calls alive, because that is the
+/// only case where the two can disagree — and it is the interesting one. The
+/// sidecar reports `not_started` when the launch passed no session, `running`
+/// while `exit_code` is null, `exited` with the code, and `unknown` whenever
+/// the read itself failed.
+///
+/// `unknown` is **not** a death and never becomes one: reporting a failure to
+/// read as a clean exit would abandon healthy boots, which is the mirror of
+/// the bug the axis exists to fix. It is `Running` here, and a supervisor that
+/// really has died is caught by the next poll.
+fn supervisor_liveness(data: &serde_json::Value) -> Liveness {
+    let Some(axis) = data.get("supervisor") else {
+        return Liveness::Running;
+    };
+    if axis.get("status").and_then(serde_json::Value::as_str) != Some("exited") {
+        return Liveness::Running;
+    }
+    Liveness::SupervisorExited {
+        exit_code: axis.get("exit_code").and_then(serde_json::Value::as_i64),
     }
 }
 
@@ -860,25 +1148,41 @@ impl HostedRuntime for DaytonaRuntime {
 
     async fn terminate_records(&self, force: bool) -> Result<Termination> {
         match self.stop_records().await {
-            // Nothing was deleted, and the empty `deleted` list says so
-            // honestly: `stack down` stopped these sandboxes and their records
-            // are still on disk for the next launch to resume.
-            Ok(_) => Ok(Termination {
+            // `deleted` stays empty and `stopped` carries the launch ids:
+            // `stack down` stopped these sandboxes and their records are still
+            // on disk for the next launch to resume, so reporting them as
+            // deleted would tell an agent its only handle is gone. Dropping
+            // them entirely — which this did — was the other failure: a
+            // teardown that stopped three sandboxes reported nothing at all,
+            // and `stack down` printed "no launch record remained to
+            // terminate".
+            Ok(stopped) => Ok(Termination {
                 deleted: Vec::new(),
+                stopped,
                 unreaped: Vec::new(),
             }),
+            // The launch id is read from the record file's own name, exactly
+            // as the stop path reads it. It used to be `String::new()`, so
+            // every `hosted_sandbox_unreaped` event `--force` emitted keyed on
+            // `""` — and a caller joining those events by launch id collapsed
+            // every unreaped sandbox onto one row.
             Err(error) if force => Ok(Termination {
                 deleted: Vec::new(),
-                unreaped: self
-                    .records()?
-                    .into_iter()
-                    .map(|record| UnreapedSandbox {
-                        launch_id: String::new(),
-                        sandbox_id: record.sandbox_id.clone(),
-                        sandbox_name: record.sandbox_name,
-                        reason: bounded_reason(&error.message),
-                    })
-                    .collect(),
+                stopped: Vec::new(),
+                unreaped: list_hosted_records(
+                    &self.paths,
+                    PROVIDER,
+                    self.workspace_id,
+                    &self.environment,
+                )?
+                .into_iter()
+                .map(|(launch_id, _, record)| UnreapedSandbox {
+                    launch_id,
+                    sandbox_id: record.sandbox_id.clone(),
+                    sandbox_name: record.sandbox_name,
+                    reason: bounded_reason(&error.message),
+                })
+                .collect(),
             }),
             Err(error) => Err(error),
         }
@@ -896,28 +1200,25 @@ impl HostedRuntime for DaytonaRuntime {
 
     async fn stream_hosted_logs<'a>(
         &'a self,
-        _record: &'a HostedRecord,
-        _source: &'a str,
-        _tail: usize,
-        _follow: bool,
-        _interrupt: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>,
-        _on_line: LogSink<'a>,
+        record: &'a HostedRecord,
+        source: &'a str,
+        tail: usize,
+        follow: bool,
+        interrupt: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>,
+        on_line: LogSink<'a>,
     ) -> Result<repobox_runtime_hosted::logs::HostedLogOutcome> {
-        Err(StackErrorCode::HostedOperationUnsupported.error(
-            "`repobox stack logs` does not reach a Daytona sandbox in this build; the log stream ships with the session runtime",
-        ))
+        self.stream_log_source(record, source, tail, follow, interrupt, on_line)
+            .await
     }
 
     async fn exec<'a>(
         &'a self,
-        _record: &'a HostedRecord,
-        _sandbox_id: &'a str,
-        _argv: &'a [String],
-        _sink: StreamSink<'a>,
+        record: &'a HostedRecord,
+        sandbox_id: &'a str,
+        argv: &'a [String],
+        sink: StreamSink<'a>,
     ) -> Result<HostedExec> {
-        Err(StackErrorCode::HostedOperationUnsupported.error(
-            "`repobox stack exec` does not reach a Daytona sandbox in this build; remote commands ship with the session runtime",
-        ))
+        self.exec_in_sandbox(record, sandbox_id, argv, sink).await
     }
 }
 
@@ -1126,9 +1427,92 @@ mod tests {
         assert!(runtime.has_records().unwrap());
     }
 
+    /// The refusal both posture checks raise, so they cannot drift apart.
+    ///
+    /// The locked one in `launch_or_resume_locked` is the authority and the
+    /// one in `stack.rs` is a fast path that reads outside the lock; two
+    /// hand-written copies of this message would be two answers waiting to
+    /// disagree about what `--public` means.
+    #[test]
+    fn the_public_posture_refusal_names_the_sandbox_and_both_ways_out() {
+        let mut record =
+            HostedRecord::reservation_for(PROVIDER, "sb-private", Uuid::nil(), "feature/daytona");
+        record.sandbox_id = Some("sb-private".to_owned());
+        let error = public_over_private_sandbox(&record);
+        assert_eq!(error.code, "hosted_operation_unsupported");
+        assert_eq!(error.kind.exit_code(), 2);
+        assert!(error.message.contains("sb-private"), "{}", error.message);
+        assert!(
+            error.message.contains("create-time"),
+            "the refusal must say WHY it cannot be applied: {}",
+            error.message
+        );
+        let suggestion = error.suggestion.as_deref().expect("a way out");
+        // Both routes, and what the destructive one costs.
+        assert!(suggestion.contains("without `--public`"), "{suggestion}");
+        assert!(suggestion.contains("stack down --delete"), "{suggestion}");
+        assert!(suggestion.contains("discards"), "{suggestion}");
+    }
+
     #[test]
     fn bounded_reason_collapses_whitespace_and_caps_the_tail() {
         assert_eq!(bounded_reason("a\n  b\tc"), "a b c");
         assert!(bounded_reason(&"x".repeat(400)).ends_with('…'));
+    }
+
+    /// The axis is only read for a sandbox the control plane calls alive,
+    /// because that is the only case where the two answers can disagree — and
+    /// it is the one that matters: nginx binds last, so between "sandbox
+    /// running" and "supervisor running" lies every boot that leaves `:8080`
+    /// at 502 forever.
+    #[test]
+    fn a_running_sandbox_reports_its_supervisor_and_a_dead_one_reports_itself() {
+        let poll = |state: &str, supervisor: serde_json::Value| {
+            let mut data = serde_json::json!({ "repobox_state": state });
+            if !supervisor.is_null() {
+                data["supervisor"] = supervisor;
+            }
+            liveness_from_poll(&data)
+        };
+
+        assert_eq!(
+            poll(
+                "running",
+                serde_json::json!({"status": "exited", "exit_code": 1})
+            ),
+            Liveness::SupervisorExited { exit_code: Some(1) }
+        );
+        assert_eq!(
+            poll(
+                "running",
+                serde_json::json!({"status": "running", "exit_code": null})
+            ),
+            Liveness::Running
+        );
+        // No session was recorded, so there is no axis to read. That is not a
+        // death; the launch simply never started a supervisor.
+        assert_eq!(
+            poll("running", serde_json::json!({"status": "not_started"})),
+            Liveness::Running
+        );
+        assert_eq!(poll("running", serde_json::Value::Null), Liveness::Running);
+        // A failure to READ is never a death. The mirror of the bug the axis
+        // exists to fix would be abandoning a healthy boot on one bad poll.
+        assert_eq!(
+            poll(
+                "running",
+                serde_json::json!({"status": "unknown", "reason": "Timeout"})
+            ),
+            Liveness::Running
+        );
+        // A stopped sandbox is the sandbox axis, and it wins: there is no
+        // supervisor to have an opinion about.
+        assert_eq!(
+            poll(
+                "stopped",
+                serde_json::json!({"status": "exited", "exit_code": 0})
+            ),
+            Liveness::Exited { exit_code: None }
+        );
     }
 }

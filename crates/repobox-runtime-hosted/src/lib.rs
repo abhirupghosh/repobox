@@ -11,6 +11,7 @@
 //! What stays with a provider: its runtime type, its sidecar script and verb
 //! semantics, its image or snapshot build, and the wording of its own refusals.
 
+pub mod bundle;
 pub mod ignore;
 pub mod lock;
 pub mod logs;
@@ -19,6 +20,7 @@ pub mod ready;
 pub mod reap;
 pub mod record;
 pub mod redact;
+pub mod roots;
 pub mod runtime;
 pub mod secrets;
 pub mod selection;
