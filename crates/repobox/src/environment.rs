@@ -68,7 +68,7 @@ trap - EXIT HUP INT TERM
 exit "$status"
 "#;
 
-fn interruption_error(error: &RepoboxError) -> bool {
+pub(crate) fn interruption_error(error: &RepoboxError) -> bool {
     matches!(
         error.code.as_str(),
         "operation_interrupted" | "operation_interrupted_cleanup_incomplete"
