@@ -17,6 +17,7 @@
 //! (PR6), start the supervisor or gate readiness (PR7), exec (PR8), publish a
 //! preview URL (PR9) or build a snapshot (PR10).
 
+pub mod dump;
 pub mod lifecycle;
 pub mod quota;
 pub mod sidecar;
@@ -41,6 +42,7 @@ use repobox_runtime_hosted::runtime::{
 };
 use repobox_runtime_hosted::sidecar::StreamSink;
 
+pub use dump::{DumpFetched, R2_ENV_NAMES, fetch_dump};
 pub use lifecycle::{SandboxPhase, SupervisorStatus, looks_absent};
 pub use quota::{CapSource, QuotaVerdict, SandboxShape, judge as judge_quota};
 pub use sidecar::API_KEY_ENV;

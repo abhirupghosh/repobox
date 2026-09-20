@@ -45,7 +45,12 @@ pub const DAYTONA_SIDECAR: SidecarSpec = SidecarSpec {
     path_env: SIDECAR_PATH_ENV,
     timeout_env: SIDECAR_TIMEOUT_ENV,
     exec_timeout_env: EXEC_TIMEOUT_ENV,
-    package: "daytona",
+    // Two distributions, comma-separated in the single `--with` value `uv`
+    // accepts: `daytona` drives the control plane and `boto3` is the object
+    // client `dump_fetch` reads R2 with. Unpinned, like `daytona` beside it —
+    // the pin that matters for a sandbox is the snapshot tag, and pinning one
+    // of the two here while the other floats would be a pin nobody maintains.
+    package: "daytona,boto3",
     python_version: "3.12",
     script_file_name: "daytona_sidecar.py",
     script_stem: "daytona_sidecar",
@@ -113,7 +118,11 @@ mod tests {
                 "{name} must name Daytona, not a shared or Modal variable"
             );
         }
-        assert_eq!(DAYTONA_SIDECAR.package, "daytona");
+        assert_eq!(
+            DAYTONA_SIDECAR.package, "daytona,boto3",
+            "`dump_fetch` needs an object client, and `uv run --with` takes the \
+             two distributions as one comma-separated value"
+        );
         assert_eq!(DAYTONA_SIDECAR.script_file_name, "daytona_sidecar.py");
     }
 

@@ -19,8 +19,10 @@ against the live API on 2026-09-19:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shlex
 
 
 def _log(entry) -> None:
@@ -52,7 +54,7 @@ def _exec_response(command):
         # MEASURED shape: `exit_code` falls back to
         # `additional_properties["code"]` and can end up None. It must never be
         # read as zero.
-        return _ExecuteResponse(None, "")
+        return _ExecResponse(None, "")
     cursor_path = os.environ.get("DAYTONA_FAKE_EXEC_CURSOR")
     index = 0
     if cursor_path:
@@ -76,8 +78,8 @@ def _exec_response(command):
         # A failing apply prints its git diagnosis and no marker line, which is
         # what makes "the host must not read a head from a failed apply"
         # testable.
-        return _ExecuteResponse(code, "fatal: Repository lacks these prerequisite commits\n")
-    return _ExecuteResponse(code, f"Cloning into 'x'...\n{marker} repo {head} {mode}\n")
+        return _ExecResponse(code, "fatal: Repository lacks these prerequisite commits\n")
+    return _ExecResponse(code, f"Cloning into 'x'...\n{marker} repo {head} {mode}\n")
 
 
 class DaytonaError(Exception):
@@ -144,16 +146,34 @@ class _PreviewLink:
         self.token = os.environ.get("DAYTONA_FAKE_TOKEN", "tok-rotating")
 
 
+# What the sandbox's disk holds, as `{remote path: (sha256, size)}`. An
+# in-memory filesystem rather than a bare call log, because `dump_fetch` proves
+# its upload by hashing the file **in the sandbox** and a fake that only
+# recorded the call would let a truncated upload pass the very check that
+# exists to catch one.
+_SANDBOX_FILES: dict = {}
+
+
 class _Fs:
     def upload_file(self, local, remote, timeout=30 * 60):
-        # The size is recorded because the streaming overload takes a PATH, and
-        # a test that only saw the destination could not tell an upload of the
-        # bundle from an upload of an empty file.
-        try:
-            size = os.path.getsize(local)
-        except (OSError, TypeError):
-            size = None
-        _log(["upload", str(local), str(remote), size, timeout])
+        assert timeout is not None, "an unbounded upload can outlive the launch"
+        with open(local, "rb") as handle:
+            body = handle.read()
+        # DAYTONA_FAKE_UPLOAD_TRUNCATE drops the tail of every upload, which is
+        # the silent partial that restores cleanly and passes the RLS gate.
+        drop = int(os.environ.get("DAYTONA_FAKE_UPLOAD_TRUNCATE", "0"))
+        if drop:
+            body = body[:-drop] if drop < len(body) else b""
+        _SANDBOX_FILES[str(remote)] = (
+            hashlib.sha256(body).hexdigest(),
+            len(body),
+        )
+        # Both paths and the UPLOADED length. The local path, because the
+        # streaming overload takes one and a log that showed only the
+        # destination could not tell a bundle from an empty file. The length as
+        # it arrived rather than as it was on disk, because a truncated upload
+        # is the failure the dump fetch hashes in-sandbox to catch.
+        _log(["upload", str(local), str(remote), len(body), timeout])
 
     def set_file_permissions(self, path, mode=None, owner=None, group=None):
         _log(["set_file_permissions", str(path), mode, owner, group])
@@ -164,7 +184,7 @@ class _SessionCommand:
         self.exit_code = exit_code
 
 
-class _ExecuteResponse:
+class _ExecResponse:
     # `process.exec` interleaves stdout and stderr into ONE `result` string with
     # no separator; only sessions demultiplex. The fake carries the same shape
     # so a caller that reached for `.stdout` fails here rather than in
@@ -178,6 +198,14 @@ class _Process:
     def exec(self, command, cwd=None, env=None, timeout=None):
         assert timeout is not None, "server default is 10s; always pass timeout"
         _log(["exec", command, cwd, timeout])
+        if command.startswith("sha256sum "):
+            # `sha256sum <p> && stat -c %s <p>` answered off the in-memory
+            # filesystem, so the host's verification is a real comparison.
+            path = shlex.split(command)[1]
+            known = _SANDBOX_FILES.get(path)
+            if known is None:
+                return _ExecResponse(1, f"sha256sum: {path}: No such file")
+            return _ExecResponse(0, f"{known[0]}  {path}\n{known[1]}\n")
         return _exec_response(command)
 
     def create_session(self, sid):
