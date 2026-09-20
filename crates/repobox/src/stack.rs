@@ -1069,12 +1069,119 @@ fn daytona_runtime(context: &WorkspaceContext, environment: &str) -> DaytonaRunt
     )
 }
 
+/// The Daytona record `stack sync` writes into, with its path.
+///
+/// Its own reader rather than `hosted_record_for`, because a sync must write
+/// the record back and that needs the path the record was read from. Naming a
+/// provider here is deliberate and is not a dispatch-on-argv: only Daytona has
+/// a sandbox whose filesystem survives to be re-synced.
+fn daytona_sync_target(
+    context: &WorkspaceContext,
+    environment: &str,
+) -> Result<(PathBuf, HostedRecord)> {
+    let mut records = repobox_runtime_hosted::record::list_hosted_records(
+        &context.paths,
+        repobox_runtime_daytona::PROVIDER,
+        context.config.workspace.id,
+        environment,
+    )?
+    .into_iter()
+    .filter(|(_, _, record)| hosted_record_proves_a_sandbox(record))
+    .collect::<Vec<_>>();
+    records.sort_by_key(|(_, _, record)| std::cmp::Reverse(record.launched_at));
+    records
+        .into_iter()
+        .next()
+        .map(|(_, path, record)| (path, record))
+        .ok_or_else(|| {
+            StackErrorCode::StackNotRunning.error(format!(
+                "no Daytona sandbox is recorded for `{environment}` on this machine, so there is nothing to sync into"
+            ))
+        })
+}
+
+/// Refuse a `--runtime` that is not the one the record names.
+///
+/// Refused rather than ignored, and refused rather than used to *choose*: a
+/// write verb dispatches on the record's own provider, so an argument naming a
+/// different runtime is a statement about this sandbox that is wrong, and
+/// accepting it silently would report a Modal sandbox as synced.
+fn refuse_sync_under_another_runtime(
+    requested: Option<RuntimeSelector>,
+    record: &HostedRecord,
+) -> Result<()> {
+    if record.provider != repobox_runtime_daytona::PROVIDER {
+        return Err(StackErrorCode::HostedOperationUnsupported.error(format!(
+            "`repobox stack sync` re-stages the host worktrees into a sandbox whose filesystem persists; the launch recorded for this environment is a `{provider}` one, which bakes its checkout into an image instead",
+            provider = record.provider
+        )));
+    }
+    match requested {
+        None | Some(RuntimeSelector::Daytona) => Ok(()),
+        Some(other) => Err(StackErrorCode::HostedOperationUnsupported.error(format!(
+            "`--runtime {other}` was named but this environment's launch record is a `{provider}` one; `repobox stack sync` dispatches on the record and never launches a second sandbox",
+            other = other.as_str(),
+            provider = record.provider
+        ))),
+    }
+}
+
+/// Run the sync, streaming each plan and each apply as it happens.
+///
+/// The events go out through this one closure so `hosted_sync_plan` reaches an
+/// agent *before* the upload it describes rather than after it: on a first
+/// boot that is a 46 MiB wait, and a progress line that arrives at the end is
+/// not progress.
+async fn hosted_daytona_sync(
+    output: &Output,
+    runtime: &DaytonaRuntime,
+    record: &mut HostedRecord,
+    record_path: &Path,
+    roots: &HostedRoots,
+    dry_run: bool,
+) -> Result<repobox_runtime_daytona::sync::SyncReport> {
+    let mut emit = |event: &str, value: serde_json::Value| output.stream(event, &value);
+    runtime
+        .sync_worktrees(record, record_path, roots, dry_run, &mut emit)
+        .await
+}
+
+/// The one object both `stack up` and `stack sync` report the sync with.
+fn sync_summary(
+    report: &repobox_runtime_daytona::sync::SyncReport,
+    dry_run: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "dry_run": dry_run,
+        "applied": report
+            .applied
+            .iter()
+            .map(|repo| serde_json::json!({
+                "repo": repo.name,
+                "head": repo.head,
+                "mode": repo.mode,
+                "shape": repobox_runtime_daytona::sync::shape_token(repo.shape),
+                "bytes": repo.bytes,
+                "elapsed_ms": repo.elapsed_ms,
+                "retried_standalone": repo.retried_standalone,
+            }))
+            .collect::<Vec<_>>(),
+        "unchanged": report.unchanged,
+        "npmrc_uploaded": report.npmrc_uploaded,
+    })
+}
+
 /// Create the worktree's Daytona sandbox, or resume the one it already has.
 ///
-/// This stops at "sandbox started, record written". It deliberately does not
-/// sync the worktree, start the supervisor, or gate readiness — those are the
-/// next increments — so the mutation says plainly that nothing is serving yet
-/// rather than letting an agent read a started sandbox as a running stack.
+/// This stops at "sandbox started, worktrees staged, record written". It
+/// deliberately does not start the supervisor or gate readiness — those are
+/// the next increments — so the mutation says plainly that nothing is serving
+/// yet rather than letting an agent read a started sandbox as a running stack.
+///
+/// The sync runs before that warning and not after it, and its failure fails
+/// the launch. A launch that reported success while the sandbox still held
+/// last week's checkout would be worse than one that failed: the preview
+/// hostname answers either way, and only the sha says which.
 ///
 /// No secret bundle is materialized. Nothing inside the sandbox is started, so
 /// there is nothing to consume one, and reading every declared path out of the
@@ -1120,12 +1227,27 @@ async fn launch_hosted_daytona(
             &serde_json::json!({ "port": port, "host": host }),
         )?;
     }
+    // The sync runs here, immediately after the sandbox is running and before
+    // anything claims a stack exists. A launch that reported success and left
+    // the sandbox holding last week's checkout is worse than one that failed:
+    // the preview hostname answers either way, and only the sha says which.
+    let mut record = launch.record.clone();
+    let sync = hosted_daytona_sync(
+        output,
+        &runtime,
+        &mut record,
+        &launch.record_path,
+        &options.roots,
+        false,
+    )
+    .await?;
+    output.stream("hosted_sync_summary", &sync_summary(&sync, false))?;
     let mut result = stack_plan(context, table, "up", Vec::new(), None);
     result.warnings.push(StackWarning {
         code: "hosted_stack_not_booted".to_owned(),
-        message: "the Daytona sandbox is started, but nothing is serving yet: this build does not sync the worktree or start the platform supervisor, so `--frontend-root`, `--harness-root`, `--data`, `--public` and `--snapshot` are recorded on `hosted_launch_options` and not yet acted on".to_owned(),
+        message: "the Daytona sandbox is started and the host worktrees are staged into it, but nothing is serving yet: this build does not start the platform supervisor, so `--data`, `--public` and `--snapshot` are recorded on `hosted_launch_options` and not yet acted on".to_owned(),
         suggestion: Some(
-            "read `repobox stack status --json` for the sandbox state; its preview hostnames are stable and will answer once a build that boots the stack runs against it".to_owned(),
+            "read `repobox stack status --json` for the sandbox state; its preview hostnames are stable and will answer once a build that boots the stack runs against it, and `repobox stack sync` re-stages the worktrees in the meantime".to_owned(),
         ),
     });
     output.stream_mutation(
@@ -11371,6 +11493,47 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 .with_suggestion("Run `repobox stack status --json` to inspect instances."))
             }
         }
+        StackCommand::Sync(args) => {
+            let environment =
+                selected_environment(repository, args.environment.environment.as_deref(), false)
+                    .await?;
+            let (record_path, mut record) = daytona_sync_target(&context, &environment)?;
+            refuse_sync_under_another_runtime(args.runtime, &record)?;
+            let runtime = daytona_runtime(&context, &environment);
+            // Polled rather than read off the record. The record is written at
+            // launch and the control plane stops a sandbox after an idle hour
+            // without telling anyone, so a sync that trusted it would upload
+            // 46 MiB at a sandbox that is archived.
+            let phase = runtime.sandbox_phase(&record).await?;
+            if phase != repobox_runtime_daytona::SandboxPhase::Running {
+                return Err(StackErrorCode::HostedSandboxStopped.error(format!(
+                    "the Daytona sandbox `{name}` is `{phase}`, so there is nothing running to sync into; its filesystem and preview hostnames are intact",
+                    name = record.sandbox_name,
+                    phase = phase.as_str(),
+                )));
+            }
+            let roots = hosted_roots(&context, None);
+            let report = hosted_daytona_sync(
+                output,
+                &runtime,
+                &mut record,
+                &record_path,
+                &roots,
+                cli.dry_run,
+            )
+            .await?;
+            output.mutation(
+                "stack sync",
+                &sync_summary(&report, cli.dry_run),
+                if cli.dry_run {
+                    "Sync plan composed; nothing was sent into the sandbox"
+                } else {
+                    "host worktrees staged into the Daytona sandbox"
+                },
+                Some("repobox stack sync --runtime daytona".to_owned()),
+                Some("re-stage the worktrees after another round of edits".to_owned()),
+            )
+        }
         StackCommand::Restart(args) => {
             let environment =
                 selected_environment(repository, args.environment.environment.as_deref(), false)
@@ -11487,6 +11650,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 | StackCommand::Url(_)
                 | StackCommand::Exec(_)
                 | StackCommand::Logs(_)
+                | StackCommand::Sync(_)
                 | StackCommand::Restart(_) => {
                     unreachable!()
                 }

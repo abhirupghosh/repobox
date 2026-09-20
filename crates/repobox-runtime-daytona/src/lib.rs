@@ -287,6 +287,81 @@ impl DaytonaRuntime {
         Ok(launch)
     }
 
+    /// Stage every root into this record's sandbox, and persist what landed.
+    ///
+    /// The record is written **after** the sync rather than before it, and
+    /// only on success, because `synced_commits` is a claim about what the
+    /// sandbox holds. Writing it optimistically would make the next boot send
+    /// a thin bundle against a prerequisite that never arrived — recoverable,
+    /// since the sandbox refuses it and the host rebuilds standalone, but a
+    /// 46 MiB recovery for a lie the host told itself.
+    ///
+    /// A `--dry-run` sync writes nothing at all: it made no sidecar call, so
+    /// there is nothing it could honestly record.
+    pub async fn sync_worktrees(
+        &self,
+        record: &mut HostedRecord,
+        record_path: &Path,
+        roots: &repobox_runtime_hosted::roots::HostedRoots,
+        dry_run: bool,
+        sink: sync::SyncSink<'_>,
+    ) -> Result<sync::SyncReport> {
+        Self::require_api_key()?;
+        let sandbox_id = sandbox_id_of(record).ok_or_else(|| {
+            StackErrorCode::HostedSandboxAbsent.error(format!(
+                "the launch record for `{}` names no sandbox id, so there is nothing to sync into",
+                record.sandbox_name
+            ))
+        })?;
+        let report = sync::sync_worktrees(
+            sync::SyncRequest {
+                sandbox_id: &sandbox_id,
+                roots,
+                paths: &self.paths,
+                synced_commits: &record.synced_commits,
+                dry_run,
+            },
+            &sync::SidecarTransport,
+            sink,
+        )
+        .await?;
+        if !dry_run {
+            record.synced_commits = report.synced_commits.clone();
+            write_hosted_record(record_path, record)?;
+        }
+        Ok(report)
+    }
+
+    /// The phase the control plane reports for this record's sandbox.
+    ///
+    /// A verb that is about to *write* into a sandbox has to know it is
+    /// running, and a record cannot answer that: it is written at launch and
+    /// the control plane stops a sandbox after an idle hour without telling
+    /// anyone. An unrecognised token is refused rather than assumed, because
+    /// inventing `running` here is how a sync reports success against a
+    /// sandbox that is archived.
+    pub async fn sandbox_phase(&self, record: &HostedRecord) -> Result<SandboxPhase> {
+        let sandbox_id = sandbox_id_of(record).ok_or_else(|| {
+            StackErrorCode::HostedSandboxAbsent.error(format!(
+                "the launch record for `{}` names no sandbox id",
+                record.sandbox_name
+            ))
+        })?;
+        let response = self
+            .invoke("poll", &serde_json::json!({ "sandbox_id": sandbox_id }))
+            .await?;
+        sidecar::payload(&response)
+            .get("repobox_state")
+            .and_then(serde_json::Value::as_str)
+            .and_then(SandboxPhase::from_token)
+            .ok_or_else(|| {
+                StackErrorCode::HostedSidecarFailed.error(format!(
+                    "Daytona reported a state this build has no arm for while polling sandbox `{}`; nothing was concluded about it",
+                    record.sandbox_name
+                ))
+            })
+    }
+
     /// Whether this checkout holds a hosted launch lock at all.
     pub fn checkout_lock_held(&self) -> bool {
         CheckoutLock::is_held(&self.paths, &self.checkout)
