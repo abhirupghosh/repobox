@@ -271,7 +271,14 @@ def result(data: dict) -> None:
 
 
 def verb_reserve(request: dict) -> None:
-    """Compose the label set `create` stamps and a later launch finds by. No network."""
+    """Compose the label set `create` stamps and a later launch finds by. No network.
+
+    `launch_id` is in the set because it is the only label that identifies ONE
+    launch. The other three are shared by every sandbox this host ever made for
+    this workspace and environment, so a recovery keyed on them would match a
+    live sandbox belonging to a different launch — and the thing `recover` is
+    reached for is deciding whether to adopt a sandbox id into a record.
+    """
     result(
         {
             "reserved": True,
@@ -280,6 +287,7 @@ def verb_reserve(request: dict) -> None:
                 "workspace_id": str(request.get("workspace_id") or ""),
                 "environment": str(request.get("environment") or ""),
                 "host_id": str(request.get("host_id") or ""),
+                "launch_id": str(request.get("launch_id") or ""),
             },
         }
     )
@@ -456,6 +464,78 @@ def verb_delete(daytona, request: dict) -> None:
             # Only a bounded `wait=True` call has watched the sandbox leave.
             "observed_absent": wait,
             "already_gone": False,
+        }
+    )
+
+
+def verb_recover(daytona, request: dict) -> None:
+    """Find the sandbox an ambiguous `create` may have made, by its launch label.
+
+    The gap this closes: `create` can fail after the control plane has already
+    made the sandbox — a timeout, a dropped response, a sidecar killed between
+    the call and the answer. The launcher keeps the reservation record for that
+    case, but a reservation carries no `sandbox_id`, so the handle it keeps
+    cannot reach the sandbox. With `auto_delete_interval` disabled, that sandbox
+    is retained and billing and findable only in the dashboard.
+
+    Two rules, both of them the same rule the delete verb obeys.
+
+    **The listing is drained inside the `try`.** `Daytona.list()` is a
+    generator: iterating it outside the guard turns a mid-iteration 502 into
+    "the launch_id was not present", which is a failure to look wearing the
+    costume of an observed absence. A raise anywhere in the walk reports
+    `looked: false` and finds nothing.
+
+    **`found: false` never means "no sandbox exists" unless `looked` is true.**
+    The launcher may only adopt an id from a `found` answer, and may never
+    conclude anything at all from a `looked: false` one.
+    """
+    launch_id = str(request.get("launch_id") or "").strip()
+    if not launch_id:
+        fail("recover requires the launch_id its reservation was labelled with")
+    try:
+        candidates = [
+            sandbox
+            for sandbox in daytona.list()
+            if str(getattr(sandbox, "labels", {}).get("launch_id", "")) == launch_id
+        ]
+    except BaseException as exc:  # noqa: BLE001 - a failure to look is an answer
+        result(
+            {
+                "looked": False,
+                "found": False,
+                "launch_id": launch_id,
+                "note": f"the sandbox listing could not be read: {type(exc).__name__}",
+            }
+        )
+        return
+    if not candidates:
+        result({"looked": True, "found": False, "launch_id": launch_id})
+        return
+    # One launch labels one sandbox. More than one means something outside
+    # repobox reused the label, and adopting an arbitrary member of that set
+    # into a record would point `stack down --delete` at a sandbox this launch
+    # did not make. Report the ambiguity instead of resolving it.
+    if len(candidates) > 1:
+        result(
+            {
+                "looked": True,
+                "found": False,
+                "launch_id": launch_id,
+                "note": f"{len(candidates)} sandboxes carry this launch label; none adopted",
+            }
+        )
+        return
+    sandbox = candidates[0]
+    result(
+        {
+            "looked": True,
+            "found": True,
+            "launch_id": launch_id,
+            "sandbox_id": str(sandbox.id),
+            "sandbox_name": str(getattr(sandbox, "name", "") or sandbox.id),
+            "state": state_token(sandbox.state),
+            "repobox_state": repobox_state(sandbox.state),
         }
     )
 
@@ -648,6 +728,7 @@ VERBS = {
     "stop": verb_stop,
     "delete": verb_delete,
     "poll": verb_poll,
+    "recover": verb_recover,
     "snapshot_resolve": verb_snapshot_resolve,
     "activity": verb_activity,
     "quota": verb_quota,

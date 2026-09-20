@@ -135,8 +135,9 @@ class _Process:
 
 
 class Sandbox:
-    def __init__(self, sandbox_id, name=None, state=None, env=None):
+    def __init__(self, sandbox_id, name=None, state=None, env=None, labels=None):
         self.id = sandbox_id
+        self.labels = labels or {}
         self.name = name or sandbox_id
         self.state = state or os.environ.get("DAYTONA_FAKE_STATE", SandboxState.STARTED)
         self.error_reason = os.environ.get("DAYTONA_FAKE_ERROR_REASON") or None
@@ -239,11 +240,19 @@ class Daytona:
         _log(["create", kwargs])
         if os.environ.get("DAYTONA_FAKE_CREATE_FAIL") == "1":
             raise DaytonaError("quota", status_code=400)
+        # The labels the create was given are stamped on the sandbox, which is
+        # what makes `recover` testable at all: a recovery that cannot find what
+        # a create made is the bug, not the test.
+        assert kwargs.get("labels", {}).get("launch_id"), (
+            "every create must carry a launch_id label; it is the only label "
+            "that identifies ONE launch, and recovery is keyed on it"
+        )
         return Sandbox(
             os.environ.get("DAYTONA_FAKE_SANDBOX_ID", "sb-fake"),
             name=kwargs.get("name"),
             state=os.environ.get("DAYTONA_FAKE_STATE", SandboxState.STARTED),
             env=kwargs.get("env_vars") or {},
+            labels=kwargs.get("labels") or {},
         )
 
     def get(self, sandbox_id):
@@ -265,7 +274,13 @@ class Daytona:
             for entry in os.environ.get("DAYTONA_FAKE_SANDBOXES", "").split(",")
             if entry
         ]
-        for index, sandbox_id in enumerate(ids):
+        for index, entry in enumerate(ids):
             if fail_at is not None and index == fail_at:
                 raise DaytonaError("upstream", status_code=502)
-            yield Sandbox(sandbox_id)
+            # `id` or `id=launch_id`, so a listing can carry the one label
+            # recovery is keyed on without a second environment variable.
+            sandbox_id, _, launch_id = entry.partition("=")
+            yield Sandbox(
+                sandbox_id,
+                labels={"launch_id": launch_id} if launch_id else {},
+            )

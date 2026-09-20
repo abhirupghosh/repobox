@@ -22,7 +22,7 @@ pub mod quota;
 pub mod sidecar;
 pub mod snapshot;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use repobox_core::Result;
@@ -380,6 +380,59 @@ impl DaytonaRuntime {
         self.create_sandbox(preflight, lock).await
     }
 
+    /// After an ambiguous `create`, ask whether a sandbox carrying this
+    /// launch's label exists, and adopt its id into the kept record.
+    ///
+    /// Best effort, and deliberately silent: this runs while an error is
+    /// already on its way to the caller, and that error is the one worth
+    /// reporting. A recovery that itself fails must not replace it — the caller
+    /// would then be told about a listing instead of about the create that
+    /// failed.
+    ///
+    /// It adopts an id on exactly one answer: the sidecar drained the listing
+    /// and found **one** sandbox carrying this `launch_id`. A listing that
+    /// could not be read reports `looked: false` and adopts nothing, because a
+    /// failure to look is not an observed absence — and its mirror here, a
+    /// failure to look is not an observed *presence* either. More than one
+    /// match adopts nothing too: pointing `stack down --delete` at an
+    /// arbitrary member of that set would delete a sandbox this launch did not
+    /// make.
+    async fn adopt_orphaned_sandbox(
+        &self,
+        path: &Path,
+        record: &mut HostedRecord,
+        launch_id: &str,
+    ) {
+        let Ok(response) = self
+            .invoke("recover", &serde_json::json!({ "launch_id": launch_id }))
+            .await
+        else {
+            return;
+        };
+        let data = sidecar::payload(&response);
+        if data.get("found").and_then(serde_json::Value::as_bool) != Some(true) {
+            return;
+        }
+        let Some(sandbox_id) = data
+            .get("sandbox_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        record.sandbox_id = Some(sandbox_id.to_owned());
+        if let Some(name) = data
+            .get("sandbox_name")
+            .and_then(serde_json::Value::as_str)
+            .filter(|name| !name.is_empty())
+        {
+            name.clone_into(&mut record.sandbox_name);
+        }
+        // A write that fails leaves the record as it was, which is the state
+        // this function was called in. Nothing to report and nothing to undo.
+        let _ = write_hosted_record(path, record);
+    }
+
     /// The record whose sandbox `stack up` resumes, if this environment has one.
     ///
     /// A record with a `delete_requested` sandbox is deliberately **not**
@@ -493,13 +546,22 @@ impl DaytonaRuntime {
             // a timeout, a dropped response or a sidecar that died after the
             // SDK call can all report an error over a sandbox the control plane
             // already made. Daytona sharpens that: `auto_delete_interval` is
-            // disabled and nothing looks sandboxes up by label in production, so
-            // deleting the only local handle leaves a sandbox that is retained,
-            // billing, and findable only in the dashboard. Compare `reserve`
-            // above, whose error branch does delete the record — `reserve`
-            // composes a label set and makes no network call at all, so an
-            // error there proves no sandbox exists.
-            Err(error) => return Err(error),
+            // disabled, so deleting the only local handle leaves a sandbox that
+            // is retained, billing, and findable only in the dashboard. Compare
+            // `reserve` above, whose error branch does delete the record —
+            // `reserve` composes a label set and makes no network call at all,
+            // so an error there proves no sandbox exists.
+            //
+            // But a kept reservation carries no `sandbox_id`, so on its own it
+            // is a handle that reaches nothing. One best-effort lookup by the
+            // launch label closes that: if the create did make a sandbox, the
+            // id is stamped into the record before the original error is
+            // returned, and `stack down --delete` can reach it.
+            Err(error) => {
+                self.adopt_orphaned_sandbox(&path, &mut record, &launch_id)
+                    .await;
+                return Err(error);
+            }
         };
         let data = sidecar::payload(&created);
         let Some(sandbox_id) = data
