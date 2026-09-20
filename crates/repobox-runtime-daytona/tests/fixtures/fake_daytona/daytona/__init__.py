@@ -384,6 +384,11 @@ class _Process:
         # FOUR arguments, not three: calling this with one handler raises on the
         # real SDK, and it is a coroutine even on the synchronous client.
         _log(["get_session_command_logs_async", sid, cmd_id])
+        if os.environ.get("DAYTONA_FAKE_LOGS_BREAK") == "1":
+            # The stream dies mid-command. For `exec` this is the only way
+            # output can be lost now that it streams, and losing it silently
+            # is what `output_truncated` exists to prevent.
+            raise DaytonaError("log stream broke", status_code=502)
         out, err = self._sessions.get(sid, {}).get(cmd_id, ([], []))
         for line in out:
             if sid not in self._sessions:
