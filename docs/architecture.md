@@ -165,6 +165,17 @@ Modal hosted stacks (`repobox stack up --hosted modal`) are specified by
 is the binding decision for crate `repobox-runtime-modal`; this section remains
 the trait-level seam.
 
+**Daytona is the default hosted runtime** ([ADR 0002](decisions/0002-runtime-daytona.md)),
+selected by `repobox stack up --runtime daytona`, and **Modal is retained** behind
+`--runtime modal` with `--hosted modal` kept as a deprecated alias. A Daytona sandbox is
+long-lived per worktree and private by default; operational procedures are in
+[docs/runbooks/](runbooks/).
+
+A platform stack is three checkouts, and the sandbox layout mirrors them one for one:
+`/workspace/platform`, `/workspace/neura-frontend` and `/workspace/neura-harness`.
+Each is a real git clone, restored in-sandbox from a bundle of the local worktree, so the
+host's three roots and the sandbox's three trees stay the same three things.
+
 Core's object-safe `RuntimeDriver` is the extension point for later E2B, Modal, or similar
 execution. Every driver exposes a stable instance identity, and orchestration may address runtime
 adapters as `Box<dyn RuntimeDriver>` without importing their concrete types. The core boundary stays
