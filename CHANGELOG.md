@@ -39,6 +39,13 @@ All notable changes to Repobox will be documented here.
   `reason=` the supervisor's script printed and a suggestion that does not send
   an agent to tear down a sandbox that is still running.
 
+  `all` means every service *this boot started*: a composition that leaves one
+  off — the temporal worker is off in preprod-live — is reported as skipped
+  rather than aborting the run, while naming that service directly is still a
+  refusal. And a restart is not zero-downtime: the frontend's previous build is
+  renamed aside so a failed rebuild restores it, but while the build runs the
+  served app is inconsistent.
+
 ### Removed
 
 - **The dev-login path is gone from every hosted surface.** Password sign-in
