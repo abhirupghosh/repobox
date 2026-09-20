@@ -4,6 +4,26 @@ All notable changes to Repobox will be documented here.
 
 ## Unreleased
 
+## [0.4.0] - 2026-09-20
+
+The hosted Daytona release. v0.3.1 could run an application stack on Modal,
+where the checkout is an image layer; this cut adds a second hosted runtime
+where the checkout is *synced* into a long-lived sandbox, and with it the
+`--runtime <local|modal|daytona>` grammar that ADR 0001 §14 named as the
+long-term replacement for its own expedient `--hosted modal` token. One command
+— `repobox stack up --runtime daytona --data clone --local postgres
+--frontend-root PATH --harness-root PATH` — creates or resumes a sandbox,
+stages three host worktrees into it as real git clones, restores a published
+preprod dump behind the RLS parity gate, boots the certified supervisor, and
+does not exit 0 until a three-leg readiness gate has proved the stack is
+serving. `stack sync` re-sends only what changed, `stack restart` and
+`stack sync --restart` make an edit live without discarding the warm database,
+and `stack exec`, `stack logs`, signed preview URLs and a noVNC desktop sit on
+top. The dev-login path is gone from every hosted surface. Ships #271, #272,
+#273, #274, #275, #278, #280, #282, #283, #285, #287, #288, #289, #295, #297,
+#302 and #303; the numbers cited inside the entries below are the issues those
+pull requests closed.
+
 ### Added
 
 - **`stack restart [frontend|api|worker|all]` and `stack sync --restart`, on
@@ -63,6 +83,81 @@ All notable changes to Repobox will be documented here.
   refusal. And a restart is not zero-downtime: the frontend's previous build is
   renamed aside so a failed rebuild restores it, but while the build runs the
   served app is inconsistent.
+
+- **`stack up --runtime daytona` brings the whole stack up in one command.**
+  `--runtime daytona` used to create a sandbox and stop there, warning
+  `hosted_stack_not_booted`. It now stages three host worktrees into the
+  sandbox as real git clones, installs `axon-harness` from the staged harness
+  worktree instead of its pinned tag, optionally restores a published preprod
+  dump behind the RLS parity gate, boots the certified supervisor in a session
+  repobox owns, and does not exit 0 until a three-leg readiness gate has proved
+  the stack is serving. Measured live: 120 s cold seed, 80 s warm resume, 142 s
+  cold clone, the last restoring 69 organizations and 4 588 work items.
+
+  The three-root grammar is explicit and nothing is discovered for the harness:
+  `--frontend-root`, `--harness-root`, `--data seed|clone`, `--snapshot NAME`,
+  and the create-time, irreversible `--public`. All of them are Daytona-only,
+  and any other runtime refuses them with `hosted_operation_unsupported`
+  (exit 2) rather than accepting and ignoring them. Without `--harness-root`
+  the sandbox installs the pinned tag, which is a different stack rather than a
+  defaulted one.
+
+  The sync runs on every launch and has its own `stack sync` verb. It snapshots
+  a dirty worktree without disturbing it — temp index, temp object directory,
+  scratch git dir, with six invariants proven byte-identical afterwards — and
+  sends a standalone bundle the first time and a thin one after that, resolved
+  against `synced_commits`, which records what the sandbox reported rather than
+  what the host expected to send. A cold sync sent 25.1 + 22.0 + 1.5 MB; the
+  warm resync sent 403 + 363 bytes.
+
+  `--data clone` resolves the published dump, verifies its sha256 against the
+  manifest on the host, uploads it, and re-verifies it inside the sandbox; the
+  bucket-scoped R2 credential never enters the sandbox. Preview URLs are
+  private by default and signed one port at a time — the preview token is
+  sandbox-wide and authenticates the web terminal and the toolbox API, so it is
+  never emitted and the record has no field for it — with `--public` the only
+  way to a bare host, chosen at create time. `stack exec` and `stack logs` run
+  over sessions, and a noVNC desktop comes up over `computer_use` after the
+  gate is satisfied, with its port probed rather than assumed and never signed
+  when nothing is listening. The boot refuses a supervisor that does not carry
+  `# repobox-start-contract: 2` with `hosted_start_script_incompatible`, and
+  the supervisor's environment reaches it as a mode-0600 file that is sourced
+  and deleted in the same command rather than as a command string the toolbox
+  stores. (#297)
+
+- **A second hosted runtime, and the `--runtime` grammar that makes room for
+  it.** `repobox stack up --runtime <local|modal|daytona>` replaces the
+  expedient `--hosted modal` token that ADR 0001 §14 named as temporary.
+  `--hosted modal` remains a deprecated alias of byte-identical behaviour and
+  emits one `hosted_runtime_alias_deprecated` diagnostic on stderr per
+  invocation; `workspace-config-v1` gains an additive `runtime.default`; and
+  resolution is argv, then the manifest, then `local`, so a bare `stack up` in
+  a checkout that configures nothing never reaches for a cloud. Two argv
+  spellings naming different runtimes is `hosted_runtime_conflict` (exit 2),
+  never resolved by precedence. The read verbs — `status`, `url`, `logs`,
+  `down` — take no `--runtime` at all: they dispatch on the provider their
+  launch record names.
+
+  Underneath, the provider-neutral half of `repobox-runtime-modal` moves into a
+  new `repobox-runtime-hosted` crate — records, the checkout lock, the TTL reap
+  policy, readiness and liveness, the secret allowlist and bundle, the
+  two-layer redactor, the sidecar transport, the supervisor contract, the
+  log-source table — and the new `repobox-runtime-daytona` is built on it
+  behind an object-safe `HostedRuntime` trait. Record discovery walks
+  `hosted/<provider>/` for every directory present rather than a fixed list.
+
+  Daytona's own rules ship with it. `stack down` **stops** the sandbox and
+  keeps the record, the inversion of Modal's behaviour, because the preview
+  hostname is compiled into the frontend bundle; `stack down --delete` routes
+  on the provider the record named. Twenty-three sandbox states collapse to six
+  phases with no `Paused` arm, because pause is unreachable for container
+  sandboxes. A `null` per-sandbox quota maximum means "not reported", never
+  "unlimited", and a refusal names the dimension, both numbers, and whether the
+  cap was reported or assumed. `PRUNE_FLOOR_DAYS` is 30 days, because
+  auto-delete is disabled and prune is the sole deletion authority. The base
+  snapshot is built from a pinned, toolchain-only Dockerfile now tracked in the
+  repository, every artifact verified against a published sha256. Decision
+  record: [ADR 0002](docs/decisions/0002-runtime-daytona.md). (#295)
 
 ### Removed
 
