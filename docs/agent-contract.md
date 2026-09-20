@@ -29,6 +29,7 @@ repobox
 │   ├── list [--remote]
 │   ├── prune --older-than DURATION [--yes]
 │   ├── logs
+│   ├── sync
 │   └── restart
 ├── auth
 │   ├── login
@@ -92,9 +93,9 @@ All help pages include concrete examples. Long prose is available through `repob
   `--runtime daytona` needs `DAYTONA_API_KEY` in the environment that runs
   repobox and is refused with `daytona_api_key_missing` without it, at parse
   time and on `--dry-run` too. In this release it creates or resumes the
-  worktree's sandbox and stops there: it does not sync the worktree or start
-  the stack inside it, and the plan says so in a `hosted_stack_not_booted`
-  warning. Its `stack down` **stops** the sandbox and keeps the launch record,
+  worktree's sandbox, stages the host worktrees into it, and stops there: it
+  does not start the stack inside it, and the plan says so in a
+  `hosted_stack_not_booted` warning. Its `stack down` **stops** the sandbox and keeps the launch record,
   because a stopped Daytona sandbox keeps its filesystem and its preview
   hostname and the next `stack up` resumes it.
 - `stack up` takes three host worktrees, not one. `--frontend-root PATH` and
@@ -117,10 +118,36 @@ All help pages include concrete examples. Long prose is available through `repob
   spelling of a cascade every hosted runtime already applies. `--public` is
   **create-time and irreversible** — the Daytona SDK has no `set_public`, so a
   sandbox is made public by deleting and recreating it, never by a later call.
-  In this release the four are parsed, validated, and reported on a
+  In this release all four are parsed, validated, and reported on a
   `hosted_launch_options` event `{frontend_root, harness_root, data, public,
-  snapshot}` before the sandbox is created; nothing acts on them yet, and the
-  launch still ends in the `hosted_stack_not_booted` warning.
+  snapshot}` before the sandbox is created. `--harness-root` now also acts: the
+  harness worktree is staged into `/workspace/neura-harness`, and its absence
+  means the pinned tag rather than a defaulted root, so nothing is uploaded for
+  it. `--data`, `--public` and `--snapshot` are still recorded and not yet acted
+  on, and the launch still ends in the `hosted_stack_not_booted` warning.
+- `stack sync` re-stages the three host worktrees into a **running** Daytona
+  sandbox, and `stack up --runtime daytona` runs the same sync itself once the
+  sandbox is running. Each root is committed to a side object store — the
+  developer's index, `HEAD`, reflog and object store are never touched — then
+  bundled, uploaded and applied in the sandbox: `git clone` on a cold
+  destination, `git fetch` plus `reset --hard` on a warm one. There is no
+  `git clean` anywhere in it, so `.venv` and `node_modules` inside the sandbox
+  survive every sync. The bundle is **incremental** when the launch record's
+  `synced_commits` names a commit the sandbox holds (~5 MiB across three
+  repositories) and **standalone** otherwise (~46 MiB); a sandbox that refuses
+  the incremental one is sent the standalone one and retried exactly once,
+  reported as `retried_standalone`. Each root emits `hosted_sync_plan`
+  `{repo, shape, bytes, commit, dirty, head, branch, prerequisite, dest, root}`
+  before its upload and `hosted_sync_applied`
+  `{repo, head, mode, elapsed_ms, shape, bytes, retried_standalone}` after its
+  apply. `synced_commits` records the commit the sandbox **reported**, not the
+  one the host expected to send, and it is written only after the apply
+  succeeded. A frontend `.npmrc` travels on a side channel after the apply,
+  because a bundle carries only committed content and `**/.npmrc` is in the
+  shared ignore list. `stack sync` refuses a stopped or archived sandbox with
+  `hosted_sandbox_stopped` and a non-Daytona launch record with
+  `hosted_operation_unsupported`; `--dry-run` reports every plan and makes no
+  call into the sandbox at all.
 - The read verbs — `stack status`, `url`, `logs`, `exec`, `down`, `restart` —
   take **no** `--runtime`. They dispatch on the launch record's own `provider`,
   because a `--runtime` on a read would let an operator assert a provider the
