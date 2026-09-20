@@ -263,6 +263,36 @@ fn a_failed_create_keeps_the_record_and_a_failed_reserve_does_not() {
     );
 }
 
+/// The second half of "create errors discard recovery": keeping the record is
+/// only a fix if the record can reach the sandbox. A reservation carries no
+/// `sandbox_id`, so the ambiguous-create path asks `recover` for one before it
+/// returns the original error.
+#[test]
+fn an_ambiguous_create_adopts_the_sandbox_id_its_launch_label_finds() {
+    let create = function_body("async fn create_sandbox");
+    assert!(
+        create.contains("self.adopt_orphaned_sandbox(&path, &mut record, &launch_id)"),
+        "the create error path asks for the id the kept record is missing"
+    );
+    let adopt = function_body("async fn adopt_orphaned_sandbox");
+    assert!(
+        adopt.contains(r#"data.get("found")"#) && adopt.contains("Some(true)"),
+        "an id is adopted only from a `found` answer; the sidecar reports a \
+         listing it could not read as `looked: false`, and a failure to look is \
+         no more an observed presence than it is an observed absence"
+    );
+    assert!(
+        adopt.contains("else {\n            return;\n        };")
+            || adopt.contains("let Ok(response)"),
+        "a recovery that itself fails returns quietly: an error is already on \
+         its way to the caller and it is the one worth reporting"
+    );
+    assert!(
+        !adopt.contains("delete_hosted_record"),
+        "recovery never deletes a record"
+    );
+}
+
 /// A resume starts a sandbox by its recorded id and never names a snapshot.
 /// Resolving one anyway made a long-lived sandbox hostage to the image it
 /// happened to be built from — snapshots deactivate after two weeks of disuse,

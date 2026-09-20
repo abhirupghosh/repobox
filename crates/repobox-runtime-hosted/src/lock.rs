@@ -759,7 +759,10 @@ mod tests {
         let live = CheckoutLock::acquire(&paths, &checkout, "feature/one").expect("acquire");
         let live_nonce = live.identity().nonce.clone();
         let mut stale = live.identity();
-        stale.nonce = "a-nonce-from-some-earlier-launch".to_owned();
+        // Derived from the live one rather than written as a literal, so the
+        // test says "some other launch's nonce" rather than naming a constant
+        // a reader has to check is different.
+        stale.nonce = format!("{live_nonce}-from-an-earlier-launch");
         live.retain();
 
         for recorded in [None, Some(&stale)] {

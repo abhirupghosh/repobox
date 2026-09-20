@@ -1,8 +1,8 @@
 //! The host-tree exclusion list, shared by every hosted provider.
 //!
-//! The Rust half of `python/ignore.py`; [`tests`] fails on drift between them
-//! the same way the secret allowlist's pair does. Modal applies it when it
-//! bakes the tree into an image; Daytona will apply it when it uploads the
+//! The Rust half of `python/ignore.py`; this module's `tests` fail on drift
+//! between them the same way the secret allowlist's pair does. Modal applies
+//! it when it bakes the tree into an image; Daytona will apply it when it uploads the
 //! tree into a running sandbox. The rule is about what must never leave this
 //! host, not about how a provider stages a checkout, so it is written once.
 

@@ -60,7 +60,8 @@ pub const CREATE_TIMEOUT_SECONDS: u64 = 2_700;
 pub const CONTROL_TIMEOUT_SECONDS: u64 = 300;
 /// A hosted `stack exec` runs a caller-supplied command — a test suite, a
 /// migration — so neither the control-plane budget nor the cold-bake budget
-/// describes it, and it gets its own [`EXEC_TIMEOUT_ENV`] override.
+/// describes it, and it gets its own override, named per provider by
+/// [`SidecarSpec::exec_timeout_env`].
 pub const EXEC_TIMEOUT_SECONDS: u64 = 3_600;
 /// The *remote* process carries the exec budget itself
 /// (`Sandbox.exec(timeout=…)`), which bounds how long a command can keep
@@ -97,12 +98,14 @@ const STREAMED_STDERR_CAPTURE_BYTES: u64 = 64 * 1024;
 /// guards every streaming verb rather than only the one whose sidecar caps.
 pub const SIDECAR_LINE_BYTES: usize = 256 * 1024;
 /// The sidecar's per-line character bound (`modal_sidecar.py`
-/// `STREAM_LINE_CHARS`). Wider than [`STREAM_LINE_MAX_CHARS`] on purpose: the
+/// `STREAM_LINE_CHARS`). Wider than [`crate::redact::STREAM_LINE_MAX_CHARS`]
+/// on purpose: the
 /// host classifies a whole line for secrets before truncating it for display,
 /// so the window the classifier sees has to be wider than the display bound.
 pub const SIDECAR_STREAM_LINE_CHARS: usize = 20_000;
 /// The classifier's window must be wider than the display bound, or
-/// [`redact_streamed_log_line`] never sees a secret name the display bound cut
+/// [`crate::redact::redact_streamed_log_line`] never sees a secret name the
+/// display bound cut
 /// off.
 const _: () = assert!(SIDECAR_STREAM_LINE_CHARS > crate::redact::STREAM_LINE_MAX_CHARS);
 /// A conforming sidecar's longest line must fit inside the raw byte cap even
@@ -345,7 +348,8 @@ impl Drop for SidecarProcessGroup {
 ///
 /// `tokio::io::Lines::next_line` grows a `String` with no cap, so one remote
 /// line — `stack exec -- cat dist/bundle.js` on a minified artifact — became
-/// one unbounded host allocation, and [`redact_streamed_log_line`]'s character
+/// one unbounded host allocation, and
+/// [`crate::redact::redact_streamed_log_line`]'s character
 /// bound only applied once that line, its `serde_json::Value`, and an owned
 /// copy were already resident. Worst for `exec`, where the output is
 /// caller-controlled and the budget is an hour, but `logs` reads the same
