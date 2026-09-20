@@ -27,7 +27,12 @@ import uuid
 # checkout and writes it beside this script in a packaged install.
 _IMPORT_ERROR = None
 try:
-    from allowlist import DENY_EXACT, SECRET_ALLOWLIST, SUPERVISOR_CONTROL
+    from allowlist import (
+        DENY_EXACT,
+        SECRET_ALLOWLIST,
+        SUPERVISOR_BOOT,
+        SUPERVISOR_CONTROL,
+    )
 except ImportError as error:  # pragma: no cover - exercised by a Rust test
     _IMPORT_ERROR = error
 
@@ -70,6 +75,7 @@ def accepted_from_dict(name: str) -> bool:
         name == "DATABASE_URL"
         or name in SECRET_ALLOWLIST
         or name in SUPERVISOR_CONTROL
+        or name in SUPERVISOR_BOOT
     )
 
 
@@ -1158,6 +1164,155 @@ UPLOAD_TIMEOUT_SECONDS = 1800
 APPLY_TIMEOUT_SECONDS = 900
 
 
+# The directory the supervisor's environment file is staged in, mode 0700 and
+# root-owned. The file inside it is deleted by the boot command itself, the
+# instant the shell has sourced it; the directory's mode is what protects it for
+# the seconds in between, because `fs.upload_file` has no mode parameter and a
+# separate `set_file_permissions` call is a second round trip after the bytes
+# have already landed.
+SUPERVISOR_ENV_DIR = "/tmp/repobox"
+
+
+def supervisor_env_file(env: dict) -> str:
+    """One `NAME=<shell-quoted>` line per variable, as a host temp file.
+
+    This is the whole reason the supervisor's environment does not travel in
+    argv. `SessionExecuteRequest` has exactly one field a caller can put
+    anything in -- `command`, a `StrictStr` -- and no `env` anywhere in the
+    toolbox wire models, so an `env NAME=value` prefix would write every
+    WorkOS key and the session cookie password into a command string the
+    toolbox stores and `get_session_command` reads back. A create-time
+    `env_vars` map would cover a fresh sandbox and silently not cover a
+    RESUMED one, because `env_vars` is create-time only and the SDK exposes no
+    way to change it afterwards. A file covers both with one mechanism.
+    """
+    handle = tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", suffix=".env", delete=False
+    )
+    os.chmod(handle.name, 0o600)
+    with handle:
+        for name in sorted(env):
+            handle.write(f"{name}={shlex.quote(str(env[name]))}\n")
+    return handle.name
+
+
+def boot_command(env_path: str, workdir: str, script: str) -> str:
+    """The one command string the boot session runs.
+
+    `set -a` around the dot-source is what turns the file's assignments into
+    exports without naming any of them twice. The `rm -f` is inside the same
+    command and before the supervisor starts, so the plaintext copy lives for
+    the length of one `.` and no longer -- and a crashed boot leaves nothing
+    behind for the next `stack exec` to read.
+
+    There is deliberately no `exec` before the script, for the reason
+    `session_command` records: `exec` replaces the session's own persistent
+    shell and the toolbox never observes the command completing.
+    """
+    quoted_env = shlex.quote(env_path)
+    return (
+        f"set -a && . {quoted_env} && set +a && rm -f {quoted_env} && "
+        f"cd {shlex.quote(workdir)} && bash {shlex.quote(script)}"
+    )
+
+
+def verb_supervisor_start(daytona, request: dict) -> None:
+    """Start `modal_neura_start.sh` in a named session this launch owns.
+
+    The whole advantage of Daytona over Modal in one verb: on Modal the
+    supervisor IS the sandbox entrypoint, so its death and the sandbox's are
+    the same event and `start.sh` had to poll `/tmp/public-url` for a hostname
+    that did not exist when it started. Here the sandbox comes up first, its
+    preview hostnames are derivable before anything boots, and the supervisor
+    runs as an async command in a session whose id repobox recorded -- which is
+    what gives the readiness gate a supervisor axis to interleave.
+
+    `run_async=True` is not an optimization. A synchronous
+    `execute_session_command` would hold the proxy's read budget open for the
+    whole boot and time out at a few minutes against a cold start that takes
+    tens of them.
+    """
+    sandbox_id = require_sandbox_id(request)
+    session_id = str(request.get("session_id") or "").strip()
+    script = str(request.get("script") or "").strip()
+    workdir = str(request.get("workdir") or EXEC_WORKDIR).strip()
+    if not session_id or not script:
+        fail("supervisor_start requires a session_id and a script path")
+    env = load_secret_dict()
+    if not env:
+        fail(
+            "supervisor_start was handed no environment; the supervisor would "
+            "boot with no WorkOS credentials, no public URL and the default "
+            "MinIO password"
+        )
+    sandbox = get_sandbox(daytona, sandbox_id)
+    if sandbox is None:
+        fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+
+    from daytona import SessionExecuteRequest
+
+    remote_env = f"{SUPERVISOR_ENV_DIR}/{uuid.uuid4()}.env"
+    local_env = supervisor_env_file(env)
+    try:
+        try:
+            sandbox.process.exec(
+                f"mkdir -p {shlex.quote(SUPERVISOR_ENV_DIR)} && "
+                f"chmod 700 {shlex.quote(SUPERVISOR_ENV_DIR)}",
+                timeout=60,
+            )
+            sandbox.fs.upload_file(local_env, remote_env, timeout=120)
+        except BaseException as exc:  # noqa: BLE001 - classified, then reported
+            if looks_absent(exc):
+                fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+            fail(
+                "supervisor_start could not stage the boot environment: "
+                f"{type(exc).__name__}: {exc}"
+            )
+    finally:
+        # The host copy dies with this call whatever happened, the same rule
+        # `load_secret_dict` applies to the bundle it was read from.
+        try:
+            os.unlink(local_env)
+        except OSError:
+            pass
+
+    try:
+        sandbox.process.create_session(session_id)
+    except BaseException as exc:  # noqa: BLE001
+        if looks_absent(exc):
+            fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+        fail(f"supervisor_start could not create session {session_id}: {type(exc).__name__}: {exc}")
+    try:
+        response = sandbox.process.execute_session_command(
+            session_id,
+            SessionExecuteRequest(
+                command=boot_command(remote_env, workdir, script),
+                run_async=True,
+            ),
+        )
+    except BaseException as exc:  # noqa: BLE001
+        close_session(sandbox, session_id)
+        fail(f"supervisor_start could not start the supervisor: {type(exc).__name__}: {exc}")
+    command_id = getattr(response, "cmd_id", None) or getattr(response, "id", None)
+    if not command_id:
+        # Without a command id there is no supervisor axis at all: the gate
+        # would poll a corpse's gateway for the whole budget. Refuse rather
+        # than start a supervisor nothing can observe.
+        close_session(sandbox, session_id)
+        fail("supervisor_start started a command the toolbox gave no id for")
+    result(
+        {
+            "sandbox_id": sandbox_id,
+            "session_id": session_id,
+            "command_id": str(command_id),
+            "script": script,
+            "workdir": workdir,
+            # Names only. The values are the reason this verb exists.
+            "env_var_names": sorted(env),
+        }
+    )
+
+
 def verb_bundle_push(daytona, request: dict) -> None:
     """Stream one host file into the sandbox.
 
@@ -1932,6 +2087,7 @@ VERBS = {
     "activity": verb_activity,
     "bundle_push": verb_bundle_push,
     "bundle_apply": verb_bundle_apply,
+    "supervisor_start": verb_supervisor_start,
     "quota": verb_quota,
     "dump_fetch": verb_dump_fetch,
     "preview": verb_preview,

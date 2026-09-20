@@ -153,7 +153,7 @@ pub async fn invoke_with_secret_file(
     .await
 }
 
-async fn invoke_with_secret_file_within(
+pub async fn invoke_with_secret_file_within(
     spec: &SidecarSpec,
     verb: &str,
     request: &serde_json::Value,

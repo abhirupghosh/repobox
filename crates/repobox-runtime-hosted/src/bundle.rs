@@ -362,6 +362,16 @@ fn default_snapshot_store_base() -> PathBuf {
 /// `name` is the repository's short name and appears only in the commit
 /// message. See the module docs for why each of the four environment
 /// overrides is load-bearing.
+/// The worktree's real `HEAD`, as a 40-hex string.
+///
+/// Deliberately not the snapshot commit this module also mints. The snapshot
+/// is a synthesis over a possibly dirty tree and is not a commit any operator
+/// means; `SANDBOX_GIT_SHA` is build provenance, and a stamp naming a commit
+/// that exists in no repository is worse than no stamp at all.
+pub fn worktree_head(root: &Path) -> BundleResult<String> {
+    git_capture(root, &[], &["rev-parse", "HEAD"])
+}
+
 pub fn snapshot_commit(root: &Path, name: &str) -> BundleResult<SnapshotCommit> {
     snapshot_commit_in(root, name, &default_snapshot_store_base())
 }

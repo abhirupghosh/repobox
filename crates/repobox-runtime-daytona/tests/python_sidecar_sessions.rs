@@ -619,3 +619,143 @@ separators=(',', ':'), sort_keys=True), end='')",
     );
     serde_json::from_slice(&output.stdout).expect("sidecar constant json")
 }
+
+/// The supervisor boot, executed against the fake.
+///
+/// The property under test is not that a command ran. It is **where the
+/// environment went**: `SessionExecuteRequest` has one caller-settable field,
+/// so a launcher that composed `env NAME=value …` would write every `WorkOS` key
+/// into a string the toolbox stores and `get_session_command` reads back. The
+/// assertion is therefore two-sided — the secret is in the uploaded file, and
+/// it is nowhere in the command.
+#[test]
+fn the_supervisor_boots_with_its_environment_in_a_file_and_never_in_the_command() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let bundle = harness.directory.path().join("bundle.json");
+    fs::write(
+        &bundle,
+        json!({
+            "WORKOS_API_KEY": "sk-live-not-a-real-key",
+            // A value that must survive `set -a && . file` intact: an
+            // unquoted `$(id)` would execute, and a bare space would split.
+            "SESSION_COOKIE_PASSWORD": "p a$(id)s'w\"d",
+            "SANDBOX_PUBLIC_URL": "https://8080-sb.daytonaproxy01.net",
+            "SANDBOX_RESET": "1",
+            // Dropped by the shared allowlist before it can reach a sandbox:
+            // the key that can delete the sandbox must never be inside it.
+            "DAYTONA_API_KEY": "must-not-travel",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let lines = harness.run(
+        "supervisor_start",
+        &[
+            ("REPOBOX_MODAL_SECRET_FILE", bundle.to_str().unwrap()),
+            ("DAYTONA_FAKE_UPLOAD_ECHO", "1"),
+        ],
+        &json!({
+            "sandbox_id": "sb-live",
+            "session_id": "repobox-boot-launch-1",
+            "script": "/workspace/platform/scripts/modal_neura_start.sh",
+            "workdir": "/workspace/platform",
+        }),
+    );
+    let answer = &lines[0];
+    assert_eq!(answer["ok"], json!(true), "{lines:?}");
+    let data = &answer["data"];
+    assert_eq!(data["session_id"], "repobox-boot-launch-1");
+    assert_eq!(data["command_id"], "cmd-1");
+    assert_eq!(
+        data["env_var_names"],
+        json!([
+            "SANDBOX_PUBLIC_URL",
+            "SANDBOX_RESET",
+            "SESSION_COOKIE_PASSWORD",
+            "WORKOS_API_KEY"
+        ]),
+        "the control-plane key must be dropped, and only names are reported"
+    );
+
+    // The host bundle is unlinked by `load_secret_dict`, as every verb's is.
+    assert!(
+        !bundle.exists(),
+        "the host bundle must not outlive the call"
+    );
+
+    let uploads = harness.calls("upload_body");
+    assert_eq!(uploads.len(), 1, "exactly one environment file");
+    let remote = uploads[0][1].as_str().unwrap().to_owned();
+    let body = uploads[0][2].as_str().unwrap();
+    assert!(
+        body.contains("WORKOS_API_KEY=sk-live-not-a-real-key"),
+        "the secret must travel in the file: {body}"
+    );
+    assert!(
+        body.contains(r#"SESSION_COOKIE_PASSWORD='p a$(id)s'"'"'w"d'"#),
+        "a value with shell metacharacters must be quoted so `.` cannot run it: {body}"
+    );
+    assert!(!body.contains("DAYTONA_API_KEY"), "{body}");
+    assert!(remote.starts_with("/tmp/repobox/"), "{remote}");
+
+    // The directory is created 0700 BEFORE the bytes land, because
+    // `fs.upload_file` has no mode parameter and a chmod afterwards is a
+    // window with the file already on disk.
+    let execs = harness.calls("exec");
+    assert!(
+        execs
+            .iter()
+            .any(|call| call[1].as_str().unwrap().contains("chmod 700 /tmp/repobox")),
+        "{execs:?}"
+    );
+
+    let started = harness.calls("execute_session_command");
+    assert_eq!(started.len(), 1);
+    let command = started[0][2].as_str().unwrap();
+    assert!(
+        !command.contains("sk-live-not-a-real-key"),
+        "no secret may appear in a command string the toolbox stores: {command}"
+    );
+    assert_eq!(
+        command,
+        format!(
+            "set -a && . {remote} && set +a && rm -f {remote} && cd /workspace/platform && bash /workspace/platform/scripts/modal_neura_start.sh"
+        ),
+        "the boot command is pinned: the `rm -f` is inside it so the plaintext lives for one `.`, and there is deliberately no `exec`, which would replace the session's own shell and hang the toolbox"
+    );
+    assert_eq!(started[0][3], json!(true), "the boot must be run_async");
+}
+
+/// A supervisor with no environment would come up with no `WorkOS` credentials,
+/// no public URL and `MinIO`'s default password on a published port, and would
+/// then fail the readiness gate for reasons the gate cannot name.
+#[test]
+fn a_boot_with_no_environment_is_refused_before_a_session_exists() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "supervisor_start",
+        &[],
+        &json!({
+            "sandbox_id": "sb-live",
+            "session_id": "repobox-boot-launch-2",
+            "script": "/workspace/platform/scripts/modal_neura_start.sh",
+        }),
+    );
+    assert_eq!(lines[0]["ok"], json!(false), "{lines:?}");
+    assert!(
+        lines[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("no WorkOS credentials"),
+        "{lines:?}"
+    );
+    assert!(
+        harness.calls("create_session").is_empty(),
+        "nothing may be created before the refusal"
+    );
+}
