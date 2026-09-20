@@ -78,6 +78,7 @@ pub enum StackErrorCode {
     HostedSandboxStopped,
     HostedBundleFailed,
     HostedSyncFailed,
+    HostedRestartFailed,
     HostedLogSourceUnknown,
     HostedLogUnavailable,
     HostedOperationUnsupported,
@@ -167,6 +168,7 @@ impl StackErrorCode {
         Self::HostedSandboxStopped,
         Self::HostedBundleFailed,
         Self::HostedSyncFailed,
+        Self::HostedRestartFailed,
         Self::HostedLogSourceUnknown,
         Self::HostedLogUnavailable,
         Self::HostedOperationUnsupported,
@@ -251,6 +253,7 @@ impl StackErrorCode {
             Self::HostedSandboxStopped => "hosted_sandbox_stopped",
             Self::HostedBundleFailed => "hosted_bundle_failed",
             Self::HostedSyncFailed => "hosted_sync_failed",
+            Self::HostedRestartFailed => "hosted_restart_failed",
             Self::HostedNotReadyTimeout => "hosted_not_ready_timeout",
             Self::HostedPreviewUnavailable => "hosted_preview_unavailable",
             Self::HostedDesktopUnavailable => "hosted_desktop_unavailable",
@@ -355,6 +358,7 @@ impl StackErrorCode {
             | Self::HostedSandboxStopped
             | Self::HostedBundleFailed
             | Self::HostedSyncFailed
+            | Self::HostedRestartFailed
             | Self::HostedLogUnavailable
             | Self::LocalStateNotReady => ErrorKind::Runtime,
             Self::SecretSourceUnauthorized | Self::ImageRegistryUnauthenticated => {
@@ -573,6 +577,9 @@ impl StackErrorCode {
             }
             Self::HostedSyncFailed => {
                 "Read the apply output in the message, then re-run `repobox stack sync --runtime daytona`; add `--dry-run` first to see which repository, bundle shape and size the next attempt would send."
+            }
+            Self::HostedRestartFailed => {
+                "Read the restart output in the message for the `reason=` line it names, fix the cause in the worktree, then `repobox stack sync --restart`; the sandbox is still running, so do not run `repobox stack down`."
             }
             Self::HostedSidecarFailed => {
                 "Read the redacted sidecar stderr in the message, fix the reported Modal failure, then retry `repobox stack up --hosted modal`; run `repobox stack down --force` first if a hosted record was left behind."

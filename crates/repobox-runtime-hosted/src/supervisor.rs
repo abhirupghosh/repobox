@@ -227,6 +227,19 @@ pub fn ensure_start_contract(checkout: &Path) -> Result<u32> {
     }
 }
 
+/// The contract revision a **restart** needs, above the one a launch needs.
+///
+/// Revision 3 is `scripts/modal_neura_restart.sh` plus the per-service
+/// relaunch snippets under `/tmp/neura-run` that it re-executes. The split
+/// from [`REQUIRED_START_CONTRACT`] is the point: a revision-2 checkout boots
+/// perfectly well and must keep booting, it simply has nothing to restart
+/// from, and conflating the two would refuse a launch over a verb the launch
+/// does not use.
+pub const REQUIRED_RESTART_CONTRACT: u32 = 3;
+
+/// The supervisor script a restart re-enters.
+pub const HOSTED_RESTART_SCRIPT: &str = "scripts/modal_neura_restart.sh";
+
 /// Everything the hosting-neutral supervisor needs that is not a composition
 /// axis and not a credential.
 ///

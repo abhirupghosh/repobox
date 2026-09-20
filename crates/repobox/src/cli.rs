@@ -344,7 +344,7 @@ pub enum StackCommand {
     Prune(StackPruneArgs),
     /// Re-stage the host worktrees into the running hosted sandbox.
     #[command(
-        after_long_help = "EXAMPLES:\n  repobox stack sync\n  repobox stack sync --runtime daytona --json --no-input\n  repobox stack sync --dry-run --json\n\nWHAT IT SENDS:\n  Each root is committed to a side object store without touching your\n  repository, bundled, uploaded and applied in the sandbox. A sandbox that\n  has the previous snapshot gets an INCREMENTAL bundle (~5 MiB across three\n  repositories); one that does not gets a standalone one (~46 MiB). If the\n  sandbox refuses the incremental bundle the standalone one is rebuilt and\n  retried once, reported as `retried_standalone` on `hosted_sync_applied`.\n  There is no `git clean` anywhere in the apply, so `.venv` and\n  `node_modules` inside the sandbox survive every sync.\n\nDAYTONA ONLY:\n  `--runtime` is optional and is checked against the launch record's own\n  provider; a Modal record is refused with `hosted_operation_unsupported`\n  (exit 2). A sandbox that is stopped or archived is refused with\n  `hosted_sandbox_stopped` (exit 1) -- run `repobox stack up --runtime\n  daytona` to resume it first. `--dry-run` reports the plan for every root\n  and makes no call into the sandbox at all."
+        after_long_help = "EXAMPLES:\n  repobox stack sync\n  repobox stack sync --restart\n  repobox stack sync --restart --runtime daytona --json --no-input\n  repobox stack sync --dry-run --json\n\nWHAT IT SENDS:\n  Each root is committed to a side object store without touching your\n  repository, bundled, uploaded and applied in the sandbox. A sandbox that\n  has the previous snapshot gets an INCREMENTAL bundle (~5 MiB across three\n  repositories); one that does not gets a standalone one (~46 MiB). If the\n  sandbox refuses the incremental bundle the standalone one is rebuilt and\n  retried once, reported as `retried_standalone` on `hosted_sync_applied`.\n  There is no `git clean` anywhere in the apply, so `.venv` and\n  `node_modules` inside the sandbox survive every sync.\n\nDAYTONA ONLY:\n  `--runtime` is optional and is checked against the launch record's own\n  provider; a Modal record is refused with `hosted_operation_unsupported`\n  (exit 2). A sandbox that is stopped or archived is refused with\n  `hosted_sandbox_stopped` (exit 1) -- run `repobox stack up --runtime\n  daytona` to resume it first. `--dry-run` reports the plan for every root\n  and makes no call into the sandbox at all.\n\nA SYNC DOES NOT MAKE AN EDIT LIVE:\n  It delivers bytes to the checkout. The frontend serves a production build\n  through `next start` and uvicorn runs without `--reload`, so NEITHER picks\n  up new source on its own. Pass `--restart` to restart the services whose\n  repository this sync actually changed -- the frontend root restarts the\n  frontend; the checkout or the harness worktree restarts the api and the\n  worker, which share one Python environment. Roots that were already at the\n  synced commit restart nothing, and the summary names what was restarted.\n  `--restart` with `--dry-run` plans and restarts nothing."
     )]
     Sync(StackSyncArgs),
     /// Stream logs for sandbox members.
@@ -354,7 +354,7 @@ pub enum StackCommand {
     Logs(StackLogsArgs),
     /// Restart a sandbox member.
     #[command(
-        after_long_help = "EXAMPLES:\n  repobox stack restart web\n  repobox stack restart worker --json"
+        after_long_help = "EXAMPLES:\n  repobox stack restart web\n  repobox stack restart worker --json\n  repobox stack restart --runtime daytona --json --no-input\n  repobox stack restart frontend --runtime daytona\n\nWHY A RESTART EXISTS:\n  A sandbox serves a production Next build through `next start` and runs\n  uvicorn WITHOUT `--reload`. `repobox stack sync` therefore puts new source\n  on disk and changes nothing the sandbox is serving. This re-runs the build\n  and restarts the process, so a synced edit becomes visible without the\n  teardown-and-relaunch that throws away the warm database.\n\nDAYTONA SERVICES:\n  frontend (bun run build, then next start), api (uvicorn), worker\n  (neura-temporal-worker), or all -- api, then worker, then frontend.\n  Omitted, it restarts `all`, which means every service THIS BOOT started: a\n  composition that leaves one off is reported as skipped rather than failing.\n  `web` and `temporal-worker` are accepted as the names `stack status` and\n  `stack logs` print. After the restart the\n  readiness legs that service affects are re-run: /api-health for the api,\n  /api-health and /sign-in for the frontend. The worker binds no port and has\n  no leg -- read `repobox stack logs worker` for it.\n\n  NOT a relaunch: no `uv sync`, no `bun install`, no `alembic upgrade head`\n  and no re-seed. A change that needs a migration or a new dependency still\n  needs `stack down` then `stack up`. A sandbox whose RUNNING supervisor\n  predates the restart contract is refused with\n  `hosted_start_script_incompatible` (exit 2) -- updating the checkout does not\n  update it, and the remedy is one `stack up --runtime daytona`, which resumes\n  the sandbox rather than replacing it. And a service that does not come\n  back is `hosted_restart_failed` (exit 1), carrying the reason the\n  supervisor named.\n\nOTHER RUNTIMES:\n  A Modal record is refused with `hosted_restart_unsupported` (exit 2): a\n  Modal sandbox's entrypoint IS the sandbox, so replacing it means a new id\n  and new tunnels. With no hosted record the argument names a local Native or\n  Compose binding, as it always has."
     )]
     Restart(StackRestartArgs),
 }
@@ -581,15 +581,33 @@ pub struct StackSyncArgs {
     /// refusal and never a second sandbox.
     #[arg(long, value_name = "RUNTIME", value_parser = runtime_selector_parser())]
     pub runtime: Option<RuntimeSelector>,
+
+    /// Restart the services whose repository this sync changed, so the edit is
+    /// live rather than merely on disk.
+    #[arg(long)]
+    pub restart: bool,
 }
 
 #[derive(Clone, Debug, Args)]
 pub struct StackRestartArgs {
-    /// Binding to restart.
-    pub binding: String,
+    /// Service to restart. On a Daytona sandbox: frontend, api, worker or all
+    /// (the default). On a local stack: the binding name, which is required.
+    ///
+    /// Deliberately a free-form string rather than a `ValueEnum`: the two
+    /// runtimes have different vocabularies — a local stack restarts whatever
+    /// binding the manifest declares — and a value set that covered both would
+    /// advertise `frontend` to a local stack that has no such binding. The
+    /// Daytona path validates against its own four tokens and refuses an
+    /// unknown one by name.
+    pub binding: Option<String>,
 
     #[command(flatten)]
     pub environment: EnvironmentSelector,
+
+    /// Hosted runtime this restart expects. Optional, and validated against the
+    /// launch record's own provider rather than used to choose one.
+    #[arg(long, value_name = "RUNTIME", value_parser = runtime_selector_parser())]
+    pub runtime: Option<RuntimeSelector>,
 }
 
 #[derive(Clone, Debug, Subcommand)]

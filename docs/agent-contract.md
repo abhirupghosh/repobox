@@ -162,10 +162,38 @@ All help pages include concrete examples. Long prose is available through `repob
   `hosted_sandbox_stopped` and a non-Daytona launch record with
   `hosted_operation_unsupported`; `--dry-run` reports every plan and makes no
   call into the sandbox at all.
-- The read verbs — `stack status`, `url`, `logs`, `exec`, `down`, `restart` —
-  take **no** `--runtime`. They dispatch on the launch record's own `provider`,
-  because a `--runtime` on a read would let an operator assert a provider the
-  record contradicts.
+- **A sync makes source visible on disk, not in the served application.** The
+  frontend serves a production build through `next start` and the api runs
+  `uvicorn` without `--reload`, so neither process picks up new source on its
+  own: a sync followed by a probe reads the *old* bytes, and an agent that
+  stopped there would conclude its edit did not land. `stack sync --restart`
+  restarts the services whose repository this sync actually changed — the
+  frontend root restarts the frontend, and the checkout or the harness worktree
+  restarts the api and the worker, which share one Python environment — and
+  reports them in the summary's `restarted` array. That array is always
+  present and empty when nothing was restarted, so "not asked for" and "asked
+  for and nothing changed" are not the same shape. A sync in which every root
+  was already at the synced commit restarts nothing and says so with
+  `hosted_restart_skipped`. `--restart` with `--dry-run` plans and restarts
+  nothing.
+- The read verbs — `stack status`, `url`, `logs`, `exec`, `down` — take **no**
+  `--runtime`. They dispatch on the launch record's own `provider`, because a
+  `--runtime` on a read would let an operator assert a provider the record
+  contradicts.
+- The two **write** verbs against a running sandbox, `stack sync` and
+  `stack restart`, accept an *optional* `--runtime`. It is still never used to
+  choose a runtime — they dispatch on the record exactly as the read verbs do —
+  and it is **validated** against the record, so naming the wrong one is
+  `hosted_operation_unsupported` (exit 2) rather than a second sandbox. The
+  difference from a read is what the assertion is worth: these change what is
+  inside the sandbox, and a caller that believed it was driving Daytona while
+  the record names Modal should be stopped rather than quietly obeyed.
+- `stack sync` and `stack restart` **serialize against each other** per
+  workspace and environment, on a lock held across the whole read-change-write
+  path. Two concurrent runs would otherwise apply bundles built from different
+  snapshots and leave the loser's `synced_commits` behind, so the next thin
+  bundle would name a prerequisite the sandbox does not hold. A second caller
+  waits five seconds and is then refused, naming the verb to retry.
 - `stack up` accepts repeatable `--local SERVICE`, `--shared SERVICE`,
   `--branch SERVICE`, `--hosted SERVICE`, and `--off SERVICE` mode selections.
   The exact token `--hosted modal` is a **deprecated alias** for
@@ -528,13 +556,48 @@ rather than report a sandbox that never existed.
   `repobox stack exec` and **not** to run `repobox stack down`.
   `stack exec --dry-run` contacts nothing and returns a receipt whose resource is
   `{command, environment, runtime, argv_head, workdir, executed: false}`.
-- `stack restart` fails with `hosted_restart_unsupported` (exit 2), and that is
-  the shipped answer rather than a missing increment: Modal exposes create,
-  exec, terminate, and wait, so a sandbox's entrypoint *is* the sandbox and
-  "restart" could only mean terminating this one and creating a different one
-  with a new id and new tunnels. Use `repobox stack down` then
-  `repobox stack up --hosted modal` for that, or `repobox stack exec` to run
-  something inside the sandbox you already have.
+- `stack restart` against a **Modal** record fails with
+  `hosted_restart_unsupported` (exit 2), and that is the shipped answer rather
+  than a missing increment: Modal exposes create, exec, terminate, and wait, so
+  a sandbox's entrypoint *is* the sandbox and "restart" could only mean
+  terminating this one and creating a different one with a new id and new
+  tunnels. Use `repobox stack down` then `repobox stack up --hosted modal` for
+  that, or `repobox stack exec` to run something inside the sandbox you already
+  have.
+- `stack restart [frontend|api|worker|all]` against a **Daytona** record
+  restarts that service in place, because there the supervisor is a session
+  command against a filesystem that outlives it. The argument defaults to
+  `all`; `web` and `temporal-worker` are accepted as the names `stack status`
+  and `stack logs` print, and anything else is `cli_usage_error` (exit 2)
+  naming the four it takes. `all` restarts every service *this boot started*: a
+  composition that deliberately leaves one off — the temporal worker is off in
+  preprod-live — is reported as skipped rather than aborting the run, while
+  naming that service directly is still a refusal. It runs
+  `/workspace/platform/scripts/modal_neura_restart.sh SERVICE` in a session
+  and streams the script's own output as `hosted_log`
+  `{binding, source: "restart", stream, line}`, bracketed by
+  `hosted_restart_start` `{service, script, sandbox_id}` and
+  `hosted_restart_done` `{service, elapsed_ms, legs}`. Afterwards the readiness
+  legs that service affects are re-run: `/api-health` for the api, `/api-health`
+  and `/sign-in` for the frontend — `/sign-in` because release admission
+  short-circuits exactly that path, so a rebuild with a stamp mismatch answers
+  200 on one and 503 on the other forever. The worker binds no port, claims no
+  leg, and is observed through `repobox stack logs worker`.
+
+  A restart is **not** a relaunch: no `uv sync`, no `bun install`, no
+  `alembic upgrade head` and no re-seed. A change that needs a migration or a
+  new dependency still needs `stack down` then `stack up`. The floor is checked against the contract
+  the **running supervisor** booted from, which repobox records on the launch
+  record — not against the host checkout, because a sandbox keeps the supervisor
+  it started with after the checkout advances. A sandbox whose supervisor
+  predates `# repobox-start-contract: 3`, or one launched before repobox
+  recorded that at all, is refused with `hosted_start_script_incompatible`
+  (exit 2) **before** anything is sent; the remedy is one
+  `stack up --runtime daytona`, which RESUMES the same sandbox — filesystem,
+  database and hostnames intact — re-runs the supervisor over it and records the
+  contract that boot used. and a service that does not come back is `hosted_restart_failed`
+  (exit 1) carrying the `reason=` the script named. `--dry-run` returns the
+  plan and changes nothing.
 - `stack logs` reads the **sandbox's** log surface (see below).
 
 ### Hosted stack logs
@@ -982,6 +1045,7 @@ The `Agent action` column is each code's catalogue suggestion. Two codes special
 | `hosted_sandbox_stopped` | 1 | A read surface found the sandbox `stopped` or `archived` rather than running. Its filesystem and its preview hostnames are preserved and the launch record is kept, so this is a resumable state and not a death. | Run `repobox stack up --runtime daytona` to resume the stopped sandbox this workspace recorded, or `repobox stack down --delete` to remove it; a stopped sandbox still costs disk. |
 | `hosted_bundle_failed` | 1 | The host could not capture a worktree as a git bundle: git refused, the snapshot object store is gone, or the worktree is not a readable repository. No sandbox state changed — the failure is entirely host-side, before anything was uploaded. | Run `git status` in the worktree the message names to confirm it is a readable git repository, then retry `repobox stack up --runtime daytona`. |
 | `hosted_sync_failed` | 1 | A bundle reached the sandbox and the in-sandbox apply refused it. A missing thin-bundle prerequisite is NOT this error — that is recovered automatically by rebuilding the bundle standalone and retrying once, and this code is raised only when the standalone retry fails too. The message carries the repository, the exit code and the apply output. | Read the apply output in the message, then re-run `repobox stack sync --runtime daytona`; add `--dry-run` first to see which repository, bundle shape and size the next attempt would send. |
+| `hosted_restart_failed` | 1 | `scripts/modal_neura_restart.sh` ran in the sandbox and a service did not come back. The message carries the exit code and the `reason=` token the script printed — `restart_snippet_missing`, `restart_frontend_build_failed`, `restart_<service>_exited`, `restart_<service>_unhealthy`, `restart_<service>_port_busy`, `restart_<service>_not_stopped`. The sandbox and every service that was not being restarted are still running; a frontend rebuild that fails restores the bundle that was serving, because the build runs before anything is stopped and the previous output is renamed aside first. A restart is not zero-downtime: while the frontend rebuilds, the served app is inconsistent. | Read the restart output in the message for the `reason=` line it names, fix the cause in the worktree, then `repobox stack sync --restart`; the sandbox is still running, so do not run `repobox stack down`. |
 | `hosted_sidecar_failed` | 1 | The Modal sidecar ran and the operation failed; the message carries a bounded, secret-redacted tail of its stderr. | Read the redacted sidecar stderr in the message, fix the reported Modal failure, then retry `repobox stack up --hosted modal`; run `repobox stack down --force` first if a hosted record was left behind. |
 | `hosted_sidecar_timeout` | 1 | The Modal sidecar exceeded its deadline for this verb and was killed. | Retry `repobox stack up --hosted modal`, or raise `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS` when a cold image bake legitimately needs longer; run `repobox stack down --force` to clear the record the timed-out launch left behind. |
 | `hosted_terminate_unproven` | 2 | `stack down` could not prove the recorded Modal sandbox is gone, so the record and the checkout lock were kept. | Re-run `repobox stack down --force` to delete the hosted record named in this message and release the checkout lock; the Modal sandbox may still be running until its TTL, so terminate it in the Modal dashboard too. |
@@ -998,7 +1062,7 @@ The `Agent action` column is each code's catalogue suggestion. Two codes special
 | `hosted_sandbox_absent` | 1 | The sidecar's recovery ladder ran against a readable sandbox inventory and the recorded sandbox name was in neither `Sandbox.list()` nor the name index, so there is no sandbox left to terminate. Raised inside the TTL reap, which reports it per record rather than failing the command. | No action is required for the sandbox itself: the Modal control plane reports no sandbox under the recorded name, so there is nothing left to terminate. Re-run `repobox stack prune --older-than 0h` if a launch record naming it is still on this machine. |
 | `hosted_log_source_unknown` | 2 | `repobox stack logs NAME` named something that is neither a hosted log source nor a manifest binding that maps to one; the message lists every source. | Re-run `repobox stack logs SOURCE --json` with one of the hosted log sources listed in this message, or omit the argument to read the sandbox supervisor log. |
 | `hosted_log_unavailable` | 1 | The in-sandbox reader for this log source exited non-zero, usually because the certified supervisor never started that service and so never created its log. | Read `repobox stack logs --json` for the supervisor log, which exists from the first second of boot, and check `repobox stack status --json` for whether the sandbox is still running before retrying this source. |
-| `hosted_operation_unsupported` | 2 | A hosted Modal sandbox is recorded for this workspace and environment, and the requested stack verb has no hosted implementation in this release. No stack verb emits this today: `logs` is implemented and `exec`/`restart` carry their own codes. | Use `repobox stack status --json`, `repobox stack url --json`, or `repobox stack logs --json` to observe the hosted sandbox, and `repobox stack down` to terminate it. |
+| `hosted_operation_unsupported` | 2 | A hosted Modal sandbox is recorded for this workspace and environment, and the requested stack verb has no hosted implementation in this release. Also raised by `stack sync` and `stack restart` when a `--runtime` names a provider the launch record contradicts, and by `stack sync` against a Modal record, whose checkout is baked into an image rather than re-stageable. | Use `repobox stack status --json`, `repobox stack url --json`, or `repobox stack logs --json` to observe the hosted sandbox, and `repobox stack down` to terminate it. |
 | `hosted_secret_source_unsupported` | 2 | `--hosted modal` was selected for a workspace whose `secrets.source` the Modal runtime cannot compose. | Set `secrets.source: infisical` in the workspace manifest, or drop `--hosted modal` until the Modal runtime can compose your secret source. |
 
 ## Compatibility
