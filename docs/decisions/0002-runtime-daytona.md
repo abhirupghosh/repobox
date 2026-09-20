@@ -253,7 +253,7 @@ It is backed by an **adversarial test table**: `;rm -rf /`, `$(id)`, backticks, 
 
 ## 10. New error codes
 
-**Nineteen**, each with a row in `docs/agent-contract.md` and a pin in `contract_docs.rs`. Full text and agent actions in `03-crate-design.md` §5. A code exists from the increment that introduces it: the twelve marked **landed** are on this branch today; the other seven arrive with their own PR, and nothing may cite them as current behaviour before then.
+**Nineteen**, each with a row in `docs/agent-contract.md` and a pin in `contract_docs.rs`. Full text and agent actions in `03-crate-design.md` §5. A code exists from the increment that introduces it: the fifteen marked **landed** are on this branch today; the other four arrive with their own PR, and nothing may cite them as current behaviour before then. Each exit here is the one the catalog assigns, which the contract-docs test pins — three of them are not the exit this table predicted before the code existed.
 
 | Code | Exit | First PR | On the branch |
 |---|---:|---|---|
@@ -269,17 +269,17 @@ It is backed by an **adversarial test table**: `;rm -rf /`, `$(id)`, backticks, 
 | `hosted_data_dump_invalid` | 2 | PR10 | landed |
 | `hosted_bundle_failed` | 1 | PR6 | landed |
 | `hosted_sync_failed` | 1 | PR6 | landed |
+| `hosted_preview_unavailable` | 2 | PR7 | landed |
+| `hosted_desktop_unavailable` | 2 | PR9 | landed |
+| `hosted_desktop_port_unknown` | 2 | PR9 | landed |
 | `hosted_sync_refused` | 2 | PR6 | planned |
 | **`hosted_start_script_incompatible`** | 2 | PR7 | planned |
 | **`hosted_supervisor_exited`** | 1 | PR7 | planned |
-| `hosted_preview_unavailable` | 1 | PR7 | planned |
-| `hosted_desktop_unavailable` | 1 | PR9 | planned |
-| `hosted_desktop_port_unknown` | 1 | PR9 | planned |
 | `hosted_snapshot_refresh_failed` | 1 | PR10 | planned |
 
 `hosted_sandbox_exited` (Modal's), `hosted_sandbox_stopped` and `hosted_supervisor_exited` are **three distinct things** and stay separate. A Modal sandbox whose entrypoint exited is gone and its work is lost; a Daytona sandbox that auto-stopped is resumable with its filesystem and hostnames intact; a Daytona sandbox whose *supervisor* died is healthy and resumable while the stack inside it is dead behind a permanent 502. One code for any two of them would send an agent to the wrong verb — and the third is the one the live run actually hit.
 
-New events under the existing `stream-v1` envelope (`schema_version` stays 1): `hosted_runtime_alias_deprecated` (landed with PR3), then `hosted_launch_options` and `hosted_quota` (PR5), `hosted_sync_plan` and `hosted_sync_applied` (PR6 — one plan per root *before* its upload rather than a separate `hosted_sync_uploaded` after it, because a progress line that arrives at the end of a 46 MiB upload is not progress), then `hosted_sandbox_public`, `hosted_snapshot_plan`, `hosted_snapshot_build`, `hosted_snapshot_gate` and `hosted_snapshot_ready` with their own increments. Data never includes file paths, secret values, signed URLs, preview tokens, or the contents of anything synced.
+New events under the existing `stream-v1` envelope (`schema_version` stays 1): `hosted_runtime_alias_deprecated` (landed with PR3), then `hosted_launch_options` and `hosted_quota` (PR5), `hosted_sync_plan` and `hosted_sync_applied` (PR6 — one plan per root *before* its upload rather than a separate `hosted_sync_uploaded` after it, because a progress line that arrives at the end of a 46 MiB upload is not progress), then `hosted_sync_summary` (PR6), `hosted_preview_public` and `hosted_preview_host` (PR7 — the public posture's event is named for the preview it changes, not for the sandbox, because what it warns about is which URLs answer), `hosted_record_stopped` (PR8), and `hosted_snapshot_plan`, `hosted_snapshot_build`, `hosted_snapshot_gate` and `hosted_snapshot_ready` with their own increments. Data never includes file paths, secret values, signed URLs, preview tokens, or the contents of anything synced.
 
 ## 11. Trait extensions — and `RuntimeLogStream`
 
