@@ -720,6 +720,161 @@ def verb_quota(daytona, request: dict) -> None:
         }
     )
 
+# The upload deadline, in seconds. Generous on purpose: the first boot sends
+# ~46 MiB across three repositories and the measured throughput was ~40 MiB/s,
+# but a developer on a hotel connection is not that host, and an upload that
+# times out halfway leaves a truncated bundle the apply would then refuse.
+UPLOAD_TIMEOUT_SECONDS = 1800
+# The apply deadline, in seconds. `process.exec`'s SERVER-side default is 10 s
+# (`execute_request.py:35`), which kills every real apply, so a timeout is
+# always passed and never left to the default.
+APPLY_TIMEOUT_SECONDS = 900
+
+
+def verb_bundle_push(daytona, request: dict) -> None:
+    """Stream one host file into the sandbox.
+
+    Named for its one caller but deliberately general: the git bundle and the
+    frontend `.npmrc` are the same operation. `.npmrc` needs a side channel at
+    all because a bundle carries only committed content and `**/.npmrc` is in
+    the shared ignore list — the same exclude-then-re-add two-step Modal's
+    image bake does (`image.py:96-100`), mirrored here as one upload rather
+    than reinvented.
+
+    `local_path` is passed as a `str`, which selects the SDK's *streaming*
+    overload (`_sync/filesystem.py:897`); the `bytes` overload reads the whole
+    file into memory, which for a 46 MiB first boot is a cost with no purchase.
+
+    `owner` is optional and is the second call this verb can make. It exists
+    because `process.exec` runs as **root** while the sandbox's interactive
+    user is `daytona`: the apply script chowns the tree it creates, but a file
+    uploaded afterwards lands outside that chown and would be unreadable from
+    the web terminal.
+    """
+    sandbox_id = require_sandbox_id(request)
+    local_path = str(request.get("local_path") or "").strip()
+    remote_path = str(request.get("remote_path") or "").strip()
+    if not local_path or not remote_path:
+        fail("bundle_push requires a non-empty local_path and remote_path")
+    try:
+        size = os.path.getsize(local_path)
+    except OSError as exc:
+        fail(f"bundle_push cannot read {local_path}: {exc}")
+    sandbox = get_sandbox(daytona, sandbox_id)
+    if sandbox is None:
+        fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+    try:
+        sandbox.fs.upload_file(
+            local_path,
+            remote_path,
+            timeout=int(request.get("timeout_s") or UPLOAD_TIMEOUT_SECONDS),
+        )
+    except BaseException as exc:  # noqa: BLE001 - classified, then re-reported
+        if looks_absent(exc):
+            fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+        fail(f"bundle_push failed: {type(exc).__name__}: {exc}")
+    owner = str(request.get("owner") or "").strip()
+    if owner:
+        try:
+            sandbox.fs.set_file_permissions(remote_path, owner=owner, group=owner)
+        except BaseException as exc:  # noqa: BLE001
+            if looks_absent(exc):
+                fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+            fail(f"bundle_push could not chown {remote_path}: {type(exc).__name__}: {exc}")
+    result(
+        {
+            "sandbox_id": sandbox_id,
+            "remote_path": remote_path,
+            "bytes": size,
+            "owner": owner or None,
+        }
+    )
+
+
+def parse_head_marker(marker: str, output: str) -> tuple:
+    """`(head, mode)` from the one line the apply script prints.
+
+    `process.exec` interleaves stdout and stderr into a single `result` string
+    with no separator (experiment 2; only *sessions* demultiplex), so the line
+    is found by its marker rather than by position. The LAST match wins: a repo
+    whose git output happens to contain the marker text cannot displace the
+    line the script itself printed at the end.
+    """
+    head = mode = None
+    for line in str(output or "").splitlines():
+        fields = line.strip().split()
+        if len(fields) >= 4 and fields[0].endswith(marker):
+            head, mode = fields[2], fields[3]
+    return head, mode
+
+
+def verb_bundle_apply(daytona, request: dict) -> None:
+    """Run each repository's apply script in the sandbox, in order.
+
+    The script text is rendered **host-side** by `bundle::apply_script` and
+    carried in the request, and so is the marker its output is parsed by. A
+    second copy of either spelled here would be a second source of truth for
+    the clone-versus-fetch semantics and for the exit code that drives the
+    host's only recovery path.
+
+    That exit code is the reason this verb reports rather than raises. A
+    non-zero apply is a normal, recoverable answer — `64` means the sandbox
+    lacks the thin bundle's prerequisite and the host's whole recovery is to
+    rebuild standalone and retry once. Collapsing it into a sidecar failure
+    would turn a 5 MiB retry into a failed launch.
+    """
+    sandbox_id = require_sandbox_id(request)
+    repos = request.get("repos")
+    if not isinstance(repos, list) or not repos:
+        fail("bundle_apply requires a non-empty repos list")
+    marker = str(request.get("marker") or "").strip()
+    if not marker:
+        fail("bundle_apply requires the marker its output is parsed by")
+    timeout_s = int(request.get("timeout_s") or APPLY_TIMEOUT_SECONDS)
+    sandbox = get_sandbox(daytona, sandbox_id)
+    if sandbox is None:
+        fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+    applied = []
+    for entry in repos:
+        if not isinstance(entry, dict):
+            fail("every bundle_apply repo must be an object")
+        name = str(entry.get("name") or "").strip()
+        script = str(entry.get("script") or "")
+        bundle = str(entry.get("bundle") or "").strip()
+        dest = str(entry.get("dest") or "").strip()
+        if not name or not script or not bundle or not dest:
+            fail("every bundle_apply repo needs a name, script, bundle and dest")
+        try:
+            response = sandbox.process.exec(script, timeout=timeout_s)
+        except BaseException as exc:  # noqa: BLE001
+            if looks_absent(exc):
+                fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+            fail(f"bundle_apply failed for {name}: {type(exc).__name__}: {exc}")
+        exit_code = getattr(response, "exit_code", None)
+        output = getattr(response, "result", "") or ""
+        head, mode = parse_head_marker(marker, output)
+        applied.append(
+            {
+                "name": name,
+                "bundle": bundle,
+                "dest": dest,
+                # `None` rather than 0 when the field is absent: a missing exit
+                # code is an unreadable answer, and reading it as success is
+                # how a failed apply becomes a launch that claims to have
+                # synced.
+                "exit_code": None if exit_code is None else int(exit_code),
+                "head": head,
+                "mode": mode,
+                "output": output,
+            }
+        )
+        # Ordered, and stopped at the first repo that did not apply. The host
+        # rebuilds and retries that one repo; carrying on would spend a second
+        # and third upload before it ever saw the signal.
+        if exit_code != 0:
+            break
+    result({"sandbox_id": sandbox_id, "applied": applied})
+
 
 VERBS = {
     "reserve": None,
@@ -731,6 +886,8 @@ VERBS = {
     "recover": verb_recover,
     "snapshot_resolve": verb_snapshot_resolve,
     "activity": verb_activity,
+    "bundle_push": verb_bundle_push,
+    "bundle_apply": verb_bundle_apply,
     "quota": verb_quota,
 }
 
