@@ -1,9 +1,9 @@
 #![cfg(unix)]
 
-//! The shipped `daytona_sidecar.py`'s `exec` verb, executed.
+//! The shipped `daytona_sidecar.py`'s two streaming verbs, executed.
 //!
-//! `exec` is the first verb in this sidecar that runs inside a Daytona
-//! *session*, and sessions are the part of the SDK that cannot be
+//! `exec` and `logs` are the only verbs in this sidecar that run inside a
+//! Daytona *session*, and sessions are the part of the SDK that cannot be
 //! exercised without a live, billed sandbox. The fake under
 //! `tests/fixtures/fake_daytona` models them — create, execute, the `\x01` /
 //! `\x02` line markers on the multiplexed output, the four-argument
@@ -412,16 +412,145 @@ fn a_malformed_argv_is_refused_before_any_session_is_opened() {
 }
 
 // ---------------------------------------------------------------------------
-// The constants the two halves share
+// logs
 // ---------------------------------------------------------------------------
 
-/// The checkout an agent's argv is relative to, and the per-line cap, are each
-/// declared on both sides of the process boundary. Drift means the `--dry-run`
-/// receipt promises a directory the command did not run in.
+/// A bounded tail: the `tail -n N` the sidecar composes, the lines it streams,
+/// and the `eof` the Rust path reads its outcome from.
 #[test]
-fn rust_and_python_agree_on_the_exec_workdir_and_the_line_cap() {
+fn a_bounded_tail_runs_tail_in_a_session_and_ends_with_an_eof() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "logs",
+        &[
+            ("DAYTONA_FAKE_EXEC_STDOUT", "boot|ready"),
+            ("DAYTONA_FAKE_SUPERVISOR", "0"),
+        ],
+        &json!({"sandbox_id": "sb-live", "source": "supervisor", "tail": 20, "follow": false}),
+    );
+    assert_eq!(
+        streamed(&lines),
+        vec![
+            ("stdout".to_owned(), "boot".to_owned()),
+            ("stdout".to_owned(), "ready".to_owned()),
+        ]
+    );
+    let eof = lines.last().unwrap();
+    assert_eq!(eof["event"], "eof");
+    assert_eq!(eof["source"], "supervisor");
+    assert_eq!(eof["returncode"], 0);
+
+    let executed = harness.calls("execute_session_command");
+    assert_eq!(
+        shell_split(executed[0][2].as_str().unwrap()),
+        vec!["tail", "-n", "20", "/tmp/neura-logs/supervisor.log"]
+    );
+    assert_eq!(
+        executed[0][3], true,
+        "a follow-capable read runs async so the live tail can be streamed"
+    );
+    assert!(
+        harness.calls("get_session_command_logs_async").len() == 1,
+        "the streaming read is the four-argument coroutine, not a poll"
+    );
+}
+
+/// `--follow` uses `-F`, and is cancelled by the host closing stdin — which the
+/// sidecar turns into `delete_session`, the one call measured to kill the
+/// running `tail`. The remote command is not left running.
+#[test]
+fn a_follow_is_cancelled_by_closing_stdin_and_deletes_the_session() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let mut child = harness.spawn(
+        "logs",
+        &[
+            ("DAYTONA_FAKE_EXEC_STDOUT", "first"),
+            ("DAYTONA_FAKE_LOGS_HANG", "1"),
+        ],
+    );
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"sandbox_id": "sb-live", "source": "api", "tail": 5, "follow": true})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    // The verb is still following: nothing has closed the pipe. Give the
+    // sidecar a moment to reach the hang, then cancel the way the host does.
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    drop(stdin);
+    let output = child.wait_with_output().expect("the follow ends on EOF");
+    let lines = parse(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(
+        streamed(&lines),
+        vec![("stdout".to_owned(), "first".to_owned())]
+    );
+    let eof = lines.last().unwrap();
+    assert_eq!(eof["event"], "eof");
+    assert!(
+        eof["returncode"].is_null(),
+        "a cancelled follow has no exit status to report, and must not invent one: {eof}"
+    );
+    let executed = harness.calls("execute_session_command");
+    assert!(
+        shell_split(executed[0][2].as_str().unwrap()).contains(&"-F".to_owned()),
+        "a follow uses -F so a log the supervisor has not created yet is picked up"
+    );
+    // Twice, and that is the contract rather than a leak: the cancel watcher
+    // deletes the session and the verb's own `finally` deletes it again on the
+    // way out. The second call raises `DaytonaSessionEndedError`, which means
+    // the command finished first and not that anything failed — so the sidecar
+    // still exits cleanly and still reports its `eof`.
+    let deleted = harness.calls("delete_session");
+    assert!(!deleted.is_empty(), "the cancel must delete the session");
+    for call in &deleted {
+        assert_eq!(
+            call[1].as_str().unwrap(),
+            harness.calls("create_session")[0][1].as_str().unwrap(),
+            "only the session repobox opened is ever deleted"
+        );
+        assert!(call[1].as_str().unwrap().starts_with("repobox-logs-"));
+    }
+}
+
+/// A source the Rust table would never send is still refused here, and no
+/// session is opened for it.
+#[test]
+fn an_unknown_log_source_is_refused_before_any_session_is_opened() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "logs",
+        &[],
+        &json!({"sandbox_id": "sb-live", "source": "redis", "tail": 5, "follow": false}),
+    );
+    assert_eq!(lines.last().unwrap()["ok"], false);
+    assert!(harness.calls("create_session").is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// The tables the two halves share
+// ---------------------------------------------------------------------------
+
+/// The Rust table decides what `stack logs SOURCE` accepts; the Python table
+/// decides which file the sandbox actually reads. Drift is a source repobox
+/// accepts and the sidecar refuses — or worse, a name resolving to the wrong
+/// file. The same parity test the Modal sidecar carries.
+#[test]
+fn rust_and_python_agree_on_the_log_table_and_the_exec_workdir() {
     let dumped = dump_sidecar_constants();
     let expected = json!({
+        "dir": repobox_runtime_hosted::logs::HOSTED_LOG_DIR,
+        "sources": repobox_runtime_hosted::logs::HOSTED_LOG_SOURCES
+            .iter()
+            .map(|(name, file)| ((*name).to_owned(), json!(file)))
+            .collect::<serde_json::Map<_, _>>(),
         "workdir": repobox_runtime_daytona::HOSTED_EXEC_WORKDIR,
         "line_chars": repobox_runtime_hosted::sidecar::SIDECAR_STREAM_LINE_CHARS,
     });
@@ -476,8 +605,8 @@ fn dump_sidecar_constants() -> Value {
 spec = importlib.util.spec_from_file_location('daytona_sidecar', sys.argv[1]); \
 module = importlib.util.module_from_spec(spec); \
 spec.loader.exec_module(module); \
-print(json.dumps({'workdir': module.EXEC_WORKDIR, \
-'line_chars': module.STREAM_LINE_CHARS}, \
+print(json.dumps({'dir': module.LOG_DIR, 'sources': module.LOG_SOURCES, \
+'workdir': module.EXEC_WORKDIR, 'line_chars': module.STREAM_LINE_CHARS}, \
 separators=(',', ':'), sort_keys=True), end='')",
             Harness::sidecar().to_str().expect("utf-8 sidecar path"),
         ])
