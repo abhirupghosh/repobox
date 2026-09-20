@@ -31,20 +31,21 @@ use repobox_runtime_compose::{
     ComposeRuntime, GeneratedComposeSpec, GeneratedHealthcheck, GeneratedService,
     ImageBindingService, generate_project,
 };
-use repobox_runtime_daytona::{DaytonaRuntime, DesktopAction, DesktopPortSource};
+use repobox_runtime_daytona::{DaytonaRuntime, DesktopAction, DesktopPortSource, RestartTarget};
 use repobox_runtime_hosted::lock::CheckoutLock as HostedCheckoutLock;
 use repobox_runtime_hosted::roots::{HOSTED_FRONTEND_ROOT_ENV, HostedRootRequest, HostedRoots};
 use repobox_runtime_hosted::runtime::{HostedRuntime, HostedRuntimeRegistry, UnreapedSandbox};
 use repobox_runtime_hosted::selection::resolve_runtime;
 use repobox_runtime_modal::{
-    GATEWAY_HEALTH_PATH, HostedBootContract, HostedCheckoutLockRelease, HostedRecord, Liveness,
-    ModalRuntime, ReadinessProbe, ReadyBudget, ReadyLeg, SUPERVISOR_CONTROL_NAMES,
-    SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES, SUPERVISOR_DB_XATA, SeedRole,
-    SupervisorContract, boot_control_env, compose_sandbox_env, ensure_start_contract,
-    hosted_log_path, hosted_log_unavailable, is_supervisor_control, is_supervisor_generated,
-    list_hosted_sandboxes, mark_hosted_record_ready, observe_readiness, plan_hosted_reap,
-    reap_hosted_records, resolve_hosted_log_source, seed_role_for_checkout, supervisor_control_env,
-    sweep_orphaned_hosted_secret_files, wait_until_ready,
+    GATEWAY_HEALTH_PATH, HOSTED_START_SCRIPT, HostedBootContract, HostedCheckoutLockRelease,
+    HostedRecord, Liveness, ModalRuntime, REQUIRED_RESTART_CONTRACT, ReadinessProbe, ReadyBudget,
+    ReadyLeg, SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES,
+    SUPERVISOR_DB_XATA, SeedRole, SupervisorContract, boot_control_env, compose_sandbox_env,
+    ensure_start_contract, hosted_log_path, hosted_log_unavailable, is_supervisor_control,
+    is_supervisor_generated, list_hosted_sandboxes, mark_hosted_record_ready, observe_readiness,
+    plan_hosted_reap, reap_hosted_records, resolve_hosted_log_source, seed_role_for_checkout,
+    start_contract_revision, supervisor_control_env, sweep_orphaned_hosted_secret_files,
+    wait_until_ready,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1059,6 +1060,48 @@ fn hosted_runtimes(context: &WorkspaceContext, environment: &str) -> HostedRunti
 
 const HOSTED_SECRET_BUNDLE_FILE_ENV: &str = "REPOBOX_MODAL_SECRET_BUNDLE_FILE";
 
+/// Serialize the hosted write verbs for one workspace environment.
+///
+/// `stack sync` and `stack restart` both read the launch record, change what is
+/// inside the sandbox, and write the record back. Run concurrently they
+/// interleave: two syncs apply bundles built from different snapshots and the
+/// loser's `synced_commits` survives, so the next thin bundle names a
+/// prerequisite the sandbox does not hold and the apply fails for a reason that
+/// points at neither caller. `--restart` makes that window much wider — a sync
+/// is seconds, a sync that rebuilds the frontend is two minutes — so the two
+/// verbs now take a flock keyed on this environment's hosted record directory
+/// and hold it across the whole read-change-write path.
+///
+/// `stack up` is deliberately NOT in here. It holds the checkout lock for the
+/// whole launch, which is the coarser guard, and adding a second one would make
+/// a launch and a sync deadlock-prone for no gain. What remains open, and is
+/// the honest residual: a launch from a DIFFERENT checkout against the same
+/// environment is serialized by neither. `refuse_launch_over_hosted_sandbox`
+/// already refuses the common shape of that.
+///
+/// A five-second timeout, the same one the local stack lock uses: waiting
+/// longer for a two-minute restart would look like a hang, and the refusal
+/// names the verb to retry.
+fn hosted_write_reservation(
+    context: &WorkspaceContext,
+    environment: &str,
+) -> Result<StackStateReservation> {
+    let dir = repobox_runtime_hosted::record::record_dir(
+        &context.paths,
+        repobox_runtime_daytona::PROVIDER,
+        context.config.workspace.id,
+        environment,
+    );
+    // `acquire_named` locks a sibling of the path it is handed, so it is given
+    // a name inside the directory rather than the directory itself.
+    StackStateReservation::acquire_named(
+        &dir.join("record"),
+        "hosted-write.lock",
+        "hosted write lock",
+        STACK_LOCK_TIMEOUT,
+    )
+}
+
 /// One `DaytonaRuntime` for this workspace environment.
 fn daytona_runtime(context: &WorkspaceContext, environment: &str) -> DaytonaRuntime {
     DaytonaRuntime::for_workspace(
@@ -1150,6 +1193,7 @@ async fn hosted_daytona_sync(
 fn sync_summary(
     report: &repobox_runtime_daytona::sync::SyncReport,
     dry_run: bool,
+    restarted: &[serde_json::Value],
 ) -> serde_json::Value {
     serde_json::json!({
         "dry_run": dry_run,
@@ -1168,7 +1212,38 @@ fn sync_summary(
             .collect::<Vec<_>>(),
         "unchanged": report.unchanged,
         "npmrc_uploaded": report.npmrc_uploaded,
+        // Always present, empty when `--restart` was not asked for, so an
+        // agent reads one shape: `[]` says nothing was restarted, and a
+        // missing key would make "not asked" and "asked and nothing changed"
+        // indistinguishable.
+        "restarted": restarted,
     })
+}
+
+/// The services a sync's applied roots invalidated, in the order the supervisor
+/// starts them.
+///
+/// Deduplicated: a sync that applied both the checkout and the harness worktree
+/// invalidates the api and the worker once, not twice. A root that was already
+/// at the synced commit contributes nothing, which is what makes `--restart`
+/// cheap on a sync that changed only the frontend.
+fn restart_targets_for_sync(
+    report: &repobox_runtime_daytona::sync::SyncReport,
+) -> Vec<RestartTarget> {
+    let mut targets = report
+        .applied
+        .iter()
+        .flat_map(|repo| RestartTarget::for_synced_repo(&repo.name))
+        .copied()
+        .collect::<Vec<_>>();
+    targets.sort_unstable_by_key(|target| match target {
+        RestartTarget::Api => 0,
+        RestartTarget::Worker => 1,
+        RestartTarget::Frontend => 2,
+        RestartTarget::All => 3,
+    });
+    targets.dedup();
+    targets
 }
 
 /// Create the worktree's Daytona sandbox, or resume the one it already has,
@@ -1323,7 +1398,9 @@ async fn launch_hosted_daytona(
         false,
     )
     .await?;
-    output.stream("hosted_sync_summary", &sync_summary(&sync, false))?;
+    // A launch has nothing to restart: the supervisor has not started yet, and
+    // the boot below is what makes every root live for the first time.
+    output.stream("hosted_sync_summary", &sync_summary(&sync, false, &[]))?;
     // `--data clone` only. The credential never enters the sandbox: the host
     // resolves `latest.json`, verifies the sha256 against the manifest, and
     // uploads the dump and its eight-key meta file. `--data seed` skips it
@@ -1389,6 +1466,12 @@ async fn launch_hosted_daytona(
     // gate's supervisor axis and every later `stack status` read.
     record.boot_session_id = Some(started.session_id.clone());
     record.boot_command_id = Some(started.command_id.clone());
+    // The contract THIS supervisor booted from, recorded beside the session it
+    // booted in. A later restart reads it instead of the checkout's marker: the
+    // checkout advances while the sandbox keeps running the supervisor it
+    // started with, and that older supervisor wrote none of the relaunch
+    // snippets a restart re-executes.
+    record.start_contract = Some(start_contract);
     repobox_runtime_modal::write_hosted_record(&launch.record_path, &record)?;
     output.stream("hosted_supervisor_started", &started.to_json())?;
     let readiness = gate_hosted_daytona_readiness(
@@ -1477,6 +1560,48 @@ async fn gate_hosted_daytona_readiness(
     if repobox_runtime_modal::gate_skipped_by_environment() {
         return Ok(HostedReadiness::NotChecked);
     }
+    gate_hosted_daytona_legs(
+        output,
+        runtime,
+        record,
+        record_path,
+        previews,
+        &[
+            (ReadyLeg::Gateway, 8080),
+            (ReadyLeg::Frontend, 8080),
+            (ReadyLeg::Minio, 9000),
+        ],
+        cancellation,
+    )
+    .await?;
+    Ok(HostedReadiness::Ready)
+}
+
+/// Wait for a named set of readiness legs to serve.
+///
+/// Split out of [`gate_hosted_daytona_readiness`] rather than duplicated
+/// because a restart proves the *same* thing about a *subset*: after a
+/// frontend rebuild `/sign-in` is exactly the leg that can come back 503
+/// forever on a stamp mismatch, and a restart that reported success without
+/// re-probing it would be the bug this whole verb exists to avoid. One
+/// implementation means a leg can never be gated at launch and skipped at
+/// restart.
+async fn gate_hosted_daytona_legs(
+    output: &Output,
+    runtime: &DaytonaRuntime,
+    record: &mut HostedRecord,
+    record_path: &Path,
+    previews: &repobox_runtime_daytona::PreviewSet,
+    legs: &[(ReadyLeg, u16)],
+    cancellation: &OperationCancellation,
+) -> Result<()> {
+    // The operator's skip is honoured here rather than only at launch: a
+    // restart's legs are a subset of the launch's, so a gate an operator turned
+    // off for one and not the other would be a surprise in exactly the
+    // environment that asked for neither.
+    if repobox_runtime_modal::gate_skipped_by_environment() {
+        return Ok(());
+    }
     let budget = ReadyBudget::from_environment();
     let probe = ReadinessProbe::for_provider(budget.request_timeout, RuntimeSelector::Daytona)?;
     let gated = record.clone();
@@ -1484,13 +1609,8 @@ async fn gate_hosted_daytona_readiness(
         let _ = output.stream("hosted_liveness", &hosted_liveness_event(&gated, liveness));
     };
     let liveness = repobox_runtime_daytona::RecordedDaytonaLiveness::new(runtime, &gated, &report);
-    let legs = [
-        (ReadyLeg::Gateway, 8080_u16),
-        (ReadyLeg::Frontend, 8080),
-        (ReadyLeg::Minio, 9000),
-    ];
     let started = std::time::Instant::now();
-    for (leg, port) in legs {
+    for &(leg, port) in legs {
         let Some(preview) = previews.get(port) else {
             continue;
         };
@@ -1533,7 +1653,339 @@ async fn gate_hosted_daytona_readiness(
             mark_hosted_record_ready(record_path, record)?;
         }
     }
-    Ok(HostedReadiness::Ready)
+    Ok(())
+}
+
+/// Refuse a `--runtime` on `stack restart` that is not the one the record
+/// names.
+///
+/// The provider half of [`refuse_sync_under_another_runtime`] has no analogue
+/// here: a Modal record never reaches this function, because the dispatcher
+/// sends it to [`refuse_hosted_restart`], which explains Modal's own reason.
+/// What is left is the argument, and it is refused rather than ignored for the
+/// same reason sync refuses it — it is a statement about this sandbox that is
+/// wrong.
+fn refuse_restart_under_another_runtime(
+    requested: Option<RuntimeSelector>,
+    record: &HostedRecord,
+) -> Result<()> {
+    match requested {
+        None | Some(RuntimeSelector::Daytona) => Ok(()),
+        Some(other) => Err(StackErrorCode::HostedOperationUnsupported.error(format!(
+            "`--runtime {other}` was named but this environment's launch record is a `{provider}` one; `repobox stack restart` dispatches on the record and never launches a second sandbox",
+            other = other.as_str(),
+            provider = record.provider
+        ))),
+    }
+}
+
+/// Refuse a restart whose RUNNING supervisor wrote no relaunch snippets.
+///
+/// The record's `start_contract` is the only evidence that answers the question
+/// being asked, and the host checkout is not a proxy for it: a sandbox keeps
+/// running the supervisor it booted with after the checkout advances, so
+/// gating on the checkout alone would pass, upload, and only then fail inside
+/// the sandbox — precisely the pre-upload refusal this promises not to skip.
+///
+/// A record carrying no `start_contract` at all is refused too, and this is a
+/// deliberate reversal of the first attempt, which fell back to the checkout's
+/// marker so as not to refuse every pre-existing sandbox. That fallback was
+/// optimistic in exactly the case where it is wrong: every record without the
+/// field was written before this verb existed, and the restart script it would
+/// have to run did not exist in platform either, so the supervisor those
+/// sandboxes are running is a pre-restart one and the fallback says "go ahead"
+/// for all of them. Refusing costs one `stack up`, which **resumes** the same
+/// sandbox — filesystem, database and hostnames intact — re-runs the supervisor
+/// over it, and stamps the record. The optimistic path cost a 46 MiB upload and
+/// a failure inside the sandbox for the same outcome.
+///
+/// `checkout` is still taken and still read: it is what produces the message
+/// that names a revision when the record has none to name.
+fn ensure_restart_contract_for(record: &HostedRecord, checkout: &Path) -> Result<u32> {
+    let refuse = |observed: String, remedy: &'static str| {
+        StackErrorCode::HostedStartScriptIncompatible
+            .error(format!(
+                "this sandbox predates the restart contract; `repobox stack up --runtime daytona` once instead: the sandbox `{name}` {observed}, and a restart needs a supervisor booted at `# repobox-start-contract: {REQUIRED_RESTART_CONTRACT}` or later. Updating the checkout does not update the supervisor already running in the sandbox, and a resume re-runs it over the same filesystem without losing the database.",
+                name = record.sandbox_name,
+            ))
+            .with_suggestion(remedy)
+    };
+    match record.start_contract {
+        Some(booted) if booted >= REQUIRED_RESTART_CONTRACT => Ok(booted),
+        Some(booted) => Err(refuse(
+            format!("is RUNNING a supervisor booted at `# repobox-start-contract: {booted}`"),
+            "Run `repobox stack up --runtime daytona` once against a checkout at or after the platform change that adds `scripts/modal_neura_restart.sh`: that RESUMES this sandbox rather than replacing it, re-runs the supervisor over the same filesystem and database, and writes the relaunch snippets a restart re-executes.",
+        )),
+        None => Err(refuse(
+            format!(
+                "was launched before repobox recorded which supervisor contract it booted, so what it is running cannot be proven (this checkout stamps `{observed}`, which says nothing about a sandbox that was already up)",
+                observed = start_contract_revision(
+                    &std::fs::read_to_string(checkout.join(HOSTED_START_SCRIPT))
+                        .unwrap_or_default()
+                )
+                .map_or_else(|| "no marker".to_owned(), |found| found.to_string()),
+            ),
+            "Run `repobox stack up --runtime daytona` once: it RESUMES this sandbox rather than replacing it — the filesystem, the database and the preview hostnames all survive — re-runs the supervisor over it, and records the contract that boot used, after which restarts work against this same sandbox.",
+        )),
+    }
+}
+
+/// Resolve the service a caller named, or refuse it by name.
+fn restart_target_for(token: Option<&str>) -> Result<RestartTarget> {
+    let Some(token) = token else {
+        // `all` rather than a usage refusal: an agent that has just synced
+        // three roots wants every service it touched back, and the supervisor
+        // orders them itself (api, worker, frontend).
+        return Ok(RestartTarget::All);
+    };
+    RestartTarget::from_token(token).ok_or_else(|| {
+        RepoboxError::new(
+            ErrorKind::Usage,
+            "cli_usage_error",
+            format!(
+                "`{token}` is not a service a Daytona sandbox runs; `repobox stack restart` takes one of {tokens}",
+                tokens = RestartTarget::TOKENS.join(", ")
+            ),
+        )
+        .with_suggestion(
+            "Run `repobox stack restart all` to restart every service, or name one of frontend, api or worker; `repobox stack status --json` shows what is running.",
+        )
+    })
+}
+
+/// Restart one or more services inside the recorded Daytona sandbox and prove
+/// the readiness legs they affect are serving again.
+///
+/// The script's own stdout is streamed as it arrives rather than buffered: a
+/// frontend restart is a full Next build, and a progress line that shows up
+/// after ninety seconds of silence is not progress. Each leg is then re-run
+/// through the same gate `stack up` uses, because a rebuild is exactly what can
+/// leave `/sign-in` answering 503 forever on a release-stamp mismatch.
+async fn run_hosted_daytona_restarts(
+    output: &Output,
+    runtime: &DaytonaRuntime,
+    record: &mut HostedRecord,
+    record_path: &Path,
+    targets: &[RestartTarget],
+    cancellation: &OperationCancellation,
+) -> Result<Vec<serde_json::Value>> {
+    let sandbox_id = daytona_sandbox_id(record)?;
+    // Minted once, on the first service that actually claims a leg. Restarting
+    // the worker alone signs nothing: it binds no port, so a signed preview URL
+    // would be a credential minted to probe nothing.
+    let mut previews: Option<repobox_runtime_daytona::PreviewSet> = None;
+    let mut restarted = Vec::new();
+    for &target in targets {
+        cancellation.check()?;
+        output.stream(
+            "hosted_restart_start",
+            &serde_json::json!({
+                "service": target.as_str(),
+                "script": repobox_runtime_daytona::HOSTED_RESTART_SCRIPT,
+                "sandbox_id": sandbox_id,
+            }),
+        )?;
+        let frozen = record.clone();
+        let mut sink = |stream: &str, line: &str| {
+            // The same envelope `stack logs` streams, so one reader handles
+            // both. A failed emit is dropped rather than propagated: losing a
+            // progress line must not abort a restart that is already running
+            // inside the sandbox.
+            let _ = output.stream(
+                "hosted_log",
+                &serde_json::json!({
+                    "binding": target.as_str(),
+                    "source": "restart",
+                    "stream": stream,
+                    "line": line,
+                }),
+            );
+        };
+        let report = runtime
+            .restart_in_sandbox(&frozen, &sandbox_id, target, &mut sink)
+            .await?;
+        let legs = target
+            .legs()
+            .iter()
+            .map(|&leg| (leg, 8080_u16))
+            .collect::<Vec<_>>();
+        if !legs.is_empty() {
+            if previews.is_none() {
+                previews = Some(hosted_daytona_previews(runtime, record).await?);
+            }
+            let minted = previews.as_ref().expect("just minted");
+            // Every leg this service claims must have somewhere to probe.
+            // `gate_hosted_daytona_legs` SKIPS a leg whose port published no
+            // preview, which is right for a launch — a composition may publish
+            // no MinIO — and wrong here: a restart that skipped `/sign-in`
+            // would report `hosted_restart_done` for a frontend nobody checked,
+            // which is the class of false success this verb exists to remove.
+            require_previews_for(target, &legs, minted)?;
+            gate_hosted_daytona_legs(
+                output,
+                runtime,
+                record,
+                record_path,
+                minted,
+                &legs,
+                cancellation,
+            )
+            .await?;
+        }
+        output.stream(
+            "hosted_restart_done",
+            &serde_json::json!({
+                "service": target.as_str(),
+                "elapsed_ms": report.elapsed_ms,
+                "legs": target.legs().iter().map(|leg| leg.label()).collect::<Vec<_>>(),
+            }),
+        )?;
+        restarted.push(serde_json::json!({
+            "service": target.as_str(),
+            "elapsed_ms": report.elapsed_ms,
+            "legs": target.legs().iter().map(|leg| leg.label()).collect::<Vec<_>>(),
+        }));
+    }
+    Ok(restarted)
+}
+
+/// Refuse a restart whose claimed legs have no preview to probe.
+///
+/// Raised before the wait rather than discovered as a silent skip inside it.
+/// The message names the ports that WERE published, because "8080 is missing"
+/// and "nothing was published at all" send an operator to different places.
+fn require_previews_for(
+    target: RestartTarget,
+    legs: &[(ReadyLeg, u16)],
+    previews: &repobox_runtime_daytona::PreviewSet,
+) -> Result<()> {
+    let missing = legs
+        .iter()
+        .filter(|(_, port)| previews.get(*port).is_none())
+        .map(|(leg, port)| format!("{} (:{port})", leg.label()))
+        .collect::<Vec<_>>();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let published = previews
+        .previews
+        .iter()
+        .map(|preview| preview.port.to_string())
+        .collect::<Vec<_>>();
+    Err(StackErrorCode::HostedPreviewUnavailable
+        .exec_error(format!(
+            "`{target}` came back but its readiness leg(s) {missing} have no published preview to probe, so nothing proves it is serving; Daytona published port(s) {published}",
+            missing = missing.join(", "),
+            published = if published.is_empty() {
+                "none".to_owned()
+            } else {
+                published.join(", ")
+            },
+        )))
+}
+
+/// Mint the preview URLs the readiness legs probe.
+///
+/// Its own helper because a restart needs exactly what a launch needs and for
+/// the same reason: a private sandbox's standard hostname refuses a scripted
+/// request, so the legs run against freshly signed, port-scoped URLs.
+async fn hosted_daytona_previews(
+    runtime: &DaytonaRuntime,
+    record: &HostedRecord,
+) -> Result<repobox_runtime_daytona::PreviewSet> {
+    runtime
+        .preview_urls(
+            record,
+            &repobox_runtime_daytona::lifecycle::STANDARD_PORTS,
+            repobox_runtime_daytona::preview::DEFAULT_EXPIRES_SECONDS,
+        )
+        .await
+}
+
+/// Refuse a restart into a sandbox that is not running.
+///
+/// Polled rather than read off the record, exactly as `stack sync` does: the
+/// record says what the last launch believed, and a sandbox stopped since then
+/// has a filesystem and a hostname but no processes to restart.
+async fn require_running_daytona_sandbox(
+    runtime: &DaytonaRuntime,
+    record: &HostedRecord,
+    verb: &str,
+) -> Result<()> {
+    let phase = runtime.sandbox_phase(record).await?;
+    if phase != repobox_runtime_daytona::SandboxPhase::Running {
+        return Err(StackErrorCode::HostedSandboxStopped.error(format!(
+            "the Daytona sandbox `{name}` is `{phase}`, so there is nothing running for `{verb}` to restart; its filesystem and preview hostnames are intact",
+            name = record.sandbox_name,
+            phase = phase.as_str(),
+        )));
+    }
+    Ok(())
+}
+
+/// `repobox stack restart` against the recorded Daytona sandbox.
+async fn restart_hosted_daytona(
+    context: &WorkspaceContext,
+    output: &Output,
+    cli: &Cli,
+    environment: &str,
+    requested_service: Option<&str>,
+    requested_runtime: Option<RuntimeSelector>,
+    cancellation: &OperationCancellation,
+) -> Result<()> {
+    let _reservation = hosted_write_reservation(context, environment)?;
+    let (record_path, mut record) = daytona_sync_target(context, environment)?;
+    refuse_restart_under_another_runtime(requested_runtime, &record)?;
+    let target = restart_target_for(requested_service)?;
+    // The contract is checked against the HOST worktree, before anything is
+    // sent: a supervisor that wrote no relaunch snippets has nothing to restart
+    // from, and discovering that from a non-zero exit inside the sandbox costs
+    // a round trip to say the same thing.
+    let roots = hosted_sync_roots(context, &record);
+    let contract = ensure_restart_contract_for(&record, &roots.checkout)?;
+    if cli.dry_run {
+        return output.mutation(
+            "stack restart",
+            &serde_json::json!({
+                "dry_run": true,
+                "runtime": repobox_runtime_daytona::PROVIDER,
+                "service": target.as_str(),
+                "start_contract": contract,
+                "script": repobox_runtime_daytona::HOSTED_RESTART_SCRIPT,
+                "legs": target.legs().iter().map(|leg| leg.label()).collect::<Vec<_>>(),
+                "restarted": false,
+            }),
+            "Restart plan composed; no process in the sandbox was changed",
+            None,
+            None,
+        );
+    }
+    let runtime = daytona_runtime(context, environment);
+    require_running_daytona_sandbox(&runtime, &record, "repobox stack restart").await?;
+    let restarted = run_hosted_daytona_restarts(
+        output,
+        &runtime,
+        &mut record,
+        &record_path,
+        &[target],
+        cancellation,
+    )
+    .await?;
+    output.mutation(
+        "stack restart",
+        &serde_json::json!({
+            "runtime": repobox_runtime_daytona::PROVIDER,
+            "service": target.as_str(),
+            "start_contract": contract,
+            "restarted": restarted,
+        }),
+        "service restarted against the checkout in the sandbox",
+        Some(format!(
+            "repobox stack restart {target} --runtime daytona",
+            target = target.as_str()
+        )),
+        Some("restart the same service again after another round of edits".to_owned()),
+    )
 }
 
 /// Put the supervisor's last words into the refusal that reports its death.
@@ -3114,8 +3566,14 @@ fn read_injected_secret_bundle(path: &Path) -> Result<HostedSecretBundle> {
     })
 }
 
-/// Refuse `stack restart` for a hosted sandbox, and say *why* it is a refusal
-/// rather than a missing increment.
+/// Refuse `stack restart` for a hosted **Modal** sandbox, and say *why* it is a
+/// refusal rather than a missing increment.
+///
+/// Modal only. A Daytona record never reaches here: the dispatcher sends it to
+/// [`restart_hosted_daytona`], which restarts the named service in place. The
+/// difference is not a policy choice — Daytona's supervisor is a session
+/// command against a filesystem that outlives it, so there is a process to
+/// replace; Modal's entrypoint is the sandbox, so there is not.
 ///
 /// ADR 0001 §11 scheduled in-sandbox restart for PR7. Modal's model has no
 /// in-place restart primitive: `modal.Sandbox` exposes create, exec,
@@ -3133,9 +3591,12 @@ fn read_injected_secret_bundle(path: &Path) -> Result<HostedSecretBundle> {
 /// to clear the record. That is the same proof the read surfaces, hosted
 /// `exec`, and teardown already demand.
 fn refuse_hosted_restart(context: &WorkspaceContext, environment: &str) -> Result<()> {
-    if hosted_record_for(context, environment)?.is_some() {
+    if let Some(record) = hosted_record_for(context, environment)?
+        && record.provider != repobox_runtime_daytona::PROVIDER
+    {
         return Err(StackErrorCode::HostedRestartUnsupported.error(format!(
-            "a hosted Modal sandbox is recorded for `{environment}` and Modal has no in-place restart: a sandbox's entrypoint is the sandbox, so replacing it means terminating this one and creating a new one with a new id and new tunnels"
+            "a hosted {provider} sandbox is recorded for `{environment}` and {provider} has no in-place restart: a sandbox's entrypoint is the sandbox, so replacing it means terminating this one and creating a new one with a new id and new tunnels",
+            provider = record.provider
         )));
     }
     Ok(())
@@ -12337,6 +12798,8 @@ pub(crate) async fn dispatch_with_workspace_branch(
             let environment =
                 selected_environment(repository, args.environment.environment.as_deref(), false)
                     .await?;
+            // Held for the whole read-change-write path, `--restart` included.
+            let _reservation = hosted_write_reservation(&context, &environment)?;
             let (record_path, mut record) = daytona_sync_target(&context, &environment)?;
             refuse_sync_under_another_runtime(args.runtime, &record)?;
             let runtime = daytona_runtime(&context, &environment);
@@ -12353,6 +12816,14 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 )));
             }
             let roots = hosted_sync_roots(&context, &record);
+            // Checked BEFORE the upload, not after it: a checkout whose
+            // supervisor writes no relaunch snippets cannot honour `--restart`,
+            // and finding that out after 46 MiB is on the wire means an agent
+            // that asked for a live edit gets a sync and a refusal instead.
+            let contract = args
+                .restart
+                .then(|| ensure_restart_contract_for(&record, &roots.checkout))
+                .transpose()?;
             let report = hosted_daytona_sync(
                 output,
                 &runtime,
@@ -12362,15 +12833,49 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 cli.dry_run,
             )
             .await?;
+            let restarted = if args.restart && !cli.dry_run {
+                let targets = restart_targets_for_sync(&report);
+                if targets.is_empty() {
+                    // Not a no-op worth hiding: every root was already at the
+                    // synced commit, so nothing the sandbox serves can have
+                    // changed, and restarting anyway would cost a rebuild to
+                    // prove it.
+                    output.stream(
+                        "hosted_restart_skipped",
+                        &serde_json::json!({
+                            "reason": "no repository changed in this sync",
+                            "unchanged": report.unchanged,
+                            "start_contract": contract,
+                        }),
+                    )?;
+                    Vec::new()
+                } else {
+                    run_hosted_daytona_restarts(
+                        output,
+                        &runtime,
+                        &mut record,
+                        &record_path,
+                        &targets,
+                        cancellation,
+                    )
+                    .await?
+                }
+            } else {
+                Vec::new()
+            };
             output.mutation(
                 "stack sync",
-                &sync_summary(&report, cli.dry_run),
+                &sync_summary(&report, cli.dry_run, &restarted),
                 if cli.dry_run {
                     "Sync plan composed; nothing was sent into the sandbox"
                 } else {
                     "host worktrees staged into the Daytona sandbox"
                 },
-                Some("repobox stack sync --runtime daytona".to_owned()),
+                Some(if args.restart {
+                    "repobox stack sync --restart --runtime daytona".to_owned()
+                } else {
+                    "repobox stack sync --runtime daytona".to_owned()
+                }),
                 Some("re-stage the worktrees after another round of edits".to_owned()),
             )
         }
@@ -12378,19 +12883,47 @@ pub(crate) async fn dispatch_with_workspace_branch(
             let environment =
                 selected_environment(repository, args.environment.environment.as_deref(), false)
                     .await?;
+            // The hosted question is asked first and answered by the record:
+            // Daytona restarts in place, Modal cannot, and a workspace with no
+            // hosted record falls through to the local stack exactly as before.
+            if let Some(record) = hosted_record_for(&context, &environment)?
+                && record.provider == repobox_runtime_daytona::PROVIDER
+            {
+                return restart_hosted_daytona(
+                    &context,
+                    output,
+                    cli,
+                    &environment,
+                    args.binding.as_deref(),
+                    args.runtime,
+                    cancellation,
+                )
+                .await;
+            }
             refuse_hosted_restart(&context, &environment)?;
+            let Some(binding) = args.binding.clone() else {
+                return Err(RepoboxError::new(
+                    ErrorKind::Usage,
+                    "cli_usage_error",
+                    "`repobox stack restart` needs the name of the binding to restart on a local stack; only a Daytona sandbox has a default (`all`)",
+                )
+                .with_suggestion(
+                    "Run `repobox stack status --json` for this environment's binding names, then `repobox stack restart BINDING`.",
+                ));
+            };
+            let binding = binding.as_str();
             let state_path = stack_state_path(&context, &environment);
             let state = with_stack_lock(&state_path, || read_stack_state(&state_path))?;
             if state
                 .processes
                 .iter()
-                .any(|process| process.binding == args.binding && process.native_control.is_some())
+                .any(|process| process.binding == binding && process.native_control.is_some())
             {
-                let _ = native_journal_view(&state_path, &args.binding)?;
+                let _ = native_journal_view(&state_path, binding)?;
                 if cli.dry_run {
                     return output.mutation(
                         "stack restart",
-                        &serde_json::json!({"binding": args.binding, "restarted": false}),
+                        &serde_json::json!({"binding": binding, "restarted": false}),
                         "Native restart identity validated; no process was changed",
                         None,
                         None,
@@ -12398,15 +12931,15 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 }
                 let response = crate::app::native_control_request(
                     &state_path,
-                    &args.binding,
+                    binding,
                     repobox_process::NativeControlRequest::Restart,
                 )
                 .await?;
                 return output.mutation(
                     "stack restart",
-                    &serde_json::json!({"binding": args.binding, "restarted": true, "runtime": response}),
+                    &serde_json::json!({"binding": binding, "restarted": true, "runtime": response}),
                     "Native workload restarted through its verified private endpoint",
-                    Some(format!("repobox stack restart {}", args.binding)),
+                    Some(format!("repobox stack restart {binding}")),
                     Some("restart the same exact Native binding".to_owned()),
                 );
             }
@@ -12422,8 +12955,8 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 .instances()
                 .first()
                 .ok_or_else(|| invalid_stack_state("runtime supervisor is empty"))?;
-            validate_compose_runtime_target(&state, &supervisor, &args.binding)?;
-            let service = (args.binding != instance.name).then_some(args.binding.as_str());
+            validate_compose_runtime_target(&state, &supervisor, binding)?;
+            let service = (binding != instance.name).then_some(binding);
             if !cli.dry_run {
                 supervisor.restart(&instance.name, service).await?;
             }
@@ -12439,7 +12972,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 } else {
                     "runtime instance restarted"
                 },
-                Some(format!("repobox stack restart {}", args.binding)),
+                Some(format!("repobox stack restart {binding}")),
                 Some("restart the same runtime instance again".to_owned()),
             )
         }
@@ -12530,6 +13063,98 @@ fn validate_compose_runtime_target(
 
 #[cfg(test)]
 mod tests {
+
+    /// Which services a restart touches, and how a sync decides.
+    mod restart_targets {
+        use repobox_runtime_daytona::RestartTarget;
+        use repobox_runtime_daytona::sync::{SyncReport, SyncedRepo};
+        use repobox_runtime_hosted::bundle::BundleShape;
+
+        use super::super::{restart_target_for, restart_targets_for_sync};
+
+        fn report(applied: &[&str], unchanged: &[&str]) -> SyncReport {
+            SyncReport {
+                applied: applied
+                    .iter()
+                    .map(|name| SyncedRepo {
+                        name: (*name).to_owned(),
+                        head: "0".repeat(40),
+                        mode: "fetch".to_owned(),
+                        shape: BundleShape::Thin,
+                        bytes: 1,
+                        elapsed_ms: 1,
+                        retried_standalone: false,
+                    })
+                    .collect(),
+                unchanged: unchanged.iter().map(|name| (*name).to_owned()).collect(),
+                synced_commits: std::collections::BTreeMap::new(),
+                npmrc_uploaded: false,
+            }
+        }
+
+        #[test]
+        fn a_frontend_only_sync_restarts_only_the_frontend() {
+            assert_eq!(
+                restart_targets_for_sync(&report(&["neura-frontend"], &["platform"])),
+                vec![RestartTarget::Frontend]
+            );
+        }
+
+        #[test]
+        fn the_checkout_and_the_harness_restart_one_pair_not_two() {
+            // Both feed the single Python environment the api and the worker
+            // share, so a sync that changed both must not restart either of
+            // them twice — and must never restart one of the pair alone, which
+            // would leave two revisions of the same modules live.
+            assert_eq!(
+                restart_targets_for_sync(&report(&["platform", "neura-harness"], &[])),
+                vec![RestartTarget::Api, RestartTarget::Worker]
+            );
+        }
+
+        #[test]
+        fn the_order_is_the_order_the_supervisor_starts_them() {
+            assert_eq!(
+                restart_targets_for_sync(&report(
+                    &["neura-frontend", "platform"],
+                    &["neura-harness"]
+                )),
+                vec![
+                    RestartTarget::Api,
+                    RestartTarget::Worker,
+                    RestartTarget::Frontend
+                ],
+                "the frontend is last: its rebuild is the long pole, and the api it talks to should already be back"
+            );
+        }
+
+        #[test]
+        fn a_sync_that_changed_nothing_restarts_nothing() {
+            assert!(
+                restart_targets_for_sync(&report(
+                    &[],
+                    &["platform", "neura-frontend", "neura-harness"]
+                ))
+                .is_empty(),
+                "a root already at the synced commit cannot have changed what the sandbox serves"
+            );
+        }
+
+        #[test]
+        fn an_omitted_service_is_every_service() {
+            assert_eq!(restart_target_for(None).unwrap(), RestartTarget::All);
+        }
+
+        #[test]
+        fn an_unknown_service_is_refused_by_name_and_lists_the_four() {
+            let error = restart_target_for(Some("frontned")).unwrap_err();
+            assert_eq!(error.code, "cli_usage_error");
+            assert!(error.message.contains("frontned"), "{}", error.message);
+            for token in RestartTarget::TOKENS {
+                assert!(error.message.contains(token), "{}", error.message);
+            }
+        }
+    }
     /// The signed-URL view `stack url` prints for a Daytona record, and the
     /// posture that decides which of the two URLs is the usable one.
     mod daytona_preview_urls {
