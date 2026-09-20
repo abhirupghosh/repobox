@@ -43,8 +43,12 @@ All notable changes to Repobox will be documented here.
   booted from, recorded on the launch record as `start_contract`, not against
   the host checkout: a sandbox keeps running the supervisor it started with
   after the checkout advances, and that older supervisor wrote none of the
-  relaunch snippets a restart re-executes. A record written before that field
-  falls back to the checkout's marker. `stack sync` and `stack restart` also
+  relaunch snippets a restart re-executes. A record that cannot prove its boot
+  contract is refused too, rather than falling back to the checkout: every such
+  record predates this verb, so the fallback would say "go ahead" for exactly
+  the sandboxes it is wrong about. The remedy is one `stack up --runtime
+  daytona`, which resumes the same sandbox with its filesystem and database
+  intact, re-runs the supervisor over it, and records the contract. `stack sync` and `stack restart` also
   now **serialize against each other** per workspace and environment across the
   whole read-change-write path, because two concurrent runs would apply bundles
   built from different snapshots and leave the loser's `synced_commits` behind.
