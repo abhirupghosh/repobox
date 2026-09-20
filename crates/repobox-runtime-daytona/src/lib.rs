@@ -25,6 +25,7 @@ pub mod lifecycle;
 pub mod logs;
 pub mod preview;
 pub mod quota;
+pub mod restart;
 pub mod sidecar;
 pub mod snapshot;
 pub mod sync;
@@ -56,6 +57,7 @@ pub use preview::{
     DEFAULT_EXPIRES_SECONDS, MAX_EXPIRES_SECONDS, MIN_EXPIRES_SECONDS, Preview, PreviewSet,
 };
 pub use quota::{CapSource, QuotaVerdict, SandboxShape, judge as judge_quota};
+pub use restart::{HOSTED_RESTART_SCRIPT, HostedRestart, RestartTarget};
 pub use sidecar::API_KEY_ENV;
 pub use snapshot::{DEFAULT_SNAPSHOT, SNAPSHOT_ENV};
 
