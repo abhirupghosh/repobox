@@ -19,6 +19,7 @@ pub mod ready;
 pub mod reap;
 pub mod record;
 pub mod redact;
+pub mod roots;
 pub mod runtime;
 pub mod secrets;
 pub mod selection;
