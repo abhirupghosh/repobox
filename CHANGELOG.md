@@ -18,13 +18,16 @@ All notable changes to Repobox will be documented here.
   already on the allowlist and stay: they are what a browser-driven password
   sign-in uses.
 
-  `hosted_supervisor_contract` no longer carries `dev_login_secret_source`.
-  That field reported whether `DEV_LOGIN_SECRET` had been derived from the
-  workspace master key or randomized per launch; with no such credential there
-  is nothing to report. **This is a removal from a streamed event**, additive
-  in the sense that consumers reading the documented fields are unaffected, but
-  a consumer keying on `dev_login_secret_source` will no longer find it.
-  `schema_version` stays 1.
+  `hosted_supervisor_contract` still carries `dev_login_secret_source`, now
+  **deprecated and pinned to the single value `none`**. It reported whether
+  `DEV_LOGIN_SECRET` had been derived from the workspace master key or
+  randomized per launch; with no such credential there is nothing left to
+  distinguish. The key is kept rather than dropped because `schema_version: 1`
+  is an additive-only boundary and `docs/agent-contract.md` says field removal
+  requires a major version — widening a value set is additive, removing a
+  documented key is not. It is emitted on a launch exactly as before and stays
+  absent on the `--dry-run` preview. Remove it at the next major version.
+  `schema_version` stays 1 and no consumer breaks.
 
   A hosted launch no longer derives any stable secret. The `generated_stable`
   manifest key and the HKDF derivation behind it remain, and remain used by the
