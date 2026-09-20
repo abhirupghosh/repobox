@@ -12,7 +12,13 @@
 /// repo launcher's. Each closed a hole the other left open — the launcher's had
 /// no credential patterns at all, and repobox's had none of the generated
 /// review-artifact directories — so neither was safe to adopt alone.
-pub const IGNORE_PATTERNS: [&str; 34] = [
+///
+/// Since then it has also had to cover the scratch directories that coding
+/// agents and browser tooling write into a checkout. `.gitignore` does not
+/// filter them: the Modal bake hands this list to `add_local_dir` as the whole
+/// exclusion rule, so an ignored-but-untracked directory is staged unless a
+/// pattern here names it. See `python/ignore.py` for the measured sizes.
+pub const IGNORE_PATTERNS: [&str; 44] = [
     ".git",
     ".git/**",
     "**/.git/**",
@@ -26,6 +32,8 @@ pub const IGNORE_PATTERNS: [&str; 34] = [
     "**/.mypy_cache/**",
     "**/.ruff_cache/**",
     "**/__pycache__/**",
+    ".hypothesis/**",
+    "test-results/**",
     ".pr-lens",
     ".pr-lens/**",
     "**/.pr-lens/**",
@@ -33,11 +41,19 @@ pub const IGNORE_PATTERNS: [&str; 34] = [
     ".artifacts/**",
     "**/.artifacts/**",
     ".claude/**",
+    ".brainstorm/**",
+    ".codegraph/**",
+    ".codex-artifacts/**",
+    ".codex-output/**",
+    ".gstack/**",
+    ".modal-recordings/**",
+    ".playwright-cli/**",
     "docs/prototypes/**",
     "thoughts/**",
     "**/.modal-neura-sandbox*.json",
     "**/.env",
     "**/.env.*",
+    ".auth/**",
     "**/.netrc",
     "**/.pgpass",
     "**/.git-credentials",
@@ -68,6 +84,34 @@ mod tests {
             serde_json::to_value(IGNORE_PATTERNS.as_slice()).expect("serialize the Rust list"),
             "python/ignore.py drifted from the Rust IGNORE_PATTERNS"
         );
+    }
+
+    /// Agent and browser-tool scratch directories, pinned by what they leaked.
+    ///
+    /// These are untracked-and-gitignored on a real checkout, which is exactly
+    /// why they need naming: `.gitignore` is not consulted when the tree is
+    /// staged. `.codex-output` was found carrying a customer telemetry
+    /// spreadsheet into a hosted sandbox, and `.auth` holds a literal
+    /// `dev-login-secret`.
+    #[test]
+    fn the_list_covers_agent_scratch_directories() {
+        for scratch in [
+            ".brainstorm/**",
+            ".codegraph/**",
+            ".codex-artifacts/**",
+            ".codex-output/**",
+            ".gstack/**",
+            ".hypothesis/**",
+            ".modal-recordings/**",
+            ".playwright-cli/**",
+            "test-results/**",
+            ".auth/**",
+        ] {
+            assert!(
+                IGNORE_PATTERNS.contains(&scratch),
+                "agent scratch reaches the sandbox without {scratch}"
+            );
+        }
     }
 
     /// The two halves of the union, each pinned by the property it brought.
