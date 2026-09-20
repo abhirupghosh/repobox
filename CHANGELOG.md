@@ -39,6 +39,20 @@ All notable changes to Repobox will be documented here.
   `reason=` the supervisor's script printed and a suggestion that does not send
   an agent to tear down a sandbox that is still running.
 
+  The restart floor is checked against the contract the **running supervisor**
+  booted from, recorded on the launch record as `start_contract`, not against
+  the host checkout: a sandbox keeps running the supervisor it started with
+  after the checkout advances, and that older supervisor wrote none of the
+  relaunch snippets a restart re-executes. A record written before that field
+  falls back to the checkout's marker. `stack sync` and `stack restart` also
+  now **serialize against each other** per workspace and environment across the
+  whole read-change-write path, because two concurrent runs would apply bundles
+  built from different snapshots and leave the loser's `synced_commits` behind.
+  And a readiness leg whose port published no preview is `hosted_preview_unavailable`
+  rather than a silent skip — skipping is right for a launch, where a
+  composition may publish no MinIO, and wrong for a restart, where it would
+  report success for a frontend nobody probed.
+
   `all` means every service *this boot started*: a composition that leaves one
   off — the temporal worker is off in preprod-live — is reported as skipped
   rather than aborting the run, while naming that service directly is still a

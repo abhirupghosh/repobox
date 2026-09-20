@@ -176,10 +176,24 @@ All help pages include concrete examples. Long prose is available through `repob
   was already at the synced commit restarts nothing and says so with
   `hosted_restart_skipped`. `--restart` with `--dry-run` plans and restarts
   nothing.
-- The read verbs — `stack status`, `url`, `logs`, `exec`, `down`, `restart` —
-  take **no** `--runtime`. They dispatch on the launch record's own `provider`,
-  because a `--runtime` on a read would let an operator assert a provider the
-  record contradicts.
+- The read verbs — `stack status`, `url`, `logs`, `exec`, `down` — take **no**
+  `--runtime`. They dispatch on the launch record's own `provider`, because a
+  `--runtime` on a read would let an operator assert a provider the record
+  contradicts.
+- The two **write** verbs against a running sandbox, `stack sync` and
+  `stack restart`, accept an *optional* `--runtime`. It is still never used to
+  choose a runtime — they dispatch on the record exactly as the read verbs do —
+  and it is **validated** against the record, so naming the wrong one is
+  `hosted_operation_unsupported` (exit 2) rather than a second sandbox. The
+  difference from a read is what the assertion is worth: these change what is
+  inside the sandbox, and a caller that believed it was driving Daytona while
+  the record names Modal should be stopped rather than quietly obeyed.
+- `stack sync` and `stack restart` **serialize against each other** per
+  workspace and environment, on a lock held across the whole read-change-write
+  path. Two concurrent runs would otherwise apply bundles built from different
+  snapshots and leave the loser's `synced_commits` behind, so the next thin
+  bundle would name a prerequisite the sandbox does not hold. A second caller
+  waits five seconds and is then refused, naming the verb to retry.
 - `stack up` accepts repeatable `--local SERVICE`, `--shared SERVICE`,
   `--branch SERVICE`, `--hosted SERVICE`, and `--off SERVICE` mode selections.
   The exact token `--hosted modal` is a **deprecated alias** for

@@ -148,7 +148,14 @@ fi
 cat >/dev/null
 case "$1" in
   poll) printf '{{"ok":true,"verb":"poll","sandbox_id":"{sandbox}","repobox_state":"%s"}}\n' "${{STUB_SANDBOX_STATE:-running}}" ;;
-  preview) printf '{{"ok":true,"verb":"preview","public":true,"previews":[{{"port":8080,"host":"https://8080-{sandbox}.example.invalid","signed_url":"https://8080-{sandbox}.example.invalid/?token=x","expires_at":"2099-01-01T00:00:00Z"}}]}}\n' ;;
+  preview)
+    ports="${{STUB_PREVIEW_PORTS:-8080}}"
+    rows=""
+    for port in $ports; do
+      [ -n "$rows" ] && rows="$rows,"
+      rows="$rows{{\"port\":$port,\"host\":\"https://$port-{sandbox}.example.invalid\",\"signed_url\":\"https://$port-{sandbox}.example.invalid/?token=x\",\"expires_at\":\"2099-01-01T00:00:00Z\"}}"
+    done
+    printf '{{"ok":true,"verb":"preview","public":true,"previews":[%s]}}\n' "$rows" ;;
   *) printf '{{"ok":false,"error":"unsupported stub verb: %s"}}\n' "$1"; exit 1 ;;
 esac
 "#,
@@ -185,6 +192,24 @@ esac
 
     fn seed_record(&self) {
         self.seed_record_for(repobox_runtime_daytona::PROVIDER);
+    }
+
+    /// Stamp the contract the RUNNING supervisor booted from, which is what a
+    /// restart is gated on. `None` is the shape of a record written before that
+    /// field shipped.
+    fn seed_record_booted_at(&self, booted: Option<u32>) {
+        let workspace_id = Uuid::parse_str(WORKSPACE_ID).unwrap();
+        let path = record_path(
+            &self.paths(),
+            repobox_runtime_daytona::PROVIDER,
+            workspace_id,
+            ENVIRONMENT,
+            "restart-launch",
+        );
+        let mut record: HostedRecord =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        record.start_contract = booted;
+        write_hosted_record(&path, &record).expect("restamp the record");
     }
 
     fn seed_record_for(&self, provider: &str) {
@@ -418,6 +443,126 @@ fn a_checkout_that_predates_the_restart_contract_is_refused_before_the_sandbox_i
     assert!(
         fixture.exec_request().is_none(),
         "a refused contract must cost no round trip into the sandbox"
+    );
+}
+
+#[test]
+fn the_running_supervisors_contract_decides_not_the_checkouts() {
+    // The checkout is at 3 and the sandbox is RUNNING a supervisor that booted
+    // at 2, which wrote none of the relaunch snippets a restart re-executes.
+    // Gating on the checkout would pass, upload, and only then fail inside the
+    // sandbox — the pre-upload refusal this promises not to skip.
+    let fixture = Fixture::new(3);
+    fixture.seed_record_booted_at(Some(2));
+    let output = fixture.restart(&["frontend"], &[]);
+    assert_eq!(output.status.code(), Some(2));
+    let error = error_envelope(&output);
+    assert_eq!(error["error"]["code"], "hosted_start_script_incompatible");
+    let message = error_message(&error);
+    assert!(
+        message.contains("RUNNING a supervisor booted at"),
+        "the message must name what the sandbox is running, not what the checkout says: {message}"
+    );
+    assert!(
+        message.contains("does not update the supervisor already running"),
+        "and say why updating the checkout did not help: {message}"
+    );
+    assert!(
+        fixture.exec_request().is_none(),
+        "a refused contract must cost no round trip into the sandbox"
+    );
+}
+
+#[test]
+fn a_record_that_predates_the_field_falls_back_to_the_checkout() {
+    // Refusing every pre-existing sandbox outright would be a worse answer than
+    // the behaviour this replaces, so an unknown boot contract falls back to the
+    // checkout's marker — the same evidence every launch preflight uses.
+    let fixture = Fixture::new(3);
+    fixture.seed_record_booted_at(None);
+    let output = fixture.restart(&["api"], &[]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let fixture = Fixture::new(2);
+    fixture.seed_record_booted_at(None);
+    let output = fixture.restart(&["api"], &[]);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "and the old floor still refuses"
+    );
+    assert_eq!(
+        error_envelope(&output)["error"]["code"],
+        "hosted_start_script_incompatible"
+    );
+}
+
+#[test]
+fn a_leg_with_no_published_preview_is_a_failure_not_a_skip() {
+    // `gate_hosted_daytona_legs` skips a leg whose port published no preview,
+    // which is right for a launch and wrong here: a restart that skipped
+    // /sign-in would report success for a frontend nobody checked.
+    let fixture = Fixture::new(3);
+    fixture.seed_record_booted_at(Some(3));
+    let mut command = fixture.command();
+    let output = command
+        // The gate must actually run for this case, so the skip is lifted.
+        .env_remove("REPOBOX_HOSTED_SKIP_READY")
+        .env("STUB_PREVIEW_PORTS", "9000")
+        .args(["stack", "restart", "frontend", "--json", "--no-input"])
+        .output()
+        .expect("run stack restart");
+    assert_eq!(output.status.code(), Some(2));
+    let error = error_envelope(&output);
+    assert_eq!(error["error"]["code"], "hosted_preview_unavailable");
+    let message = error_message(&error);
+    assert!(
+        message.contains("8080"),
+        "the message must name the ports that WERE published: {message}"
+    );
+    let suggestion = error["error"]["suggestion"].as_str().unwrap_or_default();
+    assert!(!suggestion.is_empty(), "every refusal carries an action");
+}
+
+#[test]
+fn a_second_write_verb_waits_and_is_then_refused() {
+    // Two concurrent syncs apply bundles built from different snapshots and the
+    // loser's `synced_commits` survives, so the next thin bundle names a
+    // prerequisite the sandbox does not hold. The lock is held across the whole
+    // read-change-write path; here it is held by this test instead.
+    let fixture = Fixture::new(3);
+    fixture.seed_record_booted_at(Some(3));
+    let lock_dir = fixture
+        .paths()
+        .workspace_state(Uuid::parse_str(WORKSPACE_ID).unwrap(), ENVIRONMENT)
+        .join("hosted")
+        .join(repobox_runtime_daytona::PROVIDER);
+    fs::create_dir_all(&lock_dir).unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_dir.join("hosted-write.lock"))
+        .unwrap();
+    // Bound, not dropped: an unbound guard releases the lock on the same line.
+    let guard = nix::fcntl::Flock::lock(held, nix::fcntl::FlockArg::LockExclusiveNonblock)
+        .map_err(|(_, error)| error)
+        .expect("hold the environment's write lock");
+    let output = fixture.restart(&["api"], &[]);
+    drop(guard);
+    assert_ne!(
+        output.status.code(),
+        Some(0),
+        "a restart must not proceed while another write verb holds the environment"
+    );
+    assert!(
+        fixture.exec_request().is_none(),
+        "and it must not have touched the sandbox first"
     );
 }
 
