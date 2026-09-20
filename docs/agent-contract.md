@@ -433,6 +433,30 @@ rather than report a sandbox that never existed.
   that suppresses the interstitial a browser sees on a first load, with its
   `curl` spelling. A sandbox that is not running signs nothing and is refused
   with `hosted_preview_unavailable`.
+- **`stack url --desktop` starts Daytona's own desktop and signs a PROBED
+  port.** The desktop does not come from the platform supervisor — there is no
+  Xvfb, x11vnc or noVNC anywhere in `modal_neura_start.sh`. It comes from
+  the base image, driven through `computer_use`, which manages `xvfb`, `xfce4`,
+  `x11vnc` and `novnc` as four auto-restarting processes. `--desktop` starts
+  them if they are not up, reads the port websockify is really listening on,
+  signs that one port, and prints
+  `<signed>/vnc.html?autoconnect=1&resize=remote` under `urls.desktop`. The
+  `/vnc.html` path is part of the answer: the preview root serves websockify's
+  own directory listing of the noVNC install tree. The envelope adds `desktop`
+  = `{status, novnc_port, desktop_port_source, vnc_port, display,
+  listening_ports}`. `desktop_port_source` is `logs` (websockify's startup
+  line, believed only when that port is also listening), `probe` (a listening
+  IPv4 socket whose process is `websockify` or `novnc`), or `default` (`6080`,
+  and only because something is listening on it) — **a default is reported as a
+  default, never as a probe result**. Nothing listening is
+  `hosted_desktop_port_unknown` and nothing is signed, because a signed URL for
+  a port nothing answers on fails in a browser with no diagnosis. `vnc_port` is
+  read rather than named: the managed `x11vnc` binds `5901` over IPv4 and
+  leaves `5900` bound on IPv6 only, so a reader that took the lower port would
+  report one nothing can reach. There is no `Desktop` readiness leg in this
+  release: the readiness gate has no header support yet and would sit at 401
+  against a private sandbox, so noVNC readiness lands with the gate's own
+  increment.
 - On a Modal record `stack url --json` adds `gateway` (the `:8080` tunnel), `tunnels`
   (`8080`/`9000`), and `runtime` to the existing `{environment, urls}` envelope,
   with `urls.web` = `{gateway}/`, `urls.api` = `{gateway}/api-backend/`,
@@ -956,6 +980,8 @@ The `Agent action` column is each code's catalogue suggestion. Two codes special
 | `local_stack_active` | 2 | A live local stack owns this environment, so launching a hosted sandbox for the same environment is refused. The message names the requested runtime. | Run `repobox stack down` to stop the local stack for this environment before launching a hosted sandbox for it. |
 | `hosted_not_ready_timeout` | 1 | The host-side readiness gate never observed HTTP 200 on the hosted gateway (or the MinIO browser leg) before the budget expired. The message reports the liveness the gate actually observed, and the launch record is kept. | Read `repobox stack logs --json` for the sandbox supervisor log, re-probe with `repobox stack status --json`, whose `liveness` says whether the sandbox is still running, then run `repobox stack down` to terminate the sandbox this launch left recorded. |
 | `hosted_preview_unavailable` | 2 | No Daytona preview URL could be signed: either the sandbox is not running — signing a port that is not serving yields a link that fails in a browser with no diagnosis — or `--expires` fell outside Daytona's own bounds of 60..=86400 seconds, which is refused rather than clamped so nobody schedules around a lifetime the URL does not have. | Run `repobox stack status --json` to read the sandbox's state, `repobox stack up --runtime daytona` to resume it if it is stopped, and retry; if the message names the expiry bounds instead, re-run `repobox stack url` with `--expires` between 60 and 86400 seconds. |
+| `hosted_desktop_unavailable` | 2 | Daytona's `computer_use` surface could not start, inspect or stop the desktop — most often because the sandbox is not running, occasionally because its image carries no desktop stack. Reported as a posture with the control plane's own reason rather than as a generic sidecar failure. | Run `repobox stack status --json` to confirm the sandbox is running, then retry `repobox stack url --desktop`, which starts the desktop itself; if computer_use keeps refusing, the sandbox's image has no desktop stack and needs rebuilding from the repobox base snapshot. |
+| `hosted_desktop_port_unknown` | 2 | The desktop reported a status but no noVNC port was observed **listening**, so nothing was signed. The message names every port that was listening, which is how a reader tells "the desktop never bound" from "the sandbox is empty": Daytona's own reserved ports (`2280`, `22222`, `33333`) are bound either way. `6080` is never assumed — a documented default is not a probe result. | The desktop reported a status but nothing is listening on a noVNC port, so no URL was signed. Retry `repobox stack url --desktop` once -- websockify takes a few seconds to bind -- and if the port list in the message still shows no 6080, read `repobox stack logs --json` and restart the sandbox with `repobox stack down` then `repobox stack up --runtime daytona`. |
 | `hosted_sandbox_exited` | 1 | A control-plane liveness poll found the hosted Modal sandbox's task already finished while the readiness gate was waiting; the message names the sandbox and its exit code. The launch record is kept and this checkout's lock is released, so every command below runs and a replacement `stack up` is not refused. | Read `repobox stack logs --json` for the supervisor output that ends at this exit, then run `repobox stack down` to clear the record the exited sandbox left behind, adding `--force` if the teardown cannot prove the sandbox is gone. |
 | `hosted_sandbox_absent` | 1 | The sidecar's recovery ladder ran against a readable sandbox inventory and the recorded sandbox name was in neither `Sandbox.list()` nor the name index, so there is no sandbox left to terminate. Raised inside the TTL reap, which reports it per record rather than failing the command. | No action is required for the sandbox itself: the Modal control plane reports no sandbox under the recorded name, so there is nothing left to terminate. Re-run `repobox stack prune --older-than 0h` if a launch record naming it is still on this machine. |
 | `hosted_log_source_unknown` | 2 | `repobox stack logs NAME` named something that is neither a hosted log source nor a manifest binding that maps to one; the message lists every source. | Re-run `repobox stack logs SOURCE --json` with one of the hosted log sources listed in this message, or omit the argument to read the sandbox supervisor log. |

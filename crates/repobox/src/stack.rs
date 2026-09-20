@@ -31,7 +31,7 @@ use repobox_runtime_compose::{
     ComposeRuntime, GeneratedComposeSpec, GeneratedHealthcheck, GeneratedService,
     ImageBindingService, generate_project,
 };
-use repobox_runtime_daytona::DaytonaRuntime;
+use repobox_runtime_daytona::{DaytonaRuntime, DesktopAction, DesktopPortSource};
 use repobox_runtime_hosted::lock::CheckoutLock as HostedCheckoutLock;
 use repobox_runtime_hosted::roots::{HOSTED_FRONTEND_ROOT_ENV, HostedRootRequest, HostedRoots};
 use repobox_runtime_hosted::runtime::{HostedRuntimeRegistry, UnreapedSandbox};
@@ -1697,9 +1697,28 @@ async fn hosted_daytona_url(
     args: &crate::cli::StackUrlArgs,
 ) -> Result<()> {
     let runtime = daytona_runtime(context, environment);
-    let ports = daytona_preview_ports(record);
+    // `--desktop` narrows the whole answer to one port, and that port is
+    // **probed** rather than named: it starts the desktop if it is not up,
+    // reads the port websockify is really listening on, and signs only that. A
+    // port nobody is listening on is refused before anything is signed, because
+    // a signed URL for a dead port fails in a browser with no diagnosis at all.
+    let desktop = if args.desktop {
+        let desktop = runtime.desktop(record, DesktopAction::Start).await?;
+        desktop.require_novnc_port(&record.sandbox_name)?;
+        Some(desktop)
+    } else {
+        None
+    };
+    let novnc_port = desktop.as_ref().and_then(|desktop| desktop.novnc_port);
+    let ports = match novnc_port {
+        Some(port) => vec![port],
+        None => daytona_preview_ports(record),
+    };
     let previews = runtime.preview_urls(record, &ports, args.expires).await?;
-    let urls = daytona_url_map(&previews);
+    let urls = match novnc_port {
+        Some(port) => daytona_desktop_url_map(&previews, port),
+        None => daytona_url_map(&previews),
+    };
     if let Some(binding) = args.binding.as_deref()
         && !urls.contains_key(binding)
     {
@@ -1741,6 +1760,20 @@ async fn hosted_daytona_url(
         "public": previews.public,
         "runtime": hosted_runtime_info_from_record(record, HostedReadiness::NotChecked),
     });
+    if let Some(desktop) = desktop.as_ref() {
+        envelope["desktop"] = serde_json::json!({
+            "status": desktop.status,
+            "novnc_port": desktop.novnc_port,
+            // Reported beside the port and never folded into it: a probed value
+            // and a documented default are not the same claim, and a reader who
+            // cannot tell them apart will eventually open a URL for a port
+            // nothing is listening on.
+            "desktop_port_source": desktop.novnc_port_source.map(DesktopPortSource::as_str),
+            "vnc_port": desktop.vnc_port,
+            "display": desktop.display,
+            "listening_ports": desktop.listening_ports,
+        });
+    }
     if args.header {
         let (name, value) = repobox_runtime_daytona::preview::skip_warning_header();
         envelope["header"] = serde_json::json!({
@@ -1791,6 +1824,25 @@ fn daytona_url_map(previews: &repobox_runtime_daytona::PreviewSet) -> BTreeMap<S
                 urls.insert(format!("port-{other}"), format!("{base}/"));
             }
         }
+    }
+    urls
+}
+
+/// The one binding `--desktop` publishes, with the entry path noVNC needs.
+///
+/// `/vnc.html` rather than `/`: measured, the preview root serves websockify's
+/// own directory listing of the noVNC install tree, which is useless to an
+/// operator and a small information leak besides.
+fn daytona_desktop_url_map(
+    previews: &repobox_runtime_daytona::PreviewSet,
+    novnc_port: u16,
+) -> BTreeMap<String, String> {
+    let mut urls = BTreeMap::new();
+    if let Some(preview) = previews.get(novnc_port) {
+        urls.insert(
+            "desktop".to_owned(),
+            repobox_runtime_daytona::desktop::novnc_url(preview.usable(previews.public)),
+        );
     }
     urls
 }
@@ -11928,6 +11980,25 @@ mod tests {
             assert_eq!(daytona_preview_ports(&record), vec![8080, 9000]);
             record.ports = vec![8080, 9000, 6080];
             assert_eq!(daytona_preview_ports(&record), vec![8080, 9000, 6080]);
+        }
+
+        /// `--desktop` publishes exactly one binding, and it carries the
+        /// entry path: the preview root is websockify's directory listing of
+        /// the noVNC install tree, so an operator handed the bare origin sees
+        /// a file index and concludes the desktop is broken.
+        #[test]
+        fn the_desktop_binding_carries_the_vnc_html_entry_path() {
+            use super::super::daytona_desktop_url_map;
+
+            let urls = daytona_desktop_url_map(&set(false, &[6080]), 6080);
+            assert_eq!(urls.len(), 1, "--desktop narrows to one URL");
+            assert_eq!(
+                urls["desktop"],
+                "https://6080-keqlywzv2o75uzyl.daytonaproxy01.net/vnc.html?autoconnect=1&resize=remote"
+            );
+            // A port that was never signed publishes nothing rather than a URL
+            // assembled from a port nobody probed.
+            assert!(daytona_desktop_url_map(&set(false, &[8080]), 6080).is_empty());
         }
 
         /// The record is the one place a token would become durable, and it

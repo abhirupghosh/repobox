@@ -1299,6 +1299,203 @@ def verb_preview(daytona, request: dict) -> None:
     )
 
 
+# --- E8: the desktop --------------------------------------------------------
+# Self-contained for the same reason the preview block is: several verbs land
+# in this file in parallel.
+
+# The port websockify listens on in our base image, measured 2026-09-20. It is
+# a DEFAULT, never an assumption: it is used only after `ss` has shown
+# something actually listening on it, and the rung that chose it is reported so
+# a reader can tell a probe result from a documented constant.
+DESKTOP_DEFAULT_NOVNC_PORT = 6080
+# One exec carries both probes. `ss -ltnp` names the listening sockets and
+# their processes; `ps` is the only way to read the X display back, because a
+# display number is not a socket. `timeout` is mandatory — the server-side
+# default is 10 seconds, which would kill a cold probe.
+DESKTOP_PROBE_COMMAND = (
+    "ss -ltnp 2>/dev/null || true; echo '--- ps ---'; "
+    "ps -eo args 2>/dev/null | grep '[X]vfb' || true"
+)
+
+
+def desktop_probe(sandbox) -> tuple[dict, str | None]:
+    """`{port: {"process", "ipv4"}}` for every listening socket, plus the display.
+
+    Read out of the sandbox rather than assumed. The whole point of the
+    listening check is that signing a preview URL for a port nothing answers on
+    produces a link that fails in a browser with no diagnosis at all — which is
+    indistinguishable, to the person holding it, from a broken sandbox.
+    """
+    try:
+        response = sandbox.process.exec(DESKTOP_PROBE_COMMAND, timeout=60)
+    except BaseException:  # noqa: BLE001 - an unreadable probe is not a verdict
+        return {}, None
+    text = str(getattr(response, "result", "") or "")
+    sockets, display = {}, None
+    for line in text.splitlines():
+        if line.startswith("LISTEN"):
+            fields = line.split()
+            if len(fields) < 4:
+                continue
+            # `0.0.0.0:6080`, `*:22222` and `[::]:5901` all end in `:port`.
+            local = fields[3]
+            port = local.rsplit(":", 1)[-1]
+            if not port.isdigit():
+                continue
+            process = line.split("users:", 1)[1].strip() if "users:" in line else ""
+            # The bind family is recorded, not discarded. MEASURED: the managed
+            # x11vnc binds 5901 on IPv4 and *also* leaves 5900 bound on IPv6
+            # only. A reader that took the lowest x11vnc port would hand out
+            # 5900, which nothing can reach over IPv4 — exactly the failure the
+            # risk probe corrected the gap map on.
+            entry = sockets.setdefault(int(port), {"process": process, "ipv4": False})
+            entry["ipv4"] = entry["ipv4"] or not local.startswith("[::]")
+            if process and not entry["process"]:
+                entry["process"] = process
+        elif display is None and "Xvfb" in line:
+            for token in line.split():
+                if token.startswith(":") and token[1:].split(".")[0].isdigit():
+                    display = token
+                    break
+    return sockets, display
+
+
+def desktop_novnc_port(computer_use, sockets: dict) -> tuple[int | None, str | None]:
+    """The noVNC port and the rung that answered, or `(None, None)`.
+
+    Three rungs, narrowest first, and every one of them ends in the same
+    listening check:
+
+    1. **logs** — websockify prints `Starting webserver and WebSockets proxy on
+       port 6080` on startup. Authoritative when it parses AND that port is
+       listening.
+    2. **probe** — a listening socket whose process is `websockify` or
+       `novnc`.
+    3. **default** — 6080, and only when `ss` shows something on it.
+
+    Nothing listening anywhere is `(None, None)`: the launcher refuses with
+    `hosted_desktop_port_unknown` rather than signing 6080 on faith.
+    """
+    import re
+
+    try:
+        logs = computer_use.get_process_logs("novnc")
+        text = str(getattr(logs, "logs", "") or logs or "")
+    except BaseException:  # noqa: BLE001 - a log that will not read is not a verdict
+        text = ""
+    for match in reversed(re.findall(r"proxy on port (\d+)", text)):
+        port = int(match)
+        if port in sockets:
+            return port, "logs"
+    for port, entry in sorted(sockets.items()):
+        lowered = entry["process"].lower()
+        if entry["ipv4"] and ("websockify" in lowered or "novnc" in lowered):
+            return port, "probe"
+    if sockets.get(DESKTOP_DEFAULT_NOVNC_PORT, {}).get("ipv4"):
+        return DESKTOP_DEFAULT_NOVNC_PORT, "default"
+    return None, None
+
+
+def verb_desktop(daytona, request: dict) -> None:
+    """Start, inspect or stop the Daytona-native desktop.
+
+    The desktop does not come from the supervisor: there is no Xvfb, x11vnc or
+    noVNC anywhere in `modal_neura_start.sh`. It comes from the base image —
+    which carries all four — driven through `computer_use`, whose four managed
+    processes (`xvfb`, `xfce4`, `x11vnc`, `novnc`) each auto-restart.
+
+    A `computer_use` call that fails is reported as `status: "unavailable"`
+    with a reason rather than raised, so the launcher can answer with
+    `hosted_desktop_unavailable` instead of a generic sidecar failure.
+    """
+    sandbox_id = require_sandbox_id(request)
+    action = str(request.get("action") or "status").strip()
+    if action not in ("start", "status", "stop"):
+        fail(f"desktop action must be start, status or stop; got {action!r}")
+    sandbox = get_sandbox(daytona, sandbox_id)
+    if sandbox is None:
+        fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+    if repobox_state(sandbox.state) != "running":
+        result(
+            {
+                "status": "unavailable",
+                "reason": f"the sandbox is {repobox_state(sandbox.state)}",
+                "novnc_port": None,
+                "desktop_port_source": None,
+                "vnc_port": None,
+                "display": None,
+            }
+        )
+        return
+    computer_use = getattr(sandbox, "computer_use", None)
+    if computer_use is None:
+        result(
+            {
+                "status": "unavailable",
+                "reason": "this Daytona SDK exposes no computer_use surface",
+                "novnc_port": None,
+                "desktop_port_source": None,
+                "vnc_port": None,
+                "display": None,
+            }
+        )
+        return
+    try:
+        if action == "start":
+            computer_use.start()
+        elif action == "stop":
+            computer_use.stop()
+        status = str(getattr(computer_use.get_status(), "status", "") or "unknown")
+    except BaseException as exc:  # noqa: BLE001 - reported as a posture, not a crash
+        result(
+            {
+                "status": "unavailable",
+                "reason": f"{type(exc).__name__}: {exc}",
+                "novnc_port": None,
+                "desktop_port_source": None,
+                "vnc_port": None,
+                "display": None,
+            }
+        )
+        return
+    if action == "stop":
+        result(
+            {
+                "status": status,
+                "reason": None,
+                "novnc_port": None,
+                "desktop_port_source": None,
+                "vnc_port": None,
+                "display": None,
+            }
+        )
+        return
+    sockets, display = desktop_probe(sandbox)
+    novnc_port, source = desktop_novnc_port(computer_use, sockets)
+    # MEASURED: the managed x11vnc runs `-rfbport 5901`; 5900 exists only as an
+    # IPv6 bind. Anything that hardcoded 5900 over IPv4 would fail to connect,
+    # so the port is read rather than named.
+    vnc_port = next(
+        (
+            port
+            for port, entry in sorted(sockets.items())
+            if entry["ipv4"] and "x11vnc" in entry["process"].lower()
+        ),
+        None,
+    )
+    result(
+        {
+            "status": status,
+            "reason": None,
+            "novnc_port": novnc_port,
+            "desktop_port_source": source,
+            "vnc_port": vnc_port,
+            "display": display,
+            "listening_ports": sorted(sockets),
+        }
+    )
+
+
 VERBS = {
     "reserve": None,
     "create": verb_create,
@@ -1314,6 +1511,7 @@ VERBS = {
     "quota": verb_quota,
     "dump_fetch": verb_dump_fetch,
     "preview": verb_preview,
+    "desktop": verb_desktop,
 }
 
 
