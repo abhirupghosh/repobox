@@ -19,6 +19,7 @@
 
 pub mod desktop;
 pub mod dump;
+pub mod exec;
 pub mod lifecycle;
 pub mod preview;
 pub mod quota;
@@ -46,6 +47,7 @@ use repobox_runtime_hosted::sidecar::StreamSink;
 
 pub use desktop::{Desktop, DesktopAction, DesktopPortSource};
 pub use dump::{DumpFetched, R2_ENV_NAMES, fetch_dump};
+pub use exec::HOSTED_EXEC_WORKDIR;
 pub use lifecycle::{SandboxPhase, SupervisorStatus, looks_absent};
 pub use preview::{
     DEFAULT_EXPIRES_SECONDS, MAX_EXPIRES_SECONDS, MIN_EXPIRES_SECONDS, Preview, PreviewSet,
@@ -1046,14 +1048,12 @@ impl HostedRuntime for DaytonaRuntime {
 
     async fn exec<'a>(
         &'a self,
-        _record: &'a HostedRecord,
-        _sandbox_id: &'a str,
-        _argv: &'a [String],
-        _sink: StreamSink<'a>,
+        record: &'a HostedRecord,
+        sandbox_id: &'a str,
+        argv: &'a [String],
+        sink: StreamSink<'a>,
     ) -> Result<HostedExec> {
-        Err(StackErrorCode::HostedOperationUnsupported.error(
-            "`repobox stack exec` does not reach a Daytona sandbox in this build; remote commands ship with the session runtime",
-        ))
+        self.exec_in_sandbox(record, sandbox_id, argv, sink).await
     }
 }
 
