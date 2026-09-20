@@ -21,10 +21,11 @@
 //!
 //! [`snapshot::resolved_name`]: crate::snapshot::resolved_name
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-use repobox_core::Result;
 use repobox_core::stack_errors::StackErrorCode;
+use repobox_core::{RepoboxError, Result};
 
 use crate::sidecar;
 
@@ -215,8 +216,9 @@ pub async fn fetch_dump(
     sandbox_id: &str,
     source_env: &str,
     remote_dir: &str,
+    keys: &BTreeMap<String, String>,
 ) -> Result<DumpFetched> {
-    let response = sidecar::invoke_within(
+    let response = sidecar::invoke_with_environment(
         "dump_fetch",
         &serde_json::json!({
             "sandbox_id": sandbox_id,
@@ -225,10 +227,51 @@ pub async fn fetch_dump(
             "upload_timeout_s": UPLOAD_TIMEOUT_SECONDS,
             "verify_timeout_s": VERIFY_TIMEOUT_SECONDS,
         }),
+        keys,
         Duration::from_secs(FETCH_TIMEOUT_SECONDS),
     )
     .await?;
     interpret(&response)
+}
+
+/// The six names this environment could not produce, in declaration order.
+pub fn missing_r2_names(resolved: &BTreeMap<String, String>) -> Vec<&'static str> {
+    R2_ENV_NAMES
+        .into_iter()
+        .filter(|name| {
+            resolved
+                .get(*name)
+                .map(|value| value.trim())
+                .is_none_or(str::is_empty)
+        })
+        .collect()
+}
+
+/// Refuse `--data clone` for an environment that cannot produce the six keys.
+///
+/// Raised **before** anything is created, which is the whole point of it
+/// existing on the host at all. The sidecar raises the same code, and until
+/// this landed that was the only place it was raised — so the refusal arrived
+/// after a sandbox had been created, three worktrees staged into it and about
+/// forty seconds billed, with the sandbox left running and the checkout lock
+/// held. A precondition that is checkable before the spend must be checked
+/// before the spend.
+///
+/// The message names which names are missing and where they are read from, in
+/// that order, because the previous wording ("absent from the environment
+/// repobox runs in") described the *mechanism* and sent a reader to look at
+/// their shell rather than at their vault — and it did so on a host where the
+/// vault was correctly populated the whole time.
+pub fn r2_keys_unavailable(missing: &[&str], source_env: &str, vault_read: &str) -> RepoboxError {
+    StackErrorCode::HostedDataDumpUnsupported
+        .error(format!(
+            "`--data clone` needs the six `REPOBOX_R2_*` keys and {count} of them could not be resolved ({names}); repobox reads them from Infisical `{source_env}:/repobox` and lets any value already in its own environment win, and {vault_read}",
+            count = missing.len(),
+            names = missing.join(", "),
+        ))
+        .with_suggestion(
+            "Add the missing `REPOBOX_R2_*` keys to this repo's Infisical `<env>:/repobox` path (see `docs/r2-convention.md`), or run `repobox stack up --runtime daytona --data seed` to boot the same stack against the checkout's own seeders instead.",
+        )
 }
 
 #[cfg(test)]
@@ -245,6 +288,73 @@ mod tests {
             "source_env": "preprod",
             "remote": ["/workspace/preprod.dump", "/workspace/preprod.dump.meta.json"],
         }})
+    }
+
+    /// The six names, and the refusal that names the ones that are missing.
+    ///
+    /// The live defect this guards was not that a key was absent — all six
+    /// were correctly published at `preprod:/repobox` — but that nothing read
+    /// them, and the refusal blamed the environment. So the two things worth
+    /// pinning are that a complete set is accepted and that an incomplete one
+    /// is refused by NAME, with the vault reading reported rather than
+    /// implied.
+    #[test]
+    fn the_refusal_names_the_missing_keys_and_where_they_are_read_from() {
+        let full = R2_ENV_NAMES
+            .into_iter()
+            .map(|name| (name.to_owned(), format!("value-for-{name}")))
+            .collect::<BTreeMap<_, _>>();
+        assert!(missing_r2_names(&full).is_empty());
+
+        // Present-but-blank is missing: an exported empty string is the shape
+        // a half-configured shell produces, and treating it as set would send
+        // a request with no credential.
+        let mut blank = full.clone();
+        blank.insert("REPOBOX_R2_BUCKET".to_owned(), "   ".to_owned());
+        assert_eq!(missing_r2_names(&blank), vec!["REPOBOX_R2_BUCKET"]);
+
+        let missing = missing_r2_names(&BTreeMap::new());
+        assert_eq!(missing.len(), 6);
+        let error = r2_keys_unavailable(
+            &missing,
+            "preprod",
+            "the Infisical `/repobox` bundle was read and did not carry them",
+        );
+        assert_eq!(error.code, "hosted_data_dump_unsupported");
+        assert_eq!(error.kind.exit_code(), 2);
+        for name in R2_ENV_NAMES {
+            assert!(error.message.contains(name), "{}", error.message);
+        }
+        // It must say where they are read FROM, because the wording it
+        // replaces described the mechanism and sent a reader to their shell
+        // while their vault was correctly populated the whole time.
+        assert!(
+            error.message.contains("preprod:/repobox"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("was read"), "{}", error.message);
+        assert!(
+            error
+                .suggestion
+                .as_deref()
+                .is_some_and(|text| text.contains("--data seed")),
+            "the refusal must offer the mode that needs no credential"
+        );
+    }
+
+    /// No value, ever, in the thing that is printed and written to disk.
+    #[test]
+    fn neither_the_refusal_nor_the_event_can_carry_a_key_value() {
+        let secret = "zzz-bucket-scoped-secret-zzz";
+        let resolved = R2_ENV_NAMES
+            .into_iter()
+            .map(|name| (name.to_owned(), secret.to_owned()))
+            .collect::<BTreeMap<_, _>>();
+        assert!(missing_r2_names(&resolved).is_empty());
+        let error = r2_keys_unavailable(&["REPOBOX_R2_BUCKET"], "preprod", "read");
+        assert!(!error.message.contains(secret));
+        assert!(!format!("{:?}", error.suggestion).contains(secret));
     }
 
     #[test]

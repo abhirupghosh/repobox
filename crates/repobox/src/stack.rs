@@ -1217,6 +1217,36 @@ async fn launch_hosted_daytona(
         &daytona_runtime(context, &table.environment),
         options.public,
     )?;
+    // `--data clone` cannot work without the six R2 keys, and that is knowable
+    // here — before a sandbox exists, before three worktrees are staged into
+    // it, and before the checkout lock is taken. The live run that found this
+    // was refused after all three, with the sandbox left running.
+    let r2_keys = if matches!(options.data, HostedDataMode::Clone) {
+        let (resolved, vault_read) = hosted_daytona_r2_keys(context, cancellation).await;
+        let missing = repobox_runtime_daytona::dump::missing_r2_names(&resolved);
+        if !missing.is_empty() {
+            return Err(repobox_runtime_daytona::dump::r2_keys_unavailable(
+                &missing,
+                &context.config.data.base_environment,
+                &vault_read,
+            ));
+        }
+        output.stream(
+            "hosted_data_dump_keys",
+            // Names only, and the count. The values are a bucket-scoped
+            // credential with read and write over every tenant of a shared
+            // bucket, which is why they travel to one child process and
+            // nowhere else.
+            &serde_json::json!({
+                "names": resolved.keys().collect::<Vec<_>>(),
+                "count": resolved.len(),
+                "source_env": context.config.data.base_environment,
+            }),
+        )?;
+        resolved
+    } else {
+        BTreeMap::new()
+    };
     // Announced BEFORE the create, because the create is what makes it true
     // and nothing afterwards can undo it: the Daytona SDK has no `set_public`,
     // so a public sandbox is un-published by deleting it and making another.
@@ -1305,6 +1335,7 @@ async fn launch_hosted_daytona(
             &daytona_sandbox_id(&record)?,
             &context.config.data.base_environment,
             repobox_runtime_daytona::dump::DEFAULT_REMOTE_DIR,
+            &r2_keys,
         )
         .await?;
         output.stream("hosted_data_dump", &dump.to_json())?;
@@ -1674,6 +1705,94 @@ fn refuse_public_over_existing_private_sandbox(
     Err(repobox_runtime_daytona::public_over_private_sandbox(
         &record,
     ))
+}
+
+/// The six `REPOBOX_R2_*` keys a `--data clone` launch needs, resolved.
+///
+/// This is the wiring the live run found missing. `docs/r2-convention.md` and
+/// `dump.rs` both say the keys live at Infisical `<env>:/repobox` — the same
+/// tooling bundle `XATA_ORG_API_KEY` is read from — but nothing resolved them,
+/// and the sidecar read `os.environ` alone. So a host with Infisical logged in
+/// and all six keys correctly published was refused, by an error whose
+/// suggestion asked for exactly what was already true. The only way it worked
+/// was wrapping the whole launch in `infisical run --path=/repobox`, which
+/// happens to put the bundle where the sidecar was looking.
+///
+/// **A value already in repobox's own environment wins.** That keeps every
+/// `infisical run` wrapper, every CI export and every operator override
+/// working unchanged, and it means the vault is not consulted at all when the
+/// environment already answers — which is also the cheaper path, since an
+/// Infisical read is a process spawn.
+///
+/// The vault is read only for the names the environment did not supply, and a
+/// failed read is not fatal on its own: what matters is whether the six names
+/// ended up resolvable, and `r2_keys_unavailable` says which ones did not and
+/// what the vault read did. A manifest that does not use Infisical simply has
+/// no vault half.
+async fn hosted_daytona_r2_keys(
+    context: &WorkspaceContext,
+    cancellation: &OperationCancellation,
+) -> (BTreeMap<String, String>, String) {
+    let mut resolved = BTreeMap::new();
+    for name in repobox_runtime_daytona::R2_ENV_NAMES {
+        if let Ok(value) = env::var(name)
+            && !value.trim().is_empty()
+        {
+            resolved.insert(name.to_owned(), value);
+        }
+    }
+    if resolved.len() == repobox_runtime_daytona::R2_ENV_NAMES.len() {
+        return (
+            resolved,
+            "every name was already in repobox's own environment, so the vault was not read"
+                .to_owned(),
+        );
+    }
+    if context.config.secrets.source != SecretSource::Infisical {
+        return (
+            resolved,
+            format!(
+                "this workspace's secret source is `{source:?}`, so there is no Infisical `/repobox` bundle to read",
+                source = context.config.secrets.source,
+            ),
+        );
+    }
+    match materialize_bundle_cancellable(
+        &InfisicalSource,
+        &context.config.data.base_environment,
+        crate::secrets::TOOLING_BUNDLE_PATH,
+        cancellation,
+    )
+    .await
+    {
+        Ok((bundle, _)) => {
+            for name in repobox_runtime_daytona::R2_ENV_NAMES {
+                if resolved.contains_key(name) {
+                    continue;
+                }
+                if let Some(value) = bundle.get(name)
+                    && !value.trim().is_empty()
+                {
+                    resolved.insert(name.to_owned(), value.clone());
+                }
+            }
+            (
+                resolved,
+                "the Infisical `/repobox` bundle was read and did not carry them".to_owned(),
+            )
+        }
+        // Bounded and already redacted by the bundle layer. Reported rather
+        // than raised, because the question is whether the six names are
+        // resolvable and a vault that could not be read is only one reason
+        // they might not be.
+        Err(error) => (
+            resolved,
+            format!(
+                "the Infisical `/repobox` bundle could not be read ({code})",
+                code = error.code
+            ),
+        ),
+    }
 }
 
 /// The roots a `stack sync` re-stages: the launch's own, when it recorded them.

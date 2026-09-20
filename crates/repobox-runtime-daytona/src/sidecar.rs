@@ -86,6 +86,22 @@ pub async fn invoke_with_secret_file(
     sidecar::invoke_with_secret_file(&DAYTONA_SIDECAR, verb, request, secret_file).await
 }
 
+/// A verb that needs names in the sidecar's **own process environment**.
+///
+/// `dump_fetch` only. The six `REPOBOX_R2_*` keys reach the object client
+/// through `os.environ` and never through the request, which is what keeps a
+/// bucket-scoped credential out of every event, record and log line this
+/// runtime writes.
+pub async fn invoke_with_environment(
+    verb: &str,
+    request: &serde_json::Value,
+    environment: &std::collections::BTreeMap<String, String>,
+    deadline: Duration,
+) -> Result<serde_json::Value> {
+    sidecar::invoke_with_environment(&DAYTONA_SIDECAR, verb, request, None, environment, deadline)
+        .await
+}
+
 /// A secret-bearing verb under a deadline of the caller's choosing.
 ///
 /// `supervisor_start` needs both halves: it is the only verb that hands the
