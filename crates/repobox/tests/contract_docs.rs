@@ -397,7 +397,7 @@ fn hosted_supervisor_contract_event_is_documented_names_only() {
             "the seed_role vocabulary must document {value}"
         );
     }
-    for name in ["DEV_LOGIN_SECRET", "MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD"] {
+    for name in ["MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD"] {
         assert!(
             contract.contains(name),
             "the generated credential {name} must be documented as never emitted"
@@ -407,9 +407,15 @@ fn hosted_supervisor_contract_event_is_documented_names_only() {
         contract.contains("are never emitted"),
         "hosted_supervisor_contract must document that generated values stay out of the stream"
     );
+    // Kept and pinned rather than dropped: `schema_version: 1` is additive-only
+    // and field removal requires a major version.
     assert!(
         contract.contains("dev_login_secret_source"),
-        "the contract event must document where DEV_LOGIN_SECRET came from"
+        "the deprecated dev_login_secret_source key must stay documented while it is still emitted"
+    );
+    assert!(
+        contract.contains("deprecated"),
+        "the contract must say that key is deprecated rather than live"
     );
 }
 

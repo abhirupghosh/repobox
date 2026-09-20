@@ -17,9 +17,7 @@ use serde_json::Value;
 const ENVIRONMENT: &str = "feature/modal";
 
 /// Names the launcher owns end to end.
-const CONTROL_NAMES: [&str; 7] = [
-    "DEV_LOGIN_ENABLED",
-    "DEV_LOGIN_SECRET",
+const CONTROL_NAMES: [&str; 5] = [
     "MINIO_ROOT_PASSWORD",
     "MINIO_ROOT_USER",
     "NEURA_MODAL_DB",
@@ -113,36 +111,25 @@ esac
     }
 
     /// A sidecar that records the injected NAME list and the bundle's mode.
-    ///
-    /// `dev_login_digest` is a truncated SHA-256 of the injected
-    /// `DEV_LOGIN_SECRET`, never the value: it is only ever compared against
-    /// another launch's digest, which is how a derived (stable) secret is told
-    /// apart from a per-launch random one without a value leaving the sandbox.
     fn write_sidecar(&self, name: &str, create_body: &str) -> PathBuf {
         let path = self.bin().join(name);
         let script = format!(
             r#"#!/usr/bin/env python3
-import hashlib, json, os, sys
+import json, os, sys
 from pathlib import Path
 verb = sys.argv[1]
 request = json.load(sys.stdin)
 secret_file = os.environ.get("REPOBOX_MODAL_SECRET_FILE")
 secret_names = []
 secret_mode = None
-dev_login_digest = None
 if secret_file:
     secret_mode = os.stat(secret_file).st_mode & 0o777
     with open(secret_file, encoding="utf-8") as handle:
         payload = json.load(handle)
     secret_names = sorted(payload)
-    if "DEV_LOGIN_SECRET" in payload:
-        dev_login_digest = hashlib.sha256(
-            payload["DEV_LOGIN_SECRET"].encode("utf-8")
-        ).hexdigest()[:16]
     os.unlink(secret_file)
 entry = {{"verb": verb, "db_mode": request.get("db_mode"), "stack": request.get("stack"),
           "secret_names": secret_names, "secret_mode": secret_mode,
-          "dev_login_digest": dev_login_digest,
           "secret_file_present": secret_file is not None}}
 log = Path(__file__).with_suffix(".log")
 log.write_text((log.read_text() if log.exists() else "") + json.dumps(entry) + "\n")
@@ -251,8 +238,8 @@ else:
             .env_remove("REPOBOX_ENV")
             .env_remove("REPOBOX_LOCAL")
             .env_remove("REPOBOX_BRANCH")
-            // Determinism: whether `DEV_LOGIN_SECRET` is derived or random is
-            // an assertion below, never an accident of the developer's shell.
+            // Determinism: a master key in the developer's shell must never
+            // change what these launches inject.
             .env_remove("REPOBOX_WORKSPACE_MASTER_KEY");
         command
     }
@@ -275,32 +262,6 @@ else:
                 "--no-input",
             ])
             .args(extra);
-        command.output().expect("run stack up")
-    }
-
-    /// `stack up` with a workspace master key the credential store can reach,
-    /// which is what lets `DEV_LOGIN_SECRET` be derived instead of randomized.
-    fn up_with_master_key(&self, sidecar: &Path) -> std::process::Output {
-        let mut command = self.repobox(sidecar);
-        command
-            .env(
-                "REPOBOX_WORKSPACE_MASTER_KEY",
-                "master-key-fixture-not-a-credential-32b",
-            )
-            .args([
-                "stack",
-                "up",
-                "--runtime",
-                "modal",
-                "--local",
-                "postgres",
-                "--environment",
-                ENVIRONMENT,
-                "--detach",
-                "--yes",
-                "--json",
-                "--no-input",
-            ]);
         command.output().expect("run stack up")
     }
 
@@ -350,15 +311,6 @@ fn ordered_secrets_block() -> &'static str {
   generated_stable: []
   overrides: {}
 "
-}
-
-/// The platform manifest's real declaration: `DEV_LOGIN_SECRET` is a stable
-/// generated secret, so the hosted launch derives it instead of randomizing.
-fn stable_dev_login_secrets_block() -> String {
-    ordered_secrets_block().replace(
-        "  generated_stable: []\n",
-        "  generated_stable:\n    - DEV_LOGIN_SECRET\n",
-    )
 }
 
 fn divergent_secrets_block() -> String {
@@ -432,8 +384,6 @@ fn manifest_declared_paths_reach_the_sandbox_with_the_supervisor_contract() {
     let events = events(&output.stdout);
     let plan = event(&events, "hosted_secret_plan");
     let expected = [
-        "DEV_LOGIN_ENABLED",
-        "DEV_LOGIN_SECRET",
         "GITHUB_TOKEN",
         "MINIO_ROOT_PASSWORD",
         "MINIO_ROOT_USER",
@@ -459,18 +409,13 @@ fn manifest_declared_paths_reach_the_sandbox_with_the_supervisor_contract() {
     assert_eq!(contract["data"]["db_mode"], "postgres");
     assert_eq!(contract["data"]["data_mode"], "seed");
     assert_eq!(contract["data"]["stack"], "full");
-    // A launch always says where `DEV_LOGIN_SECRET` came from, never what it
-    // is. (Which of the two sources applies is pinned in the tests below; the
-    // credential store is process-global, so it is not asserted here.)
-    assert!(
-        ["workspace_master_key", "per_launch_random"].contains(
-            &contract["data"]["dev_login_secret_source"]
-                .as_str()
-                .unwrap()
-        ),
-        "the contract event must report a known dev-login secret source"
+    // Deprecated, and pinned to its one remaining value. No dev-login credential
+    // is minted any more, but `schema_version: 1` is additive-only and field
+    // removal requires a major version, so the key is kept until then.
+    assert_eq!(
+        contract["data"]["dev_login_secret_source"], "none",
+        "a launch still carries the deprecated key, pinned to none"
     );
-
     // The audit's exact regression: a `/shared` required key reaching the box.
     let create = Fixture::sidecar_log(&sidecar)
         .into_iter()
@@ -655,10 +600,6 @@ fn the_dry_run_preview_carries_the_supervisor_contract_before_a_sandbox_is_bille
         contract["data"]["seed_role"], "unknown",
         "a script that names neither marker is unknown, which is a report and not a verdict"
     );
-    assert!(
-        contract["data"].get("dev_login_secret_source").is_none(),
-        "no credential is derived at preview time, so no source is claimed"
-    );
     // A preview reads nothing and creates nothing.
     assert!(fixture.infisical_calls().is_empty());
     assert!(Fixture::sidecar_log(&sidecar).is_empty());
@@ -765,55 +706,6 @@ fn a_declared_divergence_warns_that_one_sandbox_cannot_split_it() {
     assert!(message.contains("WORKOS_API_KEY"), "{message}");
     assert!(message.contains("frontend"), "{message}");
     assert_no_secret_values(&output, &sidecar);
-}
-
-#[test]
-fn a_derived_dev_login_secret_is_stable_across_launches() {
-    let fixture = Fixture::new(&stable_dev_login_secrets_block());
-    fixture.scenario("success");
-    let sidecar = fixture.write_sidecar("sidecar-ok", create_ok());
-
-    let first = fixture.up_with_master_key(&sidecar);
-    assert_eq!(first.status.code(), Some(0), "{}", rendered(&first));
-    let source = event(&events(&first.stdout), "hosted_supervisor_contract")["data"]
-        ["dev_login_secret_source"]
-        .as_str()
-        .expect("dev login secret source")
-        .to_owned();
-    assert_eq!(source, "workspace_master_key");
-    // The plan says `generated_stable`, the word the local stack uses for the
-    // same derivation — not `generated`, which would imply it dies with the
-    // sandbox. Still `secret: true`, still no value.
-    let row = event(&events(&first.stdout), "plan")["data"]["environment_variables"]
-        .as_array()
-        .expect("environment_variables")
-        .iter()
-        .find(|row| row["name"] == "DEV_LOGIN_SECRET")
-        .cloned()
-        .expect("DEV_LOGIN_SECRET is planned");
-    assert_eq!(row["source"], "generated_stable");
-    assert_eq!(row["secret"], Value::Bool(true));
-    assert!(row.get("value").is_none());
-
-    let teardown = fixture.down(&sidecar);
-    assert_eq!(teardown.status.code(), Some(0), "{}", rendered(&teardown));
-    let second = fixture.up_with_master_key(&sidecar);
-    assert_eq!(second.status.code(), Some(0), "{}", rendered(&second));
-
-    // Digests, never values: a per-launch random secret would differ here, and
-    // a later `stack url` could never rebuild a dev-login URL from it.
-    let digests = Fixture::sidecar_log(&sidecar)
-        .into_iter()
-        .filter(|entry| entry["verb"] == "create")
-        .map(|entry| entry["dev_login_digest"].clone())
-        .collect::<Vec<_>>();
-    assert_eq!(digests.len(), 2, "two launches must both inject the secret");
-    assert!(!digests[0].is_null());
-    assert_eq!(
-        digests[0], digests[1],
-        "a derived dev-login secret must be recomputable, not per launch"
-    );
-    assert_no_secret_values(&second, &sidecar);
 }
 
 #[test]

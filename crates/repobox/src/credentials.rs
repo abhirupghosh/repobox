@@ -994,10 +994,24 @@ mod tests {
     fn stable_secret_is_deterministic_and_domain_separated() {
         let workspace_id = Uuid::parse_str("a13a9414-4a68-4c7d-ab8a-46ec90220e5c").unwrap();
         let master = b"canonical-workspace-master";
-        let first = derive_stable_secret(master, workspace_id, "feature/demo", "DEV_LOGIN_SECRET");
-        let second = derive_stable_secret(master, workspace_id, "feature/demo", "DEV_LOGIN_SECRET");
-        let other_environment =
-            derive_stable_secret(master, workspace_id, "feature/other", "DEV_LOGIN_SECRET");
+        let first = derive_stable_secret(
+            master,
+            workspace_id,
+            "feature/demo",
+            "NEXT_SERVER_ACTIONS_ENCRYPTION_KEY",
+        );
+        let second = derive_stable_secret(
+            master,
+            workspace_id,
+            "feature/demo",
+            "NEXT_SERVER_ACTIONS_ENCRYPTION_KEY",
+        );
+        let other_environment = derive_stable_secret(
+            master,
+            workspace_id,
+            "feature/other",
+            "NEXT_SERVER_ACTIONS_ENCRYPTION_KEY",
+        );
         let other_name = derive_stable_secret(
             master,
             workspace_id,

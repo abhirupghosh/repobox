@@ -67,7 +67,6 @@
 #   neura-frontend/scripts/serve.sh:228   `bunx --bun next dev --webpack -p "$PORT"`
 #   neura-frontend/package.json:21        `"serve": "bash scripts/serve.sh"`
 #   neura-frontend/scripts/serve.sh:90    `--backend` flag accepts preprod|local|<URL>
-#   neura-frontend/scripts/serve.sh:133   `--dev-login` flag
 #
 # bindings.web.publishes / env
 #   NEURA_APP_BASE_URL           — platform/apps/api/src/app/api/routes/tenants/claim.py:293
@@ -227,7 +226,7 @@ bindings:
     role: http
     shared: { url: https://app.preprod.abhirupghosh.com, health: /api/health }
     local:
-      exec: [bun, run, serve, --backend, "{api.url}", --dev-login]
+      exec: [bun, run, serve, --backend, "{api.url}"]
       url: http://127.0.0.1:3517
       health: /api/health
     consumes: [api]
@@ -301,7 +300,6 @@ secrets:
     - BILLING_DEK_MASTER_KEY
     - SESSION_COOKIE_PASSWORD
     - NEXT_SERVER_ACTIONS_ENCRYPTION_KEY
-    - DEV_LOGIN_SECRET
   overrides:
     BILLING_PROVIDER:       "null"      # NullBillingAdapter: no SDK, no network, no card
     NOTIFICATIONS_PROVIDER: console     # no sandbox ever emails a customer

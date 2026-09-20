@@ -37,14 +37,14 @@ use repobox_runtime_hosted::roots::{HOSTED_FRONTEND_ROOT_ENV, HostedRootRequest,
 use repobox_runtime_hosted::runtime::{HostedRuntime, HostedRuntimeRegistry, UnreapedSandbox};
 use repobox_runtime_hosted::selection::resolve_runtime;
 use repobox_runtime_modal::{
-    DevLoginSecretSource, GATEWAY_HEALTH_PATH, HostedBootContract, HostedCheckoutLockRelease,
-    HostedRecord, Liveness, ModalRuntime, ReadinessProbe, ReadyBudget, ReadyLeg,
-    SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES,
-    SUPERVISOR_DB_XATA, SeedRole, SupervisorContract, boot_control_env, compose_sandbox_env,
-    ensure_start_contract, hosted_log_path, hosted_log_unavailable, is_supervisor_control,
-    is_supervisor_generated, list_hosted_sandboxes, mark_hosted_record_ready, observe_readiness,
-    plan_hosted_reap, reap_hosted_records, resolve_hosted_log_source, seed_role_for_checkout,
-    supervisor_control_env, sweep_orphaned_hosted_secret_files, wait_until_ready,
+    GATEWAY_HEALTH_PATH, HostedBootContract, HostedCheckoutLockRelease, HostedRecord, Liveness,
+    ModalRuntime, ReadinessProbe, ReadyBudget, ReadyLeg, SUPERVISOR_CONTROL_NAMES,
+    SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES, SUPERVISOR_DB_XATA, SeedRole,
+    SupervisorContract, boot_control_env, compose_sandbox_env, ensure_start_contract,
+    hosted_log_path, hosted_log_unavailable, is_supervisor_control, is_supervisor_generated,
+    list_hosted_sandboxes, mark_hosted_record_ready, observe_readiness, plan_hosted_reap,
+    reap_hosted_records, resolve_hosted_log_source, seed_role_for_checkout, supervisor_control_env,
+    sweep_orphaned_hosted_secret_files, wait_until_ready,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1274,7 +1274,6 @@ async fn launch_hosted_daytona(
     // Read before the create. An Infisical failure after a sandbox exists is a
     // billed sandbox nobody asked for.
     let bundle = hosted_secret_bundle(context, cancellation).await?;
-    let (dev_login_secret, dev_login_source) = hosted_dev_login_secret(context, table)?;
     let runtime = daytona_runtime(context, &table.environment).with_public(options.public);
     let preflight = runtime.preflight().await?;
     // Streamed even when it is `null`: "the quota could not be read" is a
@@ -1352,7 +1351,7 @@ async fn launch_hosted_daytona(
         )
         .await?;
     let boot = daytona_boot_contract(options, &previews, launch.created)?;
-    let mut control = supervisor_control_env(&contract, dev_login_secret.as_deref());
+    let mut control = supervisor_control_env(&contract);
     control.extend(boot_control_env(&boot));
     let sandbox_env = compose_sandbox_env(&bundle.variables, &control)?;
     let seed_role = seed_role_for_checkout(&options.roots.checkout);
@@ -1362,7 +1361,7 @@ async fn launch_hosted_daytona(
             &contract,
             seed_role,
             &control.keys().cloned().collect::<Vec<_>>(),
-            Some(dev_login_source),
+            true,
         ),
     )?;
     output.stream(
@@ -1968,8 +1967,7 @@ async fn launch_hosted_modal_stub(
     // this ordering cannot drift back.
     let preflight = runtime.preflight()?;
     let bundle = hosted_secret_bundle(context, cancellation).await?;
-    let (dev_login_secret, dev_login_source) = hosted_dev_login_secret(context, table)?;
-    let control = supervisor_control_env(&contract, dev_login_secret.as_deref());
+    let control = supervisor_control_env(&contract);
     let sandbox_env = compose_sandbox_env(&bundle.variables, &control)?;
     let mut launch = runtime
         .launch_stub_with_secrets(preflight, Some(&sandbox_env))
@@ -2008,7 +2006,7 @@ async fn launch_hosted_modal_stub(
         context,
         &table,
         "up",
-        hosted_secret_assignments(&injected_names, &bundle.provenance, dev_login_source),
+        hosted_secret_assignments(&injected_names, &bundle.provenance),
         None,
     );
     plan.warnings.extend(hosted_warnings.iter().cloned());
@@ -2027,12 +2025,7 @@ async fn launch_hosted_modal_stub(
     )?;
     output.stream(
         "hosted_supervisor_contract",
-        &hosted_supervisor_contract_event(
-            &contract,
-            seed_role,
-            &control_names,
-            Some(dev_login_source),
-        ),
+        &hosted_supervisor_contract_event(&contract, seed_role, &control_names, true),
     )?;
     output.stream(
         "hosted_checkout_lock",
@@ -2086,7 +2079,7 @@ async fn launch_hosted_modal_stub(
         context,
         &result,
         "up",
-        hosted_secret_assignments(&injected_names, &bundle.provenance, dev_login_source),
+        hosted_secret_assignments(&injected_names, &bundle.provenance),
         None,
     );
     result.warnings.extend(hosted_warnings);
@@ -3261,12 +3254,27 @@ fn hosted_supervisor_contract(table: &BindingTable) -> SupervisorContract {
     SupervisorContract::from_db_mode(hosted_db_mode(table))
 }
 
+/// The only value `dev_login_secret_source` can now take on a launch.
+///
+/// The field reported whether `DEV_LOGIN_SECRET` was derived from the
+/// workspace master key or randomized per launch. The dev-login route it
+/// belonged to was removed on 2026-09-20 and no such credential is minted any
+/// more, so there is nothing left to distinguish.
+///
+/// The key is **kept and pinned to this value** rather than dropped, because
+/// `docs/agent-contract.md` makes `schema_version: 1` an additive-only
+/// boundary and says field removal requires a major version. Widening a value
+/// set is additive; removing a documented key is not. It is emitted on a
+/// launch exactly as before and stays absent on the `--dry-run` preview, which
+/// is the shape consumers already handle. Delete it at the next major version.
+const DEV_LOGIN_SECRET_SOURCE_NONE: &str = "none";
+
 /// The secret-free `hosted_supervisor_contract` payload.
 ///
 /// Shared by the dry-run preview and the launch so an agent reads the same
-/// axes before and after spending. `dev_login_secret_source` is absent on the
-/// preview, where no credential has been derived yet; it never carries a value.
-/// `seed_role` is what the checkout's supervisor script shows about the role
+/// axes before and after spending. `launched` distinguishes the two, and
+/// controls only the deprecated `dev_login_secret_source` key — see that
+/// constant. `seed_role` is what the checkout's supervisor script shows about the role
 /// the app will hold after seeding — the one supervisor-side property that
 /// decides whether the sandbox can answer `200`. It is a report, not a
 /// verdict: `unknown` means the host cannot tell from the checkout.
@@ -3274,7 +3282,7 @@ fn hosted_supervisor_contract_event(
     contract: &SupervisorContract,
     seed_role: SeedRole,
     control_names: &[String],
-    dev_login_source: Option<DevLoginSecretSource>,
+    launched: bool,
 ) -> serde_json::Value {
     let mut data = serde_json::json!({
         "db_mode": contract.db_mode,
@@ -3283,59 +3291,13 @@ fn hosted_supervisor_contract_event(
         "seed_role": seed_role.as_str(),
         "control_names": control_names,
     });
-    if let Some(source) = dev_login_source
-        && let Some(object) = data.as_object_mut()
-    {
+    if launched && let Some(object) = data.as_object_mut() {
         object.insert(
             "dev_login_secret_source".to_owned(),
-            serde_json::Value::String(source.as_str().to_owned()),
+            serde_json::Value::String(DEV_LOGIN_SECRET_SOURCE_NONE.to_owned()),
         );
     }
     data
-}
-
-/// `DEV_LOGIN_SECRET` for the sandbox, and where it came from.
-///
-/// The platform manifest declares `DEV_LOGIN_SECRET` under
-/// `secrets.generated_stable`, and the local stack derives it with HKDF over
-/// the workspace master key. The hosted sandbox uses the same derivation, so
-/// the value stays out of every record and event and is still recomputable by
-/// a later command that needs to build a dev-login URL. When the manifest does
-/// not declare it, or no master key is reachable without a vault round-trip,
-/// the supervisor module falls back to a per-launch random value — exactly as
-/// unusable as the `openssl rand` fallback inside `start.sh`, and no worse.
-fn hosted_dev_login_secret(
-    context: &WorkspaceContext,
-    table: &BindingTable,
-) -> Result<(Option<String>, DevLoginSecretSource)> {
-    const DEV_LOGIN_SECRET: &str = "DEV_LOGIN_SECRET";
-    if !context
-        .config
-        .secrets
-        .generated_stable
-        .iter()
-        .any(|name| name == DEV_LOGIN_SECRET)
-    {
-        return Ok((None, DevLoginSecretSource::PerLaunchRandom));
-    }
-    let store = CredentialStore::new(context.paths.credentials_file());
-    // `no_input`: a hosted launch must never block on a prompt for this.
-    let master = match store.workspace_master_key(context.config.workspace.id, true) {
-        Ok(master) => master,
-        Err(error) if error.code == "workspace_master_key_missing" => {
-            return Ok((None, DevLoginSecretSource::PerLaunchRandom));
-        }
-        Err(error) => return Err(error),
-    };
-    Ok((
-        Some(derive_stable_secret(
-            master.as_bytes(),
-            context.config.workspace.id,
-            &table.environment,
-            DEV_LOGIN_SECRET,
-        )),
-        DevLoginSecretSource::WorkspaceMasterKey,
-    ))
 }
 
 /// Say out loud that a declared divergence collapses inside one sandbox.
@@ -3424,25 +3386,17 @@ fn hosted_supervisor_warnings(
 /// Plan rows for the sandbox environment: names, layer, provenance, secrecy.
 ///
 /// Values never appear. Launcher-generated credentials are `secret: true`;
-/// the composition axes are not secrets and are reported as `derived`. A
-/// `DEV_LOGIN_SECRET` that came from the workspace master key is reported as
-/// `generated_stable` — the same word the local stack's plan uses for it —
-/// rather than `generated`, which would imply it dies with the sandbox.
+/// the composition axes are not secrets and are reported as `derived`.
 fn hosted_secret_assignments(
     names: &[String],
     provenance: &BTreeMap<String, String>,
-    dev_login_source: DevLoginSecretSource,
 ) -> Vec<EnvAssignment> {
     names
         .iter()
         .map(|name| EnvAssignment {
             name: name.clone(),
             layer: EnvLayer::Base,
-            source: if name == "DEV_LOGIN_SECRET"
-                && dev_login_source == DevLoginSecretSource::WorkspaceMasterKey
-            {
-                "generated_stable".to_owned()
-            } else if is_supervisor_generated(name) {
+            source: if is_supervisor_generated(name) {
                 "generated".to_owned()
             } else if is_supervisor_control(name) {
                 "derived".to_owned()
@@ -11253,7 +11207,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
                             contract,
                             seed_role,
                             &control_names,
-                            None,
+                            false,
                         ),
                     )?;
                 }

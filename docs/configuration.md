@@ -200,7 +200,7 @@ bindings:
     member: frontend
     role: http
     shared: { url: https://app.preprod.abhirupghosh.com, health: /api/health }
-    local: { exec: [bun, run, serve, --backend, "{api.url}", --dev-login], url: http://127.0.0.1:3517, health: /api/health }
+    local: { exec: [bun, run, serve, --backend, "{api.url}"], url: http://127.0.0.1:3517, health: /api/health }
     consumes: [api]
     publishes: { NEURA_APP_BASE_URL: "{url}" }
     env:
@@ -240,7 +240,7 @@ state:
 secrets:
   source: infisical
   paths: { backend: /api, frontend: /frontend, tooling: /repobox }
-  generated_stable: [BILLING_DEK_MASTER_KEY, SESSION_COOKIE_PASSWORD, NEXT_SERVER_ACTIONS_ENCRYPTION_KEY, DEV_LOGIN_SECRET]
+  generated_stable: [BILLING_DEK_MASTER_KEY, SESSION_COOKIE_PASSWORD, NEXT_SERVER_ACTIONS_ENCRYPTION_KEY]
   overrides: { BILLING_PROVIDER: "null", NOTIFICATIONS_PROVIDER: console, LANGFUSE_TRACING_ENVIRONMENT: "{namespace}" }
 ```
 
