@@ -240,42 +240,6 @@ pub const REQUIRED_RESTART_CONTRACT: u32 = 3;
 /// The supervisor script a restart re-enters.
 pub const HOSTED_RESTART_SCRIPT: &str = "scripts/modal_neura_restart.sh";
 
-/// Refuse a restart against a checkout whose supervisor wrote no relaunch
-/// snippets.
-///
-/// Read from the HOST worktree, which is the same tree the sync staged, rather
-/// than from the sandbox: the answer is identical and a host-side read costs no
-/// round trip. A sandbox booted before the checkout was updated is the one case
-/// the two disagree, and the refusal is right either way — the running
-/// supervisor is the old one, and nothing on disk changes what it already
-/// wrote.
-///
-/// The message names the two-command replacement rather than implying the
-/// restart could be made to work: on a pre-revision-3 supervisor there is
-/// nothing to restart from.
-pub fn ensure_restart_contract(checkout: &Path) -> Result<u32> {
-    let path = checkout.join(HOSTED_START_SCRIPT);
-    let script = std::fs::read_to_string(&path).map_err(|error| {
-        StackErrorCode::HostedStartScriptMissing.error(format!(
-            "could not read the supervisor at `{}`: {error}",
-            path.display()
-        ))
-    })?;
-    match start_contract_revision(&script) {
-        Some(found) if found >= REQUIRED_RESTART_CONTRACT => Ok(found),
-        found => Err(StackErrorCode::HostedStartScriptIncompatible.error(format!(
-            "platform checkout predates the restart contract; `stack down` + `stack up` instead: the supervisor at `{path}` {observed} and a restart needs at least `{START_CONTRACT_MARKER} {REQUIRED_RESTART_CONTRACT}`, which is what writes the per-service relaunch snippets a restart re-executes",
-            path = path.display(),
-            observed = found.map_or_else(
-                || format!("carries no `{START_CONTRACT_MARKER}` marker at all"),
-                |found| format!("stamps `{START_CONTRACT_MARKER} {found}`"),
-            ),
-        )).with_suggestion(
-            "Merge `origin/staging` at or after the platform PR that adds `scripts/modal_neura_restart.sh` into the checkout this sandbox was launched from, then `repobox stack down` and `repobox stack up` once to boot a supervisor that writes the relaunch snippets; `grep -n 'repobox-start-contract' scripts/modal_neura_start.sh` shows the revision a worktree is on.",
-        )),
-    }
-}
-
 /// Everything the hosting-neutral supervisor needs that is not a composition
 /// axis and not a credential.
 ///

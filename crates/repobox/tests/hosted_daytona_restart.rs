@@ -107,6 +107,7 @@ impl Fixture {
         let fixture = Self { directory };
         fixture.write_sidecar();
         fixture.seed_record();
+        fixture.seed_record_booted_from_checkout(contract);
         fixture
     }
 
@@ -192,6 +193,12 @@ esac
 
     fn seed_record(&self) {
         self.seed_record_for(repobox_runtime_daytona::PROVIDER);
+    }
+
+    /// Stamp the record the way a launch from this fixture's checkout would:
+    /// the supervisor it booted is the one the checkout carries.
+    fn seed_record_booted_from_checkout(&self, contract: u32) {
+        self.seed_record_booted_at(Some(contract));
     }
 
     /// Stamp the contract the RUNNING supervisor booted from, which is what a
@@ -474,30 +481,36 @@ fn the_running_supervisors_contract_decides_not_the_checkouts() {
 }
 
 #[test]
-fn a_record_that_predates_the_field_falls_back_to_the_checkout() {
-    // Refusing every pre-existing sandbox outright would be a worse answer than
-    // the behaviour this replaces, so an unknown boot contract falls back to the
-    // checkout's marker — the same evidence every launch preflight uses.
+fn a_record_that_cannot_prove_its_boot_contract_is_refused() {
+    // The first attempt fell back to the checkout's marker so as not to refuse
+    // every pre-existing sandbox. That was optimistic in exactly the case where
+    // it is wrong: every record without the field was written before this verb
+    // existed, so those sandboxes run a pre-restart supervisor and the fallback
+    // said "go ahead" for all of them — buying a 46 MiB upload and a failure
+    // inside the sandbox instead of a refusal.
     let fixture = Fixture::new(3);
     fixture.seed_record_booted_at(None);
     let output = fixture.restart(&["api"], &[]);
     assert_eq!(
         output.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let fixture = Fixture::new(2);
-    fixture.seed_record_booted_at(None);
-    let output = fixture.restart(&["api"], &[]);
-    assert_eq!(
-        output.status.code(),
         Some(2),
-        "and the old floor still refuses"
+        "a checkout at 3 says nothing about a sandbox that was already up"
     );
-    assert_eq!(
-        error_envelope(&output)["error"]["code"],
-        "hosted_start_script_incompatible"
+    let error = error_envelope(&output);
+    assert_eq!(error["error"]["code"], "hosted_start_script_incompatible");
+    let message = error_message(&error);
+    assert!(
+        message.contains("before repobox recorded which supervisor contract"),
+        "the message must say what could not be proven: {message}"
+    );
+    let suggestion = error["error"]["suggestion"].as_str().unwrap_or_default();
+    assert!(
+        suggestion.contains("RESUMES this sandbox"),
+        "the remedy is one resume, not a teardown, and it must say so: {suggestion}"
+    );
+    assert!(
+        fixture.exec_request().is_none(),
+        "and it must cost no round trip into the sandbox"
     );
 }
 

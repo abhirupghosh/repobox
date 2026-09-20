@@ -586,10 +586,16 @@ rather than report a sandbox that never existed.
 
   A restart is **not** a relaunch: no `uv sync`, no `bun install`, no
   `alembic upgrade head` and no re-seed. A change that needs a migration or a
-  new dependency still needs `stack down` then `stack up`. A checkout whose
-  supervisor predates the restart contract (`# repobox-start-contract: 3`) is
-  refused with `hosted_start_script_incompatible` (exit 2) **before** anything
-  is sent, and a service that does not come back is `hosted_restart_failed`
+  new dependency still needs `stack down` then `stack up`. The floor is checked against the contract
+  the **running supervisor** booted from, which repobox records on the launch
+  record — not against the host checkout, because a sandbox keeps the supervisor
+  it started with after the checkout advances. A sandbox whose supervisor
+  predates `# repobox-start-contract: 3`, or one launched before repobox
+  recorded that at all, is refused with `hosted_start_script_incompatible`
+  (exit 2) **before** anything is sent; the remedy is one
+  `stack up --runtime daytona`, which RESUMES the same sandbox — filesystem,
+  database and hostnames intact — re-runs the supervisor over it and records the
+  contract that boot used. and a service that does not come back is `hosted_restart_failed`
   (exit 1) carrying the `reason=` the script named. `--dry-run` returns the
   plan and changes nothing.
 - `stack logs` reads the **sandbox's** log surface (see below).

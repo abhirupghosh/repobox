@@ -37,15 +37,15 @@ use repobox_runtime_hosted::roots::{HOSTED_FRONTEND_ROOT_ENV, HostedRootRequest,
 use repobox_runtime_hosted::runtime::{HostedRuntime, HostedRuntimeRegistry, UnreapedSandbox};
 use repobox_runtime_hosted::selection::resolve_runtime;
 use repobox_runtime_modal::{
-    GATEWAY_HEALTH_PATH, HostedBootContract, HostedCheckoutLockRelease, HostedRecord, Liveness,
-    ModalRuntime, REQUIRED_RESTART_CONTRACT, ReadinessProbe, ReadyBudget, ReadyLeg,
-    SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES,
+    GATEWAY_HEALTH_PATH, HOSTED_START_SCRIPT, HostedBootContract, HostedCheckoutLockRelease,
+    HostedRecord, Liveness, ModalRuntime, REQUIRED_RESTART_CONTRACT, ReadinessProbe, ReadyBudget,
+    ReadyLeg, SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED, SUPERVISOR_DB_POSTGRES,
     SUPERVISOR_DB_XATA, SeedRole, SupervisorContract, boot_control_env, compose_sandbox_env,
-    ensure_restart_contract, ensure_start_contract, hosted_log_path, hosted_log_unavailable,
-    is_supervisor_control, is_supervisor_generated, list_hosted_sandboxes,
-    mark_hosted_record_ready, observe_readiness, plan_hosted_reap, reap_hosted_records,
-    resolve_hosted_log_source, seed_role_for_checkout, supervisor_control_env,
-    sweep_orphaned_hosted_secret_files, wait_until_ready,
+    ensure_start_contract, hosted_log_path, hosted_log_unavailable, is_supervisor_control,
+    is_supervisor_generated, list_hosted_sandboxes, mark_hosted_record_ready, observe_readiness,
+    plan_hosted_reap, reap_hosted_records, resolve_hosted_log_source, seed_role_for_checkout,
+    start_contract_revision, supervisor_control_env, sweep_orphaned_hosted_secret_files,
+    wait_until_ready,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1681,31 +1681,52 @@ fn refuse_restart_under_another_runtime(
 
 /// Refuse a restart whose RUNNING supervisor wrote no relaunch snippets.
 ///
-/// The record's `start_contract` is the claim that matters, and it is checked
-/// first: a sandbox that booted a revision-2 supervisor keeps running it after
-/// the checkout advances to 3, so gating on the checkout alone would pass,
-/// upload, and only then fail inside the sandbox — precisely the pre-upload
-/// refusal this promises not to skip.
+/// The record's `start_contract` is the only evidence that answers the question
+/// being asked, and the host checkout is not a proxy for it: a sandbox keeps
+/// running the supervisor it booted with after the checkout advances, so
+/// gating on the checkout alone would pass, upload, and only then fail inside
+/// the sandbox — precisely the pre-upload refusal this promises not to skip.
 ///
-/// A record written before that field shipped says nothing, and the checkout's
-/// marker is the only evidence left. It is used, because refusing every
-/// pre-existing sandbox outright would be a worse answer than the behaviour
-/// this replaces — but it is a weaker claim, and the caller is told so when it
-/// is the one being relied on.
+/// A record carrying no `start_contract` at all is refused too, and this is a
+/// deliberate reversal of the first attempt, which fell back to the checkout's
+/// marker so as not to refuse every pre-existing sandbox. That fallback was
+/// optimistic in exactly the case where it is wrong: every record without the
+/// field was written before this verb existed, and the restart script it would
+/// have to run did not exist in platform either, so the supervisor those
+/// sandboxes are running is a pre-restart one and the fallback says "go ahead"
+/// for all of them. Refusing costs one `stack up`, which **resumes** the same
+/// sandbox — filesystem, database and hostnames intact — re-runs the supervisor
+/// over it, and stamps the record. The optimistic path cost a 46 MiB upload and
+/// a failure inside the sandbox for the same outcome.
+///
+/// `checkout` is still taken and still read: it is what produces the message
+/// that names a revision when the record has none to name.
 fn ensure_restart_contract_for(record: &HostedRecord, checkout: &Path) -> Result<u32> {
-    match record.start_contract {
-        Some(booted) if booted >= REQUIRED_RESTART_CONTRACT => Ok(booted),
-        Some(booted) => Err(StackErrorCode::HostedStartScriptIncompatible
+    let refuse = |observed: String, remedy: &'static str| {
+        StackErrorCode::HostedStartScriptIncompatible
             .error(format!(
-                "platform checkout predates the restart contract; `stack down` + `stack up` instead: the sandbox `{name}` is RUNNING a supervisor booted at `# repobox-start-contract: {booted}`, and a restart needs at least {REQUIRED_RESTART_CONTRACT}. Updating the checkout does not update the supervisor already running in the sandbox.",
+                "platform checkout predates the restart contract; `stack down` + `stack up` instead: the sandbox `{name}` {observed}, and a restart needs a supervisor booted at `# repobox-start-contract: {REQUIRED_RESTART_CONTRACT}` or later. Updating the checkout does not update the supervisor already running in the sandbox.",
                 name = record.sandbox_name,
             ))
-            .with_suggestion(
-                "Run `repobox stack down` and `repobox stack up --runtime daytona` once against a checkout at or after the platform change that adds `scripts/modal_neura_restart.sh`; the relaunch snippets a restart re-executes are written by the supervisor at boot, so only a fresh boot can produce them.",
-            )),
-        // Pre-dates the field. Fall back to the checkout's marker, which is the
-        // same evidence every launch preflight uses.
-        None => ensure_restart_contract(checkout),
+            .with_suggestion(remedy)
+    };
+    match record.start_contract {
+        Some(booted) if booted >= REQUIRED_RESTART_CONTRACT => Ok(booted),
+        Some(booted) => Err(refuse(
+            format!("is RUNNING a supervisor booted at `# repobox-start-contract: {booted}`"),
+            "Run `repobox stack up --runtime daytona` once against a checkout at or after the platform change that adds `scripts/modal_neura_restart.sh`: that RESUMES this sandbox rather than replacing it, re-runs the supervisor over the same filesystem and database, and writes the relaunch snippets a restart re-executes.",
+        )),
+        None => Err(refuse(
+            format!(
+                "was launched before repobox recorded which supervisor contract it booted, so what it is running cannot be proven (this checkout stamps `{observed}`, which says nothing about a sandbox that was already up)",
+                observed = start_contract_revision(
+                    &std::fs::read_to_string(checkout.join(HOSTED_START_SCRIPT))
+                        .unwrap_or_default()
+                )
+                .map_or_else(|| "no marker".to_owned(), |found| found.to_string()),
+            ),
+            "Run `repobox stack up --runtime daytona` once: it RESUMES this sandbox rather than replacing it — the filesystem, the database and the preview hostnames all survive — re-runs the supervisor over it, and records the contract that boot used, after which restarts work against this same sandbox.",
+        )),
     }
 }
 
