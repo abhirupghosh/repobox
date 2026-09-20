@@ -33,6 +33,15 @@ impl Fixture {
         git(&root, &["init", "-q", "-b", "main"]);
         git(&root, &["config", "user.name", "Fixture"]);
         git(&root, &["config", "user.email", "fixture@localhost"]);
+        // `git commit` schedules `gc --auto`, and with `gc.autoDetach` (the
+        // default) that runs in the BACKGROUND. It repacks this fixture's
+        // loose objects into a pack while the test is still running, so the
+        // "object store untouched" assertion below races it and sees the
+        // count drop — which is what it did on the macOS runner, where the
+        // timing differs enough to lose. The maintenance is git's, not this
+        // module's, and a test that measures it is measuring the wrong thing.
+        git(&root, &["config", "gc.auto", "0"]);
+        git(&root, &["config", "maintenance.auto", "false"]);
 
         // `node_modules` is in BOTH .gitignore and IGNORE_PATTERNS, which is
         // exactly the overlap that makes `git add -A` exit 1.
@@ -146,7 +155,11 @@ fn snapshot_paths(store: &Path, commit: &str) -> Vec<String> {
 /// The invariants the probe run captured, minus the index mtime, which needs
 /// to be read without an intervening git call.
 fn repository_fingerprint(root: &Path) -> String {
-    let objects = walk_count(&root.join(".git/objects"));
+    // The object store is listed rather than counted. A count that differs
+    // says only "something changed" and leaves the next reader — on a runner
+    // they cannot log into — to guess; the paths name the file, which is the
+    // difference between diagnosing this in one CI round and in five.
+    let objects = object_inventory(&root.join(".git/objects"));
     format!(
         "{}|{}|{}|{}|{objects}",
         git(root, &["status", "--porcelain"]),
@@ -163,20 +176,26 @@ fn index_mtime(root: &Path) -> std::time::SystemTime {
         .expect("the index")
 }
 
-fn walk_count(dir: &Path) -> usize {
+/// Every file under `.git/objects`, as sorted paths relative to it.
+fn object_inventory(dir: &Path) -> String {
+    let mut found = Vec::new();
+    collect_files(dir, dir, &mut found);
+    found.sort_unstable();
+    format!("{} objects [{}]", found.len(), found.join(" "))
+}
+
+fn collect_files(dir: &Path, base: &Path, found: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
+        return;
     };
-    entries
-        .flatten()
-        .map(|entry| {
-            if entry.path().is_dir() {
-                walk_count(&entry.path())
-            } else {
-                1
-            }
-        })
-        .sum()
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(&path, base, found);
+        } else if let Ok(relative) = path.strip_prefix(base) {
+            found.push(relative.to_string_lossy().into_owned());
+        }
+    }
 }
 
 #[test]
@@ -236,7 +255,7 @@ fn the_source_repository_is_byte_identical_afterwards() {
     assert_eq!(
         before,
         repository_fingerprint(&fixture.root),
-        "status, HEAD, reflog, refs and object count must all be untouched"
+        "status, HEAD, reflog, refs and the object store must all be untouched"
     );
 }
 

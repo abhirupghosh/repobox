@@ -93,9 +93,14 @@ All help pages include concrete examples. Long prose is available through `repob
   `--runtime daytona` needs `DAYTONA_API_KEY` in the environment that runs
   repobox and is refused with `daytona_api_key_missing` without it, at parse
   time and on `--dry-run` too. In this release it creates or resumes the
-  worktree's sandbox, stages the host worktrees into it, and stops there: it
-  does not start the stack inside it, and the plan says so in a
-  `hosted_stack_not_booted` warning. Its `stack down` **stops** the sandbox and keeps the launch record,
+  worktree's sandbox, stages the three host worktrees into it, fetches and
+  verifies the preprod dump under `--data clone`, starts the platform
+  supervisor in a session it owns, and gates on readiness: `/api-health`,
+  `/sign-in` and `/minio/health/ready` must each answer 200 before `stack up`
+  exits 0, and it closes with a `hosted_stack_ready` event carrying the entry
+  URLs, their expiry and the desktop. A supervisor that exits while the gate
+  waits is `hosted_supervisor_exited` (exit 1) rather than a spent budget. Its
+  `stack down` **stops** the sandbox and keeps the launch record,
   because a stopped Daytona sandbox keeps its filesystem and its preview
   hostname and the next `stack up` resumes it.
 - `stack up` takes three host worktrees, not one. `--frontend-root PATH` and
@@ -127,8 +132,13 @@ All help pages include concrete examples. Long prose is available through `repob
   and emits a `hosted_preview_public` event before the create and a
   `hosted_preview_public` plan warning after it, both stating that the posture
   is create-time and that the only way back is `stack down --delete` plus a
-  fresh launch. `--data` and `--snapshot` are still parsed and not yet acted
-  on, and the launch still ends in the `hosted_stack_not_booted` warning.
+  fresh launch — and `--public` over an environment that already holds a
+  **private** sandbox is refused with `hosted_operation_unsupported` rather
+  than accepted and ignored. `--data seed|clone` acts: `clone` fetches the
+  published preprod dump, verifies its sha256 on the host and again in the
+  sandbox, and the supervisor restores it behind the RLS parity gate.
+  `--snapshot NAME` selects the base snapshot. The desktop is on by default;
+  `--no-desktop` opts out.
 - `stack sync` re-stages the three host worktrees into a **running** Daytona
   sandbox, and `stack up --runtime daytona` runs the same sync itself once the
   sandbox is running. Each root is committed to a side object store — the
