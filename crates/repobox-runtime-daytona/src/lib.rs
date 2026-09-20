@@ -21,6 +21,7 @@ pub mod lifecycle;
 pub mod quota;
 pub mod sidecar;
 pub mod snapshot;
+pub mod sync;
 
 use std::path::{Path, PathBuf};
 
