@@ -800,7 +800,11 @@ impl DaytonaRuntime {
                 reason: "the delete was accepted but the sandbox has not been observed gone; the record is kept until a later pass sees its 404".to_owned(),
             });
         }
-        Ok(Termination { deleted, unreaped })
+        Ok(Termination {
+            deleted,
+            stopped: Vec::new(),
+            unreaped,
+        })
     }
 
     /// Bump the sandbox's last-activity clock.
@@ -976,25 +980,41 @@ impl HostedRuntime for DaytonaRuntime {
 
     async fn terminate_records(&self, force: bool) -> Result<Termination> {
         match self.stop_records().await {
-            // Nothing was deleted, and the empty `deleted` list says so
-            // honestly: `stack down` stopped these sandboxes and their records
-            // are still on disk for the next launch to resume.
-            Ok(_) => Ok(Termination {
+            // `deleted` stays empty and `stopped` carries the launch ids:
+            // `stack down` stopped these sandboxes and their records are still
+            // on disk for the next launch to resume, so reporting them as
+            // deleted would tell an agent its only handle is gone. Dropping
+            // them entirely — which this did — was the other failure: a
+            // teardown that stopped three sandboxes reported nothing at all,
+            // and `stack down` printed "no launch record remained to
+            // terminate".
+            Ok(stopped) => Ok(Termination {
                 deleted: Vec::new(),
+                stopped,
                 unreaped: Vec::new(),
             }),
+            // The launch id is read from the record file's own name, exactly
+            // as the stop path reads it. It used to be `String::new()`, so
+            // every `hosted_sandbox_unreaped` event `--force` emitted keyed on
+            // `""` — and a caller joining those events by launch id collapsed
+            // every unreaped sandbox onto one row.
             Err(error) if force => Ok(Termination {
                 deleted: Vec::new(),
-                unreaped: self
-                    .records()?
-                    .into_iter()
-                    .map(|record| UnreapedSandbox {
-                        launch_id: String::new(),
-                        sandbox_id: record.sandbox_id.clone(),
-                        sandbox_name: record.sandbox_name,
-                        reason: bounded_reason(&error.message),
-                    })
-                    .collect(),
+                stopped: Vec::new(),
+                unreaped: list_hosted_records(
+                    &self.paths,
+                    PROVIDER,
+                    self.workspace_id,
+                    &self.environment,
+                )?
+                .into_iter()
+                .map(|(launch_id, _, record)| UnreapedSandbox {
+                    launch_id,
+                    sandbox_id: record.sandbox_id.clone(),
+                    sandbox_name: record.sandbox_name,
+                    reason: bounded_reason(&error.message),
+                })
+                .collect(),
             }),
             Err(error) => Err(error),
         }

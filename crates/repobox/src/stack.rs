@@ -2799,6 +2799,11 @@ fn hosted_secret_assignments(
 /// this teardown performed is joined back onto what it cleared.
 struct HostedTermination {
     deleted: Vec<String>,
+    /// Launch ids whose sandbox was stopped and whose record was kept, which
+    /// is Daytona's whole teardown. Counted as terminated and reported under
+    /// its own event, because a stopped sandbox's record is still the handle
+    /// the next `stack up` resumes.
+    stopped: Vec<String>,
     unreaped: Vec<UnreapedSandbox>,
     lock_released: bool,
     /// Why the checkout lock was or was not removed. `lock_released` is the
@@ -2825,6 +2830,7 @@ async fn terminate_hosted_modal_stub(
         None
     } else {
         let mut deleted = Vec::new();
+        let mut stopped = Vec::new();
         let mut unreaped = Vec::new();
         for runtime in runtimes.holding_records(&records)? {
             // `--delete` is only meaningful for a runtime whose `down` stops.
@@ -2839,6 +2845,7 @@ async fn terminate_hosted_modal_stub(
                 runtime.terminate_records(force).await?
             };
             deleted.extend(terminated.deleted);
+            stopped.extend(terminated.stopped);
             unreaped.extend(terminated.unreaped);
         }
         let lock_release = HostedCheckoutLock::release_checkout_owned_by(
@@ -2849,6 +2856,7 @@ async fn terminate_hosted_modal_stub(
         )?;
         Some(HostedTermination {
             deleted,
+            stopped,
             unreaped,
             lock_released: lock_release.removed(),
             lock_release,
@@ -2860,12 +2868,20 @@ async fn terminate_hosted_modal_stub(
             &serde_json::json!({ "launch_id": launch_id }),
         )?;
     }
+    // A distinct event, never folded into `hosted_record_deleted`: this record
+    // is still on disk and is what the next `stack up` resumes.
+    for launch_id in termination.iter().flat_map(|it| &it.stopped) {
+        output.stream(
+            "hosted_record_stopped",
+            &serde_json::json!({ "launch_id": launch_id }),
+        )?;
+    }
     let unreaped = termination
         .as_ref()
         .map_or(0, |termination| termination.unreaped.len());
-    let terminated = termination
-        .as_ref()
-        .map_or(0, |termination| termination.deleted.len() + unreaped);
+    let terminated = termination.as_ref().map_or(0, |termination| {
+        termination.deleted.len() + termination.stopped.len() + unreaped
+    });
     let lock_released = termination
         .as_ref()
         .is_some_and(|termination| termination.lock_released);

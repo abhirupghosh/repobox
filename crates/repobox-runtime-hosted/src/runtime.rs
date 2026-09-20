@@ -56,7 +56,19 @@ pub struct UnreapedSandbox {
 /// torn down — never once per provider, which would let the second release
 /// report `absent` for a lock the first had just cleared.
 pub struct Termination {
+    /// Launch ids whose record this teardown removed from disk.
     pub deleted: Vec<String>,
+    /// Launch ids whose sandbox was **stopped** and whose record was kept.
+    ///
+    /// Separate from `deleted` because the two are opposite facts and a caller
+    /// acts differently on each: a deleted record is gone and the next `stack
+    /// up` creates a sandbox, while a stopped one is the handle that same
+    /// launch resumes. Folding a stop into `deleted` would tell an agent its
+    /// only handle to a retained, resumable sandbox had been thrown away;
+    /// reporting neither — which Daytona did — made `stack down` claim no
+    /// launch record remained to terminate while three had just been stopped.
+    /// Modal never stops anything, so its list is always empty.
+    pub stopped: Vec<String>,
     pub unreaped: Vec<UnreapedSandbox>,
 }
 
@@ -223,6 +235,7 @@ mod tests {
                     .into_iter()
                     .map(|record| record.sandbox_name)
                     .collect(),
+                stopped: Vec::new(),
                 unreaped: Vec::new(),
             })
         }

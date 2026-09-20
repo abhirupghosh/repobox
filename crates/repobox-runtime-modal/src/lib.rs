@@ -479,7 +479,12 @@ impl ModalRuntime {
         // would have the second teardown report `absent` for a lock the first
         // had just cleared. An unproven terminate returns above and keeps it,
         // which is the whole point of that refusal.
-        Ok(Termination { deleted, unreaped })
+        Ok(Termination {
+            deleted,
+            // Modal's teardown terminates; it never stops and keeps a record.
+            stopped: Vec::new(),
+            unreaped,
+        })
     }
 
     /// Best-effort terminate by the recorded sandbox id. `Err` carries a bounded,

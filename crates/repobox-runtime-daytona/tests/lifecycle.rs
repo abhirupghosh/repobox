@@ -71,6 +71,43 @@ fn a_stopped_sandboxs_record_survives_on_disk_with_its_hostnames() {
     );
 }
 
+/// What a Daytona teardown reports, which it used to report as nothing.
+///
+/// Two defects in one function. `terminate_records` discarded `stop_records`'s
+/// answer and always returned an empty `Termination`, so `stack down` on a
+/// Daytona stack counted zero terminations and printed "no launch record
+/// remained to terminate" after stopping every sandbox in the environment. And
+/// the `--force` path built every `UnreapedSandbox` with `launch_id:
+/// String::new()`, so a caller joining `hosted_sandbox_unreaped` events by
+/// launch id collapsed every unreaped sandbox onto one `""` row.
+///
+/// Read from the source for the same reason the sibling above is: the call
+/// itself needs a control plane, while the reporting contract is a property of
+/// the text.
+#[test]
+fn a_teardown_reports_what_it_stopped_and_names_every_launch_it_could_not_prove() {
+    let terminate = function_body("async fn terminate_records");
+    assert!(
+        !terminate.contains("launch_id: String::new()"),
+        "an unreaped sandbox must carry the launch id its record file is named for"
+    );
+    assert!(
+        terminate.contains("list_hosted_records"),
+        "the force path reads the launch ids from the same listing the stop path walks"
+    );
+    assert!(
+        terminate.contains("Ok(stopped) => Ok(Termination {"),
+        "the stop path must forward what it stopped instead of discarding it"
+    );
+    // And it must still never claim a deletion: the record is on disk and is
+    // the handle the next `stack up` resumes.
+    assert_eq!(
+        terminate.matches("deleted: Vec::new()").count(),
+        2,
+        "neither teardown path deletes a record, so `deleted` stays empty on both"
+    );
+}
+
 /// The record round-trips through serde with every additive field, and reading
 /// a record written before they shipped does not fail.
 #[test]
