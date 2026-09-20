@@ -421,6 +421,25 @@ impl DaytonaRuntime {
         resumable: Option<(String, PathBuf, HostedRecord)>,
     ) -> Result<DaytonaLaunch> {
         if let Some((launch_id, path, mut record)) = resumable {
+            // The authoritative posture check, and it happens BEFORE the
+            // start. `--public` is create-time, so a resume cannot honour it,
+            // and this is the first point that knows a resume is what is
+            // happening: the record has been selected under the checkout lock.
+            //
+            // Placing it after the start — as the first version did — spends a
+            // control-plane call and leaves the sandbox RUNNING behind a
+            // refusal, with the lock released on the way out. A launch that
+            // refuses must cost nothing, and a sandbox nobody asked to be
+            // running is exactly the thing this runtime's teardown semantics
+            // make hard to notice.
+            //
+            // Refused rather than applied-and-ignored: the alternative is a
+            // sandbox that answers only to a token while the command line that
+            // made it said `--public`, which an operator finds out about from
+            // a browser rather than from the CLI.
+            if self.public && !record.public {
+                return Err(public_over_private_sandbox(&record));
+            }
             let response = self
                 .invoke(
                     "start",
@@ -477,20 +496,6 @@ impl DaytonaRuntime {
                         other.map_or("an unrecognised state", SandboxPhase::as_str)
                     )));
                 }
-            }
-            // The authoritative posture check. `--public` is create-time, so a
-            // resume cannot honour it — and this is the only place that knows,
-            // for certain, that a resume is what is happening: the record has
-            // been selected under the checkout lock and the sandbox has been
-            // confirmed running. A guard outside the lock races this one, so
-            // it is a fast path and this is the decision.
-            //
-            // Refused rather than applied-and-ignored. The alternative is a
-            // sandbox that answers only to a token while the command line that
-            // made it said `--public`, which is the failure an operator finds
-            // out about from a browser rather than from the CLI.
-            if self.public && !record.public {
-                return Err(public_over_private_sandbox(&record));
             }
             record.delete_requested = false;
             // Re-stamped on every resume: the lock this launch holds is the one
