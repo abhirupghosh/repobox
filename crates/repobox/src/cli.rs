@@ -309,7 +309,7 @@ pub struct LogsArgs {
 pub enum StackCommand {
     /// Resolve bindings and start the sandbox stack.
     #[command(
-        after_long_help = "EXAMPLES:\n  repobox stack up\n  repobox stack up --local web --local api --branch postgres\n  repobox stack up --image api --branch postgres --dry-run --json --no-input\n  repobox stack up --shared redis --share tailscale --detach --yes --json --no-input\n  repobox stack up --runtime modal --dry-run --json --no-input\n  repobox stack up --runtime local\n\nRUNTIME:\n  --runtime selects the whole-stack runtime: `local` (this host), `modal` or\n  `daytona` (one cloud sandbox per stack). Omitted, it takes the manifest's\n  `runtime.default` and then `local`, so a bare `stack up` in a checkout that\n  configures nothing never reaches for a cloud provider. `--hosted modal` is a\n  deprecated alias for `--runtime modal` and warns once per invocation; naming\n  two different runtimes is refused with `hosted_runtime_conflict` rather than\n  resolved by precedence. `--runtime daytona` needs DAYTONA_API_KEY in the\n  environment that runs repobox and is refused with `daytona_api_key_missing`\n  without it; it creates or resumes one sandbox per worktree and does not yet\n  start the stack inside it. The read\n  verbs -- status, url, logs, down -- take no --runtime; they dispatch on the\n  launch record's own provider."
+        after_long_help = "EXAMPLES:\n  repobox stack up\n  repobox stack up --local web --local api --branch postgres\n  repobox stack up --image api --branch postgres --dry-run --json --no-input\n  repobox stack up --shared redis --share tailscale --detach --yes --json --no-input\n  repobox stack up --runtime modal --dry-run --json --no-input\n  repobox stack up --runtime local\n  repobox stack up --runtime daytona --frontend-root ../neura-frontend\n  repobox stack up --runtime daytona --harness-root ../neura-harness --data clone\n\nTHREE ROOTS:\n  A platform stack is three checkouts. `--frontend-root PATH` and\n  `--harness-root PATH` name the other two; both are explicit and neither is\n  discovered. Each must be a git worktree that exists on this host, or the\n  launch is refused with `hosted_root_missing` (exit 2) naming the flag.\n  Without `--frontend-root` the existing cascade still applies:\n  NEURA_MODAL_FRONTEND_ROOT, then the manifest's `frontend` member, then\n  the `neura-frontend` sibling of the checkout. Without `--harness-root`\n  the sandbox installs `axon-harness` from its pinned tag.\n\nDAYTONA-ONLY FLAGS:\n  `--harness-root`, `--data seed|clone`, `--public` and `--snapshot NAME`\n  apply to `--runtime daytona` only; any other runtime refuses them with\n  `hosted_operation_unsupported` (exit 2) rather than accepting and ignoring\n  them. `--public` is create-time and IRREVERSIBLE: a sandbox cannot be made\n  public later without deleting and recreating it. All four act. `--harness-root`\n  stages the harness worktree into /workspace/neura-harness and the sandbox\n  installs `axon-harness` from it; `--data clone` fetches the published preprod\n  dump, host-verified by sha256, which the supervisor restores behind the RLS\n  parity gate; `--snapshot` selects the base snapshot. `--public` over an\n  environment that already holds a private sandbox is refused rather than\n  ignored, because a resume cannot change the posture.\n\nRUNTIME:\n  --runtime selects the whole-stack runtime: `local` (this host), `modal` or\n  `daytona` (one cloud sandbox per stack). Omitted, it takes the manifest's\n  `runtime.default` and then `local`, so a bare `stack up` in a checkout that\n  configures nothing never reaches for a cloud provider. `--hosted modal` is a\n  deprecated alias for `--runtime modal` and warns once per invocation; naming\n  two different runtimes is refused with `hosted_runtime_conflict` rather than\n  resolved by precedence. `--runtime daytona` needs DAYTONA_API_KEY in the\n  environment that runs repobox and is refused with `daytona_api_key_missing`\n  without it; it creates or resumes one sandbox per worktree, stages the\n  three host worktrees into it, boots the platform supervisor and waits for\n  the stack to serve before it exits 0. Use `repobox stack sync` to re-stage\n  the worktrees after later edits; it re-sends only what changed. The read\n  verbs -- status, url, logs, down -- take no --runtime; they dispatch on the\n  launch record's own provider."
     )]
     Up(StackUpArgs),
     /// Stop the sandbox stack and release its bindings.
@@ -324,7 +324,7 @@ pub enum StackCommand {
     Status(EnvironmentSelector),
     /// Print the resolved URL for a binding.
     #[command(
-        after_long_help = "EXAMPLES:\n  repobox stack url\n  repobox stack url web --json\n  repobox stack url --environment feature/demo --json --no-input"
+        after_long_help = "EXAMPLES:\n  repobox stack url\n  repobox stack url web --json\n  repobox stack url --environment feature/demo --json --no-input\n  repobox stack url --expires 900 --header --json\n\nDAYTONA PREVIEW URLS:\n  A Daytona sandbox is PRIVATE by default: its stable hostname\n  `{port}-{sandboxId}.<proxy-domain>` answers 401 without a credential. So\n  every URL this command prints for one is a freshly minted SIGNED preview\n  URL, bound to ONE port and expiring after `--expires` seconds (default\n  3600, maximum 86400 -- Daytona's ceiling, not repobox's). A value outside\n  those bounds is refused with `hosted_preview_unavailable` rather than\n  clamped. The sandbox-wide preview token is never printed, stored or\n  logged: it also opens the web terminal and the toolbox API, so holding it\n  is holding a root shell.\n\n  Every signed URL is a CREDENTIAL for its lifetime. Treat `--json` output\n  accordingly. `previews[]` carries the stable `host` beside each\n  `signed_url`; on a sandbox created with `stack up --public` the bare host\n  is usable on its own and `token_scope` reports `none`.\n\n  `--header` prints the `X-Daytona-Skip-Preview-Warning: true` pair, which\n  suppresses the interstitial a browser sees on a first load.\n\n  A sandbox that is not running signs nothing and is refused with\n  `hosted_preview_unavailable`, because a URL for a port that is not\n  serving fails in a browser with no diagnosis.\n\nDESKTOP:\n  `--desktop` narrows the output to the noVNC desktop. It starts Daytona's\n  computer_use desktop if it is not already up, PROBES the port websockify\n  is really listening on, signs that one port, and prints\n  `<signed>/vnc.html?autoconnect=1&resize=remote`. The `/vnc.html` path is\n  not decoration: the preview root serves websockify's own directory\n  listing of the noVNC install tree.\n\n  `desktop_port_source` reports which rung answered -- `logs` (websockify's\n  startup line), `probe` (a listening socket named websockify or novnc), or\n  `default` (6080, and only because something is listening on it). A port\n  is never signed unless it was observed listening: with nothing listening\n  the command refuses with `hosted_desktop_port_unknown` naming the ports\n  that WERE, because a signed URL for a dead port fails in a browser with\n  no diagnosis. A computer_use surface that refuses outright is\n  `hosted_desktop_unavailable`."
     )]
     Url(StackUrlArgs),
     /// Run a command inside the resolved sandbox environment.
@@ -342,6 +342,11 @@ pub enum StackCommand {
         after_long_help = "EXAMPLES:\n  repobox stack prune --dry-run --json\n  repobox stack prune --older-than 168h --yes\n\nREMOTE TARGETS:\n  Resolved from `repobox.workspace.yml` (`state.postgres.branch`) whenever one\n  is discoverable at or above the working directory, and from `.repobox.yml`\n  otherwise. When both exist the workspace manifest wins, because sandbox\n  branches on those targets are stamped with its `workspace.id` and only that\n  anchor can satisfy the identity gate.\n\nHOSTED MODAL:\n  Prune also reaps expired `--hosted modal` sandboxes recorded on THIS machine:\n  it terminates them through the sidecar, deletes their records, releases the\n  checkout locks those records named, and sweeps the secret bundles they\n  orphaned. Each record's own expiry decides — `expires_at`, or\n  `launched_at + ttl_seconds` when that cannot be read; `--older-than` is the\n  floor only for records naming no expiry at all, so prune never ends a sandbox\n  inside a TTL it can read (use `repobox stack down`). `--older-than` is still\n  REQUIRED, because the Xata half needs it: run `--older-than 0h` to reap the\n  hosted half under each record's own TTL. `--dry-run` lists without\n  terminating. The hosted registry is per-machine: a clean run here says nothing\n  about sandboxes another host launched on the same Modal account.\n\nCREDENTIAL POSTURES:\n  The two halves are gated separately. With no Xata key the hosted reap\n  still runs and the Xata half is reported in `skipped_providers` by the\n  variables that would have reached it; with no Modal credential --\n  MODAL_TOKEN_ID and MODAL_TOKEN_SECRET, or a ~/.modal.toml profile -- the\n  Xata half runs alone and the hosted half is reported skipped, having\n  reaped nothing. A skipped half never widens what the other one reaps.\n  Only a posture carrying NEITHER credential refuses (exit 4).\n  A checkout that configures no Xata registry at all is answered the same\n  way `stack list --remote` answers it: the hosted reap runs, the Xata\n  half is named in `skipped_providers` with the refusal code under\n  `xata_unavailable`, and a machine holding no hosted record reaps\n  nothing at exit 0 rather than refusing. With no Modal credential the reap\n  still runs: the backstop is never withheld for want of the other surface."
     )]
     Prune(StackPruneArgs),
+    /// Re-stage the host worktrees into the running hosted sandbox.
+    #[command(
+        after_long_help = "EXAMPLES:\n  repobox stack sync\n  repobox stack sync --runtime daytona --json --no-input\n  repobox stack sync --dry-run --json\n\nWHAT IT SENDS:\n  Each root is committed to a side object store without touching your\n  repository, bundled, uploaded and applied in the sandbox. A sandbox that\n  has the previous snapshot gets an INCREMENTAL bundle (~5 MiB across three\n  repositories); one that does not gets a standalone one (~46 MiB). If the\n  sandbox refuses the incremental bundle the standalone one is rebuilt and\n  retried once, reported as `retried_standalone` on `hosted_sync_applied`.\n  There is no `git clean` anywhere in the apply, so `.venv` and\n  `node_modules` inside the sandbox survive every sync.\n\nDAYTONA ONLY:\n  `--runtime` is optional and is checked against the launch record's own\n  provider; a Modal record is refused with `hosted_operation_unsupported`\n  (exit 2). A sandbox that is stopped or archived is refused with\n  `hosted_sandbox_stopped` (exit 1) -- run `repobox stack up --runtime\n  daytona` to resume it first. `--dry-run` reports the plan for every root\n  and makes no call into the sandbox at all."
+    )]
+    Sync(StackSyncArgs),
     /// Stream logs for sandbox members.
     #[command(
         after_long_help = "EXAMPLES:\n  repobox stack logs --follow\n  repobox stack logs web --tail 50 --json\n\nHOSTED MODAL SOURCES:\n  Under `--hosted modal` the argument names a log under the sandbox's\n  /tmp/neura-logs: alembic, api, branch-baseline, frontend,\n  frontend-build, minio, nginx, nginx-access, pg-restore, postgres,\n  rls-gate-post, seed, supervisor, temporal, temporal-worker,\n  tenant-probe-baseline, tenant-probe-post.\n  Manifest binding names map onto them (web -> frontend, blob -> minio,\n  worker -> temporal-worker, workflows -> temporal, gateway -> nginx), and\n  omitting the argument reads the supervisor log. Every line is redacted by\n  shape, which is not the same as by value: see docs/agent-contract.md."
@@ -408,9 +413,85 @@ pub struct StackUpArgs {
     #[arg(long)]
     pub no_tui: bool,
 
+    /// Path to the `neura-frontend` worktree this launch stages. Explicit:
+    /// there is no discovery beyond the existing fallbacks, which stay in
+    /// place — `NEURA_MODAL_FRONTEND_ROOT`, then the manifest's `frontend`
+    /// member, then the `neura-frontend` sibling of the checkout.
+    #[arg(long, value_name = "PATH")]
+    pub frontend_root: Option<PathBuf>,
+
+    /// Path to the `neura-harness` worktree this launch stages, so the
+    /// sandbox installs `axon-harness` from source instead of from its pinned
+    /// tag. Daytona only. Explicit: absent means the pinned tag, which is a
+    /// different stack rather than a defaulted one, so there is no discovery
+    /// and no environment fallback.
+    #[arg(long, value_name = "PATH")]
+    pub harness_root: Option<PathBuf>,
+
+    /// How the sandbox's Postgres is populated: `seed` runs the checkout's
+    /// seeders, `clone` restores a dump of the shared environment. Daytona
+    /// only. Defaults to `seed`.
+    #[arg(long, value_name = "MODE")]
+    pub data: Option<HostedDataMode>,
+
+    /// Create the sandbox with public preview URLs, reachable without a
+    /// preview token. Daytona only. This is a CREATE-TIME and IRREVERSIBLE
+    /// choice: a sandbox cannot be made public afterwards without deleting and
+    /// recreating it, so a launch that omits this flag and wants it later pays
+    /// for a new sandbox.
+    #[arg(long)]
+    pub public: bool,
+
+    /// Do not start the sandbox's noVNC desktop. Daytona only. The desktop is
+    /// on by default: it costs a few seconds after the stack is already
+    /// serving, it is what makes a browser-driven check possible against a
+    /// private sandbox, and a launch that refused it would be a second
+    /// command to remember. It never fails a launch -- a desktop that will not
+    /// start is reported and the stack stays up.
+    #[arg(long)]
+    pub no_desktop: bool,
+
+    /// Base snapshot to create the sandbox from, overriding
+    /// `REPOBOX_DAYTONA_SNAPSHOT` and the built-in default. Daytona only.
+    #[arg(long, value_name = "NAME")]
+    pub snapshot: Option<String>,
+
     /// Expose the sandbox through a sharing backend.
     #[arg(long, value_name = "MODE")]
     pub share: Option<ShareMode>,
+}
+
+/// How a hosted sandbox's Postgres is populated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum HostedDataMode {
+    /// Run the checkout's own seeders against an empty database.
+    Seed,
+    /// Restore a dump of the shared environment's database.
+    Clone,
+}
+
+impl HostedDataMode {
+    /// The token the supervisor contract carries. Stable: it is written into
+    /// the sandbox's environment, not only printed.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Seed => "seed",
+            Self::Clone => "clone",
+        }
+    }
+
+    /// The supervisor's own spelling of the same mode.
+    ///
+    /// It says `preprod-clone`, naming the environment the rows came from;
+    /// the flag says `clone`, because on the command line the environment is
+    /// already chosen. One translation, here, so nothing else has to know
+    /// there are two words for one thing.
+    pub fn supervisor_token(self) -> &'static str {
+        match self {
+            Self::Seed => repobox_runtime_modal::SUPERVISOR_DATA_MODE_SEED,
+            Self::Clone => repobox_runtime_modal::SUPERVISOR_DATA_MODE_PREPROD_CLONE,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -425,6 +506,18 @@ pub struct StackUrlArgs {
 
     #[command(flatten)]
     pub environment: EnvironmentSelector,
+
+    /// Lifetime of each signed Daytona preview URL, in seconds (60..=86400).
+    #[arg(long = "expires", value_name = "SECS", default_value_t = repobox_runtime_daytona::DEFAULT_EXPIRES_SECONDS)]
+    pub expires: u64,
+
+    /// Also print the header that suppresses the browser preview warning.
+    #[arg(long = "header")]
+    pub header: bool,
+
+    /// Print only the noVNC desktop URL, starting the desktop if it is not up.
+    #[arg(long = "desktop")]
+    pub desktop: bool,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -475,6 +568,19 @@ pub struct StackLogsArgs {
     /// Number of historical lines per member.
     #[arg(long, default_value_t = 200)]
     pub tail: usize,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct StackSyncArgs {
+    #[command(flatten)]
+    pub environment: EnvironmentSelector,
+
+    /// Hosted runtime this sync expects. Optional, and validated against the
+    /// launch record's own provider rather than used to choose one: a read or
+    /// write verb dispatches on the record, so naming the wrong runtime is a
+    /// refusal and never a second sandbox.
+    #[arg(long, value_name = "RUNTIME", value_parser = runtime_selector_parser())]
+    pub runtime: Option<RuntimeSelector>,
 }
 
 #[derive(Clone, Debug, Args)]

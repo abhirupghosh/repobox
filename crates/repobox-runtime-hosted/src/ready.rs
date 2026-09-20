@@ -19,6 +19,20 @@ use repobox_core::{ErrorKind, RepoboxError, Result};
 pub const GATEWAY_HEALTH_PATH: &str = "/api-health";
 /// Browser-leg `MinIO` gate served through the `:9000` tunnel.
 pub const MINIO_HEALTH_PATH: &str = "/minio/health/ready";
+/// The frontend's own gate, served by `next start` behind the same `:8080`.
+///
+/// A separate leg from the gateway, because the two fail apart and the way
+/// they fail apart is the single most confusing thing a hosted platform
+/// sandbox does: release admission short-circuits exactly this path, so a
+/// sandbox whose build stamp does not match `SANDBOX_GIT_SHA` answers 200 on
+/// `/api-health` and 503 "Maintenance in progress" here, forever. Gating only
+/// the gateway would report that sandbox ready.
+pub const FRONTEND_HEALTH_PATH: &str = "/sign-in";
+/// noVNC's entry document on the desktop's own port.
+///
+/// Not `/`, which serves websockify's directory listing of the noVNC install
+/// tree — useless to a browser and a small information leak.
+pub const DESKTOP_HEALTH_PATH: &str = "/vnc.html";
 
 /// Cold-boot budget from ADR 0001 §5: warm 45-60s, first 200 at 2-4 min,
 /// cold image bake plus `bun install`/`uv sync` up to 45 minutes.
@@ -77,6 +91,10 @@ pub enum ReadyLeg {
     Gateway,
     /// `{minio}/minio/health/ready` — the browser presign leg.
     Minio,
+    /// `{gateway}/sign-in` — the frontend, and the release-admission gate.
+    Frontend,
+    /// `{desktop}/vnc.html` — the noVNC document, when a desktop was started.
+    Desktop,
 }
 
 impl ReadyLeg {
@@ -84,6 +102,8 @@ impl ReadyLeg {
         match self {
             Self::Gateway => GATEWAY_HEALTH_PATH,
             Self::Minio => MINIO_HEALTH_PATH,
+            Self::Frontend => FRONTEND_HEALTH_PATH,
+            Self::Desktop => DESKTOP_HEALTH_PATH,
         }
     }
 
@@ -91,6 +111,8 @@ impl ReadyLeg {
         match self {
             Self::Gateway => "gateway",
             Self::Minio => "minio",
+            Self::Frontend => "frontend",
+            Self::Desktop => "desktop",
         }
     }
 }
@@ -216,10 +238,31 @@ impl ReadinessProbe {
         Self::for_provider(request_timeout, RuntimeSelector::Modal)
     }
 
-    /// A probe whose refusals name `provider`.
+    /// A probe whose refusals name `provider`, carrying that provider's
+    /// standing request headers.
+    ///
+    /// Daytona's preview proxy shows a browser interstitial on a first load;
+    /// `X-Daytona-Skip-Preview-Warning` suppresses it. It is a constant, not a
+    /// credential, which is why it lives on the client rather than on a leg.
+    ///
+    /// There is deliberately **no** `x-daytona-preview-token` here, and no way
+    /// to put one here. That token is sandbox-wide — measured live, it
+    /// authenticates the web terminal on `22222` and the toolbox API on `2280`
+    /// — so a gate that carried it would hold a root shell for its whole
+    /// budget and put it one careless event away from a log line. The private
+    /// legs probe the **signed, port-scoped** URL instead, which is
+    /// bare-fetchable and 401s on every other port.
     pub fn for_provider(request_timeout: Duration, provider: RuntimeSelector) -> Result<Self> {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if provider == RuntimeSelector::Daytona {
+            headers.insert(
+                reqwest::header::HeaderName::from_static("x-daytona-skip-preview-warning"),
+                reqwest::header::HeaderValue::from_static("true"),
+            );
+        }
         let client = reqwest::Client::builder()
             .timeout(request_timeout)
+            .default_headers(headers)
             .build()
             .map_err(|error| {
                 // Not a catalog refusal: this is the local TLS/DNS stack
@@ -272,6 +315,15 @@ pub enum Liveness {
     /// The provider reported the sandbox task as finished. `exit_code` is
     /// `None` when the provider reported a death without a code.
     Exited { exit_code: Option<i64> },
+    /// The sandbox is alive and the **supervisor inside it** has exited.
+    ///
+    /// A third state rather than a flavour of `Exited`, because the two send
+    /// an agent to opposite places. A Modal sandbox whose entrypoint exited is
+    /// gone and its work with it; a Daytona sandbox whose supervisor exited is
+    /// a perfectly healthy, resumable machine sitting behind a permanent 502,
+    /// with every log the boot wrote still on its disk. Reporting one as the
+    /// other is how somebody deletes a sandbox they only needed to re-boot.
+    SupervisorExited { exit_code: Option<i64> },
     /// The observation itself failed. Proves neither running nor exited.
     Unknown { reason: String },
 }
@@ -284,13 +336,14 @@ impl Liveness {
             Self::NotChecked => "not_checked",
             Self::Running => "running",
             Self::Exited { .. } => "exited",
+            Self::SupervisorExited { .. } => "supervisor_exited",
             Self::Unknown { .. } => "unknown",
         }
     }
 
     pub const fn exit_code(&self) -> Option<i64> {
         match self {
-            Self::Exited { exit_code } => *exit_code,
+            Self::Exited { exit_code } | Self::SupervisorExited { exit_code } => *exit_code,
             _ => None,
         }
     }
@@ -302,6 +355,10 @@ impl Liveness {
             Self::Running => "the sandbox was still running at the last liveness check".to_owned(),
             Self::Exited { exit_code } => format!(
                 "the sandbox had already exited ({})",
+                describe_exit_code(*exit_code)
+            ),
+            Self::SupervisorExited { exit_code } => format!(
+                "the sandbox was running and its supervisor had already exited ({})",
                 describe_exit_code(*exit_code)
             ),
             Self::Unknown { reason } => {
@@ -411,8 +468,8 @@ pub async fn observe_readiness(origin: Option<&str>, leg: ReadyLeg) -> HostedRea
 /// but once a `200` has been observed for this launch a later non-200 is
 /// `unhealthy` — a stack that regressed is not a stack that is still booting.
 ///
-/// A sandbox the control plane says has **exited** is `unhealthy` whatever the
-/// HTTP class said, including on its first probe: `starting` for a corpse is
+/// A sandbox the control plane says has **exited** — or whose supervisor has —
+/// is `unhealthy` whatever the HTTP class said, including on its first probe: `starting` for a corpse is
 /// exactly the claim the audit caught the gate making, and an agent that reads
 /// `starting` will keep waiting for a process that can never serve.
 pub fn binding_health(
@@ -420,7 +477,13 @@ pub fn binding_health(
     has_served_before: bool,
     liveness: &Liveness,
 ) -> BindingHealth {
-    if matches!(liveness, Liveness::Exited { .. }) {
+    // A dead supervisor counts too. The sandbox is alive, so nothing else
+    // here would notice, and `starting` for a stack sitting behind a permanent
+    // 502 is the same claim the audit caught the gate making about a corpse.
+    if matches!(
+        liveness,
+        Liveness::Exited { .. } | Liveness::SupervisorExited { .. }
+    ) {
         return BindingHealth::Unhealthy;
     }
     match readiness {
@@ -494,15 +557,33 @@ where
             if bound > Duration::from_millis(LIVENESS_TIMEOUT_GRACE_MILLIS) {
                 observed = observe_within(liveness, bound).await;
                 observed_at = Some(tokio::time::Instant::now());
-                if let Liveness::Exited { exit_code } = observed {
-                    return Err(sandbox_exited(
-                        probe.provider(),
-                        leg,
-                        attempt,
-                        &class,
-                        exit_code,
-                        liveness.sandbox_id(),
-                    ));
+                match observed {
+                    Liveness::Exited { exit_code } => {
+                        return Err(sandbox_exited(
+                            probe.provider(),
+                            leg,
+                            attempt,
+                            &class,
+                            exit_code,
+                            liveness.sandbox_id(),
+                        ));
+                    }
+                    // The rule that turns a 45-minute wait into a 30-second
+                    // answer. nginx binds last, so a supervisor that died at
+                    // any earlier step leaves this leg at 502 for the entire
+                    // budget while the control plane reports a healthy
+                    // sandbox — which is exactly what the first live run did.
+                    Liveness::SupervisorExited { exit_code } => {
+                        return Err(supervisor_exited(
+                            probe.provider(),
+                            leg,
+                            attempt,
+                            &class,
+                            exit_code,
+                            liveness.sandbox_id(),
+                        ));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -553,6 +634,29 @@ fn sandbox_exited(
     ))
 }
 
+/// The gate's answer to a live sandbox whose supervisor is already finished.
+///
+/// Runtime class (exit 1), like its two neighbours, and deliberately its own
+/// code. `hosted_sandbox_exited` means the machine is gone; this means the
+/// machine is fine and the stack on it is dead, with every log the boot wrote
+/// still readable. The remedy differs accordingly, and the message names it.
+fn supervisor_exited(
+    provider: &str,
+    leg: ReadyLeg,
+    attempts: u32,
+    last_class: &str,
+    exit_code: Option<i64>,
+    sandbox_id: Option<&str>,
+) -> repobox_core::RepoboxError {
+    let named = sandbox_id.map(|id| format!(" `{id}`")).unwrap_or_default();
+    StackErrorCode::HostedSupervisorExited.error(format!(
+        "the platform supervisor inside the hosted {provider} sandbox{named} exited ({}) while the host-side readiness gate was waiting for HTTP 200 on {} ({} probe(s), last class {last_class}); the sandbox itself is still running, so its logs and its filesystem are intact",
+        describe_exit_code(exit_code),
+        leg.path(),
+        attempts,
+    ))
+}
+
 /// The exhausted-budget message.
 ///
 /// It reports only what was observed. The pre-Wave-2 wording ended "the sandbox
@@ -584,10 +688,59 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        DEFAULT_READY_BUDGET_SECONDS, GATEWAY_HEALTH_PATH, Liveness, MINIO_HEALTH_PATH,
-        ReadyBudget, ReadyLeg, binding_health, class_is_ready, health_url, readiness_from_class,
+        DEFAULT_READY_BUDGET_SECONDS, DESKTOP_HEALTH_PATH, FRONTEND_HEALTH_PATH,
+        GATEWAY_HEALTH_PATH, Liveness, MINIO_HEALTH_PATH, ReadyBudget, ReadyLeg, binding_health,
+        class_is_ready, health_url, readiness_from_class,
     };
     use repobox_core::stack::{BindingHealth, HostedReadiness};
+
+    /// The four legs are four different failures, and the one that matters is
+    /// the pair on the same port: release admission short-circuits `/sign-in`,
+    /// so a sandbox with a mismatched build stamp is 200 on the gateway and
+    /// 503 on the frontend forever.
+    #[test]
+    fn every_leg_has_its_own_path_and_its_own_label() {
+        let legs = [
+            (ReadyLeg::Gateway, GATEWAY_HEALTH_PATH, "gateway"),
+            (ReadyLeg::Minio, MINIO_HEALTH_PATH, "minio"),
+            (ReadyLeg::Frontend, FRONTEND_HEALTH_PATH, "frontend"),
+            (ReadyLeg::Desktop, DESKTOP_HEALTH_PATH, "desktop"),
+        ];
+        for (leg, path, label) in legs {
+            assert_eq!(leg.path(), path);
+            assert_eq!(leg.label(), label);
+        }
+        let paths = legs.map(|(leg, _, _)| leg.path());
+        for (index, path) in paths.iter().enumerate() {
+            assert!(
+                !paths[index + 1..].contains(path),
+                "two legs share the path {path}"
+            );
+        }
+        // noVNC's entry document, never the preview root: that serves
+        // websockify's directory listing of the install tree.
+        assert_eq!(DESKTOP_HEALTH_PATH, "/vnc.html");
+    }
+
+    /// A dead supervisor and a dead sandbox are opposite situations and must
+    /// never collapse onto one word: one machine is gone, the other is fine
+    /// and holds every log the boot wrote.
+    #[test]
+    fn a_dead_supervisor_is_never_reported_as_a_dead_sandbox() {
+        let supervisor = Liveness::SupervisorExited { exit_code: Some(1) };
+        let sandbox = Liveness::Exited { exit_code: Some(1) };
+        assert_eq!(supervisor.state(), "supervisor_exited");
+        assert_eq!(sandbox.state(), "exited");
+        assert_ne!(supervisor.state(), sandbox.state());
+        assert_eq!(supervisor.exit_code(), Some(1));
+        // Both are unhealthy: a stack behind a permanent 502 is not starting.
+        for liveness in [&supervisor, &sandbox] {
+            assert_eq!(
+                binding_health(HostedReadiness::NotReady, false, liveness),
+                BindingHealth::Unhealthy
+            );
+        }
+    }
 
     #[test]
     fn only_200_is_ready() {

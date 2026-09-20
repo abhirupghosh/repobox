@@ -153,27 +153,6 @@ pub fn ensure_from_dict_keys(secrets: &BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
-pub fn hosted_frontend_root(
-    checkout: &Path,
-    env_override: Option<&Path>,
-    member_path: Option<&Path>,
-) -> PathBuf {
-    if let Some(path) = env_override {
-        return path.to_path_buf();
-    }
-    if let Some(path) = member_path {
-        return if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            checkout.join(path)
-        };
-    }
-    checkout
-        .parent()
-        .unwrap_or(checkout)
-        .join("neura-frontend")
-}
-
 const NPMRC_WALK_SKIP: &[&str] = &[
     ".git",
     ".next",
@@ -523,8 +502,8 @@ fn secret_file_io(error: std::io::Error) -> RepoboxError {
 mod tests {
     use super::{
         HostedSecretFile, ORPHAN_SECRET_FILE_AGE, compose_sandbox_env, env_ref_name,
-        hosted_frontend_root, insert_database_url, is_denied_secret, overlay_secret_allowlist,
-        refuse_frontend_npmrc, refuse_npmrc_tree,
+        insert_database_url, is_denied_secret, overlay_secret_allowlist, refuse_frontend_npmrc,
+        refuse_npmrc_tree,
     };
     use crate::record::{HostedRecord, write_hosted_record};
     use crate::supervisor::{
@@ -584,12 +563,13 @@ mod tests {
     fn rust_and_python_secret_name_sets_match() {
         use crate::python::{ALLOWLIST_MODULE, dump_python_value};
         use crate::secrets::{DENY_EXACT, SECRET_ALLOWLIST};
-        use crate::supervisor::SUPERVISOR_CONTROL_NAMES;
+        use crate::supervisor::{SUPERVISOR_BOOT_NAMES, SUPERVISOR_CONTROL_NAMES};
 
         for (name, expected) in [
             ("SECRET_ALLOWLIST", SECRET_ALLOWLIST.as_slice()),
             ("DENY_EXACT", DENY_EXACT.as_slice()),
             ("SUPERVISOR_CONTROL", SUPERVISOR_CONTROL_NAMES.as_slice()),
+            ("SUPERVISOR_BOOT", SUPERVISOR_BOOT_NAMES.as_slice()),
         ] {
             let mut sorted = expected.to_vec();
             sorted.sort_unstable();
@@ -789,31 +769,6 @@ mod tests {
         fs::set_permissions(&npmrc, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(error.code, StackErrorCode::HostedRecordPermission.code());
         assert!(!error.message.contains("should-not-skip"));
-    }
-
-    #[test]
-    fn frontend_root_prefers_env_then_member_then_sibling() {
-        let checkout = PathBuf::from("/tmp/workspace/backend");
-        assert_eq!(
-            hosted_frontend_root(&checkout, None, None),
-            PathBuf::from("/tmp/workspace/neura-frontend")
-        );
-        assert_eq!(
-            hosted_frontend_root(
-                &checkout,
-                None,
-                Some(PathBuf::from("../frontend-member").as_path())
-            ),
-            PathBuf::from("/tmp/workspace/backend/../frontend-member")
-        );
-        assert_eq!(
-            hosted_frontend_root(
-                &checkout,
-                Some(PathBuf::from("/explicit/frontend").as_path()),
-                Some(PathBuf::from("../ignored").as_path())
-            ),
-            PathBuf::from("/explicit/frontend")
-        );
     }
 
     fn test_paths(directory: &std::path::Path) -> RepoboxPaths {

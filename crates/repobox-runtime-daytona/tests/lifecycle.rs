@@ -71,6 +71,43 @@ fn a_stopped_sandboxs_record_survives_on_disk_with_its_hostnames() {
     );
 }
 
+/// What a Daytona teardown reports, which it used to report as nothing.
+///
+/// Two defects in one function. `terminate_records` discarded `stop_records`'s
+/// answer and always returned an empty `Termination`, so `stack down` on a
+/// Daytona stack counted zero terminations and printed "no launch record
+/// remained to terminate" after stopping every sandbox in the environment. And
+/// the `--force` path built every `UnreapedSandbox` with `launch_id:
+/// String::new()`, so a caller joining `hosted_sandbox_unreaped` events by
+/// launch id collapsed every unreaped sandbox onto one `""` row.
+///
+/// Read from the source for the same reason the sibling above is: the call
+/// itself needs a control plane, while the reporting contract is a property of
+/// the text.
+#[test]
+fn a_teardown_reports_what_it_stopped_and_names_every_launch_it_could_not_prove() {
+    let terminate = function_body("async fn terminate_records");
+    assert!(
+        !terminate.contains("launch_id: String::new()"),
+        "an unreaped sandbox must carry the launch id its record file is named for"
+    );
+    assert!(
+        terminate.contains("list_hosted_records"),
+        "the force path reads the launch ids from the same listing the stop path walks"
+    );
+    assert!(
+        terminate.contains("Ok(stopped) => Ok(Termination {"),
+        "the stop path must forward what it stopped instead of discarding it"
+    );
+    // And it must still never claim a deletion: the record is on disk and is
+    // the handle the next `stack up` resumes.
+    assert_eq!(
+        terminate.matches("deleted: Vec::new()").count(),
+        2,
+        "neither teardown path deletes a record, so `deleted` stays empty on both"
+    );
+}
+
 /// The record round-trips through serde with every additive field, and reading
 /// a record written before they shipped does not fail.
 #[test]
@@ -105,6 +142,43 @@ fn the_additive_record_fields_default_on_an_older_record() {
     assert!(!record.delete_requested);
     assert_eq!(record.ttl_minutes, None);
     assert_eq!(record.auto_stop_minutes, None);
+    assert!(
+        record.synced_commits.is_empty(),
+        "a record written before the sync shipped names no prerequisite, which is what makes its next boot standalone"
+    );
+}
+
+/// `synced_commits` survives a write and a read, because it is the only
+/// source for a thin bundle's prerequisite: a field that silently did not
+/// round-trip would make every boot standalone — 46 MiB instead of 5 MiB —
+/// with nothing reporting that it happened.
+#[test]
+fn the_synced_commits_map_round_trips_through_a_record_on_disk() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = paths(directory.path());
+    let path = seed(&paths, "launch-sync");
+
+    let mut record = list_hosted_records(&paths, PROVIDER, Uuid::nil(), "feature/daytona")
+        .unwrap()
+        .remove(0)
+        .2;
+    record
+        .synced_commits
+        .insert("platform".to_owned(), "a".repeat(40));
+    record
+        .synced_commits
+        .insert("neura-frontend".to_owned(), "b".repeat(40));
+    write_hosted_record(&path, &record).unwrap();
+
+    let reread = list_hosted_records(&paths, PROVIDER, Uuid::nil(), "feature/daytona")
+        .unwrap()
+        .remove(0)
+        .2;
+    assert_eq!(reread.synced_commits, record.synced_commits);
+    assert_eq!(
+        reread.synced_commits.get("platform").map(String::as_str),
+        Some("a".repeat(40).as_str())
+    );
 }
 
 /// Every Daytona state the sidecar knows collapses to one of the six phases

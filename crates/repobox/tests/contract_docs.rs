@@ -1336,3 +1336,123 @@ fn the_hosted_reaps_lock_release_vocabulary_is_documented() {
         "a lock removal that errored must be documented as its own outcome, not as a release"
     );
 }
+
+/// The ADR 0002 error ledger, pinned to the catalog it claims to describe.
+///
+/// This table drifted three separate times in one day — exits that were
+/// guessed before the code existed, `planned` rows for codes that had landed,
+/// and a prose count that no longer matched the rows beneath it. Each time a
+/// commit fixed it and the next increment re-broke it, because the one thing
+/// the table did not have was a test. `docs/agent-contract.md` has had one
+/// since the first error code shipped and has never drifted.
+///
+/// Three properties, and deliberately only three. The ledger is prose about a
+/// design and must stay free to say things the catalog cannot: which PR
+/// introduced a code, and which codes are still ahead of the branch. What it
+/// may not do is disagree with the catalog about a code's **name**, its
+/// **exit**, or claim a code has **landed** when nothing raises it.
+#[test]
+fn adr_0002_error_ledger_matches_the_catalog() {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let adr = fs::read_to_string(repository.join("docs/decisions/0002-runtime-daytona.md"))
+        .expect("ADR 0002 is part of this crate's documentation contract");
+    let section = adr
+        .split_once("## 10. New error codes")
+        .expect("ADR 0002 must keep its error-code section")
+        .1
+        .split("\n## ")
+        .next()
+        .unwrap();
+
+    let mut rows = Vec::new();
+    for line in section.lines() {
+        let columns = line.split('|').collect::<Vec<_>>();
+        // `| code | exit | first PR | on the branch |` is six pieces once the
+        // empty edges are counted; the header and divider are skipped by the
+        // backtick test, which only a code row passes.
+        if columns.len() != 6 {
+            continue;
+        }
+        let code = columns[1].trim().trim_matches('*').trim_matches('`');
+        let Ok(exit) = columns[2].trim().parse::<u8>() else {
+            continue;
+        };
+        if !columns[1].contains('`') {
+            continue;
+        }
+        rows.push((code.to_owned(), exit, columns[4].trim().to_owned()));
+    }
+    assert!(
+        rows.len() >= 15,
+        "the ADR error ledger parsed {} rows, which means its shape changed and this test stopped reading it",
+        rows.len()
+    );
+
+    let catalog = StackErrorCode::ALL
+        .iter()
+        .map(|code| (code.code(), code.kind().exit_code()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+
+    let mut landed = 0_usize;
+    for (code, exit, state) in &rows {
+        match state.as_str() {
+            "landed" => {
+                landed += 1;
+                let actual = catalog.get(code.as_str()).unwrap_or_else(|| {
+                    panic!("ADR 0002 marks `{code}` as landed, but no such code is in the catalog")
+                });
+                assert_eq!(
+                    actual, exit,
+                    "ADR 0002 gives `{code}` exit {exit}; the catalog assigns {actual}, and the catalog is what an agent observes"
+                );
+            }
+            "planned" => assert!(
+                !catalog.contains_key(code.as_str()),
+                "ADR 0002 still marks `{code}` as planned, but it is in the catalog now"
+            ),
+            other => panic!(
+                "ADR 0002's `on the branch` column must be `landed` or `planned`, not `{other}` (for `{code}`)"
+            ),
+        }
+    }
+
+    // The prose count above the table is part of the same claim, and it is
+    // what drifted on the pass that fixed the rows.
+    let spelled = [
+        (0, "zero"),
+        (1, "one"),
+        (2, "two"),
+        (3, "three"),
+        (4, "four"),
+        (5, "five"),
+        (6, "six"),
+        (7, "seven"),
+        (8, "eight"),
+        (9, "nine"),
+        (10, "ten"),
+        (11, "eleven"),
+        (12, "twelve"),
+        (13, "thirteen"),
+        (14, "fourteen"),
+        (15, "fifteen"),
+        (16, "sixteen"),
+        (17, "seventeen"),
+        (18, "eighteen"),
+        (19, "nineteen"),
+        (20, "twenty"),
+    ]
+    .into_iter()
+    .collect::<std::collections::BTreeMap<usize, &str>>();
+    let expect_landed = spelled[&landed];
+    let expect_planned = spelled[&(rows.len() - landed)];
+    assert!(
+        section.contains(&format!("the {expect_landed} marked **landed**")),
+        "the ADR says something other than `the {expect_landed} marked **landed**`, but {landed} of its {} rows are landed",
+        rows.len()
+    );
+    assert!(
+        section.contains(&format!("the other {expect_planned} arrive")),
+        "the ADR says something other than `the other {expect_planned} arrive`, but {} of its rows are planned",
+        rows.len() - landed
+    );
+}

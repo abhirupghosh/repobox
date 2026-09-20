@@ -27,8 +27,9 @@ const EMBEDDED_EXTRAS: &[(&str, &str)] = &[
 /// Operator override for the sidecar deadline, in whole seconds.
 const SIDECAR_TIMEOUT_ENV: &str = "REPOBOX_DAYTONA_SIDECAR_TIMEOUT_SECONDS";
 /// Operator override for the *remote* command's budget, in whole seconds.
-/// Unused until PR8 ships `exec`; named here because [`SidecarSpec`] requires
-/// it and a shared variable would make a launch budget cap a test suite.
+/// Its own variable because a shared one would make a launch budget cap a test
+/// suite: an operator who raised the create deadline for a cold snapshot pull
+/// has said nothing about how long a caller's command may run.
 const EXEC_TIMEOUT_ENV: &str = "REPOBOX_DAYTONA_EXEC_TIMEOUT_SECONDS";
 
 /// The credential this runtime refuses to start without.
@@ -45,7 +46,12 @@ pub const DAYTONA_SIDECAR: SidecarSpec = SidecarSpec {
     path_env: SIDECAR_PATH_ENV,
     timeout_env: SIDECAR_TIMEOUT_ENV,
     exec_timeout_env: EXEC_TIMEOUT_ENV,
-    package: "daytona",
+    // Two distributions, comma-separated in the single `--with` value `uv`
+    // accepts: `daytona` drives the control plane and `boto3` is the object
+    // client `dump_fetch` reads R2 with. Unpinned, like `daytona` beside it —
+    // the pin that matters for a sandbox is the snapshot tag, and pinning one
+    // of the two here while the other floats would be a pin nobody maintains.
+    package: "daytona,boto3",
     python_version: "3.12",
     script_file_name: "daytona_sidecar.py",
     script_stem: "daytona_sidecar",
@@ -78,6 +84,77 @@ pub async fn invoke_with_secret_file(
     secret_file: Option<&Path>,
 ) -> Result<serde_json::Value> {
     sidecar::invoke_with_secret_file(&DAYTONA_SIDECAR, verb, request, secret_file).await
+}
+
+/// A verb that needs names in the sidecar's **own process environment**.
+///
+/// `dump_fetch` only. The six `REPOBOX_R2_*` keys reach the object client
+/// through `os.environ` and never through the request, which is what keeps a
+/// bucket-scoped credential out of every event, record and log line this
+/// runtime writes.
+pub async fn invoke_with_environment(
+    verb: &str,
+    request: &serde_json::Value,
+    environment: &std::collections::BTreeMap<String, String>,
+    deadline: Duration,
+) -> Result<serde_json::Value> {
+    sidecar::invoke_with_environment(&DAYTONA_SIDECAR, verb, request, None, environment, deadline)
+        .await
+}
+
+/// A secret-bearing verb under a deadline of the caller's choosing.
+///
+/// `supervisor_start` needs both halves: it is the only verb that hands the
+/// sandbox a credential bundle, and it must not inherit the control-plane
+/// deadline, which is sized for a cold snapshot pull rather than for two
+/// toolbox round trips.
+pub async fn invoke_with_secret_file_within(
+    verb: &str,
+    request: &serde_json::Value,
+    secret_file: Option<&Path>,
+    deadline: Duration,
+) -> Result<serde_json::Value> {
+    sidecar::invoke_with_secret_file_within(&DAYTONA_SIDECAR, verb, request, secret_file, deadline)
+        .await
+}
+
+/// Drive a verb that answers with a JSONL **stream** rather than one line.
+///
+/// `exec` and `logs` are the only two. The transport — process group, line
+/// bounds, deadline arithmetic, and the stdin-close cancel channel — is the
+/// shared one; nothing about it is Daytona's.
+pub async fn invoke_streaming<F, C>(
+    verb: &str,
+    request: &serde_json::Value,
+    keep_stdin_open: bool,
+    deadline: Option<Duration>,
+    interrupt: C,
+    on_event: F,
+) -> Result<sidecar::StreamOutcome>
+where
+    F: FnMut(&serde_json::Value) -> Result<()>,
+    C: std::future::Future<Output = ()>,
+{
+    sidecar::invoke_streaming(
+        &DAYTONA_SIDECAR,
+        verb,
+        request,
+        keep_stdin_open,
+        deadline,
+        interrupt,
+        on_event,
+    )
+    .await
+}
+
+/// The budget handed to the *remote* command for `exec`.
+pub fn exec_remote_timeout_seconds() -> u64 {
+    sidecar::exec_remote_timeout_seconds(&DAYTONA_SIDECAR)
+}
+
+/// How long the sidecar may run before the child is killed and the call fails.
+pub fn sidecar_deadline(verb: &str) -> Duration {
+    sidecar::sidecar_deadline(&DAYTONA_SIDECAR, verb)
 }
 
 /// The bound a read surface's liveness poll runs under.
@@ -113,7 +190,11 @@ mod tests {
                 "{name} must name Daytona, not a shared or Modal variable"
             );
         }
-        assert_eq!(DAYTONA_SIDECAR.package, "daytona");
+        assert_eq!(
+            DAYTONA_SIDECAR.package, "daytona,boto3",
+            "`dump_fetch` needs an object client, and `uv run --with` takes the \
+             two distributions as one comma-separated value"
+        );
         assert_eq!(DAYTONA_SIDECAR.script_file_name, "daytona_sidecar.py");
     }
 

@@ -32,3 +32,27 @@ condition = "AND"
 paths = ['''crates/repobox-runtime-daytona/image/Dockerfile''']
 regexTarget = "match"
 regexes = ['''[A-Z0-9_]+_SHA256=[a-f0-9]{64}''']
+
+# The fake Daytona SDK that CI executes the sidecar against models a signed
+# preview URL, whose token is a 16-character lowercase-alphanumeric label that
+# rides *inside the hostname* rather than in a header. The fixture's default is
+# therefore shaped exactly like the thing it is imitating -- which is the point,
+# because `preview.rs` parses that hostname shape and a fixture that used
+# `PLACEHOLDER` would not exercise the parser at all. `generic-api-key` reads
+# `DAYTONA_FAKE_SIGNED_TOKEN", "<16 chars of entropy>` as a credential.
+#
+# It is not one. Both values are `os.environ.get` defaults inside
+# `tests/fixtures/`, a tree that is never packaged, never shipped and never
+# reaches a network: the fake's whole purpose is that the sidecar can be
+# executed with no Daytona account. Renaming them would not fix the scan --
+# it walks history, the literal is already in `f096bc8`, and this branch does
+# not rewrite commits.
+#
+# Scope: this one path, and only a `DAYTONA_FAKE_*TOKEN` default. Any other
+# finding in the same file, and every finding anywhere else, still fails.
+[[allowlists]]
+description = "Fake preview tokens in the offline Daytona SDK test fixture"
+condition = "AND"
+paths = ['''crates/repobox-runtime-daytona/tests/fixtures/fake_daytona/daytona/__init__\.py''']
+regexTarget = "match"
+regexes = ['''DAYTONA_FAKE_[A-Z_]*TOKEN''']

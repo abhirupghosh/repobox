@@ -32,6 +32,8 @@ IGNORE_PATTERNS = [
     "**/.mypy_cache/**",
     "**/.ruff_cache/**",
     "**/__pycache__/**",
+    ".hypothesis/**",
+    "test-results/**",
     # Generated review artifacts. From the repo launcher, which excluded these
     # after they started reaching sandboxes; repobox's list never had them.
     ".pr-lens",
@@ -40,8 +42,23 @@ IGNORE_PATTERNS = [
     ".artifacts",
     ".artifacts/**",
     "**/.artifacts/**",
-    # Agent and working material that is not the application.
+    # Agent and working material that is not the application. Every entry here
+    # is scratch written by a tool a developer ran on the host, and the reason
+    # the list keeps growing is that none of it is filtered by .gitignore: the
+    # Modal bake passes these patterns straight to `add_local_dir`, so a
+    # gitignored directory is staged unless it is named here. Measured on one
+    # developer's checkouts: `.codegraph` 178 MiB (a SQLite index of the whole
+    # repo), `.modal-recordings` 9.3 MiB of prior-session screenshots,
+    # `.codex-artifacts` 7.7 MiB and `.codex-output` 2.4 MiB — the latter
+    # holding a customer telemetry spreadsheet.
     ".claude/**",
+    ".brainstorm/**",
+    ".codegraph/**",
+    ".codex-artifacts/**",
+    ".codex-output/**",
+    ".gstack/**",
+    ".modal-recordings/**",
+    ".playwright-cli/**",
     "docs/prototypes/**",
     "thoughts/**",
     "**/.modal-neura-sandbox*.json",
@@ -51,6 +68,10 @@ IGNORE_PATTERNS = [
     # published.
     "**/.env",
     "**/.env.*",
+    # Playwright/dev-login state. `.auth/dev-login-secret` is a literal
+    # credential file, and the storage-state JSON beside it carries live
+    # session cookies for a real environment.
+    ".auth/**",
     "**/.netrc",
     "**/.pgpass",
     "**/.git-credentials",

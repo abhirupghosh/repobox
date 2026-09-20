@@ -2,13 +2,12 @@
 
 <!-- repobox-r2-convention: 1.0.0 -->
 
-**Status: a contract, not yet an implementation.** No `REPOBOX_R2_*` name appears anywhere in
-repobox's code today, and there is no published dump to read: `--data clone` and the scheduled
-refresh job are [ADR 0002](decisions/0002-runtime-daytona.md) PR10, and the dump *producer* is
-blocked on a `BYPASSRLS` credential decision outside repobox (platform#714). This file is written
-first on purpose — the layout and the four rules are what a producer has to be built against, and
-they are cheaper to agree now than to migrate later. Nothing here carries a `repobox-verified`
-stamp, because there is no executable surface to verify it against.
+**Status: implemented on both sides; the layout and the four rules below are unchanged.** The
+producer is platform's `scripts/repobox_dump_refresh.sh` (PR pending), and it has published a
+dump: `dumps/preprod/20260920T093515Z`, 16 925 241 bytes, resolvable through `latest.json`. The
+consumer is the Daytona sidecar's `dump_fetch` verb, which reads the six keys from repobox's own
+process environment, verifies the manifest hash before anything is uploaded, and refuses a
+`meta.json` that is not exactly the eight gate keys.
 
 Repobox boots a sandbox from a **dump** — a `pg_dump` custom-format artifact plus the RLS
 fingerprint the supervisor gates on. Those artifacts have to live somewhere both the producer (a
