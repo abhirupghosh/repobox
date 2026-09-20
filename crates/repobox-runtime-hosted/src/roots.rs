@@ -65,6 +65,13 @@ impl<'a> HostedRootRequest<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrontendRootSource {
     Flag,
+    /// The launch record's own copy of what a `--frontend-root` resolved to.
+    ///
+    /// Refusable like `Flag`, and for the same reason: it is still the
+    /// operator's statement about this host, only made at `stack up` instead
+    /// of at `stack sync`. A worktree that has been removed since should be
+    /// named, not silently re-resolved to a sibling that holds other code.
+    Record,
     Environment,
     Member,
     Sibling,
@@ -109,7 +116,10 @@ impl HostedRoots {
     /// `.git` is a *file* holding a `gitdir:` pointer, and linked worktrees are
     /// the normal case here, so both shapes count.
     pub fn validate(&self) -> Result<()> {
-        if self.frontend_source == FrontendRootSource::Flag {
+        if matches!(
+            self.frontend_source,
+            FrontendRootSource::Flag | FrontendRootSource::Record
+        ) {
             require_worktree("--frontend-root", &self.frontend)?;
         }
         if let Some(harness) = &self.harness {
@@ -306,5 +316,30 @@ mod tests {
         assert_eq!(error.code, StackErrorCode::HostedRootMissing.code());
         assert!(error.message.contains("--harness-root"));
         assert!(error.message.contains("not a git worktree"));
+    }
+
+    /// A `stack sync` re-stages the launch's roots, and the harness is the one
+    /// that can be recovered from nowhere else: it has no environment
+    /// fallback and no sibling search, because absent means "the pinned tag".
+    #[test]
+    fn a_recorded_root_is_refusable_like_a_flag() {
+        let directory = tempfile::tempdir().expect("checkout");
+        let missing = directory.path().join("gone");
+        let roots = HostedRoots {
+            checkout: directory.path().to_path_buf(),
+            frontend: missing.clone(),
+            frontend_source: FrontendRootSource::Record,
+            harness: None,
+        };
+        let error = roots.validate().expect_err("a removed worktree");
+        assert_eq!(error.code, "hosted_root_missing");
+
+        // A resolved-by-cascade root is not a statement, so it is not refused
+        // here; the bundle build reports it instead.
+        let inferred = HostedRoots {
+            frontend_source: FrontendRootSource::Sibling,
+            ..roots
+        };
+        assert!(inferred.validate().is_ok());
     }
 }
