@@ -1637,10 +1637,18 @@ fn hosted_daytona_ready_event(
 /// own command line says public.
 ///
 /// A record that is *already* public is not refused: the flag and the sandbox
-/// agree, and a resume is exactly what the operator wants. A record that names
-/// no sandbox proves nothing and falls through to the create, as does a
-/// listing that could not be read — a failure to look is not evidence, and
-/// refusing on one would block a legitimate first launch.
+/// agree, and a resume is exactly what the operator wants. A listing that
+/// could not be read falls through to the create — a failure to look is not
+/// evidence, and refusing on one would block a legitimate first launch.
+///
+/// It asks `resumable_launch_record`, which is the launch's own question, and
+/// deliberately not `latest_record`. The two differ on exactly the case this
+/// refusal's own suggestion creates: `stack down --delete` sets
+/// `delete_requested` and keeps the record until a later pass observes the
+/// sandbox gone, so that record stays the *latest* one while no longer being
+/// resumable. Guarding on the latest would refuse `stack up --public`
+/// immediately after telling the operator to delete and relaunch with it —
+/// a remedy that fails when followed.
 fn refuse_public_over_existing_private_sandbox(
     runtime: &DaytonaRuntime,
     requested: bool,
@@ -1648,10 +1656,10 @@ fn refuse_public_over_existing_private_sandbox(
     if !requested {
         return Ok(());
     }
-    let Ok(Some(record)) = runtime.latest_record() else {
+    let Ok(Some(record)) = runtime.resumable_launch_record() else {
         return Ok(());
     };
-    if record.public || !hosted_record_proves_a_sandbox(&record) {
+    if record.public {
         return Ok(());
     }
     Err(StackErrorCode::HostedOperationUnsupported
@@ -13856,6 +13864,100 @@ services:
         assert_eq!(state.direct_url_calls, 0);
         assert_eq!(state.delete_calls, 0);
         assert_eq!(*stamp.inspect_calls.lock().unwrap(), 0);
+    }
+
+    /// `--public` is create-time, so a launch that will resume cannot honour it.
+    mod daytona_public_posture {
+        use repobox_core::paths::RepoboxPaths;
+        use repobox_runtime_daytona::DaytonaRuntime;
+        use tempfile::tempdir;
+
+        use super::super::refuse_public_over_existing_private_sandbox;
+
+        /// Seed one Daytona launch record with a chosen posture and delete state.
+        fn seed_daytona_record(
+            paths: &RepoboxPaths,
+            environment: &str,
+            public: bool,
+            delete_requested: bool,
+        ) {
+            let workspace_id = uuid::Uuid::nil();
+            let launch_id = "posture";
+            let mut record = repobox_runtime_modal::HostedRecord::reservation_for(
+                repobox_runtime_daytona::PROVIDER,
+                "sb-posture",
+                workspace_id,
+                environment,
+            );
+            record.sandbox_id = Some("sb-posture".to_owned());
+            record.public = public;
+            record.delete_requested = delete_requested;
+            let path = repobox_runtime_hosted::record::record_path(
+                paths,
+                repobox_runtime_daytona::PROVIDER,
+                workspace_id,
+                environment,
+                launch_id,
+            );
+            repobox_runtime_modal::write_hosted_record(&path, &record)
+                .expect("seed daytona record");
+        }
+
+        fn posture_runtime(paths: &RepoboxPaths, environment: &str) -> DaytonaRuntime {
+            DaytonaRuntime::for_workspace(
+                paths.state_dir.join("checkout"),
+                uuid::Uuid::nil(),
+                environment,
+                paths.clone(),
+            )
+        }
+
+        /// `--public` cannot be applied to a sandbox that already exists, so it is
+        /// refused rather than ignored — but the refusal must not outlive the
+        /// sandbox it is about.
+        ///
+        /// The delete case is the one worth pinning. This refusal's own suggestion
+        /// is "`stack down --delete` and launch again with `--public`", and
+        /// `--delete` sets `delete_requested` while KEEPING the record until a
+        /// later pass observes the sandbox gone. A guard that asked
+        /// `latest_record` would therefore refuse the operator's next command —
+        /// the remedy failing when followed, which is the worst shape a refusal
+        /// can have. It asks the launch's own `resumable_launch_record` instead.
+        #[test]
+        fn public_is_refused_only_while_a_private_sandbox_is_still_resumable() {
+            let temp = tempdir().unwrap();
+            let paths = RepoboxPaths {
+                config_dir: temp.path().join("config"),
+                state_dir: temp.path().join("state"),
+                cache_dir: temp.path().join("cache"),
+            };
+
+            // Nothing recorded: the launch will create, so the flag applies.
+            let runtime = posture_runtime(&paths, "posture-empty");
+            refuse_public_over_existing_private_sandbox(&runtime, true).expect("a first launch");
+
+            // A live private sandbox: refused, and the message names it.
+            seed_daytona_record(&paths, "posture-private", false, false);
+            let runtime = posture_runtime(&paths, "posture-private");
+            let error =
+                refuse_public_over_existing_private_sandbox(&runtime, true).expect_err("private");
+            assert_eq!(error.code, "hosted_operation_unsupported");
+            assert!(error.message.contains("sb-posture"), "{}", error.message);
+            // Without the flag there is nothing to refuse.
+            refuse_public_over_existing_private_sandbox(&runtime, false).expect("no flag");
+
+            // Already public: the flag and the sandbox agree.
+            seed_daytona_record(&paths, "posture-public", true, false);
+            let runtime = posture_runtime(&paths, "posture-public");
+            refuse_public_over_existing_private_sandbox(&runtime, true).expect("already public");
+
+            // Deletion accepted for a private sandbox: the next launch creates a
+            // fresh one, so `--public` is exactly what the operator was told to do.
+            seed_daytona_record(&paths, "posture-deleting", false, true);
+            let runtime = posture_runtime(&paths, "posture-deleting");
+            refuse_public_over_existing_private_sandbox(&runtime, true)
+                .expect("a record whose delete was accepted is not resumable, so the flag applies");
+        }
     }
 
     /// Seed one hosted launch record for the machine-wide reap to find.
