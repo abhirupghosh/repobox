@@ -28,18 +28,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
+use repobox_core::RepoboxError;
 use repobox_core::paths::RepoboxPaths;
-use repobox_core::{ErrorKind, RepoboxError};
+use repobox_core::stack_errors::StackErrorCode;
 
 use crate::ignore::IGNORE_PATTERNS;
 
 /// The error code every bundle refusal carries.
 ///
-/// Not a [`repobox_core::stack_errors::StackErrorCode`] variant yet: nothing
-/// user-facing raises it until the sync is wired into `stack up`, and the
-/// catalog is frozen public surface. `RepoboxError::new` takes the code as a
-/// string, so the wire shape is already final.
-pub const BUNDLE_ERROR_CODE: &str = "hosted_bundle_failed";
+/// Read from the catalog rather than spelled again here: the sync that wired
+/// this module into `stack up` made the code user-facing, and a second literal
+/// would be a second source of truth for a string an agent branches on.
+pub const BUNDLE_ERROR_CODE: &str = StackErrorCode::HostedBundleFailed.code();
 
 /// The single ref every bundle carries. Named, because `git bundle create`
 /// refuses a raw sha with `fatal: Refusing to create empty bundle.`
@@ -59,6 +59,13 @@ pub const APPLY_VERIFY_FAILED: i32 = 65;
 /// Prefix of the one line [`apply_script`] prints for the caller to parse.
 /// Daytona's `process.exec` interleaves stdout and stderr with no separator,
 /// so the landed commit has to be greppable rather than positional.
+///
+/// The line is `<marker> <repo> <head> <mode>`, where `mode` is `clone` or
+/// `fetch`. The mode is printed rather than inferred because the only other
+/// way to learn it is a second round trip that stats `<dest>/.git` before the
+/// apply, and a caller that guessed it from the bundle's shape would be wrong
+/// for exactly the case worth reporting: a thin bundle that the sandbox
+/// rejected and a standalone retry then cloned.
 pub const APPLY_HEAD_MARKER: &str = "repobox-bundle-head";
 
 /// The sandbox's interactive user. `process.exec` runs as root, so a checkout
@@ -153,9 +160,7 @@ impl std::error::Error for BundleError {}
 
 impl From<BundleError> for RepoboxError {
     fn from(error: BundleError) -> Self {
-        Self::new(ErrorKind::Runtime, error.code(), error.to_string()).with_suggestion(
-            "Run `git status` in the worktree the message names to confirm it is a readable git repository, then retry `repobox stack up`.",
-        )
+        StackErrorCode::HostedBundleFailed.error(error.to_string())
     }
 }
 
@@ -564,6 +569,7 @@ if [ "$(id -u)" = 0 ]; then
     || git config --system --add safe.directory "$DEST"
 fi
 if [ -d "$DEST/.git" ]; then
+  MODE=fetch
   if ! verify=$(git -C "$DEST" bundle verify "$BUNDLE" 2>&1 >/dev/null); then
     printf '%s\n' "$verify" >&2
     case "$verify" in
@@ -574,12 +580,13 @@ if [ -d "$DEST/.git" ]; then
   git -C "$DEST" fetch --no-tags "$BUNDLE" '{SNAPSHOT_REF}'
   git -C "$DEST" reset --hard FETCH_HEAD
 else
+  MODE=clone
   git clone --branch snap "$BUNDLE" "$DEST"
 fi
 if [ "$(id -u)" = 0 ]; then
   chown -R {owner} "$DEST" 2>/dev/null || true
 fi
-printf '{APPLY_HEAD_MARKER} %s %s\n' "$REPO" "$(git -C "$DEST" rev-parse HEAD)"
+printf '{APPLY_HEAD_MARKER} %s %s %s\n' "$REPO" "$(git -C "$DEST" rev-parse HEAD)" "$MODE"
 "#
     )
 }

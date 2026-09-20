@@ -747,3 +747,251 @@ fn the_quota_verb_resolves_the_org_id_the_one_way_that_works() {
             .contains("unreadable")
     );
 }
+
+/// `bundle_push` streams the file by PATH, which is the SDK overload that does
+/// not read 46 MiB into memory, and it always passes a timeout — the upload
+/// default is generous but the *exec* default is 10 s, and the fake refuses a
+/// missing one for exactly that reason.
+#[test]
+fn bundle_push_streams_by_path_and_reports_the_bytes_it_sent() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let local = harness.directory.path().join("neura.bundle");
+    fs::write(&local, vec![7_u8; 4096]).expect("a bundle to push");
+
+    let lines = harness.run(
+        "bundle_push",
+        &[],
+        &json!({
+            "sandbox_id": "sb-1",
+            "local_path": local,
+            "remote_path": "/tmp/repobox-bundles/neura.bundle",
+        }),
+    );
+    assert_eq!(data(&lines)["bytes"], 4096);
+    assert_eq!(
+        data(&lines)["remote_path"],
+        "/tmp/repobox-bundles/neura.bundle"
+    );
+    assert_eq!(
+        data(&lines)["owner"],
+        Value::Null,
+        "no owner was asked for, so none was set"
+    );
+
+    let uploads = harness.calls("upload");
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0][1], local.to_string_lossy().as_ref());
+    assert_eq!(uploads[0][3], 4096, "the fake sized the path it was handed");
+    assert_eq!(uploads[0][4], 1800);
+    assert!(
+        harness.calls("set_file_permissions").is_empty(),
+        "ownership is only touched when the caller names an owner"
+    );
+}
+
+/// The `.npmrc` side channel's second half. `process.exec` runs as root while
+/// the sandbox's interactive user is `daytona`, so a file uploaded *after* the
+/// apply script's chown lands outside it and is unreadable from the web
+/// terminal.
+#[test]
+fn bundle_push_chowns_when_an_owner_is_named() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let local = harness.directory.path().join(".npmrc");
+    fs::write(&local, b"//npm.pkg.github.com/:_authToken=${NPM_TOKEN}\n").expect("an npmrc");
+
+    let lines = harness.run(
+        "bundle_push",
+        &[],
+        &json!({
+            "sandbox_id": "sb-1",
+            "local_path": local,
+            "remote_path": "/workspace/neura-frontend/.npmrc",
+            "owner": "daytona",
+        }),
+    );
+    assert_eq!(data(&lines)["owner"], "daytona");
+    let chowns = harness.calls("set_file_permissions");
+    assert_eq!(chowns.len(), 1);
+    assert_eq!(chowns[0][1], "/workspace/neura-frontend/.npmrc");
+    assert_eq!(chowns[0][3], "daytona");
+    assert_eq!(chowns[0][4], "daytona");
+}
+
+/// A push of a file the host cannot read is refused before the sandbox is even
+/// looked up: sending a truncated or absent bundle costs an apply that fails
+/// with git's wording instead of the host's.
+#[test]
+fn bundle_push_refuses_a_local_path_it_cannot_read() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "bundle_push",
+        &[],
+        &json!({
+            "sandbox_id": "sb-1",
+            "local_path": harness.directory.path().join("absent.bundle"),
+            "remote_path": "/tmp/x.bundle",
+        }),
+    );
+    assert_eq!(response(&lines)["ok"], false);
+    assert!(
+        response(&lines)["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot read")
+    );
+    assert!(harness.calls("get").is_empty(), "no lookup was needed");
+}
+
+/// The apply runs the host-rendered script, always with a timeout, and reports
+/// the head and mode it parsed out of the one interleaved output string.
+#[test]
+fn bundle_apply_runs_each_script_with_a_timeout_and_parses_the_marker() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "bundle_apply",
+        &[
+            ("DAYTONA_FAKE_EXEC_HEAD", "abc123"),
+            ("DAYTONA_FAKE_EXEC_MODE", "fetch"),
+        ],
+        &json!({
+            "sandbox_id": "sb-1",
+            "marker": "repobox-bundle-head",
+            "timeout_s": 900,
+            "repos": [
+                {
+                    "name": "platform",
+                    "script": "set -eu\necho one\n",
+                    "bundle": "/tmp/repobox-bundles/neura.bundle",
+                    "dest": "/workspace/platform",
+                },
+                {
+                    "name": "neura-frontend",
+                    "script": "set -eu\necho two\n",
+                    "bundle": "/tmp/repobox-bundles/neura-frontend.bundle",
+                    "dest": "/workspace/neura-frontend",
+                },
+            ],
+        }),
+    );
+    let applied = data(&lines)["applied"].as_array().unwrap().clone();
+    assert_eq!(applied.len(), 2);
+    for entry in &applied {
+        assert_eq!(entry["exit_code"], 0);
+        assert_eq!(entry["head"], "abc123");
+        assert_eq!(entry["mode"], "fetch");
+    }
+    assert_eq!(applied[0]["name"], "platform");
+    assert_eq!(applied[0]["dest"], "/workspace/platform");
+
+    let execs = harness.calls("exec");
+    assert_eq!(execs.len(), 2);
+    assert_eq!(execs[0][1], "set -eu\necho one\n");
+    assert_eq!(
+        execs[0][3], 900,
+        "the SERVER default is 10s and would kill every real apply"
+    );
+}
+
+/// The exit code that drives the host's only recovery path is *reported*, not
+/// raised: 64 means the sandbox lacks the thin bundle's prerequisite and the
+/// host rebuilds standalone. Raising would turn a 5 MiB retry into a failed
+/// launch. The run also stops at the repo that failed rather than spending the
+/// remaining uploads.
+#[test]
+fn a_missing_prerequisite_is_reported_and_stops_the_run() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let cursor = harness.directory.path().join("exec-cursor");
+    let lines = harness.run(
+        "bundle_apply",
+        &[
+            ("DAYTONA_FAKE_EXEC", "64::"),
+            ("DAYTONA_FAKE_EXEC_CURSOR", cursor.to_str().unwrap()),
+        ],
+        &json!({
+            "sandbox_id": "sb-1",
+            "marker": "repobox-bundle-head",
+            "repos": [
+                {"name": "platform", "script": "true\n", "bundle": "/tmp/a.bundle", "dest": "/workspace/platform"},
+                {"name": "neura-frontend", "script": "true\n", "bundle": "/tmp/b.bundle", "dest": "/workspace/neura-frontend"},
+            ],
+        }),
+    );
+    assert_eq!(response(&lines)["ok"], true, "a refused apply is an answer");
+    let applied = data(&lines)["applied"].as_array().unwrap().clone();
+    assert_eq!(applied.len(), 1, "the second repo was not attempted");
+    assert_eq!(applied[0]["exit_code"], 64);
+    assert_eq!(
+        applied[0]["head"],
+        Value::Null,
+        "a failed apply prints no marker, and a head must never be invented"
+    );
+    assert_eq!(harness.calls("exec").len(), 1);
+}
+
+/// An unreadable exit code is `null`, never `0`. Reading "the field was
+/// absent" as success is how a failed apply becomes a launch that claims to
+/// have synced a worktree it never touched.
+#[test]
+fn an_absent_exit_code_is_null_rather_than_success() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "bundle_apply",
+        &[("DAYTONA_FAKE_EXEC_EXIT_ABSENT", "1")],
+        &json!({
+            "sandbox_id": "sb-1",
+            "marker": "repobox-bundle-head",
+            "repos": [{"name": "platform", "script": "true\n", "bundle": "/tmp/a.bundle", "dest": "/workspace/platform"}],
+        }),
+    );
+    let applied = data(&lines)["applied"].as_array().unwrap().clone();
+    assert_eq!(applied[0]["exit_code"], Value::Null);
+}
+
+/// The marker is carried in the request rather than spelled in Python: the
+/// script and the string its output is parsed by are rendered by one Rust
+/// function, and a second copy here would be a second source of truth.
+#[test]
+fn bundle_apply_requires_the_marker_and_a_complete_repo() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let no_marker = harness.run(
+        "bundle_apply",
+        &[],
+        &json!({
+            "sandbox_id": "sb-1",
+            "repos": [{"name": "platform", "script": "true\n", "bundle": "/tmp/a", "dest": "/workspace/platform"}],
+        }),
+    );
+    assert_eq!(no_marker.last().unwrap()["ok"], false);
+    assert!(
+        response(&no_marker)["error"]
+            .as_str()
+            .unwrap()
+            .contains("marker")
+    );
+
+    let no_script = harness.run(
+        "bundle_apply",
+        &[],
+        &json!({
+            "sandbox_id": "sb-1",
+            "marker": "repobox-bundle-head",
+            "repos": [{"name": "platform", "bundle": "/tmp/a", "dest": "/workspace/platform"}],
+        }),
+    );
+    assert_eq!(response(&no_script)["ok"], false);
+    assert!(harness.calls("exec").is_empty());
+}
