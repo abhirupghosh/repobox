@@ -1398,3 +1398,167 @@ fn bundle_apply_requires_the_marker_and_a_complete_repo() {
     assert_eq!(response(&no_script)["ok"], false);
     assert!(harness.calls("exec").is_empty());
 }
+
+/// The `preview` verb hands out PORT-SCOPED signed URLs and the tokenless
+/// standard hostname, and never the sandbox-wide token.
+///
+/// That token is the whole reason this verb exists rather than `stack url`
+/// calling `get_preview_link` and printing what it finds: measured live, it is
+/// 32 characters, it travels in an `x-daytona-preview-token` header, and it
+/// opens the web terminal on 22222 and the toolbox API on 2280 as readily as
+/// it opens the port it was asked for. The signed token is 16 characters,
+/// travels inside the hostname, and 401s on every other port.
+#[test]
+fn the_preview_verb_signs_per_port_and_never_emits_the_sandbox_wide_token() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "preview",
+        &[("DAYTONA_FAKE_TOKEN", "sandboxwidetokenmustnotappear1234")],
+        &json!({"sandbox_id": "sb-1", "ports": [8080, 9000], "expires_s": 3600}),
+    );
+    let data = data(&lines);
+    let previews = data["previews"].as_array().expect("previews[]");
+    assert_eq!(previews.len(), 2);
+    assert_eq!(previews[0]["port"], 8080);
+    assert_eq!(
+        previews[0]["host"], "https://8080-sb-1.daytonaproxy01.net",
+        "the host is the STANDARD, stable, tokenless hostname"
+    );
+    assert_eq!(
+        previews[0]["signed_url"],
+        "https://8080-keqlywzv2o75uzyl.daytonaproxy01.net"
+    );
+    assert_eq!(previews[1]["port"], 9000);
+    assert_eq!(data["public"], false);
+    assert!(
+        previews[0]["expires_at"].as_str().unwrap().ends_with('Z'),
+        "the expiry is RFC 3339 in UTC so the launcher can parse it"
+    );
+
+    // The one assertion this whole test exists for.
+    let whole = serde_json::to_string(&lines).expect("the response serializes");
+    assert!(
+        !whole.contains("sandboxwidetokenmustnotappear"),
+        "the sandbox-wide preview token must not appear anywhere in the response: {whole}"
+    );
+
+    // Every signed URL was minted with an explicit TTL: the SDK default is 60
+    // seconds, which expires between being printed and being clicked.
+    let signings = harness.calls("create_signed_preview_url");
+    assert_eq!(signings.len(), 2);
+    for signing in &signings {
+        assert_eq!(signing[3], 3600);
+    }
+}
+
+/// A sandbox that is not running signs nothing, and says which state it saw.
+///
+/// Signing a port on a stopped sandbox produces a URL that fails in a browser
+/// with no diagnosis, so the empty answer is the point — the launcher turns it
+/// into `hosted_preview_unavailable` naming the phase.
+#[test]
+fn the_preview_verb_signs_nothing_for_a_sandbox_that_is_not_running() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "preview",
+        &[("DAYTONA_FAKE_STATE", "stopped")],
+        &json!({"sandbox_id": "sb-1", "ports": [8080], "expires_s": 3600}),
+    );
+    assert_eq!(data(&lines)["repobox_state"], "stopped");
+    assert!(data(&lines)["previews"].as_array().unwrap().is_empty());
+    assert!(
+        harness.calls("create_signed_preview_url").is_empty(),
+        "nothing may be signed for a sandbox that is not serving"
+    );
+
+    let gone = harness.run(
+        "preview",
+        &[("DAYTONA_FAKE_ABSENT", "1")],
+        &json!({"sandbox_id": "sb-1", "ports": [8080], "expires_s": 3600}),
+    );
+    assert_eq!(response(&gone)["kind"], "sandbox_absent");
+}
+
+/// The TTL bounds are Daytona's, and the sidecar is the second gate on them.
+#[test]
+fn the_preview_verb_refuses_a_ttl_outside_daytonas_bounds() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    for refused in [0, 59, 86_401] {
+        let lines = harness.run(
+            "preview",
+            &[],
+            &json!({"sandbox_id": "sb-1", "ports": [8080], "expires_s": refused}),
+        );
+        assert_eq!(response(&lines)["ok"], false, "expires_s {refused}");
+        assert!(
+            response(&lines)["error"]
+                .as_str()
+                .unwrap()
+                .contains("86400"),
+            "the refusal names the ceiling"
+        );
+    }
+    let no_ports = harness.run(
+        "preview",
+        &[],
+        &json!({"sandbox_id": "sb-1", "ports": [], "expires_s": 3600}),
+    );
+    assert_eq!(response(&no_ports)["ok"], false);
+}
+
+/// `public` is read off the sandbox, not echoed back from the request.
+///
+/// It is create-time and there is no `set_public`, so the control plane's
+/// answer is the only one that can be true — and a launcher that passed the
+/// wrong flag has to be able to read the real posture back.
+#[test]
+fn the_preview_verb_reports_the_posture_the_control_plane_holds() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "preview",
+        &[("DAYTONA_FAKE_PUBLIC", "1")],
+        &json!({"sandbox_id": "sb-1", "ports": [8080], "expires_s": 3600, "public": false}),
+    );
+    assert_eq!(
+        data(&lines)["public"],
+        true,
+        "the sandbox says public even though the request said otherwise"
+    );
+}
+
+/// `--public` reaches `create` as the create-time parameter it is.
+#[test]
+fn create_passes_public_through_to_the_create_parameters() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let request = json!({
+        "snapshot": "snap-1",
+        "labels": {"launch_id": "L1"},
+        "intervals": {
+            "ttl_minutes": 0,
+            "auto_stop_interval": 60,
+            "auto_archive_interval": 10_080,
+            "auto_delete_interval": -1,
+        },
+        "ephemeral": false,
+        "public": true,
+        "ports": [8080, 9000],
+        "timeout_s": 0,
+    });
+    let lines = harness.run("create", &[], &request);
+    assert_eq!(data(&lines)["public"], true);
+    let create = &harness.calls("create")[0];
+    assert_eq!(
+        create[1]["public"], true,
+        "public must reach CreateSandboxFromSnapshotParams; there is no later call that can set it"
+    );
+}

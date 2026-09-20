@@ -19,6 +19,7 @@
 
 pub mod dump;
 pub mod lifecycle;
+pub mod preview;
 pub mod quota;
 pub mod sidecar;
 pub mod snapshot;
@@ -44,6 +45,9 @@ use repobox_runtime_hosted::sidecar::StreamSink;
 
 pub use dump::{DumpFetched, R2_ENV_NAMES, fetch_dump};
 pub use lifecycle::{SandboxPhase, SupervisorStatus, looks_absent};
+pub use preview::{
+    DEFAULT_EXPIRES_SECONDS, MAX_EXPIRES_SECONDS, MIN_EXPIRES_SECONDS, Preview, PreviewSet,
+};
 pub use quota::{CapSource, QuotaVerdict, SandboxShape, judge as judge_quota};
 pub use sidecar::API_KEY_ENV;
 pub use snapshot::{DEFAULT_SNAPSHOT, SNAPSHOT_ENV};
@@ -88,6 +92,15 @@ pub struct DaytonaRuntime {
     workspace_id: Uuid,
     environment: String,
     paths: RepoboxPaths,
+    /// Whether a sandbox this runtime **creates** opts its previews out of
+    /// authentication.
+    ///
+    /// Only a create reads it. `public` is a create-time parameter and the SDK
+    /// has no `set_public`, so a resume cannot change the posture of the
+    /// sandbox it resumes and must not pretend to: the record keeps whatever
+    /// the create recorded, and `stack url` re-reads the control plane's own
+    /// answer rather than either of them.
+    public: bool,
 }
 
 /// Proof that [`DaytonaRuntime::preflight`] ran and refused nothing.
@@ -153,7 +166,19 @@ impl DaytonaRuntime {
             workspace_id,
             environment,
             paths,
+            public: false,
         }
+    }
+
+    /// Opt this launch's *new* sandbox out of preview authentication.
+    ///
+    /// Irreversible, and irreversible in a way worth spelling out at the seam:
+    /// there is no `set_public` on `Sandbox`, so a sandbox is made public by
+    /// deleting it and creating another one. A resume ignores this.
+    #[must_use]
+    pub fn with_public(mut self, public: bool) -> Self {
+        self.public = public;
+        self
     }
 
     pub fn environment(&self) -> &str {
@@ -563,6 +588,11 @@ impl DaytonaRuntime {
         // dies mid-create leaves the record behind by design, and that record
         // is the only handle a later prune has on the lock this launch holds.
         record.checkout_lock = Some(lock.identity());
+        // Stamped on the reservation for the same reason the lock is: if the
+        // create half-succeeds, the record left behind has to describe the
+        // posture the sandbox was asked for, because nothing can change it
+        // afterwards.
+        record.public = self.public;
         let path = record::record_path(
             &self.paths,
             PROVIDER,
@@ -605,7 +635,7 @@ impl DaytonaRuntime {
                     "labels": labels,
                     "intervals": lifecycle::create_intervals(),
                     "ephemeral": lifecycle::EPHEMERAL,
-                    "public": false,
+                    "public": self.public,
                     "ports": lifecycle::STANDARD_PORTS,
                     "timeout_s": 0,
                 }),
@@ -844,7 +874,7 @@ impl DaytonaRuntime {
 }
 
 /// The non-empty recorded sandbox id, if this record describes a sandbox.
-fn sandbox_id_of(record: &HostedRecord) -> Option<String> {
+pub(crate) fn sandbox_id_of(record: &HostedRecord) -> Option<String> {
     record
         .sandbox_id
         .as_deref()
@@ -861,6 +891,12 @@ fn sandbox_id_of(record: &HostedRecord) -> Option<String> {
 /// shell access.
 fn apply_preview_hosts(record: &mut HostedRecord, data: &serde_json::Value) {
     record.ports = lifecycle::STANDARD_PORTS.to_vec();
+    // The control plane's answer wins over the launch flag whenever it gives
+    // one: `public` is immutable after create, so a record that disagreed with
+    // the sandbox would be a posture nobody could correct.
+    if let Some(public) = data.get("public").and_then(serde_json::Value::as_bool) {
+        record.public = public;
+    }
     let Some(hosts) = data
         .get("preview_hosts")
         .and_then(serde_json::Value::as_object)

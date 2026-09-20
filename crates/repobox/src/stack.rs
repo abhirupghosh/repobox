@@ -1197,7 +1197,21 @@ async fn launch_hosted_daytona(
     // read back what the launch understood, not infer it from a boot that has
     // not been written yet.
     output.stream("hosted_launch_options", &options.event())?;
-    let runtime = daytona_runtime(context, &table.environment);
+    // Announced BEFORE the create, because the create is what makes it true
+    // and nothing afterwards can undo it: the Daytona SDK has no `set_public`,
+    // so a public sandbox is un-published by deleting it and making another.
+    if options.public {
+        output.stream(
+            "hosted_preview_public",
+            &serde_json::json!({
+                "public": true,
+                "ports": repobox_runtime_daytona::lifecycle::STANDARD_PORTS,
+                "reversible": false,
+                "message": "every published port answers with no credential at all, to anybody who knows the sandbox id; this is create-time and irreversible, so a sandbox is made private again only by `repobox stack down --delete` and a fresh launch",
+            }),
+        )?;
+    }
+    let runtime = daytona_runtime(context, &table.environment).with_public(options.public);
     let preflight = runtime.preflight().await?;
     // Streamed even when it is `null`: "the quota could not be read" is a
     // fact an agent acts on differently from "the quota was not looked at".
@@ -1243,6 +1257,15 @@ async fn launch_hosted_daytona(
     .await?;
     output.stream("hosted_sync_summary", &sync_summary(&sync, false))?;
     let mut result = stack_plan(context, table, "up", Vec::new(), None);
+    if launch.record.public {
+        result.warnings.push(StackWarning {
+            code: "hosted_preview_public".to_owned(),
+            message: "this sandbox's preview URLs answer with no credential: every published port is reachable by anybody who knows the sandbox id, and the database inside it holds preprod-derived data".to_owned(),
+            suggestion: Some(
+                "`public` is create-time and the Daytona SDK has no `set_public`, so to make it private run `repobox stack down --delete` and launch again without `--public`".to_owned(),
+            ),
+        });
+    }
     result.warnings.push(StackWarning {
         code: "hosted_stack_not_booted".to_owned(),
         message: "the Daytona sandbox is started and the host worktrees are staged into it, but nothing is serving yet: this build does not start the platform supervisor, so `--data`, `--public` and `--snapshot` are recorded on `hosted_launch_options` and not yet acted on".to_owned(),
@@ -1652,6 +1675,124 @@ fn hosted_record_proves_a_sandbox(record: &HostedRecord) -> bool {
         .sandbox_id
         .as_deref()
         .is_some_and(|id| !id.trim().is_empty())
+}
+
+/// `stack url` for a workspace whose stack lives in a Daytona sandbox.
+///
+/// Every URL here is minted on the spot and none of it is persisted. That is
+/// the whole shape of the decision: the durable half of a Daytona preview — the
+/// hostname `{port}-{sandboxId}.<proxy-domain>` — is derivable and carries no
+/// credential, and the half that opens a private sandbox is a signed,
+/// port-scoped, expiring token that would be a stale credential on disk by the
+/// next resume.
+///
+/// The envelope is additive over the `{environment, urls}` every `stack url`
+/// answers with: `previews`, `expires_at`, `expires_in_seconds`, `token_scope`,
+/// `public`, and — under `--header` — `header`.
+async fn hosted_daytona_url(
+    output: &Output,
+    context: &WorkspaceContext,
+    environment: &str,
+    record: &HostedRecord,
+    args: &crate::cli::StackUrlArgs,
+) -> Result<()> {
+    let runtime = daytona_runtime(context, environment);
+    let ports = daytona_preview_ports(record);
+    let previews = runtime.preview_urls(record, &ports, args.expires).await?;
+    let urls = daytona_url_map(&previews);
+    if let Some(binding) = args.binding.as_deref()
+        && !urls.contains_key(binding)
+    {
+        return Err(StackErrorCode::UnknownBinding.error(format!(
+            "binding `{binding}` has no hosted URL; this Daytona stack publishes {}",
+            urls.keys().cloned().collect::<Vec<_>>().join(", ")
+        )));
+    }
+    let filtered = urls
+        .iter()
+        .filter(|(name, _)| {
+            args.binding
+                .as_deref()
+                .is_none_or(|binding| binding == name.as_str())
+        })
+        .map(|(name, url)| (name.clone(), url.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let mut envelope = serde_json::json!({
+        "environment": environment,
+        "urls": filtered,
+        // `previews` is the whole truth and `urls` is the convenience view of
+        // it: the stable host sits beside the signed URL so a consumer that
+        // needs a build-time constant (a WorkOS redirect, MinIO's presign
+        // endpoint) takes the one that does not expire, and a consumer that
+        // needs to open a link takes the one that does.
+        "previews": previews
+            .previews
+            .iter()
+            .map(|preview| serde_json::json!({
+                "port": preview.port,
+                "host": preview.host,
+                "signed_url": preview.signed_url,
+                "expires_at": preview.expires_at,
+            }))
+            .collect::<Vec<_>>(),
+        "expires_at": previews.expires_at(),
+        "expires_in_seconds": previews.expires_in_seconds,
+        "token_scope": previews.token_scope(),
+        "public": previews.public,
+        "runtime": hosted_runtime_info_from_record(record, HostedReadiness::NotChecked),
+    });
+    if args.header {
+        let (name, value) = repobox_runtime_daytona::preview::skip_warning_header();
+        envelope["header"] = serde_json::json!({
+            name: value,
+            "curl": repobox_runtime_daytona::preview::skip_warning_curl(),
+        });
+    }
+    output.data("stack url", &envelope)
+}
+
+/// The ports a `stack url` signs: the ones the launch published.
+///
+/// Read off the record rather than from today's constant, because a record
+/// written by a build that published a different port set describes a sandbox
+/// that really has those ports — and signing a port nothing is listening on is
+/// the failure PR9's rule exists to prevent. The constant is the fallback for
+/// records written before `ports` shipped.
+fn daytona_preview_ports(record: &HostedRecord) -> Vec<u16> {
+    if record.ports.is_empty() {
+        return repobox_runtime_daytona::lifecycle::STANDARD_PORTS.to_vec();
+    }
+    record.ports.clone()
+}
+
+/// The binding names a signed preview set answers to.
+///
+/// `web`/`api`/`health` come off `:8080`, which is nginx, and `minio` off
+/// `:9000`. A port with no name of its own is published as `port-<n>` rather
+/// than dropped: a launch that opened a port an agent asked for must be able to
+/// give back the URL for it.
+fn daytona_url_map(previews: &repobox_runtime_daytona::PreviewSet) -> BTreeMap<String, String> {
+    let mut urls = BTreeMap::new();
+    for preview in &previews.previews {
+        let base = preview
+            .usable(previews.public)
+            .trim_end_matches('/')
+            .to_owned();
+        match preview.port {
+            8080 => {
+                urls.insert("web".to_owned(), format!("{base}/"));
+                urls.insert("api".to_owned(), format!("{base}/api-backend/"));
+                urls.insert("health".to_owned(), format!("{base}{GATEWAY_HEALTH_PATH}"));
+            }
+            9000 => {
+                urls.insert("minio".to_owned(), format!("{base}/"));
+            }
+            other => {
+                urls.insert(format!("port-{other}"), format!("{base}/"));
+            }
+        }
+    }
+    urls
 }
 
 /// The URL map ADR 0001 §5 promises for a hosted stack.
@@ -11321,6 +11462,15 @@ pub(crate) async fn dispatch_with_workspace_branch(
                 selected_environment(repository, args.environment.environment.as_deref(), false)
                     .await?;
             if let Some(record) = hosted_record_for(&context, &environment)? {
+                // Dispatch on the record's own provider, never on a flag: the
+                // read verbs take no `--runtime` precisely so an operator
+                // cannot assert a provider the record contradicts. Daytona's
+                // URLs are signed per call; Modal's are tunnels the launch
+                // allocated and the record already holds.
+                if record.provider == repobox_runtime_daytona::PROVIDER {
+                    return hosted_daytona_url(output, &context, &environment, &record, &args)
+                        .await;
+                }
                 let urls = hosted_url_map(&record);
                 if let Some(binding) = args.binding.as_deref()
                     && !urls.contains_key(binding)
@@ -11690,6 +11840,123 @@ fn validate_compose_runtime_target(
 
 #[cfg(test)]
 mod tests {
+    /// The signed-URL view `stack url` prints for a Daytona record, and the
+    /// posture that decides which of the two URLs is the usable one.
+    mod daytona_preview_urls {
+        use chrono::Utc;
+        use repobox_runtime_daytona::{Preview, PreviewSet};
+        use repobox_runtime_hosted::record::HostedRecord;
+
+        use super::super::{daytona_preview_ports, daytona_url_map};
+
+        fn preview(port: u16) -> Preview {
+            Preview {
+                port,
+                host: format!("https://{port}-8f015889-deae-4ddf.daytonaproxy01.net"),
+                signed_url: format!("https://{port}-keqlywzv2o75uzyl.daytonaproxy01.net"),
+                expires_at: Utc::now(),
+            }
+        }
+
+        fn set(public: bool, ports: &[u16]) -> PreviewSet {
+            PreviewSet {
+                previews: ports.iter().copied().map(preview).collect(),
+                public,
+                expires_in_seconds: 3_600,
+            }
+        }
+
+        /// A private sandbox publishes the SIGNED URL: the stable host answers
+        /// 401 bare, so printing it as though it were openable is a link that
+        /// fails with no diagnosis.
+        #[test]
+        fn a_private_sandbox_publishes_the_signed_url() {
+            let urls = daytona_url_map(&set(false, &[8080, 9000]));
+            assert_eq!(
+                urls["web"],
+                "https://8080-keqlywzv2o75uzyl.daytonaproxy01.net/"
+            );
+            assert_eq!(
+                urls["api"],
+                "https://8080-keqlywzv2o75uzyl.daytonaproxy01.net/api-backend/"
+            );
+            assert_eq!(
+                urls["health"],
+                "https://8080-keqlywzv2o75uzyl.daytonaproxy01.net/api-health"
+            );
+            assert_eq!(
+                urls["minio"],
+                "https://9000-keqlywzv2o75uzyl.daytonaproxy01.net/"
+            );
+        }
+
+        /// A `--public` sandbox publishes the STABLE host, which is usable bare
+        /// and does not expire — the value a bookmark should hold.
+        #[test]
+        fn a_public_sandbox_publishes_the_bare_stable_host() {
+            let urls = daytona_url_map(&set(true, &[8080]));
+            assert_eq!(
+                urls["web"],
+                "https://8080-8f015889-deae-4ddf.daytonaproxy01.net/"
+            );
+            assert!(!urls["web"].contains("keqlywzv2o75uzyl"));
+        }
+
+        /// A port with no binding name of its own is still published: a launch
+        /// that opened a port an agent asked for has to give back its URL.
+        #[test]
+        fn an_unnamed_port_is_published_rather_than_dropped() {
+            let urls = daytona_url_map(&set(false, &[6080]));
+            assert_eq!(
+                urls["port-6080"],
+                "https://6080-keqlywzv2o75uzyl.daytonaproxy01.net/"
+            );
+        }
+
+        /// The ports come off the record, because a record written by a build
+        /// that published a different set describes a sandbox that really has
+        /// those ports — and signing a port nothing listens on is the failure
+        /// the desktop probe exists to prevent.
+        #[test]
+        fn the_ports_signed_are_the_ports_the_launch_recorded() {
+            let mut record = HostedRecord::reservation_for(
+                "daytona",
+                "rbx-1",
+                uuid::Uuid::nil(),
+                "feature/demo",
+            );
+            assert_eq!(daytona_preview_ports(&record), vec![8080, 9000]);
+            record.ports = vec![8080, 9000, 6080];
+            assert_eq!(daytona_preview_ports(&record), vec![8080, 9000, 6080]);
+        }
+
+        /// The record is the one place a token would become durable, and it
+        /// must never hold one: the standard token rotates on every stop/start
+        /// and a signed one expires, so either would read as current while
+        /// being dead — and the standard one is shell access besides.
+        #[test]
+        fn a_serialized_record_carries_hostnames_and_no_credential() {
+            let mut record = HostedRecord::reservation_for(
+                "daytona",
+                "rbx-1",
+                uuid::Uuid::nil(),
+                "feature/demo",
+            );
+            record.sandbox_id = Some("sb-1".to_owned());
+            record.preview_hosts.insert(
+                "8080".to_owned(),
+                "https://8080-8f015889-deae-4ddf.daytonaproxy01.net".to_owned(),
+            );
+            let json = serde_json::to_string(&record).expect("a record serializes");
+            for forbidden in ["token", "signed_url", "keqlywzv2o75uzyl"] {
+                assert!(
+                    !json.contains(forbidden),
+                    "`{forbidden}` must not be storable on a launch record: {json}"
+                );
+            }
+        }
+    }
+
     /// platform#250 follow-up: the recovery a failed launch names must be safe
     /// as well as runnable. `--force` walks every record in the environment, so
     /// naming it when a *replacement* launch holds the checkout would terminate

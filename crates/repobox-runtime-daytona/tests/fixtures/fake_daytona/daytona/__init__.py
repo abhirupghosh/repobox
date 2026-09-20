@@ -154,6 +154,14 @@ class _PreviewLink:
 _SANDBOX_FILES: dict = {}
 
 
+class _SignedPreviewUrl:
+    def __init__(self, port, sandbox_id):
+        self.sandbox_id = sandbox_id
+        self.port = port
+        self.token = os.environ.get("DAYTONA_FAKE_SIGNED_TOKEN", "keqlywzv2o75uzyl")
+        self.url = f"https://{port}-{self.token}.daytonaproxy01.net"
+
+
 class _Fs:
     def upload_file(self, local, remote, timeout=30 * 60):
         assert timeout is not None, "an unbounded upload can outlive the launch"
@@ -237,6 +245,10 @@ class Sandbox:
         self.labels = labels or {}
         self.name = name or sandbox_id
         self.state = state or os.environ.get("DAYTONA_FAKE_STATE", SandboxState.STARTED)
+        # Read-only on the real DTO: `public` is a CREATE parameter and there
+        # is no `set_public`, so the fake exposes it the same way — settable at
+        # construction, never afterwards.
+        self.public = os.environ.get("DAYTONA_FAKE_PUBLIC") == "1"
         self.error_reason = os.environ.get("DAYTONA_FAKE_ERROR_REASON") or None
         self.recoverable = os.environ.get("DAYTONA_FAKE_RECOVERABLE") == "1" or None
         self._create_env = dict(env or {})
@@ -283,8 +295,17 @@ class Sandbox:
         return _PreviewLink(port, self.id)
 
     def create_signed_preview_url(self, port, expires_in_seconds=None):
+        # MEASURED 2026-09-20: a `SignedPortPreviewUrl`, not a string, whose
+        # `url` is `https://{port}-{token}.<proxy-domain>` with a SIXTEEN
+        # character token in the host label. The shape matters to more than
+        # this fake: the redactor tells a signed URL from a standard one by the
+        # label's alphabet and length, so a fake that returned an unrealistic
+        # token would let a leak-shaped string pass a green test suite.
+        assert expires_in_seconds is not None, (
+            "the server default is 60s; always pass the TTL explicitly"
+        )
         _log(["create_signed_preview_url", self.id, port, expires_in_seconds])
-        return f"https://opaque-{port}.daytonaproxy01.net"
+        return _SignedPreviewUrl(port, self.id)
 
 
 class _Snapshot:

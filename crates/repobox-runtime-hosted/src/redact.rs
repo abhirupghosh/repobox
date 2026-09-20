@@ -322,6 +322,9 @@ fn redact_secret_token(token: &str) -> String {
     if userinfo_url(bare) {
         return wrap("[redacted: url with credentials]");
     }
+    if is_signed_preview_url(bare) {
+        return wrap("[redacted: signed preview url]");
+    }
     if let Some(masked) = redact_query_credentials(bare) {
         return wrap(&masked);
     }
@@ -342,6 +345,55 @@ fn redact_secret_token(token: &str) -> String {
         return wrap(REDACTED_ENTROPY);
     }
     token.to_owned()
+}
+
+/// A Daytona **signed** preview URL, whose credential is the hostname itself.
+///
+/// The shape is `https://{port}-{token}.<proxy-domain>/…`, measured live on
+/// 2026-09-20: `https://6080-keqlywzv2o75uzyl.daytonaproxy01.net/vnc.html`.
+/// The token is a 16-character lowercase-alphanumeric run, it is bound to that
+/// one port, and until it expires anybody holding the string can open the
+/// service behind it. So a log line carrying one is a leaked credential with a
+/// TTL, and masking it is the same rule `X-Amz-Signature` gets — it just lives
+/// in a different part of the URL. The task brief expected a query parameter;
+/// the live API puts it in the host label instead, so that is what this reads.
+///
+/// The **standard** hostname is deliberately *not* masked. It has the same
+/// `{port}-{something}.<proxy-domain>` shape but `something` is the sandbox
+/// id, a 36-character UUID carrying four hyphens, and it authenticates
+/// nothing at all on a private sandbox — masking it would delete the one
+/// stable identifier `stack status`, the record and every diagnostic print.
+/// The discriminator is therefore the label's own alphabet and length, not the
+/// domain: hyphens mean sandbox id, no hyphens means token.
+fn is_signed_preview_url(bare: &str) -> bool {
+    /// Daytona's signed tokens are 16 characters. The window is wider than the
+    /// measured value on purpose — a control plane that lengthens its token
+    /// must not silently stop being redacted — and stops well short of the
+    /// 36-character hyphenated sandbox id.
+    const TOKEN_MIN_CHARS: usize = 12;
+    const TOKEN_MAX_CHARS: usize = 32;
+    let Some(rest) = bare
+        .strip_prefix("https://")
+        .or_else(|| bare.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let Some((label, domain)) = authority.split_once('.') else {
+        return false;
+    };
+    // The proxy domain is the control plane's to choose and is discovered at
+    // runtime, so this matches the vendor rather than one hostname.
+    if !domain.to_ascii_lowercase().contains("daytona") {
+        return false;
+    }
+    let Some((port, token)) = label.split_once('-') else {
+        return false;
+    };
+    !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && (TOKEN_MIN_CHARS..=TOKEN_MAX_CHARS).contains(&token.len())
+        && token.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
 /// Mask the credential-bearing parameters of a presigned URL in place.
@@ -567,5 +619,72 @@ pub(crate) fn with_stderr_tail(detail: String, stderr: &str) -> String {
         detail
     } else {
         format!("{detail}; sidecar stderr (redacted): {tail}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Daytona signed preview URL is a credential for its TTL, so it must not
+    /// survive a log line — and the standard hostname, which authenticates
+    /// nothing, must survive every one.
+    ///
+    /// Both have the shape `{port}-{label}.<proxy-domain>`. The discriminator
+    /// is the label: a 36-character hyphenated sandbox id, or an unhyphenated
+    /// token. Getting that backwards either leaks a live URL or deletes the one
+    /// stable identifier every hosted diagnostic prints.
+    #[test]
+    fn a_signed_preview_url_is_masked_and_the_standard_hostname_is_not() {
+        let signed = "https://6080-keqlywzv2o75uzyl.daytonaproxy01.net/vnc.html?autoconnect=1";
+        let redacted = redact_log_line(&format!("opening {signed}"));
+        assert!(
+            !redacted.contains("keqlywzv2o75uzyl"),
+            "the signed token survived: {redacted}"
+        );
+        assert!(redacted.contains("[redacted: signed preview url]"));
+
+        let standard = "https://8080-8f015889-deae-4ddf-b6b1-cac8150e89c1.daytonaproxy01.net/";
+        assert_eq!(
+            redact_log_line(&format!("gateway {standard}")),
+            format!("gateway {standard}"),
+            "the tokenless standard hostname must never be masked"
+        );
+
+        // Neither a non-Daytona host nor a bare word of the same length is
+        // touched: this rule is about one vendor's URL shape, not about every
+        // sixteen-character string.
+        let elsewhere = "https://6080-keqlywzv2o75uzyl.example.net/vnc.html";
+        assert!(redact_log_line(elsewhere).contains("keqlywzv2o75uzyl"));
+    }
+
+    /// The same rule has to fire on the three surfaces a signed URL can reach:
+    /// the streamed log line, the sidecar's stderr tail, and a nested
+    /// diagnostic string.
+    #[test]
+    fn every_surface_that_can_carry_a_signed_preview_url_masks_it() {
+        let line = "minio https://9000-3hdfostmq8cibpmp.daytonaproxy01.net/bucket";
+        for masked in [
+            redact_streamed_log_line(line),
+            redact_secret_values(line),
+            redact_sidecar_stderr(line),
+        ] {
+            assert!(
+                !masked.contains("3hdfostmq8cibpmp"),
+                "a signed preview token leaked: {masked}"
+            );
+        }
+    }
+
+    /// The 32-character sandbox-wide preview token is shell access, and it is
+    /// bare — no name next to it, no provider prefix. The entropy rule is what
+    /// catches it, and this pins that it does.
+    #[test]
+    fn the_sandbox_wide_preview_token_is_masked_by_entropy_alone() {
+        let masked = redact_log_line("x-daytona-preview-token is ab12cd34ef56gh78ij90kl12mn34op56");
+        assert!(
+            !masked.contains("ab12cd34ef56gh78ij90kl12mn34op56"),
+            "the sandbox-wide token survived: {masked}"
+        );
     }
 }
