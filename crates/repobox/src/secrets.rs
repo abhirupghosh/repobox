@@ -26,6 +26,15 @@ const MAX_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DIAGNOSTIC_BYTES: usize = 1024 * 1024;
 pub(crate) const INFISICAL_WRAPPER_PASSPHRASE: &str = "INFISICAL_VAULT_FILE_PASSPHRASE";
 
+/// Workspace-wide Infisical path, read before the per-member ones.
+///
+/// Named here beside the other two because it is where the cross-lane secrets
+/// live — `VERCEL_AI_GATEWAY_API_KEY` among them — and a reader looking for
+/// "which paths does a hosted launch read" must find all three. The paths a
+/// launch actually reads are the manifest's `secrets.paths.backend`
+/// descriptors, in declaration order; these constants are the conventional
+/// spellings, not the source of truth.
+pub const SHARED_BUNDLE_PATH: &str = "/shared";
 pub const API_BUNDLE_PATH: &str = "/api";
 pub const FRONTEND_BUNDLE_PATH: &str = "/frontend";
 pub const TOOLING_BUNDLE_PATH: &str = "/repobox";
@@ -1221,6 +1230,7 @@ mod tests {
 
     #[test]
     fn bundle_paths_match_the_provisioned_contract() {
+        assert_eq!(SHARED_BUNDLE_PATH, "/shared");
         assert_eq!(API_BUNDLE_PATH, "/api");
         assert_eq!(FRONTEND_BUNDLE_PATH, "/frontend");
         assert_eq!(TOOLING_BUNDLE_PATH, "/repobox");

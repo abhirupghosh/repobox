@@ -83,9 +83,35 @@ All help pages include concrete examples. Long prose is available through `repob
 - `--environment NAME` selects a data environment on relevant commands. It
   takes precedence over `REPOBOX_ENV`, which takes precedence over the current
   Git branch.
+- `stack up --runtime local|modal|daytona` selects the whole-stack runtime:
+  `local` runs the native and compose supervisors on this host, `modal` and
+  `daytona` run one cloud sandbox per stack. It is **not** repeatable — one
+  stack runs on exactly one runtime — and resolution is argv, then the
+  manifest's `runtime.default`, then `local`. A bare `stack up` in a checkout
+  that configures no default therefore never reaches for a cloud provider.
+  `--runtime daytona` needs `DAYTONA_API_KEY` in the environment that runs
+  repobox and is refused with `daytona_api_key_missing` without it, at parse
+  time and on `--dry-run` too. In this release it creates or resumes the
+  worktree's sandbox and stops there: it does not sync the worktree or start
+  the stack inside it, and the plan says so in a `hosted_stack_not_booted`
+  warning. Its `stack down` **stops** the sandbox and keeps the launch record,
+  because a stopped Daytona sandbox keeps its filesystem and its preview
+  hostname and the next `stack up` resumes it.
+- The read verbs — `stack status`, `url`, `logs`, `exec`, `down`, `restart` —
+  take **no** `--runtime`. They dispatch on the launch record's own `provider`,
+  because a `--runtime` on a read would let an operator assert a provider the
+  record contradicts.
 - `stack up` accepts repeatable `--local SERVICE`, `--shared SERVICE`,
   `--branch SERVICE`, `--hosted SERVICE`, and `--off SERVICE` mode selections.
-  The exact token `modal` is reserved as a whole-stack runtime selector.
+  The exact token `--hosted modal` is a **deprecated alias** for
+  `--runtime modal`, with byte-identical behaviour; it emits one
+  `hosted_runtime_alias_deprecated` diagnostic on stderr per invocation
+  (`{deprecated, replacement, runtime}` in JSON mode, before any error
+  envelope, so read stderr line by line there), and any other `--hosted` value
+  is a binding name. Naming two different runtimes in one argv —
+  `--runtime daytona --hosted modal` — is `hosted_runtime_conflict`, never
+  resolved by precedence. A workspace binding named after the selected runtime
+  is `hosted_runtime_name_collides_with_binding` for the set `{modal, daytona}`.
   `--write` grants the separately confirmed, one-invocation shared-Postgres
   app-role escalation; it is not a persistent setting.
 - Stack resolution is `flag > environment > guard > manifest`. `REPOBOX_LOCAL`
@@ -239,9 +265,15 @@ liveness was not checked" — and never asserts that a sandbox is running on the
 strength of a gateway probe.
 
 A hosted sandbox and a local stack are **mutually exclusive** for one workspace
-and environment, enforced when either is created. A local `stack up` over a
-recorded sandbox is refused with `hosted_stack_active`; a `stack up --hosted
-modal` over a live local stack is refused with `local_stack_active`. Both
+and environment, and so are two hosted sandboxes on different runtimes: one
+runtime may be **live** per workspace and environment, enforced when either
+side is created. A local `stack up` over a recorded sandbox is refused
+with `hosted_stack_active`, which names the **recorded** provider; a
+`stack up --runtime modal` over a live local stack is refused with
+`local_stack_active`, which names the requested runtime. A hosted launch over a
+record naming a *different* hosted provider is `hosted_stack_active` too — from
+the caller's position it is the same fact, a sandbox already exists for this
+environment and the two stacks cannot see each other. Both
 refusals name the `repobox stack down` that clears the other side. Neither
 fires on `--dry-run`, which creates nothing — previewing the plan you would get
 after a teardown is legitimate. A hosted record that no sandbox was ever
@@ -813,24 +845,31 @@ The `Agent action` column is each code's catalogue suggestion. Two codes special
 | `image_digest_unresolved` | 3 | The image tag could not be resolved to a digest. | Pin `image.digest` in the manifest, or confirm the tag exists and is reachable. |
 | `image_registry_unauthenticated` | 4 | The registry rejected credentials while resolving or inspecting the image. | Re-authenticate with the registry, then retry `repobox stack up`. |
 | `image_build_arg_mismatch` | 2 | A `build_arg: true` value differs from the image config, or the image config has no baked value and the manifest declares no expectation. | Rebuild and republish the image with the current build arguments, or select a digest whose baked `Config.Env` / `org.repobox.build_arg.*` values match. |
-| `hosted_runtime_required` | 2 | `--hosted BINDING` was given without a hosted runtime selector. | Pass `--hosted modal` to select the whole-stack Modal runtime, or drop `--hosted BINDING` until railway hosted bindings ship. |
-| `hosted_runtime_mixed_with_bindings` | 2 | `--hosted modal` was combined with leftover `--hosted BINDING` values. | Use `--hosted modal` alone; leftover `--hosted BINDING` cannot share a Modal sandbox. |
-| `hosted_runtime_name_collides_with_binding` | 2 | A workspace binding is named `modal` and `--hosted modal` was selected. | Rename the workspace binding named `modal`, or drop `--hosted modal`. |
+| `hosted_runtime_required` | 2 | `--hosted BINDING` was given without a hosted runtime selector. | Pass `--runtime modal` to select the whole-stack Modal runtime, or drop `--hosted BINDING` until railway hosted bindings ship. |
+| `hosted_runtime_unknown` | 2 | A hosted launch record names a `provider` this repobox build has no driver for, or `--runtime` resolved to a runtime no driver in this build claims. The record case is reported rather than skipped: the sandbox it describes may still be running and billing. `--runtime daytona` parses and lands here in this release, on `--dry-run` as well as on a launch, because no Daytona driver exists yet. | Upgrade repobox to a build that drives the provider named in this message; the sandbox may still exist and bill, so remove it in that provider's dashboard if no upgrade is available. |
+| `hosted_runtime_mixed_with_bindings` | 2 | A whole-stack runtime was combined with leftover `--hosted BINDING` values. | Use `--runtime modal` alone; leftover `--hosted BINDING` cannot share one whole-stack sandbox. |
+| `hosted_runtime_name_collides_with_binding` | 2 | A workspace binding is named after the selected whole-stack runtime (`modal` or `daytona`). A binding of that name used with no runtime of the same name selected is unaffected: the collision is only where a reader could not tell which one an envelope means. | Rename the workspace binding this message names, or drop the `--runtime` selector of that name. |
+| `hosted_runtime_conflict` | 2 | One argv named two different runtimes, for example `--runtime daytona --hosted modal`. Never resolved by precedence: a silent winner launches the wrong cloud. | Name one runtime: use `--runtime daytona` or `--runtime modal`, and drop the other selector. |
 | `hosted_share_unsupported` | 2 | `--share` was requested with the Modal hosted runtime. | Drop `--share`; Modal already publishes encrypted tunnels. |
 | `hosted_shared_postgres_refused` | 2 | Postgres would be shared under `--hosted modal`, by flag or manifest default. | Re-run with `--local postgres` for in-sandbox Postgres; shared preprod Postgres is refused under `--hosted modal`, and host Xata (`--branch postgres`) is not wired yet. |
 | `hosted_sdk_unavailable` | 2 | `--hosted modal` selected the Modal runtime but uv, Python 3.12, or the Modal SDK is missing. | Install uv with Python 3.12 so `uv run --with modal --python 3.12` can start the Modal sidecar, then retry `repobox stack up --hosted modal`. |
-| `hosted_checkout_lock_held` | 2 | Another hosted Modal launch already holds the checkout lock for this worktree. | Wait for the in-flight `repobox stack up --hosted modal` from this checkout to finish, or run `repobox stack down` to release the checkout lock, then retry. |
+| `hosted_checkout_lock_held` | 2 | Another hosted launch already holds the checkout lock for this worktree. The lock is keyed on the worktree and not on a provider, so one checkout holds one lock whichever runtime took it out. | Wait for the in-flight `repobox stack up --hosted modal` from this checkout to finish, or run `repobox stack down` to release the checkout lock, then retry. |
 | `hosted_record_permission` | 2 | The hosted Modal record could not be written with mode 0600. | Ensure the XDG hosted record directory is writable by this user, then retry `repobox stack up --hosted modal`. |
 | `hosted_secret_not_allowlisted` | 2 | A secret name is not on the hosted Modal allowlist (or a frontend `.npmrc` env-ref names one that cannot be injected). | Remove the non-allowlisted secret or restore an env-ref whose name is in the hosted SECRET_ALLOWLIST, then retry `repobox stack up --hosted modal`. |
 | `hosted_npmrc_literal_credential` | 2 | The discoverable frontend `.npmrc` has a literal `_authToken`, `_auth`, or `_password` value. | Replace literal `_authToken`/`_auth`/`_password` values in the frontend `.npmrc` with `${NPM_TOKEN}`, then retry `repobox stack up --hosted modal`. |
 | `hosted_start_script_missing` | 2 | The checkout has no `scripts/modal_neura_start.sh`, so the certified hosted image cannot boot. | Add `scripts/modal_neura_start.sh` to the checkout (platform artifact), then retry `repobox stack up --hosted modal`. |
+| `daytona_api_key_missing` | 2 | `--runtime daytona` was selected and no `DAYTONA_API_KEY` is resolvable from the process environment. Refused before any network call, so a `--dry-run` never previews a plan it could not execute, and an SDK 401 traceback never stands in for a named error. | Export `DAYTONA_API_KEY` in the environment that runs repobox (it is never injected into the sandbox and is never read from a `.env` file), then retry `repobox stack up --runtime daytona`. |
+| `hosted_snapshot_missing` | 2 | The snapshot this launch resolves to does not exist on the Daytona account. A listing that could not be read reports as a sidecar failure instead, because a failure to look is not a proof of absence. | Run `repobox stack status --json` to see the snapshot this workspace resolves to, build it with the Daytona snapshot tooling, then retry the launch. |
+| `hosted_snapshot_inactive` | 2 | The snapshot exists but Daytona deactivated it after two weeks of disuse, so it cannot create a sandbox until it is re-activated. Distinct from missing on purpose: its contents are intact. | Re-activate the snapshot this message names in the Daytona dashboard and retry the launch; the snapshot's contents are intact and do not need rebuilding. |
+| `hosted_quota_exhausted` | 2 | The Daytona region has no headroom for another sandbox of this shape, or the shape exceeds a per-sandbox maximum — including one the API reported as `null`, which means "not reported" and never "unlimited". The message names the binding dimension, both numbers, and whether the cap was reported or assumed. | Run `repobox stack down --delete` on a workspace you are finished with to free the CPU, memory, or disk this message names, or ask Daytona support to raise the per-sandbox cap it names, then retry. |
+| `hosted_sandbox_stopped` | 1 | A read surface found the sandbox `stopped` or `archived` rather than running. Its filesystem and its preview hostnames are preserved and the launch record is kept, so this is a resumable state and not a death. | Run `repobox stack up --runtime daytona` to resume the stopped sandbox this workspace recorded, or `repobox stack down --delete` to remove it; a stopped sandbox still costs disk. |
 | `hosted_sidecar_failed` | 1 | The Modal sidecar ran and the operation failed; the message carries a bounded, secret-redacted tail of its stderr. | Read the redacted sidecar stderr in the message, fix the reported Modal failure, then retry `repobox stack up --hosted modal`; run `repobox stack down --force` first if a hosted record was left behind. |
 | `hosted_sidecar_timeout` | 1 | The Modal sidecar exceeded its deadline for this verb and was killed. | Retry `repobox stack up --hosted modal`, or raise `REPOBOX_MODAL_SIDECAR_TIMEOUT_SECONDS` when a cold image bake legitimately needs longer; run `repobox stack down --force` to clear the record the timed-out launch left behind. |
 | `hosted_terminate_unproven` | 2 | `stack down` could not prove the recorded Modal sandbox is gone, so the record and the checkout lock were kept. | Re-run `repobox stack down --force` to delete the hosted record named in this message and release the checkout lock; the Modal sandbox may still be running until its TTL, so terminate it in the Modal dashboard too. |
 | `hosted_restart_unsupported` | 2 | A hosted Modal record exists and Modal has no in-place restart: a sandbox's entrypoint is the sandbox, so replacing it means terminating this one and creating a new one with a new id and new tunnels. | Run `repobox stack down` (add `--force` if the teardown cannot prove the sandbox is gone) and then `repobox stack up --hosted modal` to replace the sandbox; to run a command inside the sandbox you already have, use `repobox stack exec` instead. |
 | `hosted_branch_unsupported` | 2 | `--hosted modal` resolved Postgres to `branch` mode, which would bake a sandbox with no database because host Xata provisioning is not wired. | Re-run with `--local postgres` for in-sandbox Postgres; `--branch postgres` under `--hosted modal` needs host Xata provisioning that is not wired yet. |
-| `hosted_stack_active` | 2 | A hosted Modal sandbox is recorded for this environment, so a local `stack up` for the same environment is refused: the two stacks do not see each other and the sandbox keeps billing behind the local one. | Run `repobox stack down` to terminate the hosted Modal sandbox recorded for this environment before starting a local stack for it, adding `--force` if the teardown cannot prove the sandbox is gone. |
-| `local_stack_active` | 2 | A live local stack owns this environment, so launching a hosted Modal sandbox for the same environment is refused. | Run `repobox stack down` to stop the local stack for this environment before launching a hosted Modal sandbox for it. |
+| `hosted_stack_active` | 2 | A hosted sandbox is recorded for this environment, so starting another stack for the same environment is refused: the two stacks do not see each other and the sandbox keeps billing behind whichever one the read surfaces report. The message names the **recorded** provider, which is the one `stack down` has to reach — one runtime may be live per workspace and environment, so this covers a hosted record under a local launch and a hosted record under a launch naming a different hosted runtime. | Run `repobox stack down` to terminate the hosted sandbox recorded for this environment before starting another stack for it, adding `--force` if the teardown cannot prove the sandbox is gone. |
+| `local_stack_active` | 2 | A live local stack owns this environment, so launching a hosted sandbox for the same environment is refused. The message names the requested runtime. | Run `repobox stack down` to stop the local stack for this environment before launching a hosted sandbox for it. |
 | `hosted_not_ready_timeout` | 1 | The host-side readiness gate never observed HTTP 200 on the hosted gateway (or the MinIO browser leg) before the budget expired. The message reports the liveness the gate actually observed, and the launch record is kept. | Read `repobox stack logs --json` for the sandbox supervisor log, re-probe with `repobox stack status --json`, whose `liveness` says whether the sandbox is still running, then run `repobox stack down` to terminate the sandbox this launch left recorded. |
 | `hosted_sandbox_exited` | 1 | A control-plane liveness poll found the hosted Modal sandbox's task already finished while the readiness gate was waiting; the message names the sandbox and its exit code. The launch record is kept and this checkout's lock is released, so every command below runs and a replacement `stack up` is not refused. | Read `repobox stack logs --json` for the supervisor output that ends at this exit, then run `repobox stack down` to clear the record the exited sandbox left behind, adding `--force` if the teardown cannot prove the sandbox is gone. |
 | `hosted_sandbox_absent` | 1 | The sidecar's recovery ladder ran against a readable sandbox inventory and the recorded sandbox name was in neither `Sandbox.list()` nor the name index, so there is no sandbox left to terminate. Raised inside the TTL reap, which reports it per record rather than failing the command. | No action is required for the sandbox itself: the Modal control plane reports no sandbox under the recorded name, so there is nothing left to terminate. Re-run `repobox stack prune --older-than 0h` if a launch record naming it is still on this machine. |

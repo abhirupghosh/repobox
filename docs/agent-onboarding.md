@@ -940,6 +940,7 @@ fix the manifest, or classify it into the table above.
 ## Pointers (this repo)
 
 - [adoption-standard.md](adoption-standard.md) — the consuming doc's contract (1.2.0).
+- [r2-convention.md](r2-convention.md) — where a consuming repo's dumps live, and the four lines its §5 must carry once it publishes any. Not yet implemented; do not stamp a repo as supporting dumps.
 - [stack-quickstart.md](stack-quickstart.md) — binary acquisition, a worked dry-run, and the loadable nine-field `branch:` example.
 - [configuration.md](configuration.md#workspace-manifest) — field reference. Shape only; its Neura URLs and Xata ids are non-copyable.
 - [agent-contract.md](agent-contract.md) — exit codes, envelopes, streams. Link it from consuming §6; do not copy the tables.

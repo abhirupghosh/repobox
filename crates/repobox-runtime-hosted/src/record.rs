@@ -12,7 +12,16 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::lock::CheckoutLockRef;
-use crate::sidecar::{IDLE_TIMEOUT_SECONDS, TTL_SECONDS};
+
+/// Wall-clock TTL handed to the provider at create, in seconds.
+///
+/// Modal's `Sandbox.create(timeout=…)`; moved here from the Modal sidecar
+/// because the record's `expires_at` and `ttl_seconds` must describe the same
+/// TTL and both are written here. A provider whose control plane takes a
+/// different TTL overrides both on the record it writes.
+pub const TTL_SECONDS: u64 = 21_600;
+/// Idle timeout handed to the provider at create, in seconds.
+pub const IDLE_TIMEOUT_SECONDS: u64 = 7_200;
 
 /// `expires_at` and `ttl_seconds` must describe the same TTL as the one handed
 /// to `Sandbox.create`, so both derive from `TTL_SECONDS` rather than restating
@@ -59,10 +68,77 @@ pub struct HostedRecord {
     /// reap releases no lock at all rather than guessing at one.
     #[serde(default)]
     pub checkout_lock: Option<CheckoutLockRef>,
+    /// The sandbox ports this launch published a hostname for.
+    ///
+    /// Modal records answer from `tunnels`; a provider whose hostnames are
+    /// derived rather than allocated records the port list it asked for, so a
+    /// read surface can tell "9000 was never published" from "9000 answered
+    /// nothing".
+    #[serde(default)]
+    pub ports: Vec<u16>,
+    /// `{port: https origin}` for a provider with **stable** hostnames.
+    ///
+    /// Separate from `tunnels` because the two are different promises: a Modal
+    /// tunnel is allocated per launch and dies with it, while a Daytona
+    /// standard preview hostname is `{port}-{sandboxId}.<proxy-domain>` and
+    /// survives every stop/start because the sandbox id is invariant.
+    ///
+    /// There is deliberately **no** `preview_token` field and there must never
+    /// be one: the standard token rotates on every stop/start, so a persisted
+    /// copy is a stale credential by the next resume — and it authenticates the
+    /// web terminal and the toolbox API, which makes it shell access.
+    #[serde(default)]
+    pub preview_hosts: BTreeMap<String, String>,
+    /// Whether the sandbox's stable hostname answers without a preview token.
+    ///
+    /// `false` by default and opt-in per launch: this stack's database holds
+    /// preprod-derived data, so an openable hostname is a decision somebody
+    /// makes rather than one a default makes for them.
+    #[serde(default)]
+    pub public: bool,
+    /// The noVNC port a desktop launch probed, and how it was learned.
+    ///
+    /// Written by PR9. The source is recorded beside the port because a probed
+    /// value and a documented default are not the same claim, and reporting a
+    /// default as if it were a probe result is how a URL gets opened for a port
+    /// nothing is listening on.
+    #[serde(default)]
+    pub desktop_port: Option<u16>,
+    #[serde(default)]
+    pub desktop_port_source: Option<String>,
+    /// The lifecycle intervals this launch handed the control plane, in
+    /// minutes, as they were actually sent.
+    ///
+    /// Recorded rather than recomputed from today's constants: a record written
+    /// by a build with a different auto-stop window describes a sandbox that
+    /// still behaves the old way, and a reaper that assumed otherwise would
+    /// reason about a sandbox it cannot see.
+    #[serde(default)]
+    pub ttl_minutes: Option<i64>,
+    #[serde(default)]
+    pub auto_stop_minutes: Option<i64>,
+    #[serde(default)]
+    pub auto_archive_minutes: Option<i64>,
+    #[serde(default)]
+    pub auto_delete_minutes: Option<i64>,
+    /// A `delete` the control plane accepted but nothing has yet observed
+    /// complete.
+    ///
+    /// `delete(wait=False)` returns as soon as the request is accepted, and an
+    /// accepted delete is **not** an observed absence. The record is kept with
+    /// this set and the next pass's 404 is what deletes it.
+    #[serde(default)]
+    pub delete_requested: bool,
 }
 
 impl HostedRecord {
-    pub fn reservation(name: impl Into<String>, workspace_id: Uuid, environment: &str) -> Self {
+    /// A reservation record for `provider`, before any sandbox id exists.
+    pub fn reservation_for(
+        provider: &str,
+        name: impl Into<String>,
+        workspace_id: Uuid,
+        environment: &str,
+    ) -> Self {
         let launched_at = Utc::now();
         Self {
             schema_version: 1,
@@ -75,11 +151,21 @@ impl HostedRecord {
             expires_at: launched_at + Duration::seconds(TTL_SECONDS_SIGNED),
             ttl_seconds: TTL_SECONDS,
             idle_timeout_seconds: IDLE_TIMEOUT_SECONDS,
-            provider: "modal".to_owned(),
+            provider: provider.to_owned(),
             tunnels: BTreeMap::new(),
             ready_at: None,
             db_mode: None,
             checkout_lock: None,
+            ports: Vec::new(),
+            preview_hosts: BTreeMap::new(),
+            public: false,
+            desktop_port: None,
+            desktop_port_source: None,
+            ttl_minutes: None,
+            auto_stop_minutes: None,
+            auto_archive_minutes: None,
+            auto_delete_minutes: None,
+            delete_requested: false,
         }
     }
 
@@ -94,19 +180,85 @@ impl HostedRecord {
     }
 }
 
-pub fn record_dir(paths: &RepoboxPaths, workspace_id: Uuid, environment: &str) -> PathBuf {
+/// `{workspace_state}/hosted/<provider>` — one directory per provider, so a
+/// record written by one runtime is never read as another's.
+pub fn record_dir(
+    paths: &RepoboxPaths,
+    provider: &str,
+    workspace_id: Uuid,
+    environment: &str,
+) -> PathBuf {
     paths
         .workspace_state(workspace_id, environment)
-        .join("hosted/modal")
+        .join("hosted")
+        .join(provider)
+}
+
+/// The provider directories this environment's `hosted/` tree holds, sorted.
+///
+/// Read off the filesystem rather than from a fixed list of compiled
+/// providers: a record written by a future provider must still be *visible* to
+/// status, url and prune on a build that has no driver for it, because it
+/// still describes a sandbox somebody is paying for.
+fn record_providers(
+    paths: &RepoboxPaths,
+    workspace_id: Uuid,
+    environment: &str,
+) -> Result<Vec<String>> {
+    let root = paths
+        .workspace_state(workspace_id, environment)
+        .join("hosted");
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(record_io(error)),
+    };
+    let mut providers = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(record_io)?;
+        if entry.file_type().map_err(record_io)?.is_dir()
+            && let Some(name) = entry.file_name().to_str()
+        {
+            providers.push(name.to_owned());
+        }
+    }
+    providers.sort();
+    Ok(providers)
+}
+
+/// Every hosted record this workspace and environment holds, across every
+/// provider, newest launch first.
+///
+/// This is the discovery half of the runtime seam: asking one provider's
+/// runtime for its records answers only about that provider, which is how a
+/// second runtime's live sandbox would become invisible to `status`, `url` and
+/// `down`. An unreadable directory is an error and classifies nothing (ADR
+/// 0001 §9's fail-closed rule); it never reads as "no records here".
+pub fn list_records(
+    paths: &RepoboxPaths,
+    workspace_id: Uuid,
+    environment: &str,
+) -> Result<Vec<HostedRecord>> {
+    let mut records = Vec::new();
+    for provider in record_providers(paths, workspace_id, environment)? {
+        records.extend(
+            list_hosted_records(paths, &provider, workspace_id, environment)?
+                .into_iter()
+                .map(|(_, _, record)| record),
+        );
+    }
+    records.sort_by_key(|record| std::cmp::Reverse(record.launched_at));
+    Ok(records)
 }
 
 pub fn record_path(
     paths: &RepoboxPaths,
+    provider: &str,
     workspace_id: Uuid,
     environment: &str,
     launch_id: &str,
 ) -> PathBuf {
-    record_dir(paths, workspace_id, environment).join(format!("{launch_id}.json"))
+    record_dir(paths, provider, workspace_id, environment).join(format!("{launch_id}.json"))
 }
 
 pub fn write_hosted_record(path: &Path, record: &HostedRecord) -> Result<()> {
@@ -156,10 +308,11 @@ pub fn delete_hosted_record(path: &Path) -> Result<()> {
 
 pub fn list_hosted_records(
     paths: &RepoboxPaths,
+    provider: &str,
     workspace_id: Uuid,
     environment: &str,
 ) -> Result<Vec<(String, PathBuf, HostedRecord)>> {
-    let entries = match fs::read_dir(record_dir(paths, workspace_id, environment)) {
+    let entries = match fs::read_dir(record_dir(paths, provider, workspace_id, environment)) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(record_io(error)),
@@ -206,7 +359,7 @@ pub struct HostedRecordFile {
 /// wrong scope for a cleanup pass: the hosted state tree is shared by every
 /// workspace and every checkout, so a pass that only knows its own
 /// environment's records cannot tell another launch's live artifact from
-/// debris. This walks `workspaces/<id>/<environment>/hosted/modal` instead.
+/// debris. This walks `workspaces/<id>/<environment>/hosted/<provider>` instead.
 ///
 /// `None` means the tree could not be enumerated, and a caller deciding what
 /// to delete must then delete nothing: an unreadable directory is not an empty
@@ -214,11 +367,11 @@ pub struct HostedRecordFile {
 /// that launch while keeping an orphan only defers it to the next pass; for the
 /// TTL reap, an empty-looking tree would report a clean machine it never
 /// inspected.
-pub fn walk_hosted_records(paths: &RepoboxPaths) -> Option<Vec<HostedRecordFile>> {
+pub fn walk_hosted_records(paths: &RepoboxPaths, provider: &str) -> Option<Vec<HostedRecordFile>> {
     let mut found = Vec::new();
     for workspace in subdirectories(&paths.state_dir.join("workspaces"))? {
         for environment in subdirectories(&workspace)? {
-            collect_record_files(&environment.join("hosted/modal"), &mut found)?;
+            collect_record_files(&environment.join("hosted").join(provider), &mut found)?;
         }
     }
     Some(found)
@@ -229,9 +382,9 @@ pub fn walk_hosted_records(paths: &RepoboxPaths) -> Option<Vec<HostedRecordFile>
 /// The ownership question the secret sweep asks, answered from the one walk
 /// above so the sweep and the TTL reap can never disagree about which launches
 /// this machine has records for.
-pub fn recorded_launch_ids(paths: &RepoboxPaths) -> Option<HashSet<String>> {
+pub fn recorded_launch_ids(paths: &RepoboxPaths, provider: &str) -> Option<HashSet<String>> {
     Some(
-        walk_hosted_records(paths)?
+        walk_hosted_records(paths, provider)?
             .into_iter()
             .map(|record| record.launch_id)
             .collect(),
@@ -298,7 +451,7 @@ pub fn host_id() -> String {
 fn record_io(error: io::Error) -> RepoboxError {
     if error.kind() == io::ErrorKind::PermissionDenied {
         StackErrorCode::HostedRecordPermission.error(format!(
-            "could not write the hosted Modal record with mode 0600: {error}"
+            "could not write the hosted launch record with mode 0600: {error}"
         ))
     } else {
         error.into()

@@ -263,7 +263,7 @@ else:
             .args([
                 "stack",
                 "up",
-                "--hosted",
+                "--runtime",
                 "modal",
                 "--local",
                 "postgres",
@@ -290,7 +290,7 @@ else:
             .args([
                 "stack",
                 "up",
-                "--hosted",
+                "--runtime",
                 "modal",
                 "--local",
                 "postgres",

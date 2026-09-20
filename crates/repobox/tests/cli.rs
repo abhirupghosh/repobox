@@ -694,9 +694,7 @@ print(json.dumps({{"ok": True, "verb": verb, "sandbox_id": "sb-stub", "sandbox_n
 /// never-unlinked `<lock>.guard` sibling, and counting it as a held lock would
 /// make every "the lock was released" assertion below silently false.
 fn hosted_lock_files(repository: &Path) -> Vec<PathBuf> {
-    let locks = isolated_paths(repository)
-        .state_dir
-        .join("hosted/modal/locks");
+    let locks = isolated_paths(repository).state_dir.join("hosted/locks");
     let Ok(entries) = fs::read_dir(&locks) else {
         return Vec::new();
     };
@@ -820,11 +818,14 @@ fn hosted_workspace() -> tempfile::TempDir {
 
 /// No `--detach`: under `--hosted modal` it is a no-op (the sandbox is
 /// detached by construction) and must never read as a readiness opt-out.
+/// The canonical spelling. `--hosted modal` is the deprecated alias and has
+/// its own test, so these eleven launch-behaviour tests are not also silently
+/// pinning the alias's deprecation diagnostic.
 fn hosted_modal_up_args() -> [&'static str; 11] {
     [
         "stack",
         "up",
-        "--hosted",
+        "--runtime",
         "modal",
         "--local",
         "postgres",
@@ -1734,7 +1735,177 @@ fn live_hosted_modal_up_fails_when_uv_is_missing() {
     );
 }
 
-/// `--hosted modal --branch postgres` maps to `db_mode=xata`, which bakes an
+/// `--hosted modal` still works and still means `--runtime modal`, and says so
+/// once per invocation.
+///
+/// The notice is a diagnostic, so it goes to **stderr** and never into the
+/// command's stdout envelope — a deprecation must not change the shape of the
+/// plan or the stream an agent is parsing. In JSON mode stderr therefore
+/// carries the notice line and then the error envelope, which is why this
+/// reads stderr line by line rather than as one document.
+#[test]
+fn live_hosted_modal_alias_warns_once_and_behaves_as_runtime_modal() {
+    let directory = hosted_workspace();
+    let alias_argv = [
+        "stack",
+        "up",
+        "--hosted",
+        "modal",
+        "--hosted",
+        "modal",
+        "--local",
+        "postgres",
+        "--share",
+        "tailscale",
+        "--environment",
+        "feature/modal",
+        "--yes",
+        "--json",
+        "--no-input",
+    ];
+    let output = isolated_hosted_command(directory.path())
+        .args(alias_argv)
+        .output()
+        .unwrap();
+    assert!(output.stdout.is_empty(), "a refusal emits no plan");
+    let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
+    let lines = stderr.lines().collect::<Vec<_>>();
+    let notices = lines
+        .iter()
+        .filter(|line| line.contains("hosted_runtime_alias_deprecated"))
+        .count();
+    assert_eq!(
+        notices, 1,
+        "the repeatable flag carried the alias twice; the notice fires once: {stderr}"
+    );
+    let notice: serde_json::Value =
+        serde_json::from_str(lines[0]).expect("the notice is a structured line");
+    assert_eq!(notice["event"], "hosted_runtime_alias_deprecated");
+    assert_eq!(notice["data"]["deprecated"], "--hosted modal");
+    assert_eq!(notice["data"]["replacement"], "--runtime modal");
+
+    let envelope: serde_json::Value = serde_json::from_str(lines.last().expect("an envelope"))
+        .expect("the error envelope is the last stderr line");
+    assert_stack_error(
+        output.status.code().expect("process exited normally"),
+        &envelope,
+        2,
+        repobox_core::stack_errors::StackErrorCode::HostedShareUnsupported,
+    );
+
+    // The canonical spelling is silent, and reaches the identical refusal.
+    let canonical = isolated_hosted_command(directory.path())
+        .args([
+            "stack",
+            "up",
+            "--runtime",
+            "modal",
+            "--local",
+            "postgres",
+            "--share",
+            "tailscale",
+            "--environment",
+            "feature/modal",
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    let canonical_stderr = String::from_utf8(canonical.stderr).expect("utf-8 stderr");
+    assert!(
+        !canonical_stderr.contains("hosted_runtime_alias_deprecated"),
+        "the canonical spelling must not warn: {canonical_stderr}"
+    );
+    let canonical_envelope: serde_json::Value =
+        serde_json::from_str(canonical_stderr.trim()).expect("one envelope, no notice");
+    assert_eq!(
+        canonical_envelope["error"]["code"],
+        envelope["error"]["code"]
+    );
+    assert_eq!(canonical.status.code(), output.status.code());
+}
+
+/// Naming two different runtimes in one argv is refused rather than resolved:
+/// a silent winner here launches the wrong cloud.
+#[test]
+fn live_stack_up_refuses_two_named_runtimes() {
+    let directory = hosted_workspace();
+    let output = isolated_hosted_command(directory.path())
+        .args([
+            "stack",
+            "up",
+            "--runtime",
+            "daytona",
+            "--hosted",
+            "modal",
+            "--environment",
+            "feature/modal",
+            "--yes",
+            "--json",
+            "--no-input",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
+    let envelope: serde_json::Value =
+        serde_json::from_str(stderr.lines().last().expect("an envelope")).unwrap();
+    assert_stack_error(
+        output.status.code().expect("process exited normally"),
+        &envelope,
+        2,
+        repobox_core::stack_errors::StackErrorCode::HostedRuntimeConflict,
+    );
+}
+
+/// `--runtime daytona` without a credential refuses by name, at parse time,
+/// on `--dry-run` as well as on a real launch — rather than previewing a plan
+/// it would fail to execute, or answering with an SDK 401 traceback that names
+/// no variable and no action.
+#[test]
+fn live_stack_up_runtime_daytona_without_a_credential_refuses_by_name() {
+    let directory = hosted_workspace();
+    for extra in [vec![], vec!["--dry-run"]] {
+        let mut argv = vec![
+            "stack",
+            "up",
+            "--runtime",
+            "daytona",
+            "--local",
+            "postgres",
+            "--environment",
+            "feature/modal",
+            "--yes",
+            "--json",
+            "--no-input",
+        ];
+        argv.extend(extra.iter().copied());
+        let output = isolated_hosted_command(directory.path())
+            .env_remove("DAYTONA_API_KEY")
+            .args(&argv)
+            .output()
+            .unwrap();
+        assert!(output.stdout.is_empty(), "{argv:?} must not emit a plan");
+        let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
+        let envelope: serde_json::Value =
+            serde_json::from_str(stderr.lines().last().expect("an envelope")).unwrap();
+        assert_stack_error(
+            output.status.code().expect("process exited normally"),
+            &envelope,
+            2,
+            repobox_core::stack_errors::StackErrorCode::DaytonaApiKeyMissing,
+        );
+        assert!(
+            envelope["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("DAYTONA_API_KEY")),
+            "the refusal must name the variable to export: {envelope}"
+        );
+        assert!(hosted_record_files(directory.path()).is_empty());
+    }
+}
+
+/// `--runtime modal --branch postgres` maps to `db_mode=xata`, which bakes an
 /// image with no `PostgreSQL` while nothing provisions Xata or injects
 /// `DATABASE_URL`. It must be refused at plan time, before any sandbox exists,
 /// with and without `--dry-run`.
@@ -1746,7 +1917,7 @@ fn live_hosted_modal_branch_postgres_refuses_at_plan_time() {
         let mut args = vec![
             "stack",
             "up",
-            "--hosted",
+            "--runtime",
             "modal",
             "--branch",
             "postgres",
