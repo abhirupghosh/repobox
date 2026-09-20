@@ -6,7 +6,9 @@ members = [
   "crates/repobox-provider-xata",
   "crates/repobox-runtime-compose",
   "crates/repobox-runtime-native",
+  "crates/repobox-runtime-hosted",
   "crates/repobox-runtime-modal",
+  "crates/repobox-runtime-daytona",
   "crates/repobox",
 ]
 resolver = "3"

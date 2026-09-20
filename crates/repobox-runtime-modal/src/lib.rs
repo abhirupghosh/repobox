@@ -2,13 +2,8 @@
 
 mod allowlist;
 mod exec;
-mod lock;
 mod logs;
-mod ready;
-mod reap;
-mod record;
 mod sidecar;
-mod supervisor;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -21,8 +16,11 @@ use repobox_core::runtime::{RuntimeDetection, RuntimeDriver, RuntimeStatus};
 use repobox_core::stack_errors::StackErrorCode;
 use uuid::Uuid;
 
-use allowlist::HostedSecretFile;
-use lock::{CheckoutLock, CheckoutLockRelease};
+use repobox_runtime_hosted::reap::{TerminateFailure, TerminateProof, TerminateRecorded};
+use repobox_runtime_hosted::secrets::HostedSecretFile;
+use repobox_runtime_hosted::{lock, reap, record};
+
+use lock::CheckoutLock;
 use reap::release_recorded_lock;
 use record::{delete_hosted_record, list_hosted_records};
 use sidecar::{
@@ -30,77 +28,127 @@ use sidecar::{
     sidecar_deadline, status_liveness_deadline,
 };
 
+/// The provider name every record, lock and bundle this crate writes carries.
+pub const PROVIDER: &str = "modal";
+
 // `write_hosted_secret_file` is deliberately **not** re-exported: it accepts
 // the launcher-owned control names, so "a vault name can never be a control
 // name" would stop being an invariant the moment a second producer could call
 // it. `HostedSecretFile::write` is the only way in, and `compose_sandbox_env`
 // is the only producer of what it writes.
-pub use allowlist::{
-    SECRET_ALLOWLIST, SECRET_FILE_ENV, compose_sandbox_env, hosted_frontend_root,
-    hosted_secret_directory, insert_database_url, overlay_secret_allowlist, refuse_frontend_npmrc,
-    refuse_npmrc_tree, sweep_orphaned_hosted_secret_files,
-};
-pub use exec::{HOSTED_EXEC_WORKDIR, HostedExec};
-pub use lock::{
+pub use exec::HOSTED_EXEC_WORKDIR;
+pub use logs::hosted_log_unavailable;
+pub use repobox_runtime_hosted::lock::{
     CheckoutLock as HostedCheckoutLock, CheckoutLockOwner as HostedCheckoutLockOwner,
     CheckoutLockRef as HostedCheckoutLockRef, CheckoutLockRelease as HostedCheckoutLockRelease,
     CheckoutLockState as HostedCheckoutLockState,
 };
-pub use logs::{
+pub use repobox_runtime_hosted::logs::{
     DEFAULT_HOSTED_LOG_SOURCE, HOSTED_LOG_DIR, HOSTED_LOG_SOURCES, HostedLogOutcome,
-    hosted_log_path, hosted_log_unavailable, resolve_hosted_log_source,
+    hosted_log_path, resolve_hosted_log_source,
 };
-pub use ready::{
+pub use repobox_runtime_hosted::ready::{
     DEFAULT_READY_BUDGET_SECONDS, GATEWAY_HEALTH_PATH, Liveness, LivenessProbe, MINIO_HEALTH_PATH,
     ReadinessProbe, ReadyBudget, ReadyLeg, binding_health, class_is_ready,
     gate_skipped_by_environment, health_url, observe_readiness, readiness_from_class,
     status_probe_enabled, wait_until_ready,
 };
-pub use reap::{
+pub use repobox_runtime_hosted::reap::{
     HostedReapObserver, HostedReapOutcome, HostedReapPlan, HostedReapReport, HostedReapSelection,
-    HostedSandboxRow, list_hosted_sandboxes, plan_hosted_reap, reap_hosted_records,
+    HostedSandboxRow,
 };
-pub use record::{
-    HostedRecord, mark_hosted_record_ready, record_path, walk_hosted_records, write_hosted_record,
+pub use repobox_runtime_hosted::record::{
+    HostedRecord, mark_hosted_record_ready, write_hosted_record,
 };
-pub use sidecar::{StreamSink as HostedStreamSink, TTL_SECONDS as HOSTED_TTL_SECONDS};
-pub use supervisor::{
-    DevLoginSecretSource, SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED,
+pub use repobox_runtime_hosted::runtime::{
+    HostedExec, HostedRuntime, HostedRuntimeRegistry, LogSink as HostedLogSink, Termination,
+    UnreapedSandbox,
+};
+pub use repobox_runtime_hosted::secrets::{
+    SECRET_ALLOWLIST, SECRET_FILE_ENV, compose_sandbox_env, hosted_frontend_root,
+    insert_database_url, overlay_secret_allowlist, refuse_frontend_npmrc, refuse_npmrc_tree,
+};
+pub use repobox_runtime_hosted::selection::{
+    HOSTED_RUNTIME_ALIAS_MODAL, RuntimeResolution, resolve_runtime,
+};
+pub use repobox_runtime_hosted::supervisor::{
+    DevLoginSecretSource, HOSTED_START_SCRIPT, SUPERVISOR_CONTROL_NAMES, SUPERVISOR_DATA_MODE_SEED,
     SUPERVISOR_DB_POSTGRES, SUPERVISOR_DB_XATA, SUPERVISOR_GENERATED_NAMES, SUPERVISOR_STACK_FULL,
     SeedRole, SupervisorContract, classify_seed_role, is_supervisor_control,
     is_supervisor_generated, seed_role_for_checkout, supervisor_control_env,
 };
+pub use sidecar::{StreamSink as HostedStreamSink, TTL_SECONDS as HOSTED_TTL_SECONDS};
 
-/// Exact `--hosted` token reserved as a whole-stack runtime selector.
-pub const HOSTED_RUNTIME_TOKEN_MODAL: &str = "modal";
-/// Certified supervisor entrypoint, mapped to `/workspace/start.sh` in the image.
-pub const HOSTED_START_SCRIPT: &str = "scripts/modal_neura_start.sh";
+/// The Modal-record view of every `repobox-runtime-hosted` entry point that
+/// now takes a provider. Each one is this crate's provider applied to the
+/// shared implementation, so `stack.rs` keeps the signatures it had.
+pub fn record_path(
+    paths: &RepoboxPaths,
+    workspace_id: Uuid,
+    environment: &str,
+    launch_id: &str,
+) -> PathBuf {
+    record::record_path(paths, PROVIDER, workspace_id, environment, launch_id)
+}
+
+/// Every hosted Modal record file on this machine.
+pub fn walk_hosted_records(paths: &RepoboxPaths) -> Option<Vec<record::HostedRecordFile>> {
+    record::walk_hosted_records(paths, PROVIDER)
+}
+
+/// Where a Modal launch's post-allowlist plaintext bundle lives.
+pub fn hosted_secret_directory(paths: &RepoboxPaths) -> PathBuf {
+    repobox_runtime_hosted::secrets::hosted_secret_directory(paths, PROVIDER)
+}
+
+/// Remove Modal bundles whose owning launch is provably gone.
+pub fn sweep_orphaned_hosted_secret_files(paths: &RepoboxPaths) -> usize {
+    repobox_runtime_hosted::secrets::sweep_orphaned_hosted_secret_files(paths, PROVIDER)
+}
+
+/// Every hosted Modal sandbox recorded on this machine, as a read surface.
+pub fn list_hosted_sandboxes(
+    paths: &RepoboxPaths,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Vec<HostedSandboxRow>> {
+    reap::list_hosted_sandboxes(paths, PROVIDER, now)
+}
+
+/// Classify every hosted Modal record against its own expiry.
+pub fn plan_hosted_reap(
+    paths: &RepoboxPaths,
+    older_than: chrono::Duration,
+    now: chrono::DateTime<chrono::Utc>,
+) -> HostedReapReport {
+    reap::plan_hosted_reap(paths, PROVIDER, older_than, now)
+}
+
+/// Execute a Modal reap plan.
+pub async fn reap_hosted_records(
+    paths: &RepoboxPaths,
+    report: HostedReapReport,
+    observer: &mut dyn HostedReapObserver,
+) -> HostedReapReport {
+    reap::reap_hosted_records(paths, PROVIDER, report, observer, &ModalTerminator).await
+}
+
+/// The reap's provider seam: Modal's `terminate` verb and nothing else.
+struct ModalTerminator;
+
+#[async_trait]
+impl TerminateRecorded for ModalTerminator {
+    async fn terminate(
+        &self,
+        request: &serde_json::Value,
+    ) -> std::result::Result<TerminateProof, TerminateFailure> {
+        terminate_recorded(request).await
+    }
+}
+
 const HOSTED_FRONTEND_ROOT_ENV: &str = "NEURA_MODAL_FRONTEND_ROOT";
 /// The bake's stack shape. Same constant the injected `NEURA_SANDBOX_STACK`
 /// carries, so the image and the supervisor can never disagree about it.
 const HOSTED_STACK: &str = SUPERVISOR_STACK_FULL;
-
-/// Reserved runtime selector intercepted after clap parse.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HostedRuntimeSelector {
-    Modal,
-}
-
-/// Strip every exact `modal` token from `--hosted` values.
-pub fn extract_hosted_runtime(
-    hosted: &[String],
-) -> Result<(Option<HostedRuntimeSelector>, Vec<String>)> {
-    let mut selector = None;
-    let mut remaining = Vec::new();
-    for value in hosted {
-        if value == HOSTED_RUNTIME_TOKEN_MODAL {
-            selector = Some(HostedRuntimeSelector::Modal);
-        } else {
-            remaining.push(value.clone());
-        }
-    }
-    Ok((selector, remaining))
-}
 
 pub struct ModalRuntime {
     instance: String,
@@ -130,25 +178,6 @@ pub struct HostedLaunch {
     pub cache_hit: bool,
     pub db_mode: String,
     pub stack: String,
-}
-
-/// A hosted record cleared by `stack down --force` without proof the sandbox died.
-pub struct UnreapedSandbox {
-    pub launch_id: String,
-    pub sandbox_id: Option<String>,
-    pub sandbox_name: String,
-    pub reason: String,
-}
-
-/// Outcome of a hosted teardown: what was proven gone, and what was only forgotten.
-pub struct HostedTermination {
-    pub deleted: Vec<String>,
-    pub unreaped: Vec<UnreapedSandbox>,
-    pub lock_released: bool,
-    /// Why the checkout lock was or was not removed. `lock_released` is the
-    /// boolean shorthand; this says which of the four not-removed cases it was,
-    /// which is what an agent's next move depends on.
-    pub lock_release: CheckoutLockRelease,
 }
 
 impl ModalRuntime {
@@ -189,7 +218,10 @@ impl ModalRuntime {
     }
 
     pub fn has_records(&self) -> Result<bool> {
-        Ok(!list_hosted_records(&self.paths, self.workspace_id, &self.environment)?.is_empty())
+        Ok(
+            !list_hosted_records(&self.paths, PROVIDER, self.workspace_id, &self.environment)?
+                .is_empty(),
+        )
     }
 
     /// Whether this checkout still holds a hosted launch lock, record or not.
@@ -262,10 +294,11 @@ impl ModalRuntime {
     /// the hosted path never writes `stack/state.json`, so `status`, `url`,
     /// and `list` would otherwise deny a live sandbox exists.
     pub fn records(&self) -> Result<Vec<HostedRecord>> {
-        let mut records = list_hosted_records(&self.paths, self.workspace_id, &self.environment)?
-            .into_iter()
-            .map(|(_, _, record)| record)
-            .collect::<Vec<_>>();
+        let mut records =
+            list_hosted_records(&self.paths, PROVIDER, self.workspace_id, &self.environment)?
+                .into_iter()
+                .map(|(_, _, record)| record)
+                .collect::<Vec<_>>();
         records.sort_by_key(|record| std::cmp::Reverse(record.launched_at));
         Ok(records)
     }
@@ -409,11 +442,11 @@ impl ModalRuntime {
     /// `force`, the local record and the lock are cleared anyway and the
     /// still-unproven sandbox is reported to the caller so the operator learns
     /// it may keep billing until its TTL.
-    pub async fn terminate_records(&self, force: bool) -> Result<HostedTermination> {
+    pub async fn terminate_records(&self, force: bool) -> Result<Termination> {
         let mut deleted = Vec::new();
         let mut unreaped = Vec::new();
         for (launch_id, path, record) in
-            list_hosted_records(&self.paths, self.workspace_id, &self.environment)?
+            list_hosted_records(&self.paths, PROVIDER, self.workspace_id, &self.environment)?
         {
             match self.terminate_recorded_sandbox(&launch_id, &record).await {
                 Ok(()) => {
@@ -440,22 +473,13 @@ impl ModalRuntime {
                 }
             }
         }
-        // Checkout-scoped lock, environment-scoped records: only the
-        // environment that took the lock out may release it, or a teardown of
-        // an unrelated environment would free a live launch's checkout and let
-        // a second `stack up` bill a second sandbox (ADR 0001:413).
-        let lock_release = CheckoutLock::release_checkout_owned_by(
-            &self.paths,
-            &self.checkout,
-            &self.environment,
-            force,
-        )?;
-        Ok(HostedTermination {
-            deleted,
-            unreaped,
-            lock_released: lock_release.removed(),
-            lock_release,
-        })
+        // The checkout lock is not released here. It is checkout-scoped and
+        // provider-free, so `stack down` releases it once after every provider
+        // that held a record has been torn down; releasing it per provider
+        // would have the second teardown report `absent` for a lock the first
+        // had just cleared. An unproven terminate returns above and keeps it,
+        // which is the whole point of that refusal.
+        Ok(Termination { deleted, unreaped })
     }
 
     /// Best-effort terminate by the recorded sandbox id. `Err` carries a bounded,
@@ -483,8 +507,12 @@ impl ModalRuntime {
     ) -> Result<HostedLaunch> {
         let launch_id = Uuid::new_v4().to_string();
         let sandbox_name = format!("rbx-{launch_id}");
-        let mut record =
-            HostedRecord::reservation(&sandbox_name, self.workspace_id, &self.environment);
+        let mut record = HostedRecord::reservation_for(
+            PROVIDER,
+            &sandbox_name,
+            self.workspace_id,
+            &self.environment,
+        );
         // Stamped on the *reservation*, before create is called: a launch that
         // dies mid-create leaves the record behind by design (ADR 0001 §8), and
         // that record is the only handle a later `stack prune` has on the lock
@@ -507,13 +535,15 @@ impl ModalRuntime {
         // Last possible moment: the bundle exists on disk only across the
         // sidecar invocation below, and the guard unlinks it on every exit.
         let secret_file = match secrets {
-            Some(secrets) => match HostedSecretFile::write(&self.paths, &launch_id, secrets) {
-                Ok(file) => Some(file),
-                Err(error) => {
-                    let _ = delete_hosted_record(&path);
-                    return Err(error);
+            Some(secrets) => {
+                match HostedSecretFile::write(&self.paths, PROVIDER, &launch_id, secrets) {
+                    Ok(file) => Some(file),
+                    Err(error) => {
+                        let _ = delete_hosted_record(&path);
+                        return Err(error);
+                    }
                 }
-            },
+            }
             None => None,
         };
         let created = invoke_with_secret_file(
@@ -639,51 +669,6 @@ async fn terminate_and_delete_if_proven(
     delete_hosted_record(path)
 }
 
-/// What a proven terminate established.
-pub(crate) struct TerminateProof {
-    /// The id the sidecar proved. For an unproven reservation this is the id
-    /// its recorded *name* resolved to, which is the only moment that id is
-    /// ever observed — the record never held one.
-    pub sandbox_id: String,
-    /// The id was proven and there was nothing behind it to terminate.
-    pub already_gone: bool,
-}
-
-/// Why a recorded terminate could not be proven.
-///
-/// The code travels with the reason because the two say different things. A
-/// `hosted_sidecar_failed` means the sidecar ran, reached Modal, and Modal
-/// answered — including "the recovery ladder found nothing". A
-/// `hosted_sdk_unavailable` or `hosted_sidecar_timeout` means the call never
-/// got that far, so it is evidence about this machine and none at all about a
-/// sandbox. A caller deciding whether to delete a record has to be able to tell
-/// those apart; a flattened string cannot.
-pub(crate) struct TerminateFailure {
-    /// The stable error code the sidecar layer raised.
-    pub code: String,
-    /// Bounded, already-redacted reason.
-    pub reason: String,
-}
-
-impl TerminateFailure {
-    /// Whether this failure is positive evidence that the sandbox is **gone**,
-    /// as opposed to evidence that its fate could not be determined.
-    ///
-    /// Only one shape earns it: the sidecar's recovery ladder ran, `Sandbox.list()`
-    /// returned a readable inventory that did not contain the recorded name, and
-    /// `Sandbox.from_name` agreed. Every other failure — an unreadable listing, a
-    /// lookup that errored, a terminate that errored, a sidecar that died — leaves
-    /// the question open, and an open question is not an answer of "absent".
-    ///
-    /// This is the same principle the Wave-1 orphaned-bundle sweep encodes: a
-    /// directory it cannot enumerate is classified as *nothing to reap*, never as
-    /// *nothing there*. Reading an unreadable inventory as absence is how a
-    /// backstop against orphans becomes a source of them.
-    pub fn proves_absence(&self) -> bool {
-        self.code == "hosted_sandbox_absent"
-    }
-}
-
 /// Terminate one recorded sandbox through the sidecar, best effort.
 ///
 /// The single place any path asks Modal to kill a recorded launch, so teardown,
@@ -695,7 +680,7 @@ impl TerminateFailure {
 /// sidecar's `recover_sandbox_id` ladder (`Sandbox.list()` by name, then
 /// `Sandbox.from_name`) resolves an id from the recorded sandbox name, and a
 /// `hosted_sidecar_failed` is what "the ladder found nothing" looks like here.
-pub(crate) async fn terminate_recorded(
+async fn terminate_recorded(
     request: &serde_json::Value,
 ) -> std::result::Result<TerminateProof, TerminateFailure> {
     match invoke("terminate", request).await {
@@ -923,13 +908,62 @@ impl RuntimeDriver for ModalRuntime {
     }
 }
 
+/// Modal's half of the runtime-selection seam.
+///
+/// Every method here already existed as an inherent `ModalRuntime` method and
+/// keeps its behaviour; the trait only makes them reachable through the record
+/// that named this provider. `launch` is not among them — Modal bakes an image
+/// and a synced-worktree provider does not, so §2.2 keeps launch off the trait
+/// rather than making one of them lie about what it did.
+#[async_trait(?Send)]
+impl HostedRuntime for ModalRuntime {
+    fn provider(&self) -> &'static str {
+        PROVIDER
+    }
+
+    fn records(&self) -> Result<Vec<HostedRecord>> {
+        Self::records(self)
+    }
+
+    async fn terminate_records(&self, force: bool) -> Result<Termination> {
+        Self::terminate_records(self, force).await
+    }
+
+    async fn observe_sandbox_liveness_for_status(&self, record: &HostedRecord) -> Liveness {
+        Self::observe_sandbox_liveness_for_status(self, record).await
+    }
+
+    async fn stream_hosted_logs<'a>(
+        &'a self,
+        record: &'a HostedRecord,
+        source: &'a str,
+        tail: usize,
+        follow: bool,
+        interrupt: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>,
+        on_line: HostedLogSink<'a>,
+    ) -> Result<HostedLogOutcome> {
+        Self::stream_hosted_logs(self, record, source, tail, follow, interrupt, on_line).await
+    }
+
+    async fn exec<'a>(
+        &'a self,
+        record: &'a HostedRecord,
+        sandbox_id: &'a str,
+        argv: &'a [String],
+        sink: HostedStreamSink<'a>,
+    ) -> Result<HostedExec> {
+        self.exec_in_sandbox(record, sandbox_id, argv, sink).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        HostedRuntimeSelector, Liveness, extract_hosted_runtime, https_without_query,
-        liveness_from_poll, persist_create_tunnels, terminate_response_proves_identity,
+        Liveness, https_without_query, liveness_from_poll, persist_create_tunnels, resolve_runtime,
+        terminate_response_proves_identity,
     };
     use crate::record::HostedRecord;
+    use repobox_core::runtime_selector::RuntimeSelector;
     use repobox_core::stack_errors::StackErrorCode;
     use std::path::Path;
     use uuid::Uuid;
@@ -942,14 +976,14 @@ mod tests {
     }
 
     #[test]
-    fn extract_strips_every_exact_modal_token() {
+    fn the_alias_strips_every_exact_modal_token() {
         let hosted = ["search", "modal", "api", "modal"]
             .into_iter()
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        let (selector, remaining) = extract_hosted_runtime(&hosted).expect("extract");
-        assert_eq!(selector, Some(HostedRuntimeSelector::Modal));
-        assert_eq!(remaining, ["search", "api"]);
+        let resolved = resolve_runtime(None, &hosted, None).expect("resolve");
+        assert_eq!(resolved.runtime, RuntimeSelector::Modal);
+        assert_eq!(resolved.remaining_hosted, ["search", "api"]);
     }
 
     #[test]
@@ -1019,7 +1053,12 @@ mod tests {
 
     #[test]
     fn persist_create_tunnels_keeps_https_8080_and_9000_only() {
-        let mut record = HostedRecord::reservation("rbx-test", Uuid::nil(), "feature/modal");
+        let mut record = HostedRecord::reservation_for(
+            crate::PROVIDER,
+            "rbx-test",
+            Uuid::nil(),
+            "feature/modal",
+        );
         persist_create_tunnels(
             &mut record,
             &serde_json::json!({
@@ -1050,13 +1089,13 @@ mod tests {
     }
 
     #[test]
-    fn extract_leaves_binding_names_when_modal_is_absent() {
+    fn binding_names_survive_when_the_alias_is_absent() {
         let hosted = ["search"]
             .into_iter()
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        let (selector, remaining) = extract_hosted_runtime(&hosted).expect("extract");
-        assert_eq!(selector, None);
-        assert_eq!(remaining, ["search"]);
+        let resolved = resolve_runtime(None, &hosted, None).expect("resolve");
+        assert_eq!(resolved.runtime, RuntimeSelector::Local);
+        assert_eq!(resolved.remaining_hosted, ["search"]);
     }
 }

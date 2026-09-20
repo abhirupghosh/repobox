@@ -1,0 +1,781 @@
+"""Daytona sidecar. The API key comes from env, never argv or stdin.
+
+One short-lived process per verb: `Daytona()` opens a WebSocket at construction
+and the sync client has no `close()`, so this script flushes stdout and calls
+`os._exit(0)` rather than returning from `main()` and letting a lingering
+dispatcher thread hold the process open.
+
+Ported from `spike/spikelib/client.py` and `spike.py`'s `cmd_up`/`cmd_down`,
+which ran these calls against a live account on 2026-09-19. Where this file and
+the design document disagreed, the sandbox won.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+# The allowlist, the supervisor-control names and the deny list come from the
+# shared module and from nowhere else. There is deliberately no inline
+# fallback: an inline copy is a second source of truth that stays right until
+# the moment it matters. The host puts the module on PYTHONPATH in a source
+# checkout and writes it beside this script in a packaged install.
+_IMPORT_ERROR = None
+try:
+    from allowlist import DENY_EXACT, SECRET_ALLOWLIST, SUPERVISOR_CONTROL
+except ImportError as error:  # pragma: no cover - exercised by a Rust test
+    _IMPORT_ERROR = error
+
+
+def emit(payload: dict) -> None:
+    print(json.dumps(payload, separators=(",", ":")), flush=True)
+
+
+def fail(message: str, kind: str = "sidecar_failed") -> None:
+    # `kind` is the launcher's discriminator. `sandbox_absent` and
+    # `sdk_unavailable` are read by the shared transport and mapped to their own
+    # catalog codes; everything else becomes `hosted_sidecar_failed`. Absence of
+    # any JSON line at all is what the launcher reads as a missing toolchain, so
+    # every in-script failure goes through here.
+    emit({"ok": False, "error": message, "kind": kind})
+    raise SystemExit(1)
+
+
+if _IMPORT_ERROR is not None:  # pragma: no cover - exercised by a Rust test
+    fail(
+        "the shared hosted allowlist module could not be imported "
+        f"({_IMPORT_ERROR}); reinstall repobox rather than running with an "
+        "unaudited secret allowlist",
+        kind="sidecar_failed",
+    )
+
+
+def accepted_from_dict(name: str) -> bool:
+    if name in DENY_EXACT or name.startswith("RAILWAY_"):
+        return False
+    return (
+        name == "DATABASE_URL"
+        or name in SECRET_ALLOWLIST
+        or name in SUPERVISOR_CONTROL
+    )
+
+
+def load_secret_dict() -> dict[str, str]:
+    """The 0600 bundle the host wrote, narrowed to the shared allowlist.
+
+    Unlinked on every exit from this function, including a decode failure: a
+    bundle that outlives the process it was written for is the orphan class the
+    host's own sweep exists to clear.
+    """
+    path = os.environ.get("REPOBOX_MODAL_SECRET_FILE")
+    if not path:
+        return {}
+    payload: dict[str, str] = {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            loaded = json.load(handle)
+        if isinstance(loaded, dict):
+            payload = {str(key): str(value) for key, value in loaded.items()}
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return {key: value for key, value in payload.items() if accepted_from_dict(key)}
+
+
+# Absence is typed here, never string-matched. `modal_sidecar.py`'s
+# ABSENT_MARKERS substring table does not port: Modal raises untyped
+# exceptions, Daytona gives a class plus a status code. The invariant the
+# substring table protected does port unchanged — the delete verb and the
+# recovery ladder must never disagree about what counts as gone, because one of
+# them concluding "gone" where the other concludes "unknown" is how a live
+# sandbox loses the record that is its only handle.
+def looks_absent(exc: BaseException) -> bool:
+    try:
+        from daytona import DaytonaNotFoundError
+    except ImportError:  # pragma: no cover
+        DaytonaNotFoundError = ()  # type: ignore[assignment]
+    return isinstance(exc, DaytonaNotFoundError) or (
+        getattr(exc, "status_code", None) == 404
+    )
+
+
+# The 23-variant `SandboxState` collapsed to the six repobox reports. Pinned
+# equal to `lifecycle.rs`'s table by a Rust test that executes this module, so
+# the two cannot drift. `paused`/`pausing` are deliberately absent: pause is
+# unreachable for container sandboxes, and an arm that cannot run in production
+# is an invitation to test a fiction.
+REPOBOX_STATES = {
+    "creating": "creating",
+    "pulling_snapshot": "creating",
+    "building_snapshot": "creating",
+    "pending_build": "creating",
+    "restoring": "creating",
+    "resuming": "creating",
+    "starting": "creating",
+    "snapshotting": "creating",
+    "forking": "creating",
+    "resizing": "creating",
+    "started": "running",
+    "stopped": "stopped",
+    "stopping": "stopped",
+    "archiving": "stopped",
+    "archived": "archived",
+    "error": "failed",
+    "build_failed": "failed",
+    # `destroying`/`destroyed` are NOT `absent`: only a 404 on a later lookup
+    # proves that, and an accepted delete is not an observed absence.
+    "destroying": "stopped",
+    "destroyed": "stopped",
+    "unknown": "creating",
+}
+
+
+def state_token(state) -> str:
+    """The wire spelling of a `SandboxState`, whatever the SDK hands back.
+
+    The enum is a `str` subclass in the real SDK and a plain string in the fake,
+    and `str(SandboxState.STARTED)` can render as `SandboxState.STARTED` on some
+    Python versions. `.value` first, then the tail after the last dot.
+    """
+    raw = getattr(state, "value", state)
+    text = str(raw or "").strip()
+    return text.rsplit(".", 1)[-1].lower()
+
+
+def repobox_state(state) -> str:
+    return REPOBOX_STATES.get(state_token(state), "creating")
+
+
+def build_client():
+    """Construct `Daytona` with an explicit config.
+
+    `DaytonaEnvReader` parses `.env` and `.env.local` from the **current working
+    directory** (`daytona/_utils/env.py:12-33`), and this sidecar runs with a
+    developer's worktree as cwd. A stray `.env` there could silently redirect
+    which Daytona account repobox launches into, so every field is passed
+    explicitly and the key is read from the process environment only. This is a
+    security requirement, not a style one.
+    """
+    try:
+        from daytona import Daytona, DaytonaConfig
+    except ImportError as exc:
+        fail(f"daytona sdk unavailable: {exc}", kind="sdk_unavailable")
+    api_key = os.environ.get("DAYTONA_API_KEY", "").strip()
+    if not api_key:
+        fail(
+            "DAYTONA_API_KEY is not set in the environment that runs repobox; "
+            "it is never read from a .env file and never injected into a sandbox",
+            kind="api_key_missing",
+        )
+    return Daytona(
+        DaytonaConfig(
+            api_key=api_key,
+            api_url=os.environ.get("DAYTONA_API_URL") or None,
+            target=os.environ.get("DAYTONA_TARGET") or None,
+            organization_id=os.environ.get("DAYTONA_ORGANIZATION_ID") or None,
+            # `DaytonaConfig:65-67` recommends no cap when many concurrent
+            # long-lived `process.exec` calls are in flight.
+            connection_pool_maxsize=None,
+        )
+    )
+
+
+def get_sandbox(daytona, sandbox_id: str):
+    """One lookup, with 404 classified as absence and nothing else."""
+    try:
+        return daytona.get(sandbox_id)
+    except BaseException as exc:  # noqa: BLE001 - classified, then re-reported
+        if looks_absent(exc):
+            return None
+        fail(f"sandbox lookup failed: {type(exc).__name__}: {exc}")
+    return None
+
+
+def require_sandbox_id(request: dict) -> str:
+    sandbox_id = request.get("sandbox_id")
+    if not isinstance(sandbox_id, str) or not sandbox_id.strip():
+        fail("this verb requires a non-empty sandbox_id")
+    return sandbox_id.strip()
+
+
+def https_without_query(url: str) -> str:
+    cleaned = str(url or "").split("?", 1)[0].split("#", 1)[0].strip()
+    return cleaned if cleaned.startswith("https://") else ""
+
+
+def standard_hostnames(sandbox, ports) -> dict:
+    """`{port: https url}` read from `get_preview_link`, never composed.
+
+    The measured format is `{port}-{sandboxId}.<proxy-domain>` and it is stable
+    across stop/start because the sandbox id is invariant — but the proxy domain
+    is the control plane's to choose, so it is read rather than assembled. The
+    **token** that link also carries is deliberately dropped here: it rotates on
+    every stop/start, so a persisted copy is a stale credential by the next
+    resume.
+    """
+    hosts: dict[str, str] = {}
+    for port in ports:
+        try:
+            link = sandbox.get_preview_link(int(port))
+        except BaseException as exc:  # noqa: BLE001 - a missing preview is not a death
+            fail(f"preview link for port {port} failed: {type(exc).__name__}: {exc}")
+        url = https_without_query(getattr(link, "url", ""))
+        if not url:
+            fail(f"preview link for port {port} is not https without a query")
+        hosts[str(port)] = url
+    return hosts
+
+
+def supervisor_axis(sandbox, session_id, command_id) -> dict:
+    """`not_started` / `running` / `exited` / `unknown` for the boot session.
+
+    The sandbox being `started` says nothing about whether the stack inside it
+    is alive: nginx is `exec`'d last by the supervisor, so a failure at any
+    earlier step leaves `:8080` answering 502 forever while the control plane
+    reports a perfectly healthy sandbox.
+
+    An unreadable exit code is `unknown`, never `exited`. Reporting a failure to
+    read as a clean exit is how PR7's readiness gate would abandon a healthy
+    boot.
+    """
+    if not session_id or not command_id:
+        return {"status": "not_started", "exit_code": None}
+    try:
+        command = sandbox.process.get_session_command(str(session_id), str(command_id))
+    except BaseException as exc:  # noqa: BLE001 - a failed read is not a verdict
+        return {"status": "unknown", "exit_code": None, "reason": type(exc).__name__}
+    if not hasattr(command, "exit_code"):
+        return {"status": "unknown", "exit_code": None}
+    exit_code = command.exit_code
+    if exit_code is None:
+        return {"status": "running", "exit_code": None}
+    try:
+        return {"status": "exited", "exit_code": int(exit_code)}
+    except (TypeError, ValueError):
+        return {"status": "unknown", "exit_code": None}
+
+
+def read_request() -> dict:
+    raw = sys.stdin.read()
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        fail(f"invalid sidecar request: {exc}")
+    return {}
+
+
+def result(data: dict) -> None:
+    emit({"ok": True, "event": "result", "data": data})
+
+
+def verb_reserve(request: dict) -> None:
+    """Compose the label set `create` stamps and a later launch finds by. No network.
+
+    `launch_id` is in the set because it is the only label that identifies ONE
+    launch. The other three are shared by every sandbox this host ever made for
+    this workspace and environment, so a recovery keyed on them would match a
+    live sandbox belonging to a different launch — and the thing `recover` is
+    reached for is deciding whether to adopt a sandbox id into a record.
+    """
+    result(
+        {
+            "reserved": True,
+            "labels": {
+                "purpose": "repobox-hosted",
+                "workspace_id": str(request.get("workspace_id") or ""),
+                "environment": str(request.get("environment") or ""),
+                "host_id": str(request.get("host_id") or ""),
+                "launch_id": str(request.get("launch_id") or ""),
+            },
+        }
+    )
+
+
+def verb_create(daytona, request: dict) -> None:
+    from daytona import CreateSandboxFromSnapshotParams
+
+    snapshot = str(request.get("snapshot") or "").strip()
+    if not snapshot:
+        fail("create requires a snapshot name")
+    intervals = request.get("intervals") or {}
+    # No defaults here on purpose. The four interval values live in
+    # `lifecycle.rs` and reach this script only through the request: a default
+    # spelled here would be a second source of truth for whether a sandbox
+    # auto-deletes, and the one that won would be the one nobody read.
+    missing = [
+        name
+        for name in (
+            "ttl_minutes",
+            "auto_stop_interval",
+            "auto_archive_interval",
+            "auto_delete_interval",
+        )
+        if name not in intervals
+    ]
+    if missing:
+        fail(f"create requires every lifecycle interval; missing {', '.join(missing)}")
+    env_vars = load_secret_dict()
+    for name in env_vars:
+        # Belt and braces over `accepted_from_dict`: the deny list is the one
+        # rule whose failure hands a sandbox the credential that can delete it.
+        if name.startswith("DAYTONA_"):
+            fail(f"refusing to inject the control-plane name {name} into a sandbox")
+    try:
+        sandbox = daytona.create(
+            CreateSandboxFromSnapshotParams(
+                snapshot=snapshot,
+                labels=request.get("labels") or {},
+                env_vars=env_vars,
+                # §7.1, all four confirmed live. `Resources` is NOT passed: on
+                # the from-snapshot path it is silently ignored
+                # (`daytona/_sync/daytona.py:558-570`), so every sandbox would
+                # come up at the account default with nothing saying so. Shape
+                # belongs to the snapshot (PR10). `os_user` is omitted because
+                # the certified supervisor needs root, and `auto_pause_interval`
+                # is never set because pause is unreachable for container
+                # sandboxes.
+                ttl_minutes=int(intervals["ttl_minutes"]),
+                auto_stop_interval=int(intervals["auto_stop_interval"]),
+                auto_archive_interval=int(intervals["auto_archive_interval"]),
+                auto_delete_interval=int(intervals["auto_delete_interval"]),
+                ephemeral=bool(request.get("ephemeral", False)),
+                public=bool(request.get("public", False)),
+            ),
+            timeout=int(request.get("timeout_s") or 0),
+        )
+    except BaseException as exc:  # noqa: BLE001 - a refused create is a normal failure
+        fail(f"create failed: {type(exc).__name__}: {exc}", kind="create_failed")
+    ports = request.get("ports") or [8080, 9000]
+    result(
+        {
+            "sandbox_id": str(sandbox.id),
+            "sandbox_name": str(getattr(sandbox, "name", "") or sandbox.id),
+            "state": state_token(sandbox.state),
+            "repobox_state": repobox_state(sandbox.state),
+            "preview_hosts": standard_hostnames(sandbox, ports),
+            "ports": [int(port) for port in ports],
+            "public": bool(request.get("public", False)),
+            "env_var_names": sorted(env_vars),
+        }
+    )
+
+
+def verb_start(daytona, request: dict) -> None:
+    sandbox_id = require_sandbox_id(request)
+    sandbox = get_sandbox(daytona, sandbox_id)
+    if sandbox is None:
+        fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+    resumed = repobox_state(sandbox.state) != "running"
+    if resumed:
+        try:
+            sandbox.start(timeout=int(request.get("timeout_s") or 0))
+        except BaseException as exc:  # noqa: BLE001
+            if looks_absent(exc):
+                fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+            fail(f"start failed: {type(exc).__name__}: {exc}")
+        sandbox.refresh_data()
+    ports = request.get("ports") or [8080, 9000]
+    result(
+        {
+            "sandbox_id": sandbox_id,
+            "state": state_token(sandbox.state),
+            "repobox_state": repobox_state(sandbox.state),
+            "resumed": resumed,
+            # Re-read rather than trusted from the record: the hostname is
+            # stable by construction, and proving that on every resume costs one
+            # call and catches a control plane that changed its mind.
+            "preview_hosts": standard_hostnames(sandbox, ports),
+        }
+    )
+
+
+def verb_stop(daytona, request: dict) -> None:
+    sandbox_id = require_sandbox_id(request)
+    sandbox = get_sandbox(daytona, sandbox_id)
+    if sandbox is None:
+        fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+    if repobox_state(sandbox.state) in ("stopped", "archived"):
+        result(
+            {
+                "sandbox_id": sandbox_id,
+                "state": state_token(sandbox.state),
+                "already_stopped": True,
+            }
+        )
+        return
+    try:
+        sandbox.stop(timeout=int(request.get("timeout_s") or 0))
+    except BaseException as exc:  # noqa: BLE001
+        if looks_absent(exc):
+            fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+        fail(f"stop failed: {type(exc).__name__}: {exc}")
+    sandbox.refresh_data()
+    result(
+        {
+            "sandbox_id": sandbox_id,
+            "state": state_token(sandbox.state),
+            "already_stopped": False,
+        }
+    )
+
+
+def verb_delete(daytona, request: dict) -> None:
+    """Delete, and report only what was observed.
+
+    `delete()` defaults to `wait=False`: the request is accepted and the call
+    returns. The reaper uses that for speed and must then **not** assert the
+    sandbox is gone — it records `delete_requested` and lets the next pass
+    observe the 404. Asserting absence from an accepted delete is the
+    "failed to look is not an observed absence" inversion in reverse.
+    """
+    sandbox_id = require_sandbox_id(request)
+    wait = bool(request.get("wait", False))
+    sandbox = get_sandbox(daytona, sandbox_id)
+    if sandbox is None:
+        result(
+            {
+                "sandbox_id": sandbox_id,
+                "delete_requested": False,
+                "observed_absent": True,
+                "already_gone": True,
+            }
+        )
+        return
+    try:
+        sandbox.delete(timeout=int(request.get("timeout_s") or 0), wait=wait)
+    except BaseException as exc:  # noqa: BLE001
+        if not looks_absent(exc):
+            fail(f"delete failed: {type(exc).__name__}: {exc}")
+        result(
+            {
+                "sandbox_id": sandbox_id,
+                "delete_requested": False,
+                "observed_absent": True,
+                "already_gone": True,
+            }
+        )
+        return
+    result(
+        {
+            "sandbox_id": sandbox_id,
+            "delete_requested": True,
+            # Only a bounded `wait=True` call has watched the sandbox leave.
+            "observed_absent": wait,
+            "already_gone": False,
+        }
+    )
+
+
+def verb_recover(daytona, request: dict) -> None:
+    """Find the sandbox an ambiguous `create` may have made, by its launch label.
+
+    The gap this closes: `create` can fail after the control plane has already
+    made the sandbox — a timeout, a dropped response, a sidecar killed between
+    the call and the answer. The launcher keeps the reservation record for that
+    case, but a reservation carries no `sandbox_id`, so the handle it keeps
+    cannot reach the sandbox. With `auto_delete_interval` disabled, that sandbox
+    is retained and billing and findable only in the dashboard.
+
+    Two rules, both of them the same rule the delete verb obeys.
+
+    **The listing is drained inside the `try`.** `Daytona.list()` is a
+    generator: iterating it outside the guard turns a mid-iteration 502 into
+    "the launch_id was not present", which is a failure to look wearing the
+    costume of an observed absence. A raise anywhere in the walk reports
+    `looked: false` and finds nothing.
+
+    **`found: false` never means "no sandbox exists" unless `looked` is true.**
+    The launcher may only adopt an id from a `found` answer, and may never
+    conclude anything at all from a `looked: false` one.
+    """
+    launch_id = str(request.get("launch_id") or "").strip()
+    if not launch_id:
+        fail("recover requires the launch_id its reservation was labelled with")
+    try:
+        candidates = [
+            sandbox
+            for sandbox in daytona.list()
+            if str(getattr(sandbox, "labels", {}).get("launch_id", "")) == launch_id
+        ]
+    except BaseException as exc:  # noqa: BLE001 - a failure to look is an answer
+        result(
+            {
+                "looked": False,
+                "found": False,
+                "launch_id": launch_id,
+                "note": f"the sandbox listing could not be read: {type(exc).__name__}",
+            }
+        )
+        return
+    if not candidates:
+        result({"looked": True, "found": False, "launch_id": launch_id})
+        return
+    # One launch labels one sandbox. More than one means something outside
+    # repobox reused the label, and adopting an arbitrary member of that set
+    # into a record would point `stack down --delete` at a sandbox this launch
+    # did not make. Report the ambiguity instead of resolving it.
+    if len(candidates) > 1:
+        result(
+            {
+                "looked": True,
+                "found": False,
+                "launch_id": launch_id,
+                "note": f"{len(candidates)} sandboxes carry this launch label; none adopted",
+            }
+        )
+        return
+    sandbox = candidates[0]
+    result(
+        {
+            "looked": True,
+            "found": True,
+            "launch_id": launch_id,
+            "sandbox_id": str(sandbox.id),
+            "sandbox_name": str(getattr(sandbox, "name", "") or sandbox.id),
+            "state": state_token(sandbox.state),
+            "repobox_state": repobox_state(sandbox.state),
+        }
+    )
+
+
+def verb_poll(daytona, request: dict) -> None:
+    sandbox_id = require_sandbox_id(request)
+    sandbox = get_sandbox(daytona, sandbox_id)
+    if sandbox is None:
+        fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+    try:
+        # Deliberately `refresh_data()` and not `refresh_activity()`: an SDK
+        # poll does not count as activity, and a keepalive that happened as a
+        # side effect of a status read would silently depend on whether anyone
+        # ran one. The keepalive is the `activity` verb.
+        sandbox.refresh_data()
+    except BaseException as exc:  # noqa: BLE001 - an unreadable poll is not a death
+        if looks_absent(exc):
+            fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+        fail(f"poll failed: {type(exc).__name__}: {exc}")
+    result(
+        {
+            "sandbox_id": sandbox_id,
+            "state": state_token(sandbox.state),
+            "repobox_state": repobox_state(sandbox.state),
+            "error_reason": getattr(sandbox, "error_reason", None),
+            "recoverable": getattr(sandbox, "recoverable", None),
+            "supervisor": supervisor_axis(
+                sandbox, request.get("session_id"), request.get("command_id")
+            ),
+        }
+    )
+
+
+def verb_snapshot_resolve(daytona, request: dict) -> None:
+    """Resolve a snapshot by exact name, or by the greatest name under a prefix.
+
+    `snapshot.list()` is a generator, so the drain happens inside the `try`: a
+    listing that raises on its third page is a failure to look, and reporting it
+    as "no such snapshot" would send an agent to rebuild a snapshot that exists.
+    """
+    name = str(request.get("name") or "").strip()
+    if not name:
+        fail("snapshot_resolve requires a name")
+    exact = bool(request.get("exact", True))
+    try:
+        listing = daytona.snapshot.list()
+        snapshots = list(getattr(listing, "items", listing))
+    except BaseException as exc:  # noqa: BLE001 - a failed listing classifies nothing
+        fail(f"snapshot listing failed: {type(exc).__name__}: {exc}")
+    matches = [
+        snapshot
+        for snapshot in snapshots
+        if (str(getattr(snapshot, "name", "")) == name)
+        or (not exact and str(getattr(snapshot, "name", "")).startswith(f"{name}-"))
+    ]
+    if not matches:
+        result({"name": name, "found": False, "state": None, "id": None})
+        return
+    # Lexicographically greatest, which for the `-YYYYMMDD[-n]` tag convention
+    # is the newest. Stated as the rule it is rather than as a date parse: a tag
+    # that does not sort is a tag this cannot pick, and inventing a parse for
+    # one would make the answer depend on a format nothing enforces.
+    chosen = max(matches, key=lambda snapshot: str(getattr(snapshot, "name", "")))
+    result(
+        {
+            "name": str(getattr(chosen, "name", "")),
+            "found": True,
+            "state": state_token(getattr(chosen, "state", "")),
+            "id": str(getattr(chosen, "id", "") or ""),
+        }
+    )
+
+
+def verb_activity(daytona, request: dict) -> None:
+    """Bump the sandbox's last-activity clock.
+
+    Its own verb on purpose. `refresh_activity()` is the documented keepalive
+    for a stack that is all background processes, and the accounting is
+    asymmetric: preview traffic and toolbox calls count as activity, plain SDK
+    control-plane calls do **not**. A keepalive folded into `poll` would
+    silently depend on whether a status read happened to run.
+    """
+    sandbox_id = require_sandbox_id(request)
+    sandbox = get_sandbox(daytona, sandbox_id)
+    if sandbox is None:
+        fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+    try:
+        sandbox.refresh_activity()
+    except BaseException as exc:  # noqa: BLE001
+        if looks_absent(exc):
+            fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+        fail(f"refresh_activity failed: {type(exc).__name__}: {exc}")
+    result({"sandbox_id": sandbox_id, "refreshed": True})
+
+
+def resolve_organization_id(daytona) -> tuple:
+    """(org id, source, note) under API-key auth.
+
+    Measured: with an API key the SDK does not set `X-Daytona-Organization-ID`,
+    and `list_organizations`, `get_organization` and `get_authenticated_user`
+    all return 401. The one path that works is `get_current_api_key()` — and
+    the id arrives in `additional_properties["organizationId"]`, because the
+    generated `ApiKeyList` model has no `organization_id` field and reading the
+    snake_case attribute silently yields `None`.
+    """
+    from_env = os.environ.get("DAYTONA_ORGANIZATION_ID", "").strip()
+    if from_env:
+        return from_env, "DAYTONA_ORGANIZATION_ID", None
+    try:
+        from daytona_api_client import ApiKeysApi
+
+        current = ApiKeysApi(daytona._api_client).get_current_api_key()
+    except BaseException as exc:  # noqa: BLE001 - any failure is "could not look"
+        return None, "unresolved", f"{type(exc).__name__}: {exc}"
+    org_id = (getattr(current, "additional_properties", None) or {}).get(
+        "organizationId"
+    ) or getattr(current, "organization_id", None)
+    if org_id:
+        return str(org_id), "get_current_api_key", None
+    return None, "unresolved", "get_current_api_key carried no organization id"
+
+
+def verb_quota(daytona, request: dict) -> None:
+    """The raw region usage. The arithmetic and the refusal live in Rust.
+
+    An unresolvable org id reports `regions: []` with a note and does **not**
+    fail: an unreadable quota is a failure to look, and the rule that governs
+    absence governs it too.
+    """
+    org_id, source, note = resolve_organization_id(daytona)
+    if org_id is None:
+        result({"regions": [], "org_id": None, "org_id_source": source, "note": note})
+        return
+    try:
+        from daytona_api_client import OrganizationsApi
+
+        overview = OrganizationsApi(daytona._api_client).get_organization_usage_overview(
+            org_id
+        )
+    except BaseException as exc:  # noqa: BLE001
+        result(
+            {
+                "regions": [],
+                "org_id": org_id,
+                "org_id_source": source,
+                "note": f"usage overview unreadable: {type(exc).__name__}: {exc}",
+            }
+        )
+        return
+    fields = (
+        "region_id",
+        "sandbox_class",
+        "total_cpu_quota",
+        "current_cpu_usage",
+        "total_memory_quota",
+        "current_memory_usage",
+        "total_disk_quota",
+        "current_disk_usage",
+        "max_cpu_per_sandbox",
+        "max_memory_per_sandbox",
+        "max_disk_per_sandbox",
+        "max_disk_per_non_ephemeral_sandbox",
+    )
+    regions = []
+    for region in getattr(overview, "region_usage", None) or []:
+        # Copied straight through, `None` included. A null cap means "not
+        # reported" and the caller compares it against the documented ceiling;
+        # dropping the key here would make "not reported" indistinguishable
+        # from "unlimited", which is the exact reading that let a 20 GiB build
+        # reach the control plane and come back 400.
+        row = {}
+        for name in fields:
+            value = getattr(region, name, None)
+            row[name] = str(value) if name in ("region_id", "sandbox_class") and value else value
+        regions.append(row)
+    result(
+        {
+            "regions": regions,
+            "org_id": org_id,
+            "org_id_source": source,
+            "note": None,
+        }
+    )
+
+
+VERBS = {
+    "reserve": None,
+    "create": verb_create,
+    "start": verb_start,
+    "stop": verb_stop,
+    "delete": verb_delete,
+    "poll": verb_poll,
+    "recover": verb_recover,
+    "snapshot_resolve": verb_snapshot_resolve,
+    "activity": verb_activity,
+    "quota": verb_quota,
+}
+
+
+def main() -> None:
+    if len(sys.argv) < 2:
+        fail("sidecar verb required")
+    verb = sys.argv[1]
+    if verb not in VERBS:
+        fail(f"unsupported sidecar verb: {verb}")
+    request = read_request()
+    if verb == "reserve":
+        # No network: `reserve` only composes the label set, so it must answer
+        # on a host with no credential at all.
+        verb_reserve(request)
+        return
+    VERBS[verb](build_client(), request)
+
+
+if __name__ == "__main__":
+    # Every uncaught exception becomes a structured failure line plus a full
+    # traceback on stderr. Without this, a real Daytona failure reaches the
+    # launcher as "no JSON on stdout", which it reads as a missing toolchain and
+    # answers with an "install uv" remedy for an expired token.
+    try:
+        main()
+    except SystemExit:
+        sys.stdout.flush()
+        os._exit(1)
+    except BaseException as exc:  # noqa: BLE001 - report, then exit
+        import traceback
+
+        traceback.print_exc()
+        emit(
+            {
+                "ok": False,
+                "error": f"{sys.argv[1] if len(sys.argv) > 1 else 'sidecar'} failed: "
+                f"{type(exc).__name__}: {exc}",
+                "kind": "sidecar_failed",
+            }
+        )
+        sys.stdout.flush()
+        os._exit(1)
+    # `Daytona()` has no `close()` and its event dispatcher runs on a
+    # non-daemon thread, so returning from `main()` can hang the process after
+    # the answer is already written. Flush, then leave.
+    sys.stdout.flush()
+    os._exit(0)

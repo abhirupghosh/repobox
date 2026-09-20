@@ -46,7 +46,10 @@ pub enum StackErrorCode {
     ImageDigestUnresolved,
     ImageRegistryUnauthenticated,
     ImageBuildArgMismatch,
+    DaytonaApiKeyMissing,
     HostedRuntimeRequired,
+    HostedRuntimeUnknown,
+    HostedRuntimeConflict,
     HostedRuntimeMixedWithBindings,
     HostedRuntimeNameCollidesWithBinding,
     HostedShareUnsupported,
@@ -57,9 +60,13 @@ pub enum StackErrorCode {
     HostedSecretNotAllowlisted,
     HostedNpmrcLiteralCredential,
     HostedStartScriptMissing,
+    HostedSnapshotMissing,
+    HostedSnapshotInactive,
+    HostedQuotaExhausted,
     HostedNotReadyTimeout,
     HostedSandboxExited,
     HostedSandboxAbsent,
+    HostedSandboxStopped,
     HostedLogSourceUnknown,
     HostedLogUnavailable,
     HostedOperationUnsupported,
@@ -117,7 +124,10 @@ impl StackErrorCode {
         Self::ImageDigestUnresolved,
         Self::ImageRegistryUnauthenticated,
         Self::ImageBuildArgMismatch,
+        Self::DaytonaApiKeyMissing,
         Self::HostedRuntimeRequired,
+        Self::HostedRuntimeUnknown,
+        Self::HostedRuntimeConflict,
         Self::HostedRuntimeMixedWithBindings,
         Self::HostedRuntimeNameCollidesWithBinding,
         Self::HostedShareUnsupported,
@@ -128,9 +138,13 @@ impl StackErrorCode {
         Self::HostedSecretNotAllowlisted,
         Self::HostedNpmrcLiteralCredential,
         Self::HostedStartScriptMissing,
+        Self::HostedSnapshotMissing,
+        Self::HostedSnapshotInactive,
+        Self::HostedQuotaExhausted,
         Self::HostedNotReadyTimeout,
         Self::HostedSandboxExited,
         Self::HostedSandboxAbsent,
+        Self::HostedSandboxStopped,
         Self::HostedLogSourceUnknown,
         Self::HostedLogUnavailable,
         Self::HostedOperationUnsupported,
@@ -188,7 +202,10 @@ impl StackErrorCode {
             Self::ImageDigestUnresolved => "image_digest_unresolved",
             Self::ImageRegistryUnauthenticated => "image_registry_unauthenticated",
             Self::ImageBuildArgMismatch => "image_build_arg_mismatch",
+            Self::DaytonaApiKeyMissing => "daytona_api_key_missing",
             Self::HostedRuntimeRequired => "hosted_runtime_required",
+            Self::HostedRuntimeUnknown => "hosted_runtime_unknown",
+            Self::HostedRuntimeConflict => "hosted_runtime_conflict",
             Self::HostedRuntimeMixedWithBindings => "hosted_runtime_mixed_with_bindings",
             Self::HostedRuntimeNameCollidesWithBinding => {
                 "hosted_runtime_name_collides_with_binding"
@@ -201,6 +218,10 @@ impl StackErrorCode {
             Self::HostedSecretNotAllowlisted => "hosted_secret_not_allowlisted",
             Self::HostedNpmrcLiteralCredential => "hosted_npmrc_literal_credential",
             Self::HostedStartScriptMissing => "hosted_start_script_missing",
+            Self::HostedSnapshotMissing => "hosted_snapshot_missing",
+            Self::HostedSnapshotInactive => "hosted_snapshot_inactive",
+            Self::HostedQuotaExhausted => "hosted_quota_exhausted",
+            Self::HostedSandboxStopped => "hosted_sandbox_stopped",
             Self::HostedNotReadyTimeout => "hosted_not_ready_timeout",
             Self::HostedSandboxExited => "hosted_sandbox_exited",
             Self::HostedSandboxAbsent => "hosted_sandbox_absent",
@@ -243,6 +264,8 @@ impl StackErrorCode {
             | Self::ImageModeIllegalForState
             | Self::ImageBuildArgMismatch
             | Self::HostedRuntimeRequired
+            | Self::HostedRuntimeUnknown
+            | Self::HostedRuntimeConflict
             | Self::HostedRuntimeMixedWithBindings
             | Self::HostedRuntimeNameCollidesWithBinding
             | Self::HostedShareUnsupported
@@ -253,6 +276,10 @@ impl StackErrorCode {
             | Self::HostedSecretNotAllowlisted
             | Self::HostedNpmrcLiteralCredential
             | Self::HostedStartScriptMissing
+            | Self::DaytonaApiKeyMissing
+            | Self::HostedSnapshotMissing
+            | Self::HostedSnapshotInactive
+            | Self::HostedQuotaExhausted
             | Self::HostedTerminateUnproven
             | Self::HostedRestartUnsupported
             | Self::HostedBranchUnsupported
@@ -283,6 +310,7 @@ impl StackErrorCode {
             | Self::HostedNotReadyTimeout
             | Self::HostedSandboxExited
             | Self::HostedSandboxAbsent
+            | Self::HostedSandboxStopped
             | Self::HostedLogUnavailable
             | Self::LocalStateNotReady => ErrorKind::Runtime,
             Self::SecretSourceUnauthorized | Self::ImageRegistryUnauthenticated => {
@@ -415,14 +443,23 @@ impl StackErrorCode {
             Self::ImageBuildArgMismatch => {
                 "Rebuild and republish the image with the current build arguments, or select a digest whose baked `Config.Env` / `org.repobox.build_arg.*` values match."
             }
+            Self::DaytonaApiKeyMissing => {
+                "Export `DAYTONA_API_KEY` in the environment that runs repobox (it is never injected into the sandbox and is never read from a `.env` file), then retry `repobox stack up --runtime daytona`."
+            }
             Self::HostedRuntimeRequired => {
-                "Pass `--hosted modal` to select the whole-stack Modal runtime, or drop `--hosted BINDING` until railway hosted bindings ship."
+                "Pass `--runtime modal` to select the whole-stack Modal runtime, or drop `--hosted BINDING` until railway hosted bindings ship."
+            }
+            Self::HostedRuntimeUnknown => {
+                "Upgrade repobox to a build that drives the provider named in this message; the sandbox may still exist and bill, so remove it in that provider's dashboard if no upgrade is available."
+            }
+            Self::HostedRuntimeConflict => {
+                "Name one runtime: use `--runtime daytona` or `--runtime modal`, and drop the other selector."
             }
             Self::HostedRuntimeMixedWithBindings => {
-                "Use `--hosted modal` alone; leftover `--hosted BINDING` cannot share a Modal sandbox."
+                "Use `--runtime modal` alone; leftover `--hosted BINDING` cannot share one whole-stack sandbox."
             }
             Self::HostedRuntimeNameCollidesWithBinding => {
-                "Rename the workspace binding named `modal`, or drop `--hosted modal`."
+                "Rename the workspace binding this message names, or drop the `--runtime` selector of that name."
             }
             Self::HostedShareUnsupported => {
                 "Drop `--share`; Modal already publishes encrypted tunnels."
@@ -448,6 +485,18 @@ impl StackErrorCode {
             Self::HostedStartScriptMissing => {
                 "Add `scripts/modal_neura_start.sh` to the checkout (platform artifact), then retry `repobox stack up --hosted modal`."
             }
+            Self::HostedSnapshotMissing => {
+                "Run `repobox stack status --json` to see the snapshot this workspace resolves to, build it with the Daytona snapshot tooling, then retry the launch."
+            }
+            Self::HostedSnapshotInactive => {
+                "Re-activate the snapshot this message names in the Daytona dashboard and retry the launch; the snapshot's contents are intact and do not need rebuilding."
+            }
+            Self::HostedQuotaExhausted => {
+                "Run `repobox stack down --delete` on a workspace you are finished with to free the CPU, memory, or disk this message names, or ask Daytona support to raise the per-sandbox cap it names, then retry."
+            }
+            Self::HostedSandboxStopped => {
+                "Run `repobox stack up --runtime daytona` to resume the stopped sandbox this workspace recorded, or `repobox stack down --delete` to remove it; a stopped sandbox still costs disk."
+            }
             Self::HostedSidecarFailed => {
                 "Read the redacted sidecar stderr in the message, fix the reported Modal failure, then retry `repobox stack up --hosted modal`; run `repobox stack down --force` first if a hosted record was left behind."
             }
@@ -464,10 +513,10 @@ impl StackErrorCode {
                 "Re-run with `--local postgres` for in-sandbox Postgres; `--branch postgres` under `--hosted modal` needs host Xata provisioning that is not wired yet."
             }
             Self::HostedStackActive => {
-                "Run `repobox stack down` to terminate the hosted Modal sandbox recorded for this environment before starting a local stack for it, adding `--force` if the teardown cannot prove the sandbox is gone."
+                "Run `repobox stack down` to terminate the hosted sandbox recorded for this environment before starting another stack for it, adding `--force` if the teardown cannot prove the sandbox is gone."
             }
             Self::LocalStackActive => {
-                "Run `repobox stack down` to stop the local stack for this environment before launching a hosted Modal sandbox for it."
+                "Run `repobox stack down` to stop the local stack for this environment before launching a hosted sandbox for it."
             }
             Self::HostedNotReadyTimeout => {
                 "Read `repobox stack logs --json` for the sandbox supervisor log, re-probe with `repobox stack status --json`, whose `liveness` says whether the sandbox is still running, then run `repobox stack down` to terminate the sandbox this launch left recorded."

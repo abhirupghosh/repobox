@@ -100,6 +100,34 @@ impl Output {
         }
     }
 
+    /// A structured diagnostic on **stderr**.
+    ///
+    /// Warnings and deprecation notices are diagnostics, and the agent
+    /// contract puts diagnostics on stderr: stdout carries the command's one
+    /// envelope, so a notice written there would either corrupt a one-shot
+    /// `--dry-run` payload or be mistaken for a stream event of the operation.
+    /// JSON mode gets the same `{schema_version, event, data}` shape a stream
+    /// event has, minus the sequence, which belongs to stdout's ordering;
+    /// human mode gets `line`. Failing to write a notice never fails a command.
+    pub fn diagnostic<T: Serialize>(&self, event: &str, value: &T, line: &str) {
+        if self.json {
+            let Ok(data) = serde_json::to_value(value) else {
+                return;
+            };
+            let envelope = serde_json::json!({
+                "schema_version": 1,
+                "timestamp": Utc::now(),
+                "event": event,
+                "data": data,
+            });
+            let mut stderr = io::stderr().lock();
+            let _ = serde_json::to_writer(&mut stderr, &envelope);
+            let _ = writeln!(stderr);
+        } else {
+            let _ = writeln!(io::stderr(), "{}", self.accent(line));
+        }
+    }
+
     pub fn stream<T: Serialize>(&self, event: &str, value: &T) -> Result<()> {
         if self.json {
             let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;

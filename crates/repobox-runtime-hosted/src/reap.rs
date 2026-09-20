@@ -27,10 +27,68 @@ use chrono::{DateTime, Duration, Utc};
 use repobox_core::paths::RepoboxPaths;
 use serde::Serialize;
 
-use crate::allowlist::sweep_orphaned_hosted_secret_files;
 use crate::lock::{CheckoutLock, CheckoutLockRef};
 use crate::record::{delete_hosted_record, walk_hosted_records};
-use crate::terminate_recorded;
+use crate::secrets::sweep_orphaned_hosted_secret_files;
+
+/// What a proven terminate established.
+pub struct TerminateProof {
+    /// The id the provider proved. For an unproven reservation this is the id
+    /// its recorded *name* resolved to, which is the only moment that id is
+    /// ever observed — the record never held one.
+    pub sandbox_id: String,
+    /// The id was proven and there was nothing behind it to terminate.
+    pub already_gone: bool,
+}
+
+/// Why a recorded terminate could not be proven.
+///
+/// The code travels with the reason because the two say different things. A
+/// `hosted_sidecar_failed` means the sidecar ran, reached the control plane,
+/// and it answered — including "the recovery ladder found nothing". A
+/// `hosted_sdk_unavailable` or `hosted_sidecar_timeout` means the call never
+/// got that far, so it is evidence about this machine and none at all about a
+/// sandbox. A caller deciding whether to delete a record has to be able to tell
+/// those apart; a flattened string cannot.
+pub struct TerminateFailure {
+    /// The stable error code the sidecar layer raised.
+    pub code: String,
+    /// Bounded, already-redacted reason.
+    pub reason: String,
+}
+
+impl TerminateFailure {
+    /// Whether this failure is positive evidence that the sandbox is **gone**,
+    /// as opposed to evidence that its fate could not be determined.
+    ///
+    /// Only one shape earns it: the sidecar's recovery ladder ran, the
+    /// provider returned a readable inventory that did not contain the recorded
+    /// name, and the by-name lookup agreed. Every other failure — an unreadable
+    /// listing, a lookup that errored, a terminate that errored, a sidecar that
+    /// died — leaves the question open, and an open question is not an answer
+    /// of "absent".
+    ///
+    /// This is the same principle the Wave-1 orphaned-bundle sweep encodes: a
+    /// directory it cannot enumerate is classified as *nothing to reap*, never
+    /// as *nothing there*. Reading an unreadable inventory as absence is how a
+    /// backstop against orphans becomes a source of them.
+    pub fn proves_absence(&self) -> bool {
+        self.code == "hosted_sandbox_absent"
+    }
+}
+
+/// The provider's answer to "kill this recorded sandbox and prove it".
+///
+/// The reap owns the billing-safety policy — what counts as proof, what is
+/// kept, what the `--older-than` floor means — and the provider owns only this
+/// one question, so a second runtime cannot arrive with a second policy.
+#[async_trait::async_trait]
+pub trait TerminateRecorded: Sync {
+    async fn terminate(
+        &self,
+        request: &serde_json::Value,
+    ) -> std::result::Result<TerminateProof, TerminateFailure>;
+}
 
 /// Why a hosted record was or was not selected for reaping.
 ///
@@ -172,10 +230,11 @@ impl HostedReapReport {
 /// of its own `expires_at` without sleeping.
 pub fn plan_hosted_reap(
     paths: &RepoboxPaths,
+    provider: &str,
     older_than: Duration,
     now: DateTime<Utc>,
 ) -> HostedReapReport {
-    let Some(files) = walk_hosted_records(paths) else {
+    let Some(files) = walk_hosted_records(paths, provider) else {
         return HostedReapReport {
             planned: None,
             reaped: None,
@@ -250,9 +309,10 @@ pub struct HostedSandboxRow {
 /// not a machine with no sandboxes on it.
 pub fn list_hosted_sandboxes(
     paths: &RepoboxPaths,
+    provider: &str,
     now: DateTime<Utc>,
 ) -> Option<Vec<HostedSandboxRow>> {
-    let mut rows = walk_hosted_records(paths)?
+    let mut rows = walk_hosted_records(paths, provider)?
         .into_iter()
         // `state` is read off the expiry the classification resolved, never off
         // the floor branch it took. A listing applies no floor, and the floor
@@ -311,8 +371,10 @@ pub trait HostedReapObserver {
 /// a structural property rather than a promise each branch has to keep.
 pub async fn reap_hosted_records(
     paths: &RepoboxPaths,
+    provider: &str,
     mut report: HostedReapReport,
     observer: &mut dyn HostedReapObserver,
+    terminator: &dyn TerminateRecorded,
 ) -> HostedReapReport {
     let mut reaped = Vec::new();
     let mut notes = Vec::new();
@@ -323,7 +385,7 @@ pub async fn reap_hosted_records(
             unexamined = selected - position;
             break;
         }
-        let outcome = reap_one(paths, plan).await;
+        let outcome = reap_one(paths, plan, terminator).await;
         if let Some(reason) = &outcome.unproven {
             let kept = if outcome.record_deleted {
                 ""
@@ -351,14 +413,18 @@ pub async fn reap_hosted_records(
     // After the deletions: a bundle is an orphan exactly when no record claims
     // its launch id, so sweeping first would spare the bundles this pass is
     // about to orphan and leave them for the next run.
-    report.orphaned_secret_bundles = Some(sweep_orphaned_hosted_secret_files(paths));
+    report.orphaned_secret_bundles = Some(sweep_orphaned_hosted_secret_files(paths, provider));
     report.reaped = Some(reaped);
     report
 }
 
 /// Terminate, delete, and unlock one selected record.
-async fn reap_one(paths: &RepoboxPaths, plan: &HostedReapPlan) -> HostedReapOutcome {
-    let termination = terminate_selected(plan).await;
+async fn reap_one(
+    paths: &RepoboxPaths,
+    plan: &HostedReapPlan,
+    terminator: &dyn TerminateRecorded,
+) -> HostedReapOutcome {
+    let termination = terminate_selected(plan, terminator).await;
     // The failure policies differ, and deliberately.
     //
     // A *proven* record names a sandbox id: that id stays a usable handle for
@@ -430,14 +496,11 @@ async fn reap_one(paths: &RepoboxPaths, plan: &HostedReapPlan) -> HostedReapOutc
 /// Release the checkout lock this record named, through the shared
 /// identity-checked removal path.
 ///
-/// Shared with the failed-launch release in [`crate::ModalRuntime`] so the two
+/// Shared with the failed-launch release in each provider's runtime so the two
 /// can never disagree about what a release token means, and so neither can
 /// drift into releasing "whatever this environment holds now" — a lock a
 /// replacement launch acquired is `superseded`, not this record's to remove.
-pub(crate) fn release_recorded_lock(
-    paths: &RepoboxPaths,
-    reference: Option<&CheckoutLockRef>,
-) -> String {
+pub fn release_recorded_lock(paths: &RepoboxPaths, reference: Option<&CheckoutLockRef>) -> String {
     let Some(reference) = reference else {
         return "unrecorded".to_owned();
     };
@@ -458,17 +521,20 @@ struct Termination {
     /// Whether the failure behind `unproven` is positive evidence that the
     /// sandbox is *gone*, rather than evidence that its fate is unknown. Only a
     /// recovery ladder that ran to completion against a readable inventory
-    /// earns this; see [`crate::TerminateFailure::proves_absence`].
+    /// earns this; see [`TerminateFailure::proves_absence`].
     proves_absence: bool,
 }
 
-async fn terminate_selected(plan: &HostedReapPlan) -> Termination {
+async fn terminate_selected(
+    plan: &HostedReapPlan,
+    terminator: &dyn TerminateRecorded,
+) -> Termination {
     if plan.sandbox_id.is_none() && plan.sandbox_name.is_none() {
         return Termination {
             sandbox_id: None,
             already_gone: false,
             unproven: Some("the record named neither a sandbox id nor a sandbox name".to_owned()),
-            // Nothing on Modal's side is ever going to change this answer: the
+            // Nothing on the provider's side is ever going to change this answer: the
             // record names nothing to look up, so keeping it would wedge its
             // checkout on a lookup that can never be run. That makes it the one
             // record deletable without a control-plane answer, because no
@@ -476,7 +542,7 @@ async fn terminate_selected(plan: &HostedReapPlan) -> Termination {
             proves_absence: true,
         };
     }
-    match terminate_recorded(&terminate_request(plan)).await {
+    match terminator.terminate(&terminate_request(plan)).await {
         // The proven id, not the recorded one: for a reservation the record
         // never held an id, and the one its name resolved to is the only
         // evidence this reap will ever have that the sandbox existed.
@@ -556,7 +622,19 @@ fn classify(
     // for exactly the records the lenient decode exists to tolerate: without
     // this, one mangled timestamp would drop a launch created seconds ago onto
     // the floor, and `--older-than 0h` would end it.
-    let expires_at = timestamp(&body, "expires_at").or_else(|| expiry_from_ttl(&body, launched_at));
+    // A record that wrote `ttl_minutes: 0` handed its control plane a
+    // *disabled* wall-clock TTL, so there is no expiry to read and the
+    // `expires_at` the reservation stamped describes nothing. Reading it
+    // anyway would put a long-lived sandbox on the floor six hours after it
+    // was created and reap a worktree somebody is still using. Provider-
+    // neutral on purpose: the rule is "a disabled TTL has no expiry", not
+    // "Daytona is special".
+    let ttl_disabled = body.get("ttl_minutes").and_then(serde_json::Value::as_i64) == Some(0);
+    let expires_at = if ttl_disabled {
+        None
+    } else {
+        timestamp(&body, "expires_at").or_else(|| expiry_from_ttl(&body, launched_at))
+    };
     let reason = if let Some(expires_at) = expires_at {
         // The record's own TTL governs, alone. `--older-than` is not consulted:
         // it must never be able to shorten a live launch's TTL.
@@ -630,17 +708,61 @@ fn timestamp(body: &serde_json::Value, field: &str) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        HostedReapSelection, list_hosted_sandboxes, plan_hosted_reap, release_recorded_lock,
-        terminate_request,
+        HostedReapReport, HostedReapSelection, TerminateFailure, TerminateProof, TerminateRecorded,
+        release_recorded_lock, terminate_request,
     };
     use crate::lock::{CheckoutLock, CheckoutLockRef};
-    use crate::record::{HostedRecord, record_path, write_hosted_record};
-    use chrono::{Duration, Utc};
+    use crate::record::{HostedRecord, write_hosted_record};
+    use chrono::{DateTime, Duration, Utc};
     use repobox_core::paths::RepoboxPaths;
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
     use uuid::Uuid;
+
+    /// The provider these fixtures record under. The reap's policy is
+    /// provider-neutral; the records still have to live in one directory.
+    const PROVIDER: &str = "modal";
+
+    /// A terminator no fixture here may reach: every record these tests seed
+    /// names neither a sandbox id nor a sandbox name, so `terminate_selected`
+    /// short-circuits before any provider is asked. Panicking is the assertion
+    /// that the short-circuit still holds.
+    struct UnreachableTerminator;
+
+    #[async_trait::async_trait]
+    impl TerminateRecorded for UnreachableTerminator {
+        async fn terminate(
+            &self,
+            _request: &serde_json::Value,
+        ) -> std::result::Result<TerminateProof, TerminateFailure> {
+            panic!("these fixtures must never reach a provider");
+        }
+    }
+
+    fn plan_hosted_reap(
+        paths: &RepoboxPaths,
+        older_than: Duration,
+        now: DateTime<Utc>,
+    ) -> HostedReapReport {
+        super::plan_hosted_reap(paths, PROVIDER, older_than, now)
+    }
+
+    fn list_hosted_sandboxes(
+        paths: &RepoboxPaths,
+        now: DateTime<Utc>,
+    ) -> Option<Vec<super::HostedSandboxRow>> {
+        super::list_hosted_sandboxes(paths, PROVIDER, now)
+    }
+
+    fn record_path(
+        paths: &RepoboxPaths,
+        workspace_id: Uuid,
+        environment: &str,
+        launch_id: &str,
+    ) -> PathBuf {
+        crate::record::record_path(paths, PROVIDER, workspace_id, environment, launch_id)
+    }
 
     const ENVIRONMENT: &str = "feature/reap";
 
@@ -667,8 +789,12 @@ mod tests {
     }
 
     fn seed_record(paths: &RepoboxPaths, launch_id: &str, expires_in: Duration) -> HostedRecord {
-        let mut record =
-            HostedRecord::reservation(format!("rbx-{launch_id}"), workspace(), ENVIRONMENT);
+        let mut record = HostedRecord::reservation_for(
+            PROVIDER,
+            format!("rbx-{launch_id}"),
+            workspace(),
+            ENVIRONMENT,
+        );
         record.sandbox_id = Some(format!("sb-{launch_id}"));
         record.expires_at = Utc::now() + expires_in;
         write_hosted_record(
@@ -1085,7 +1211,7 @@ mod tests {
         let checkout = directory.path().join("checkout");
         fs::create_dir_all(&checkout).unwrap();
         let lock = CheckoutLock::acquire(&paths, &checkout, ENVIRONMENT).expect("lock");
-        let mut record = HostedRecord::reservation("rbx-x", workspace(), ENVIRONMENT);
+        let mut record = HostedRecord::reservation_for(PROVIDER, "rbx-x", workspace(), ENVIRONMENT);
         record.expires_at = Utc::now() - Duration::hours(1);
         record.checkout_lock = Some(lock.identity());
         lock.retain();
@@ -1165,8 +1291,10 @@ mod tests {
         };
         let report = super::reap_hosted_records(
             &paths,
+            PROVIDER,
             plan_hosted_reap(&paths, Duration::zero(), Utc::now()),
             &mut observer,
+            &UnreachableTerminator,
         )
         .await;
 
@@ -1203,8 +1331,10 @@ mod tests {
         };
         let report = super::reap_hosted_records(
             &paths,
+            PROVIDER,
             plan_hosted_reap(&paths, Duration::zero(), Utc::now()),
             &mut observer,
+            &UnreachableTerminator,
         )
         .await;
 

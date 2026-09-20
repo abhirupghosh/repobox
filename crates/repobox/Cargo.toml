@@ -31,6 +31,8 @@ repobox-process = { path = "../repobox-process", version = "0.3.1" }
 repobox-provider-planetscale = { path = "../repobox-provider-planetscale", version = "0.3.1" }
 repobox-provider-xata = { path = "../repobox-provider-xata", version = "0.3.1" }
 repobox-runtime-compose = { path = "../repobox-runtime-compose", version = "0.3.1" }
+repobox-runtime-hosted = { path = "../repobox-runtime-hosted", version = "0.3.1" }
+repobox-runtime-daytona = { path = "../repobox-runtime-daytona", version = "0.3.1" }
 repobox-runtime-modal = { path = "../repobox-runtime-modal", version = "0.3.1" }
 repobox-runtime-native = { path = "../repobox-runtime-native", version = "0.3.1" }
 reqwest.workspace = true

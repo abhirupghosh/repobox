@@ -266,6 +266,26 @@
       ],
       "type": "object"
     },
+    "RuntimeSelector": {
+      "description": "Which whole-stack runtime a launch runs on.",
+      "oneOf": [
+        {
+          "const": "local",
+          "description": "Native and compose supervisors on this host.",
+          "type": "string"
+        },
+        {
+          "const": "modal",
+          "description": "One Modal sandbox per stack.",
+          "type": "string"
+        },
+        {
+          "const": "daytona",
+          "description": "One Daytona sandbox per stack.",
+          "type": "string"
+        }
+      ]
+    },
     "SecretPaths": {
       "additionalProperties": false,
       "description": "Per-member paths within the secret store.",
@@ -713,6 +733,19 @@
         "name"
       ],
       "type": "object"
+    },
+    "WorkspaceRuntimeConfig": {
+      "additionalProperties": false,
+      "description": "The manifest's runtime block. `default` is the only key, and it is required\nwhen the block is present: a `runtime:` mapping that names nothing is a\ntypo, not a default, and `deny_unknown_fields` says so.",
+      "properties": {
+        "default": {
+          "$ref": "#/$defs/RuntimeSelector"
+        }
+      },
+      "required": [
+        "default"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -733,6 +766,17 @@
         "$ref": "#/$defs/MemberConfig"
       },
       "type": "array"
+    },
+    "runtime": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WorkspaceRuntimeConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional whole-stack runtime default (ADR 0002 §4). Omitted on every\nmanifest that has never named one, and absent means `local`: a bare\n`repobox stack up` in an unconfigured checkout must not reach for a\ncloud provider, so this is a manifest key rather than a compiled-in\ndefault. `--runtime` on argv always wins over it."
     },
     "secrets": {
       "$ref": "#/$defs/SecretsConfig"

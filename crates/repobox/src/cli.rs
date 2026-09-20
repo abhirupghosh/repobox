@@ -1,6 +1,20 @@
 use std::path::PathBuf;
 
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
+use repobox_core::runtime_selector::RuntimeSelector;
+
+/// Clap value parser for `--runtime`.
+///
+/// `RuntimeSelector` lives in `repobox-core` because the manifest's
+/// `runtime.default` deserializes into the same type, and core does not depend
+/// on clap. Enumerating the tokens here still gives `--runtime bogus` a clap
+/// error that lists every valid value, and `--help` its possible-value set.
+fn runtime_selector_parser() -> impl TypedValueParser<Value = RuntimeSelector> {
+    PossibleValuesParser::new(RuntimeSelector::TOKENS).map(|token| {
+        RuntimeSelector::from_token(&token).expect("clap only yields a listed runtime token")
+    })
+}
 
 #[derive(Clone, Debug, Parser)]
 #[command(
@@ -264,6 +278,14 @@ pub struct StackDownArgs {
     /// cannot be proven terminated. The sandbox may keep running until its TTL.
     #[arg(long)]
     pub force: bool,
+
+    /// Delete the sandbox instead of stopping it, losing its filesystem.
+    ///
+    /// Only a runtime that *stops* on `down` has anything to opt out of: a
+    /// stopped Daytona sandbox keeps its synced worktree, its built frontend
+    /// bundle and its preview hostname, and the next `stack up` resumes it.
+    #[arg(long)]
+    pub delete: bool,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -287,12 +309,12 @@ pub struct LogsArgs {
 pub enum StackCommand {
     /// Resolve bindings and start the sandbox stack.
     #[command(
-        after_long_help = "EXAMPLES:\n  repobox stack up\n  repobox stack up --local web --local api --branch postgres\n  repobox stack up --image api --branch postgres --dry-run --json --no-input\n  repobox stack up --shared redis --share tailscale --detach --yes --json --no-input\n  repobox stack up --hosted modal --dry-run --json --no-input"
+        after_long_help = "EXAMPLES:\n  repobox stack up\n  repobox stack up --local web --local api --branch postgres\n  repobox stack up --image api --branch postgres --dry-run --json --no-input\n  repobox stack up --shared redis --share tailscale --detach --yes --json --no-input\n  repobox stack up --runtime modal --dry-run --json --no-input\n  repobox stack up --runtime local\n\nRUNTIME:\n  --runtime selects the whole-stack runtime: `local` (this host), `modal` or\n  `daytona` (one cloud sandbox per stack). Omitted, it takes the manifest's\n  `runtime.default` and then `local`, so a bare `stack up` in a checkout that\n  configures nothing never reaches for a cloud provider. `--hosted modal` is a\n  deprecated alias for `--runtime modal` and warns once per invocation; naming\n  two different runtimes is refused with `hosted_runtime_conflict` rather than\n  resolved by precedence. `--runtime daytona` needs DAYTONA_API_KEY in the\n  environment that runs repobox and is refused with `daytona_api_key_missing`\n  without it; it creates or resumes one sandbox per worktree and does not yet\n  start the stack inside it. The read\n  verbs -- status, url, logs, down -- take no --runtime; they dispatch on the\n  launch record's own provider."
     )]
     Up(StackUpArgs),
     /// Stop the sandbox stack and release its bindings.
     #[command(
-        after_long_help = "EXAMPLES:\n  repobox stack down\n  repobox stack down --environment feature/demo --yes --json\n  repobox stack down --force --json --no-input"
+        after_long_help = "EXAMPLES:\n  repobox stack down\n  repobox stack down --environment feature/demo --yes --json\n  repobox stack down --force --json --no-input\n  repobox stack down --delete --yes --json\n\nSTOP VS DELETE:\n  `down` stops a Daytona sandbox and KEEPS its launch record: the filesystem,\n  the synced worktree and the stable preview hostname all survive, and the next\n  `stack up --runtime daytona` resumes the same sandbox. `--delete` removes it\n  instead and that is not reversible. A Modal sandbox has no stopped state, so\n  `down` always terminates it and `--delete` changes nothing there."
     )]
     Down(StackDownArgs),
     /// Show the resolved binding table and sandbox state.
@@ -349,9 +371,17 @@ pub struct StackUpArgs {
     #[arg(long, value_name = "BINDING", value_delimiter = ',', action = ArgAction::Append)]
     pub branch: Vec<String>,
 
-    /// Repeatable. Exact token `modal` is a reserved whole-stack runtime selector
-    /// (stripped after clap parse). Any other value is a binding name and, until
-    /// P4 railway hosted bindings, fails closed with `hosted_runtime_required`.
+    /// Whole-stack runtime. `local` runs the native and compose supervisors on
+    /// this host; `modal` and `daytona` run one cloud sandbox per stack.
+    /// Defaults to the manifest's `runtime.default`, else `local`. Not
+    /// repeatable: one stack runs on exactly one runtime.
+    #[arg(long, value_name = "RUNTIME", value_parser = runtime_selector_parser())]
+    pub runtime: Option<RuntimeSelector>,
+
+    /// Repeatable. Exact token `modal` is a DEPRECATED alias for
+    /// `--runtime modal` (stripped after clap parse). Any other value is a
+    /// binding name and, until P4 railway hosted bindings, fails closed with
+    /// `hosted_runtime_required`.
     #[arg(long, value_name = "BINDING|modal", action = ArgAction::Append)]
     pub hosted: Vec<String>,
 
@@ -796,6 +826,38 @@ mod tests {
             "repobox", "stack", "up", "--hosted", "modal", "--hosted", "search",
         ]);
         assert_eq!(args.hosted, ["modal", "search"]);
+    }
+
+    /// The canonical selector parses, is not repeatable, and clap lists every
+    /// valid value for a typo rather than letting one reach the launch path.
+    #[test]
+    fn stack_up_runtime_parses_every_token_and_refuses_the_rest() {
+        for token in RuntimeSelector::TOKENS {
+            let args = up_args(&["repobox", "stack", "up", "--runtime", token]);
+            assert_eq!(args.runtime, RuntimeSelector::from_token(token));
+        }
+        assert_eq!(up_args(&["repobox", "stack", "up"]).runtime, None);
+
+        let rejected = Cli::try_parse_from(["repobox", "stack", "up", "--runtime", "bogus"])
+            .expect_err("an unknown runtime is a clap error");
+        let rendered = rejected.to_string();
+        for token in RuntimeSelector::TOKENS {
+            assert!(
+                rendered.contains(token),
+                "the clap error must list `{token}`: {rendered}"
+            );
+        }
+
+        Cli::try_parse_from([
+            "repobox",
+            "stack",
+            "up",
+            "--runtime",
+            "modal",
+            "--runtime",
+            "local",
+        ])
+        .expect_err("one stack runs on exactly one runtime, so --runtime is not repeatable");
     }
 
     #[test]

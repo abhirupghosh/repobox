@@ -1,0 +1,286 @@
+"""Minimal fake of the `daytona` SDK, driven by DAYTONA_FAKE_* env vars.
+
+Eight assertions are baked into the fake itself rather than left to a call
+site, because a call site can forget. Each one reproduces a behaviour measured
+against the live API on 2026-09-19:
+
+1. `process.exec` refuses a missing `timeout` (the server default is 10s);
+2. `create_snapshot` requires `timeout=0` (the 60s default is too short);
+3. `create_snapshot` requires a `stopped` sandbox (container snapshots are cold-only);
+4. `delete` records its `wait` flag;
+5. `Daytona()` refuses an implicit config, so a stray `.env` in the cwd cannot
+   redirect which account is used;
+6. `.env` never reflects `update_env` — the DTO carries create-time env only;
+7. `list()` is a generator and raises mid-iteration under DAYTONA_FAKE_LIST_FAIL_AT;
+8. the org id is reachable only through `additional_properties["organizationId"]`
+   (see the sibling `daytona_api_client` package).
+"""
+from __future__ import annotations
+
+import json
+import os
+
+
+def _log(entry) -> None:
+    path = os.environ.get("DAYTONA_FAKE_CALL_LOG")
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry) + "\n")
+
+
+class DaytonaError(Exception):
+    def __init__(self, message, status_code=None, code=None, source=None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.source = source
+
+
+class DaytonaNotFoundError(DaytonaError):
+    pass
+
+
+class DaytonaGoneError(DaytonaError):
+    pass
+
+
+class DaytonaSessionEndedError(DaytonaGoneError):
+    pass
+
+
+class SandboxState:
+    # The states repobox collapses, spelled as the SDK spells them. There is
+    # deliberately NO PAUSED: pause is unreachable for container sandboxes, and
+    # a fake that offers it invites a branch that can never run in production.
+    STARTED = "started"
+    STOPPED = "stopped"
+    ARCHIVED = "archived"
+    ERROR = "error"
+    CREATING = "creating"
+    DESTROYING = "destroying"
+
+
+class SnapshotState:
+    ACTIVE = "active"
+    INACTIVE = "inactive"
+
+
+class CreateSandboxFromSnapshotParams:
+    def __init__(self, **kwargs):
+        assert "resources" not in kwargs, (
+            "Resources is silently ignored on the from-snapshot path; shape "
+            "belongs to the snapshot"
+        )
+        assert "os_user" not in kwargs, "the certified supervisor needs root"
+        assert "auto_pause_interval" not in kwargs, (
+            "pause is unsupported for container sandboxes"
+        )
+        self.kwargs = kwargs
+
+
+class ListSandboxesQuery:
+    def __init__(self, labels=None):
+        self.labels = labels or {}
+
+
+class _PreviewLink:
+    def __init__(self, port, sandbox_id):
+        # MEASURED: `{port}-{sandboxId}.<proxy-domain>`, stable across
+        # stop/start because the sandbox id is invariant. The token is a
+        # SEPARATE attribute and is not in the url; it rotates on every resume.
+        self.url = f"https://{port}-{sandbox_id}.daytonaproxy01.net"
+        self.token = os.environ.get("DAYTONA_FAKE_TOKEN", "tok-rotating")
+
+
+class _Fs:
+    def upload_file(self, local, remote, timeout=30 * 60):
+        _log(["upload", str(remote)])
+
+    def set_file_permissions(self, path, mode=None, owner=None, group=None):
+        _log(["set_file_permissions", str(path), mode])
+
+
+class _SessionCommand:
+    def __init__(self, exit_code):
+        self.exit_code = exit_code
+
+
+class _Process:
+    def exec(self, command, cwd=None, env=None, timeout=None):
+        assert timeout is not None, "server default is 10s; always pass timeout"
+        _log(["exec", command, cwd, timeout])
+
+    def create_session(self, sid):
+        _log(["create_session", sid])
+
+    def delete_session(self, sid):
+        _log(["delete_session", sid])
+
+    def list_sessions(self):
+        return []
+
+    def get_session_command(self, sid, cmd_id):
+        mode = os.environ.get("DAYTONA_FAKE_SUPERVISOR", "running")
+        _log(["get_session_command", sid, cmd_id])
+        if mode == "raise":
+            raise DaytonaError("session gone", status_code=410)
+        if mode == "no_status":
+            # The attribute exists on the model and is None while the command
+            # runs, so "no status" here means the object cannot answer at all.
+            return object()
+        if mode == "running":
+            return _SessionCommand(None)
+        return _SessionCommand(int(mode))
+
+
+class Sandbox:
+    def __init__(self, sandbox_id, name=None, state=None, env=None, labels=None):
+        self.id = sandbox_id
+        self.labels = labels or {}
+        self.name = name or sandbox_id
+        self.state = state or os.environ.get("DAYTONA_FAKE_STATE", SandboxState.STARTED)
+        self.error_reason = os.environ.get("DAYTONA_FAKE_ERROR_REASON") or None
+        self.recoverable = os.environ.get("DAYTONA_FAKE_RECOVERABLE") == "1" or None
+        self._create_env = dict(env or {})
+        self.fs = _Fs()
+        self.process = _Process()
+
+    @property
+    def env(self):
+        # MEASURED: the DTO carries CREATE-TIME env and ignores update_env.
+        return dict(self._create_env)
+
+    def update_env(self, mapping):
+        # Deliberately NOT reflected in `.env`: a test asserting a rotated value
+        # came back from the DTO must fail.
+        _log(["update_env", sorted(mapping)])
+
+    def refresh_data(self, request_timeout=None):
+        _log(["refresh_data", self.id])
+        self.state = os.environ.get("DAYTONA_FAKE_STATE_AFTER", self.state)
+
+    def start(self, timeout=60):
+        _log(["start", self.id, timeout])
+        self.state = SandboxState.STARTED
+
+    def stop(self, timeout=60, force=False):
+        _log(["stop", self.id, timeout])
+        self.state = SandboxState.STOPPED
+
+    def delete(self, timeout=60, wait=False):
+        _log(["delete", self.id, wait])
+
+    def refresh_activity(self, request_timeout=None):
+        _log(["refresh_activity", self.id])
+
+    def create_snapshot(self, name, timeout=60):
+        assert timeout == 0, "the 60s default is too short for a snapshot build"
+        assert self.state == SandboxState.STOPPED, (
+            "container snapshots are cold-only and require a stopped sandbox"
+        )
+        _log(["create_snapshot", name])
+
+    def get_preview_link(self, port):
+        _log(["get_preview_link", self.id, port])
+        return _PreviewLink(port, self.id)
+
+    def create_signed_preview_url(self, port, expires_in_seconds=None):
+        _log(["create_signed_preview_url", self.id, port, expires_in_seconds])
+        return f"https://opaque-{port}.daytonaproxy01.net"
+
+
+class _Snapshot:
+    def __init__(self, name, state):
+        self.name = name
+        self.state = state
+        self.id = f"snap-{name}"
+
+
+class _SnapshotService:
+    def list(self):
+        if os.environ.get("DAYTONA_FAKE_SNAPSHOT_LIST_FAIL") == "1":
+            raise DaytonaError("upstream", status_code=502)
+        raw = os.environ.get(
+            "DAYTONA_FAKE_SNAPSHOTS", "neura-base-20260919-2:active"
+        )
+        for entry in filter(None, raw.split(",")):
+            name, _, state = entry.partition(":")
+            yield _Snapshot(name, state or SnapshotState.ACTIVE)
+
+
+class DaytonaConfig:
+    def __init__(
+        self,
+        api_key=None,
+        api_url=None,
+        target=None,
+        organization_id=None,
+        connection_pool_maxsize=None,
+    ):
+        self.api_key = api_key
+        self.api_url = api_url
+        self.target = target
+        self.organization_id = organization_id
+        self.connection_pool_maxsize = connection_pool_maxsize
+
+
+class Daytona:
+    def __init__(self, config=None):
+        assert config is not None and config.api_key, (
+            "config must be explicit; a .env in the cwd must not decide which "
+            "account repobox launches into"
+        )
+        self._api_client = object()
+        self._config = config
+        self.snapshot = _SnapshotService()
+
+    def create(self, params, timeout=60, on_snapshot_create_logs=None):
+        kwargs = params.kwargs
+        _log(["create", kwargs])
+        if os.environ.get("DAYTONA_FAKE_CREATE_FAIL") == "1":
+            raise DaytonaError("quota", status_code=400)
+        # The labels the create was given are stamped on the sandbox, which is
+        # what makes `recover` testable at all: a recovery that cannot find what
+        # a create made is the bug, not the test.
+        assert kwargs.get("labels", {}).get("launch_id"), (
+            "every create must carry a launch_id label; it is the only label "
+            "that identifies ONE launch, and recovery is keyed on it"
+        )
+        return Sandbox(
+            os.environ.get("DAYTONA_FAKE_SANDBOX_ID", "sb-fake"),
+            name=kwargs.get("name"),
+            state=os.environ.get("DAYTONA_FAKE_STATE", SandboxState.STARTED),
+            env=kwargs.get("env_vars") or {},
+            labels=kwargs.get("labels") or {},
+        )
+
+    def get(self, sandbox_id):
+        _log(["get", sandbox_id])
+        if os.environ.get("DAYTONA_FAKE_ABSENT") == "1":
+            raise DaytonaNotFoundError("no such sandbox", status_code=404)
+        if os.environ.get("DAYTONA_FAKE_5XX") == "1":
+            raise DaytonaError("upstream", status_code=502)
+        return Sandbox(sandbox_id)
+
+    def list(self, query=None):
+        # A GENERATOR. `id in list(...)` outside a try converts a mid-iteration
+        # failure into a proof of absence, which is the inversion this shape
+        # exists to make testable.
+        fail_at = os.environ.get("DAYTONA_FAKE_LIST_FAIL_AT")
+        fail_at = int(fail_at) if fail_at else None
+        ids = [
+            entry
+            for entry in os.environ.get("DAYTONA_FAKE_SANDBOXES", "").split(",")
+            if entry
+        ]
+        for index, entry in enumerate(ids):
+            if fail_at is not None and index == fail_at:
+                raise DaytonaError("upstream", status_code=502)
+            # `id` or `id=launch_id`, so a listing can carry the one label
+            # recovery is keyed on without a second environment variable.
+            sandbox_id, _, launch_id = entry.partition("=")
+            yield Sandbox(
+                sandbox_id,
+                labels={"launch_id": launch_id} if launch_id else {},
+            )
