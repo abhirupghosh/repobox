@@ -253,7 +253,7 @@ It is backed by an **adversarial test table**: `;rm -rf /`, `$(id)`, backticks, 
 
 ## 10. New error codes
 
-**Nineteen**, each with a row in `docs/agent-contract.md` and a pin in `contract_docs.rs`. Full text and agent actions in `03-crate-design.md` §5. A code exists from the increment that introduces it: the fifteen marked **landed** are on this branch today; the other four arrive with their own PR, and nothing may cite them as current behaviour before then. Each exit here is the one the catalog assigns, which the contract-docs test pins — three of them are not the exit this table predicted before the code existed.
+**Nineteen**, each with a row in `docs/agent-contract.md` and a pin in `contract_docs.rs`. Full text and agent actions in `03-crate-design.md` §5. A code exists from the increment that introduces it: the seventeen marked **landed** are on this branch today; the other two arrive with their own PR, and nothing may cite them as current behaviour before then. Each exit here is the one the catalog assigns, which the contract-docs test pins — three of them are not the exit this table predicted before the code existed.
 
 | Code | Exit | First PR | On the branch |
 |---|---:|---|---|
@@ -273,13 +273,28 @@ It is backed by an **adversarial test table**: `;rm -rf /`, `$(id)`, backticks, 
 | `hosted_desktop_unavailable` | 2 | PR9 | landed |
 | `hosted_desktop_port_unknown` | 2 | PR9 | landed |
 | `hosted_sync_refused` | 2 | PR6 | planned |
-| **`hosted_start_script_incompatible`** | 2 | PR7 | planned |
-| **`hosted_supervisor_exited`** | 1 | PR7 | planned |
+| **`hosted_start_script_incompatible`** | 2 | PR7 | landed |
+| **`hosted_supervisor_exited`** | 1 | PR7 | landed |
 | `hosted_snapshot_refresh_failed` | 1 | PR10 | planned |
 
 `hosted_sandbox_exited` (Modal's), `hosted_sandbox_stopped` and `hosted_supervisor_exited` are **three distinct things** and stay separate. A Modal sandbox whose entrypoint exited is gone and its work is lost; a Daytona sandbox that auto-stopped is resumable with its filesystem and hostnames intact; a Daytona sandbox whose *supervisor* died is healthy and resumable while the stack inside it is dead behind a permanent 502. One code for any two of them would send an agent to the wrong verb — and the third is the one the live run actually hit.
 
 New events under the existing `stream-v1` envelope (`schema_version` stays 1): `hosted_runtime_alias_deprecated` (landed with PR3), then `hosted_launch_options` and `hosted_quota` (PR5), `hosted_sync_plan` and `hosted_sync_applied` (PR6 — one plan per root *before* its upload rather than a separate `hosted_sync_uploaded` after it, because a progress line that arrives at the end of a 46 MiB upload is not progress), then `hosted_sync_summary` (PR6), `hosted_preview_public` and `hosted_preview_host` (PR7 — the public posture's event is named for the preview it changes, not for the sandbox, because what it warns about is which URLs answer), `hosted_record_stopped` (PR8), and `hosted_snapshot_plan`, `hosted_snapshot_build`, `hosted_snapshot_gate` and `hosted_snapshot_ready` with their own increments. Data never includes file paths, secret values, signed URLs, preview tokens, or the contents of anything synced.
+
+## 10a. The browser posture, measured (2026-09-20)
+
+`SANDBOX_PUBLIC_URL` and `SANDBOX_MINIO_PUBLIC_URL` are the **standard** preview hostnames in both postures, never the signed one. The experiment §5 left open — does loading a signed URL authorize the standard host in the same browser session? — was run against the shared probe sandbox and the answer is **no**: a signed URL sets no cookie at all, so there is nothing to carry.
+
+Two corrections to `11-risk-probes.md` experiment 3 come with it. The standard host's bare refusal is **not** always 401: with a browser `User-Agent` it is a **307 to `api.auth.daytona.io`**, Daytona's own account login, and the earlier probe saw only the 401 arm because it used curl's default agent. And the signed URL's 200 is per-request rather than a session — it is scoped to the one port in its hostname label.
+
+So the decision is forced rather than chosen. A signed label is a fresh random value on every mint with a ceiling of 24 hours; baking one into the sandbox's environment would put an expiring, unregisterable origin into every absolute link the app emits, every `MinIO` signature and every identity-provider redirect, and a redirect URI that changes hourly can never be registered at all. The standard hostname is stable across stop/start because the sandbox id is, which is what an origin has to be.
+
+The consequence is reported on `hosted_boot_plan` as `browser_posture`, `private_signed_entry` or `public_bare`, because it decides what an operator can do:
+
+- **private (default)** — agents and `curl`, through the signed URL or the token header, plus single-page browser loads through the signed URL.
+- **`--public`** — everything, including a browser sign-in flow and `MinIO` presigned URLs.
+
+**Private mode cannot do a full browser session, and that is structural.** A WorkOS sign-in needs a registered redirect URI. And `MinIO` presigned URLs are signed for the public `:9000` origin: measured in-sandbox, `mc alias set` against `$SANDBOX_MINIO_PUBLIC_URL` fails because the proxy refuses it without a token, a URL presigned for that host fetches `000` from inside the sandbox and would 401 from anywhere else, and the same object over loopback `:9100` fetches 200. Any flow that moves a file in a browser therefore needs `--public`.
 
 ## 11. Trait extensions — and `RuntimeLogStream`
 
