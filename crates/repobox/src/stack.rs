@@ -1222,7 +1222,7 @@ async fn launch_hosted_daytona(
     // it, and before the checkout lock is taken. The live run that found this
     // was refused after all three, with the sandbox left running.
     let r2_keys = if matches!(options.data, HostedDataMode::Clone) {
-        let (resolved, vault_read) = hosted_daytona_r2_keys(context, cancellation).await;
+        let (resolved, vault_read) = hosted_daytona_r2_keys(context, cancellation).await?;
         let missing = repobox_runtime_daytona::dump::missing_r2_names(&resolved);
         if !missing.is_empty() {
             return Err(repobox_runtime_daytona::dump::r2_keys_unavailable(
@@ -1732,7 +1732,7 @@ fn refuse_public_over_existing_private_sandbox(
 async fn hosted_daytona_r2_keys(
     context: &WorkspaceContext,
     cancellation: &OperationCancellation,
-) -> (BTreeMap<String, String>, String) {
+) -> Result<(BTreeMap<String, String>, String)> {
     let mut resolved = BTreeMap::new();
     for name in repobox_runtime_daytona::R2_ENV_NAMES {
         if let Ok(value) = env::var(name)
@@ -1742,20 +1742,20 @@ async fn hosted_daytona_r2_keys(
         }
     }
     if resolved.len() == repobox_runtime_daytona::R2_ENV_NAMES.len() {
-        return (
+        return Ok((
             resolved,
             "every name was already in repobox's own environment, so the vault was not read"
                 .to_owned(),
-        );
+        ));
     }
     if context.config.secrets.source != SecretSource::Infisical {
-        return (
+        return Ok((
             resolved,
             format!(
                 "this workspace's secret source is `{source:?}`, so there is no Infisical `/repobox` bundle to read",
                 source = context.config.secrets.source,
             ),
-        );
+        ));
     }
     match materialize_bundle_cancellable(
         &InfisicalSource,
@@ -1776,22 +1776,29 @@ async fn hosted_daytona_r2_keys(
                     resolved.insert(name.to_owned(), value.clone());
                 }
             }
-            (
+            Ok((
                 resolved,
                 "the Infisical `/repobox` bundle was read and did not carry them".to_owned(),
-            )
+            ))
         }
-        // Bounded and already redacted by the bundle layer. Reported rather
-        // than raised, because the question is whether the six names are
-        // resolvable and a vault that could not be read is only one reason
-        // they might not be.
-        Err(error) => (
+        // A cancellation is the operator's answer, not a fact about this
+        // repo's configuration. Absorbing it here would leave the six names
+        // unresolved and surface Ctrl-C as `hosted_data_dump_unsupported` —
+        // telling a human, and any automation reading the code, that their R2
+        // credentials are missing when all that happened is that they stopped
+        // the command.
+        Err(error) if crate::environment::interruption_error(&error) => Err(error),
+        // Every other failure is bounded and already redacted by the bundle
+        // layer. Reported rather than raised, because the question is whether
+        // the six names are resolvable and a vault that could not be read is
+        // only one reason they might not be.
+        Err(error) => Ok((
             resolved,
             format!(
                 "the Infisical `/repobox` bundle could not be read ({code})",
                 code = error.code
             ),
-        ),
+        )),
     }
 }
 
@@ -13987,6 +13994,40 @@ services:
         assert_eq!(state.direct_url_calls, 0);
         assert_eq!(state.delete_calls, 0);
         assert_eq!(*stamp.inspect_calls.lock().unwrap(), 0);
+    }
+
+    /// A cancellation is the operator's answer, never a fact about the repo.
+    mod r2_key_interruption {
+        use repobox_core::{ErrorKind, RepoboxError};
+
+        use crate::environment::interruption_error;
+
+        /// The bug this guards: the vault read's catch-all absorbed every
+        /// error, so a Ctrl-C during `stack up --data clone` left the six
+        /// names unresolved and surfaced as `hosted_data_dump_unsupported` —
+        /// telling a human, and any automation reading the code, that their R2
+        /// credentials were missing when all they did was stop the command.
+        #[test]
+        fn only_an_interruption_is_re_raised_rather_than_reported() {
+            for code in [
+                "operation_interrupted",
+                "operation_interrupted_cleanup_incomplete",
+            ] {
+                assert!(
+                    interruption_error(&RepoboxError::new(ErrorKind::Runtime, code, "stopped")),
+                    "{code} must be re-raised"
+                );
+            }
+            // A vault that genuinely could not be read is one reason among
+            // several why a name might be unresolvable, so it is reported in
+            // the refusal rather than replacing it.
+            for code in ["secret_bundle_failed", "hosted_secret_source_unsupported"] {
+                assert!(
+                    !interruption_error(&RepoboxError::new(ErrorKind::Runtime, code, "broken")),
+                    "{code} must be reported, not raised"
+                );
+            }
+        }
     }
 
     /// `--public` is create-time, so a launch that will resume cannot honour it.
