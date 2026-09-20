@@ -106,6 +106,22 @@ pub struct HostedRecord {
     pub desktop_port: Option<u16>,
     #[serde(default)]
     pub desktop_port_source: Option<String>,
+    /// The start-contract revision the supervisor **this sandbox is running**
+    /// was booted from.
+    ///
+    /// Recorded because the host checkout is not a proxy for it. A sandbox that
+    /// booted a revision-2 supervisor keeps running that supervisor after the
+    /// checkout advances to 3, and it wrote none of the relaunch snippets a
+    /// restart re-executes — so a restart gated on the checkout's marker would
+    /// pass, upload, and only then fail inside the sandbox, which is exactly
+    /// the pre-upload refusal it promises not to do.
+    ///
+    /// `None` on records written before this field shipped, and on those a
+    /// restart falls back to the checkout's marker and says so: an unknown boot
+    /// contract is not evidence of a new one, but refusing every pre-existing
+    /// sandbox outright would be a worse answer than the old behaviour.
+    #[serde(default)]
+    pub start_contract: Option<u32>,
     /// The lifecycle intervals this launch handed the control plane, in
     /// minutes, as they were actually sent.
     ///
@@ -210,6 +226,7 @@ impl HostedRecord {
             public: false,
             desktop_port: None,
             desktop_port_source: None,
+            start_contract: None,
             ttl_minutes: None,
             auto_stop_minutes: None,
             auto_archive_minutes: None,

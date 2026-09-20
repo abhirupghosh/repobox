@@ -4,6 +4,66 @@ All notable changes to Repobox will be documented here.
 
 ## Unreleased
 
+### Added
+
+- **`stack restart [frontend|api|worker|all]` and `stack sync --restart`, on
+  Daytona.** A sync delivers bytes into a running sandbox and changes nothing it
+  serves: the frontend serves a production Next build through `next start` and
+  the api runs uvicorn without `--reload`, so neither picks up new source on its
+  own. Until now the only way to see a one-line edit was `stack down` plus
+  `stack up` — 85 seconds, and it threw away the warm database, the restored
+  clone and every other service. `stack restart` re-runs the supervisor's own
+  `scripts/modal_neura_restart.sh` inside the sandbox for one service and
+  streams its output as `hosted_log` with `source: "restart"`, bracketed by
+  `hosted_restart_start` and `hosted_restart_done`; `stack sync --restart`
+  restarts the services whose repository that sync actually changed (the
+  frontend root restarts the frontend; the checkout or the harness worktree
+  restarts the api and the worker, which share one Python environment) and
+  reports them in the summary's new `restarted` array, which is always present
+  and empty when nothing was restarted.
+
+  Afterwards the readiness legs that service invalidated are re-run through the
+  same gate `stack up` uses — `/api-health` for the api, `/api-health` and
+  `/sign-in` for the frontend, because release admission short-circuits exactly
+  that route and a rebuild with a stamp mismatch answers 200 on one and 503 on
+  the other forever. The temporal worker binds no port, claims no leg, and signs
+  no preview URL; read `stack logs worker` for it.
+
+  A restart is **not** a relaunch: no `uv sync`, no `bun install`, no
+  `alembic upgrade head`, no re-seed. It needs a supervisor at
+  `# repobox-start-contract: 3`, a floor of its own above the launch's, checked
+  host-side **before** the upload — a revision-2 checkout still launches
+  perfectly, it simply wrote no relaunch snippets. Modal keeps its
+  `hosted_restart_unsupported` refusal: there a sandbox's entrypoint *is* the
+  sandbox. New error code `hosted_restart_failed` (exit 1), carrying the
+  `reason=` the supervisor's script printed and a suggestion that does not send
+  an agent to tear down a sandbox that is still running.
+
+  The restart floor is checked against the contract the **running supervisor**
+  booted from, recorded on the launch record as `start_contract`, not against
+  the host checkout: a sandbox keeps running the supervisor it started with
+  after the checkout advances, and that older supervisor wrote none of the
+  relaunch snippets a restart re-executes. A record that cannot prove its boot
+  contract is refused too, rather than falling back to the checkout: every such
+  record predates this verb, so the fallback would say "go ahead" for exactly
+  the sandboxes it is wrong about. The remedy is one `stack up --runtime
+  daytona`, which resumes the same sandbox with its filesystem and database
+  intact, re-runs the supervisor over it, and records the contract. `stack sync` and `stack restart` also
+  now **serialize against each other** per workspace and environment across the
+  whole read-change-write path, because two concurrent runs would apply bundles
+  built from different snapshots and leave the loser's `synced_commits` behind.
+  And a readiness leg whose port published no preview is `hosted_preview_unavailable`
+  rather than a silent skip — skipping is right for a launch, where a
+  composition may publish no MinIO, and wrong for a restart, where it would
+  report success for a frontend nobody probed.
+
+  `all` means every service *this boot started*: a composition that leaves one
+  off — the temporal worker is off in preprod-live — is reported as skipped
+  rather than aborting the run, while naming that service directly is still a
+  refusal. And a restart is not zero-downtime: the frontend's previous build is
+  renamed aside so a failed rebuild restores it, but while the build runs the
+  served app is inconsistent.
+
 ### Removed
 
 - **The dev-login path is gone from every hosted surface.** Password sign-in
