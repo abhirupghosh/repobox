@@ -876,13 +876,42 @@ impl DaytonaRuntime {
         record: &HostedRecord,
         deadline: std::time::Duration,
     ) -> Liveness {
+        self.poll_liveness_with_axis(record, deadline, false).await
+    }
+
+    /// One `poll`, optionally carrying the supervisor axis and the keepalive.
+    ///
+    /// Both ride the same round trip on purpose. The axis is only meaningful
+    /// while a launch is waiting on a boot it started, and the keepalive is
+    /// only load-bearing there too: `auto_stop_interval` fires on an idle
+    /// sandbox whatever is running inside it, an SDK control-plane call does
+    /// not count as activity, and a cold boot that includes a `bun run build`
+    /// is a long time to be invisible to the thing that stops you.
+    ///
+    /// `03-crate-design.md` §7.5 rule 4 asks for the keepalive on a `000`
+    /// class specifically. It is unconditional here instead, because the
+    /// readiness loop polls liveness at most every 30 s against a 60-minute
+    /// window — so the cheaper, class-free rule is already far inside the
+    /// margin, and it removes a dependency on which class a probe happened to
+    /// return.
+    async fn poll_liveness_with_axis(
+        &self,
+        record: &HostedRecord,
+        deadline: std::time::Duration,
+        keepalive: bool,
+    ) -> Liveness {
         let Some(sandbox_id) = sandbox_id_of(record) else {
             return Liveness::NotChecked;
         };
         match self
             .invoke_within(
                 "poll",
-                &serde_json::json!({ "sandbox_id": sandbox_id }),
+                &serde_json::json!({
+                    "sandbox_id": sandbox_id,
+                    "session_id": record.boot_session_id,
+                    "command_id": record.boot_command_id,
+                    "keepalive": keepalive,
+                }),
                 deadline,
             )
             .await
@@ -892,6 +921,54 @@ impl DaytonaRuntime {
                 reason: bounded_reason(&error.message),
             },
         }
+    }
+}
+
+/// The readiness gate's view of one recorded Daytona sandbox.
+///
+/// Two axes, one round trip. The sandbox axis answers "is the machine there",
+/// which is what Modal's probe answers too; the supervisor axis answers "is
+/// the stack on it alive", which Modal has no equivalent for because there the
+/// supervisor **is** the sandbox. Keeping them separate is the whole point:
+/// nginx binds last, so between those two answers lies every boot that left
+/// `:8080` at 502 forever while the control plane reported perfect health.
+pub struct RecordedDaytonaLiveness<'a> {
+    runtime: &'a DaytonaRuntime,
+    record: &'a HostedRecord,
+    on_observe: &'a (dyn Fn(&Liveness) + Sync),
+}
+
+impl<'a> RecordedDaytonaLiveness<'a> {
+    pub fn new(
+        runtime: &'a DaytonaRuntime,
+        record: &'a HostedRecord,
+        on_observe: &'a (dyn Fn(&Liveness) + Sync),
+    ) -> Self {
+        Self {
+            runtime,
+            record,
+            on_observe,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl repobox_runtime_hosted::ready::LivenessProbe for RecordedDaytonaLiveness<'_> {
+    async fn observe(&self, deadline: std::time::Duration) -> Liveness {
+        let liveness = self
+            .runtime
+            .poll_liveness_with_axis(self.record, deadline, true)
+            .await;
+        (self.on_observe)(&liveness);
+        liveness
+    }
+
+    fn sandbox_id(&self) -> Option<&str> {
+        self.record
+            .sandbox_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
     }
 }
 
@@ -958,11 +1035,35 @@ fn liveness_from_poll(data: &serde_json::Value) -> Liveness {
         };
     };
     match phase {
-        SandboxPhase::Running | SandboxPhase::Creating => Liveness::Running,
+        SandboxPhase::Running | SandboxPhase::Creating => supervisor_liveness(data),
         SandboxPhase::Absent
         | SandboxPhase::Stopped
         | SandboxPhase::Archived
         | SandboxPhase::Failed => Liveness::Exited { exit_code: None },
+    }
+}
+
+/// The supervisor axis of a running sandbox, or `Running` when there is none.
+///
+/// Read only for a sandbox the control plane calls alive, because that is the
+/// only case where the two can disagree — and it is the interesting one. The
+/// sidecar reports `not_started` when the launch passed no session, `running`
+/// while `exit_code` is null, `exited` with the code, and `unknown` whenever
+/// the read itself failed.
+///
+/// `unknown` is **not** a death and never becomes one: reporting a failure to
+/// read as a clean exit would abandon healthy boots, which is the mirror of
+/// the bug the axis exists to fix. It is `Running` here, and a supervisor that
+/// really has died is caught by the next poll.
+fn supervisor_liveness(data: &serde_json::Value) -> Liveness {
+    let Some(axis) = data.get("supervisor") else {
+        return Liveness::Running;
+    };
+    if axis.get("status").and_then(serde_json::Value::as_str) != Some("exited") {
+        return Liveness::Running;
+    }
+    Liveness::SupervisorExited {
+        exit_code: axis.get("exit_code").and_then(serde_json::Value::as_i64),
     }
 }
 
@@ -1279,5 +1380,61 @@ mod tests {
     fn bounded_reason_collapses_whitespace_and_caps_the_tail() {
         assert_eq!(bounded_reason("a\n  b\tc"), "a b c");
         assert!(bounded_reason(&"x".repeat(400)).ends_with('…'));
+    }
+
+    /// The axis is only read for a sandbox the control plane calls alive,
+    /// because that is the only case where the two answers can disagree — and
+    /// it is the one that matters: nginx binds last, so between "sandbox
+    /// running" and "supervisor running" lies every boot that leaves `:8080`
+    /// at 502 forever.
+    #[test]
+    fn a_running_sandbox_reports_its_supervisor_and_a_dead_one_reports_itself() {
+        let poll = |state: &str, supervisor: serde_json::Value| {
+            let mut data = serde_json::json!({ "repobox_state": state });
+            if !supervisor.is_null() {
+                data["supervisor"] = supervisor;
+            }
+            liveness_from_poll(&data)
+        };
+
+        assert_eq!(
+            poll(
+                "running",
+                serde_json::json!({"status": "exited", "exit_code": 1})
+            ),
+            Liveness::SupervisorExited { exit_code: Some(1) }
+        );
+        assert_eq!(
+            poll(
+                "running",
+                serde_json::json!({"status": "running", "exit_code": null})
+            ),
+            Liveness::Running
+        );
+        // No session was recorded, so there is no axis to read. That is not a
+        // death; the launch simply never started a supervisor.
+        assert_eq!(
+            poll("running", serde_json::json!({"status": "not_started"})),
+            Liveness::Running
+        );
+        assert_eq!(poll("running", serde_json::Value::Null), Liveness::Running);
+        // A failure to READ is never a death. The mirror of the bug the axis
+        // exists to fix would be abandoning a healthy boot on one bad poll.
+        assert_eq!(
+            poll(
+                "running",
+                serde_json::json!({"status": "unknown", "reason": "Timeout"})
+            ),
+            Liveness::Running
+        );
+        // A stopped sandbox is the sandbox axis, and it wins: there is no
+        // supervisor to have an opinion about.
+        assert_eq!(
+            poll(
+                "stopped",
+                serde_json::json!({"status": "exited", "exit_code": 0})
+            ),
+            Liveness::Exited { exit_code: None }
+        );
     }
 }
