@@ -988,30 +988,40 @@ fn hosted_exec_documents_the_limits_that_bite_an_agent() {
     );
 }
 
-/// The generic refusal row outlived every verb that raised it: PR5 implemented
-/// `logs`, PR7 implemented `exec` and gave `restart` its own code, and
-/// `hosted_exec_unsupported` left the catalog entirely. `documented ==
-/// catalog` compares code *sets*, not narrative, so a row still promising that
-/// some verb refuses this way is invisible to it — the same "the doc says
-/// something the code cannot do" class the vacuous-pin fix was aimed at.
+/// The generic refusal row has to describe the verbs that actually raise it.
 ///
-/// The code itself stays: removing a stable code is a contract break, and it
-/// remains the shape a future unshipped hosted verb would refuse in.
+/// It outlived every verb that raised it once — PR5 implemented `logs`, PR7
+/// implemented `exec` and gave `restart` its own code, and
+/// `hosted_exec_unsupported` left the catalog entirely — and the row then said
+/// "no stack verb emits this today" for long enough that `stack sync` shipped
+/// raising it and the sentence went quietly false. `documented == catalog`
+/// compares code *sets*, not narrative, so neither shape is visible to it.
+///
+/// So the pin is on the live claim rather than on the absence of one: the row
+/// names `sync` and `restart`, and still refuses the vocabulary of a verb
+/// deferred to a future increment.
 #[test]
-fn the_generic_hosted_refusal_row_claims_no_verb_still_raises_it() {
+fn the_generic_hosted_refusal_row_names_the_verbs_that_raise_it() {
     let contract = agent_contract();
     let row = contract
         .lines()
         .find(|line| line.starts_with("| `hosted_operation_unsupported` |"))
         .expect("the contract documents hosted_operation_unsupported");
+    for verb in ["`stack sync`", "`stack restart`"] {
+        assert!(
+            row.contains(verb),
+            "the row must name {verb}, which raises this code on a --runtime the record contradicts: {row}"
+        );
+    }
     assert!(
-        row.contains("No stack verb emits this today"),
-        "the row must say no verb raises it rather than naming an implemented one: {row}"
+        !row.contains("No stack verb emits this today"),
+        "`stack sync` raises it, so the row may not claim nothing does: {row}"
     );
     for stale in [
         "`stack logs` is the only verb",
         "lands in Wave 2",
         "ADR 0001 PR5)",
+        "has no hosted implementation in this release. No stack verb",
     ] {
         assert!(
             !row.contains(stale),
