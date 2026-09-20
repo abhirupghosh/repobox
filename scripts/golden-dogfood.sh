@@ -87,38 +87,6 @@ PRUNE_OLDER_THAN=$PRUNE_OLDER_THAN_DEFAULT
 STATE_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/repobox"
 ADOPTION_DOC=""
 AUTH_MODE=auto
-AUTH_LOGIN_PATH=/api/dev/login
-# The certified callers' query string, verbatim: platform
-# `scripts/certify-stack.sh` signs in with
-# `curl -c jar -b jar -L ".../api/dev/login?persona=default&to=/tickets"`. The
-# route reads both parameters, and `to` is where the redirect that sets the
-# cookie points.
-AUTH_LOGIN_QUERY='persona=default&to=/tickets'
-# The cookie the sign-in must set, in the certified sandbox posture
-# (`NEURA_SANDBOX_E2E_AUTH=1`) and in the non-E2E posture the runbook also
-# describes. Either name proves a sign-in happened; the evidence says which one
-# was found, because they mean different postures.
-AUTH_SESSION_COOKIES='neura-sandbox-session wos-session'
-# The frontend's own port inside the sandbox, which is where the sign-in goes.
-#
-# The certified supervisor starts Next with `next start -p 3517 --hostname
-# 127.0.0.1` and exports no port variable — 3517 is written into
-# `modal_neura_start.sh` in nine places — and both certified callers default
-# to that same port through an override of their own:
-# `${CERTIFY_FE_PORT:-3517}` in certify-stack.sh, `${SMOKE_FE_PORT:-3517}` in
-# branch_smoke.sh. This mirrors them: 3517 by default, and `FE_PORT` honoured
-# inside the sandbox if the supervisor ever starts exporting one.
-#
-# `--auth-frontend-port` beats both. An operator reaching for the flag is
-# correcting something, and a sandbox value that is stale or malformed is
-# exactly what they would be correcting — so the flag wins, and a `FE_PORT`
-# that is not a TCP port is ignored rather than sent, since the gate validates
-# its own flag and would otherwise trust the sandbox's more than the operator's.
-AUTH_FRONTEND_PORT=3517
-# Whether `--auth-frontend-port` was given. An explicit operator override beats
-# whatever the sandbox says, which is the same precedence repobox's own resolver
-# uses: flag, then environment, then a derived default.
-AUTH_FRONTEND_PORT_EXPLICIT=0
 AUTH_DATA_PATH=/api/work-items
 AUTH_EXPECT_SOURCE=pepper
 LAUNCH_IF_NEEDED=0
@@ -170,17 +138,11 @@ OPTIONS:
   --adoption-doc PATH        Item 7's adoption doc, relative to the primary
                              worktree or absolute. Default: first match of
                              TESTING-WITH-REPOBOX.md, docs/how-to/testing-with-repobox.md.
-  --auth-mode MODE           auto|host|sandbox|off for item 2's authed leg.
-  --auth-login-path PATH     Default /api/dev/login
+  --auth-mode MODE           auto|host|sandbox|off for item 2's data leg.
   --auth-data-path PATH      Default /api/work-items
   --auth-expect-source NAME  Default pepper
   --launch-if-needed         Let a phase that requires a live primary stack
                              launch one when run alone.
-  --auth-frontend-port N     The frontend's own port inside the sandbox, where
-                             the sign-in goes; nginx on 8080 sets
-                             X-Forwarded-Proto https, which the route's loopback
-                             bypass refuses (default 3517, as the certified
-                             callers use).
   --require-pass             Treat a SKIPPED item as a failed run (exit 1). A
                              skip is an unproven claim, so an orchestrator that
                              wants "green means proven" passes this.
@@ -188,8 +150,6 @@ OPTIONS:
 
 ENVIRONMENT (names only; this script never reads or prints a value):
   MODAL_TOKEN_ID, MODAL_TOKEN_SECRET   Modal control plane, host-side only.
-  DEV_LOGIN_SECRET                     Optional; enables item 2's host-side
-                                       authed leg without an in-sandbox exec.
   CARGO_TARGET_DIR                     Where --binary defaults look first.
 
 OUTPUT:
@@ -259,14 +219,10 @@ parse_args() {
       --adoption-doc=*) ADOPTION_DOC=${1#*=}; shift ;;
       --auth-mode) need_value "$1" "$#"; AUTH_MODE=$2; shift 2 ;;
       --auth-mode=*) AUTH_MODE=${1#*=}; shift ;;
-      --auth-login-path) need_value "$1" "$#"; AUTH_LOGIN_PATH=$2; shift 2 ;;
-      --auth-login-path=*) AUTH_LOGIN_PATH=${1#*=}; shift ;;
       --auth-data-path) need_value "$1" "$#"; AUTH_DATA_PATH=$2; shift 2 ;;
       --auth-data-path=*) AUTH_DATA_PATH=${1#*=}; shift ;;
       --auth-expect-source) need_value "$1" "$#"; AUTH_EXPECT_SOURCE=$2; shift 2 ;;
       --auth-expect-source=*) AUTH_EXPECT_SOURCE=${1#*=}; shift ;;
-      --auth-frontend-port) need_value "$1" "$#"; AUTH_FRONTEND_PORT=$2; AUTH_FRONTEND_PORT_EXPLICIT=1; shift 2 ;;
-      --auth-frontend-port=*) AUTH_FRONTEND_PORT=${1#*=}; AUTH_FRONTEND_PORT_EXPLICIT=1; shift ;;
       --launch-if-needed) LAUNCH_IF_NEEDED=1; shift ;;
       --require-pass) REQUIRE_PASS=1; shift ;;
       -h|--help) usage; exit 0 ;;
@@ -679,6 +635,12 @@ phase_selected() { # phase_selected <n>
 # crates/repobox-runtime-modal/src/sidecar.rs.
 LEAK_INTRODUCERS='([Pp]roxy[-_]?)?[Aa]uthorization|([Ss]et[-_]?)?[Cc]ookie|[Xx][-_]?[Aa]pi[-_]?[Kk]ey|[Aa]pi[-_]?[Kk]ey|[Xx][-_]?[Aa]uth[-_]?[Tt]oken|[Xx][-_]?[Dd]ev[-_]?[Ll]ogin[-_]?[Ss]ecret|[Aa]ccess[-_]?[Kk]ey|[Ss]ecret[-_]?[Kk]ey|[Rr]oot[Pp]ass|[Pp]ass(word|wd)'
 
+# 2026-09-20: the `/api/dev/login` route this rule was written for is gone, and
+# nothing in this repo mints a dev-login URL any more. The rule stays because a
+# scanner that stops recognising a retired credential shape stops catching it in
+# an OLD artifact — a kept log, a replayed capture, a stale evidence bundle —
+# and the rule costs one regex. The same reasoning keeps `DEV_LOGIN` in the
+# redactor's name list.
 leak_rule_regexes() {
   cat <<REGEX
 dsn_password|(postgres|postgresql|mysql|mongodb|redis|amqp)://[^:@/[:space:]]+:[^@/[:space:]]+@
@@ -930,10 +892,6 @@ preflight_common() {
     *) die "--auth-mode must be auto, host, sandbox or off" ;;
   esac
 
-  if ! printf '%s' "$AUTH_FRONTEND_PORT" | grep -Eq '^[0-9]{1,5}$' ||
-    [ "$AUTH_FRONTEND_PORT" -lt 1 ] || [ "$AUTH_FRONTEND_PORT" -gt 65535 ]; then
-    die "--auth-frontend-port must be a TCP port between 1 and 65535 (got: $AUTH_FRONTEND_PORT)"
-  fi
 
   if [ -z "$RESULTS_DIR" ]; then
     RESULTS_DIR="$PWD/golden-dogfood-$(utc_stamp)"
@@ -1570,10 +1528,10 @@ phase_2() {
   follow_supervisor_log obs-follow
   check_logs_follow "$LAST_EXIT" "$LAST_STDOUT" "$LAST_STDERR"
 
-  # authed round-trip
-  authed_round_trip "$gateway"
+  # data round-trip
+  data_round_trip "$gateway"
 
-  item_end 2 "status, url, logs and an authed read all answered from the running sandbox"
+  item_end 2 "status, url, logs and a live data read all answered from the running sandbox"
 }
 
 # `--write-out '%{http_code}'` prints whatever curl knows even when curl then
@@ -1603,317 +1561,159 @@ follow_supervisor_log() { # follow_supervisor_log <slug>
 }
 
 # ---------------------------------------------------------------------------
-# Item 2's authed leg.
+# Item 2's data leg.
 #
-# Two lanes, because the credential involved is one repobox deliberately never
-# emits. `DEV_LOGIN_SECRET` is derived per launch and is never written to a
-# record, an event or a log line (docs/agent-contract.md,
-# `hosted_supervisor_contract`), so the host only has it if an operator already
-# had it.
+# Two lanes, because the sandbox is not always reachable the same way:
 #
-#   host    — the gate's own environment carries DEV_LOGIN_SECRET. The value
-#             reaches curl through a 0600 config file, never argv.
-#   sandbox — in-sandbox exec, where the value is already in the environment
-#             and never crosses to the host at all. Needs ADR 0001 PR7.
+#   host    — read the data path through the gateway the launch published.
+#   sandbox — in-sandbox exec, reading the same path on loopback. Needs ADR
+#             0001 PR7.
 #
 # Neither available is SKIPPED, never PASS.
 #
-# One nuance the runbook repeats: the certified sandbox runs with
-# NEURA_SANDBOX_E2E_AUTH=1, so an *unauthenticated* read of the data path
-# also answers 200. The proof that a sign-in happened is the session cookie,
-# which is why that is its own sub-check.
+# THIS LEG NO LONGER SIGNS IN. It used to mint a session through the
+# frontend's `/api/dev/login` route with a `DEV_LOGIN_SECRET` the launcher
+# injected. That route is gone (2026-09-20): password sign-in through the real
+# form is the only non-SSO path, and that form is a Next.js Server Action —
+# its action id changes per build and its payload is encrypted, so no
+# curl-driven lane can drive it. A shell gate therefore has no sign-in to
+# perform, and the sub-checks that proved one happened (`authed_signin`,
+# `authed_session_cookie`) are gone with it.
+#
+# What survives is the substantive half. The certified sandbox runs with
+# NEURA_SANDBOX_E2E_AUTH=1, so the data path answers 200 to an
+# unauthenticated read — which is why the cookie, not the 200, used to be the
+# sign-in proof. That same posture is what lets this leg still prove the thing
+# item 2 exists for: the sandbox serves LIVE backend data, `source:pepper`,
+# rather than a fixture. The check is named `data_round_trip` rather than
+# `authed_round_trip` because calling an unauthenticated read "authed" would
+# put a false claim in the evidence.
+#
+# Browser-driven sign-in proof now lives where a browser exists: the Playwright
+# suites in neura-frontend, which type the real credentials into the real
+# form.
 # ---------------------------------------------------------------------------
 
 AUTH_TMP=""
 
-# The session cookie a jar carries, or nothing. A Netscape cookie jar puts the
-# name in the sixth tab-separated field, so a substring match over the whole
-# file would also fire on a *path*, a domain or a value that happened to
-# contain the name — this reads the field.
-#
-# Both names are accepted because they mean different postures, and the caller
-# reports which one it got: `neura-sandbox-session` is what the certified
-# sandbox sets under NEURA_SANDBOX_E2E_AUTH=1, `wos-session` is the real
-# WorkOS session of a non-E2E posture.
-session_cookie_in_jar() { # session_cookie_in_jar <jar file>
-  local jar=$1 want found
-  [ -f "$jar" ] || return 0
-  for want in $AUTH_SESSION_COOKIES; do
-    found=$(awk -F'\t' -v want="$want" '$6 == want { print $6; exit }' "$jar" 2>/dev/null || true)
-    if [ -n "$found" ]; then
-      printf '%s' "$found"
-      return 0
-    fi
-  done
-}
-
-
-authed_round_trip() { # authed_round_trip <gateway>
+data_round_trip() { # data_round_trip <gateway>
   local gateway=$1 lane=$AUTH_MODE
 
   if [ "$lane" = off ]; then
-    item_check 2 authed_round_trip SKIPPED "--auth-mode off"
+    item_check 2 data_round_trip SKIPPED "--auth-mode off"
     return 0
   fi
   if [ "$lane" = auto ]; then
-    if env_present DEV_LOGIN_SECRET; then
+    if [ -n "$gateway" ]; then
       lane=host
     else
       ensure_hosted_exec_probed
       if [ "$FEATURE_HOSTED_EXEC" = present ]; then
         lane=sandbox
       else
-        item_check 2 authed_round_trip SKIPPED \
-          "no DEV_LOGIN_SECRET in this environment and no in-sandbox exec to borrow the sandbox's copy ($FEATURE_HOSTED_EXEC_WHY)"
+        item_check 2 data_round_trip SKIPPED \
+          "no gateway URL to read through and no in-sandbox exec to read from ($FEATURE_HOSTED_EXEC_WHY)"
         return 0
       fi
     fi
   fi
 
   case "$lane" in
-    host) authed_round_trip_host "$gateway" ;;
-    sandbox) authed_round_trip_sandbox ;;
+    host) data_round_trip_host "$gateway" ;;
+    sandbox) data_round_trip_sandbox ;;
   esac
 }
 
-# The host lane's sign-in request, one argument per line, so the self-test can
-# read exactly what will be sent without a gateway to send it to. The host lane
-# needs a live stack and a DEV_LOGIN_SECRET to run at all, so this is the only
-# place a regression in its request shape — the method, the query string, the
-# redirect follow, the jar, or the kept body — can be caught offline.
-host_login_curl_args() { # host_login_curl_args <config> <jar> <body> <gateway>
-  printf '%s\n' --config "$1" --silent --show-error --max-time 30 \
-    --cookie-jar "$2" --cookie "$2" --location --output "$3" \
-    --write-out '%{http_code}' "${4%/}$AUTH_LOGIN_PATH?$AUTH_LOGIN_QUERY"
-}
-
-authed_round_trip_host() { # authed_round_trip_host <gateway>
-  local gateway=$1 config jar body login_body cookie_name login_code data_code source
-  local -a login_args=()
+data_round_trip_host() { # data_round_trip_host <gateway>
+  local gateway=$1 body data_code source
   if [ -z "$gateway" ]; then
-    item_check 2 authed_round_trip SKIPPED "no gateway URL to sign in against"
-    return 0
-  fi
-  if ! env_present DEV_LOGIN_SECRET; then
-    item_check 2 authed_round_trip SKIPPED "--auth-mode host but DEV_LOGIN_SECRET is absent from this environment"
+    item_check 2 data_round_trip SKIPPED "no gateway URL to read through"
     return 0
   fi
   command -v curl >/dev/null 2>&1 || {
-    item_check 2 authed_round_trip SKIPPED "curl is not on PATH"
+    item_check 2 data_round_trip SKIPPED "curl is not on PATH"
     return 0
   }
 
   AUTH_TMP=$(mktemp -d)
   chmod 700 "$AUTH_TMP"
   push_phase_cleanup "rm -rf '$AUTH_TMP'"
-  config="$AUTH_TMP/curlrc"
-  jar="$AUTH_TMP/cookies"
   body="$AUTH_TMP/body.json"
-  # The secret reaches curl through a 0600 config file. Never argv: every agent
-  # tool call is a fresh shell and argv is world-readable in /proc.
-  ( umask 077; printf 'header = "x-dev-login-secret: %s"\n' "$DEV_LOGIN_SECRET" >"$config" )
 
-  # The certified callers' request, with the secret header kept because this
-  # lane is not loopback: a GET carrying `persona` and `to`, following the
-  # redirect that sets the cookie, with the jar both read and written. A POST
-  # with no query string — what this used to send — is not the request the
-  # route answers (#270).
-  #
-  # The login body is captured rather than discarded: a non-2xx here is the one
-  # response whose body says why, and `--output /dev/null` threw it away. It
-  # lands in the results directory with every other child's output, which is
-  # where the leak scanner looks; the console line carries the status only.
-  login_body="$RESULTS_DIR/capture/authed-login.body"
-  mapfile -t login_args < <(host_login_curl_args "$config" "$jar" "$login_body" "$gateway")
-  login_code=$(curl "${login_args[@]}" 2>/dev/null) || true
-  login_code=${login_code:-000}
-  rm -f "$config"
-
-  # Exactly three digits, compared as a number. A prefix glob on a status that
-  # curl may have written twice reads `200000` as a 2xx.
-  if printf '%s' "$login_code" | grep -Eq '^[23][0-9]{2}$'; then
-    item_check 2 authed_signin PASS "GET $AUTH_LOGIN_PATH?$AUTH_LOGIN_QUERY answered $login_code"
-  else
-    item_check 2 authed_signin FAIL "GET $AUTH_LOGIN_PATH?$AUTH_LOGIN_QUERY answered $login_code; the response body is in capture/authed-login.body"
-    return 0
-  fi
-
-  cookie_name=$(session_cookie_in_jar "$jar")
-  if [ -n "$cookie_name" ]; then
-    item_check 2 authed_session_cookie PASS "the sign-in set a $cookie_name cookie"
-  else
-    item_check 2 authed_session_cookie FAIL "the jar carries none of: $AUTH_SESSION_COOKIES; the read below would prove only the E2E auth bypass"
-  fi
-
-  data_code=$(curl --silent --show-error --max-time 30 --cookie "$jar" \
+  data_code=$(curl --silent --show-error --max-time 30 \
     --output "$body" --write-out '%{http_code}' "${gateway%/}$AUTH_DATA_PATH" 2>/dev/null) || true
   data_code=${data_code:-000}
   source=$(jq -r '.source // empty' <"$body" 2>/dev/null || true)
-  printf 'status=%s source=%s\n' "$data_code" "${source:-none}" >"$RESULTS_DIR/capture/authed-read.txt"
+  printf 'status=%s source=%s\n' "$data_code" "${source:-none}" >"$RESULTS_DIR/capture/data-read.txt"
   if [ "$data_code" = 200 ] && [ "$source" = "$AUTH_EXPECT_SOURCE" ]; then
-    item_check 2 authed_round_trip PASS "GET $AUTH_DATA_PATH answered 200 source:$source"
+    item_check 2 data_round_trip PASS "GET $AUTH_DATA_PATH answered 200 source:$source"
   else
-    item_check 2 authed_round_trip FAIL "GET $AUTH_DATA_PATH answered ${data_code} source:${source:-none}, wanted 200 source:$AUTH_EXPECT_SOURCE"
+    item_check 2 data_round_trip FAIL "GET $AUTH_DATA_PATH answered ${data_code} source:${source:-none}, wanted 200 source:$AUTH_EXPECT_SOURCE"
   fi
 }
 
-# One `AUTHED`-family marker line out of a `stack exec` capture, whole. The
+# One `DATA`-family marker line out of a `stack exec` capture, whole. The
 # markers travel inside JSON strings in the JSONL the exec streams, which is
 # why the match stops at a quote, and the last one wins because a retry would
 # append rather than replace.
-authed_marker_line() { # authed_marker_line <capture file> <marker>
+data_marker_line() { # data_marker_line <capture file> <marker>
   local file=$1 marker=$2
   [ -f "$file" ] || return 0
   grep -o "$marker [^\"]*" "$file" 2>/dev/null | tail -1 || true
 }
 
-# The in-sandbox cookie verdict, as a function so the self-test can drive it
-# from a recorded assertion line — including the failure that carries the login
-# body, which is the case a live sandbox would be needed to produce.
-check_authed_session_cookie() { # check_authed_session_cookie <assertion line> <body excerpt>
-  local line=$1 body_line=$2 cookie_name login_port signin_header
-  cookie_name=$(printf '%s' "$line" | sed -n 's/.*signed_in_jar=\([^ ]*\).*/\1/p')
-  # Named in the evidence because which port answered is the whole of #277: the
-  # same request is a 403 through nginx and a sign-in against the frontend.
-  login_port=$(printf '%s' "$line" | sed -n 's/.*login_port=\([^ ]*\).*/\1/p')
-  # Whether there was a secret to send — never what it was.
-  signin_header=$(printf '%s' "$line" | sed -n 's/.*signin_header=\([^ ]*\).*/\1/p')
-  if [ -n "$cookie_name" ] && [ "$cookie_name" != none ]; then
-    item_check 2 authed_session_cookie PASS "the in-sandbox sign-in on port ${login_port:-unknown} set a $cookie_name cookie, with the dev-login secret header ${signin_header:-unreported}"
-  elif [ "$signin_header" = absent ]; then
-    # A missing credential is not a failed sign-in, and saying "no cookie"
-    # would send a reader looking at the route. The posture exports
-    # DEV_LOGIN_LOOPBACK=false, so without this variable nothing can clear the
-    # route's check and the sign-in was never going to succeed.
-    item_check 2 authed_session_cookie FAIL "DEV_LOGIN_SECRET is not in the sandbox environment, so no dev-login header could be sent; the certified posture sets DEV_LOGIN_LOOPBACK=false, which leaves the secret the only thing that clears the route — $line${body_line:+; body: $body_line}"
-  else
-    item_check 2 authed_session_cookie FAIL "the jar carries none of: $AUTH_SESSION_COOKIES — $line${body_line:+; body: $body_line}"
-  fi
-}
-
-# The in-sandbox sign-in, as text, so the self-test can parse and read the
+# The in-sandbox data read, as text, so the self-test can parse and read the
 # request it will send without needing a sandbox to send it from.
-# Runs entirely inside the sandbox, and does need the dev-login secret.
 #
-# Loopback alone does not clear the route: the certified posture exports
-# `DEV_LOGIN_LOOPBACK=false` to the frontend
-# (modal_neura_start.sh, FRONTEND_ENV), so `loopbackBypassAllowed` returns
-# false before it tests anything about the request, and
-# `if (!loopbackBypassAllowed(req) && !secretOk(provided))` leaves the secret as
-# the only thing that can clear it. On a GET the route reads
-# `x-dev-login-secret` first and `?secret=` second (neura-frontend
-# src/app/api/dev/login/route.ts) — this sends the header and never the query
-# form, because a credential in a query string is one of the shapes the leak
-# scanner exists to catch.
+# The read stays on 8080: that is the surface the gateway actually serves, and
+# it is the same path the host lane asks for, so the two lanes prove the same
+# claim by the same route.
 #
-# The value is read from the sandbox's own environment into a mode-600 curl
-# config *inside the sandbox*, and never crosses to the host: not into argv,
-# which is world-readable in /proc; not into the transcript; not into any
-# evidence line. What crosses back is `signin_header=sent|absent` — whether
-# there was a secret to send, never what it was.
-#
-# That field is named `signin_header` rather than the obvious `secret_header`
-# because the sandbox's own redactor masks any assignment whose name *contains*
-# SECRET, and would have handed the parse `signin_header=[redacted]` forever.
-# `dev_login_header` is worse: DEV_LOGIN drops the whole line. A unit test
-# beside that rule pins the name that survives.
-#
-# The request mirrors the certified callers exactly (platform
-# `scripts/certify-stack.sh` at 6ef07bc4): a GET carrying `persona` and `to`,
-# `-L` to follow the redirect that sets the cookie, and the jar both read and
-# written — *to the frontend's own port*, which is what they target and what
-# this used to get wrong.
-#
-# Through nginx on 8080 the sign-in is refused 403 and the E2E branch never
-# runs. The proxy sets `X-Forwarded-Proto https` unconditionally
-# (modal_neura_start.sh), and the route's `loopbackBypassAllowed` returns
-# false the moment that header says https — before it ever looks at the host
-# (neura-frontend src/app/api/dev/login/route.ts). The
-# `NEURA_SANDBOX_E2E_AUTH` branch sits *after* that check, so no posture can
-# rescue a request the loopback test has already rejected (#277).
-#
-# The data round trip stays on 8080 on purpose: that is the surface the gateway
-# actually serves, and a cookie is scoped to a host, not a port, so the jar the
-# sign-in filled is sent there unchanged. What this used to send — a POST, no query string, no redirect
-# follow, one secret header the route does not read — is not a request that
-# route answers, and it reported `login=400 signed_in_jar=no` on every run
-# while the read that followed passed (#270).
-#
-# On a non-2xx/3xx the first line of the body crosses back, truncated: that is
-# the diagnostic `-o /dev/null` was throwing away, and the sandbox's own
-# redactor masks it on the way out.
+# On a non-200 the first line of the body crosses back, truncated: that is the
+# diagnostic `-o /dev/null` was throwing away, and the sandbox's own redactor
+# masks it on the way out.
 # shellcheck disable=SC2016 # every $ below must expand inside the sandbox, never here
-sandbox_authed_script() {
+sandbox_data_script() {
   printf '%s' 'set -eu
-command -v curl >/dev/null 2>&1 || { echo "AUTHED unavailable=curl"; exit 0; }
+command -v curl >/dev/null 2>&1 || { echo "DATA unavailable=curl"; exit 0; }
 d=$(mktemp -d); trap "rm -rf $d" EXIT
 umask 077
-# --- port resolution ---
-p='"$AUTH_FRONTEND_PORT"'
-if [ '"$AUTH_FRONTEND_PORT_EXPLICIT"' -eq 0 ]; then
-  case "${FE_PORT:-}" in
-    "" | *[!0-9]*) ;;
-    *) if [ "$FE_PORT" -ge 1 ] && [ "$FE_PORT" -le 65535 ]; then p=$FE_PORT; fi ;;
-  esac
-fi
-# --- end port resolution ---
-# --- secret header ---
-h=absent
-: >"$d/curlrc"
-chmod 600 "$d/curlrc"
-if [ -n "${DEV_LOGIN_SECRET:-}" ]; then
-  printf '"'"'header = "x-dev-login-secret: %s"\n'"'"' "$DEV_LOGIN_SECRET" >"$d/curlrc"
-  h=sent
-fi
-# --- end secret header ---
-l=$(curl --config "$d/curlrc" -sS -c "$d/jar" -b "$d/jar" -L -o "$d/login" -w "%{http_code}" --max-time 20 \
-  "http://127.0.0.1:$p'"$AUTH_LOGIN_PATH"'?'"$AUTH_LOGIN_QUERY"'" || echo 000)
-rm -f "$d/curlrc"
-c=none
-for want in '"$AUTH_SESSION_COOKIES"'; do
-  if awk -F"\t" -v want="$want" \
-    "\$6 == want { found = 1 } END { exit found ? 0 : 1 }" "$d/jar" 2>/dev/null; then
-    c=$want
-    break
-  fi
-done
-s=$(curl -s -o "$d/body" -w "%{http_code}" -b "$d/jar" "http://127.0.0.1:8080'"$AUTH_DATA_PATH"'" || echo 000)
+s=$(curl -s -o "$d/body" -w "%{http_code}" "http://127.0.0.1:8080'"$AUTH_DATA_PATH"'" || echo 000)
 src=$(sed -n "s/.*\"source\"[ ]*:[ ]*\"\([a-z_-]*\)\".*/\1/p" "$d/body" | head -1)
-echo "AUTHED login=$l login_port=$p signin_header=$h signed_in_jar=$c data=$s source=${src:-none}"
-case "$l" in
-  2*|3*) ;;
-  *) echo "AUTHED_BODY $(head -c 300 "$d/login" | tr "\n\t" "  ")" ;;
+echo "DATA data=$s source=${src:-none}"
+case "$s" in
+  200) ;;
+  *) echo "DATA_BODY $(head -c 300 "$d/body" | tr "\n\t" "  ")" ;;
 esac'
 }
 
-authed_round_trip_sandbox() {
-  local script line body_line cookie_name
+data_round_trip_sandbox() {
+  local script line body_line
   ensure_hosted_exec_probed
   if [ "$FEATURE_HOSTED_EXEC" != present ]; then
-    item_check 2 authed_round_trip SKIPPED "in-sandbox exec is not available: $FEATURE_HOSTED_EXEC_WHY"
+    item_check 2 data_round_trip SKIPPED "in-sandbox exec is not available: $FEATURE_HOSTED_EXEC_WHY"
     return 0
   fi
-  script=$(sandbox_authed_script)
-  run_repobox obs-authed-exec stack exec --json --no-input \
+  script=$(sandbox_data_script)
+  run_repobox obs-data-exec stack exec --json --no-input \
     --repo "$PRIMARY_WORKTREE" --environment "$PRIMARY_ENV" -- bash -lc "$script"
-  line=$(authed_marker_line "$LAST_STDOUT" AUTHED)
+  line=$(data_marker_line "$LAST_STDOUT" DATA)
   if [ -z "$line" ]; then
-    item_check 2 authed_round_trip FAIL "in-sandbox sign-in produced no assertion line (exec exit $LAST_EXIT, $(json_error_code "$LAST_STDERR"))"
+    item_check 2 data_round_trip FAIL "the in-sandbox read produced no assertion line (exec exit $LAST_EXIT, $(json_error_code "$LAST_STDERR"))"
     return 0
   fi
   case "$line" in
     *unavailable=curl*)
-      item_check 2 authed_round_trip SKIPPED "the sandbox has no curl to sign in with"
+      item_check 2 data_round_trip SKIPPED "the sandbox has no curl to read with"
       return 0 ;;
   esac
-  # Only present when the sign-in did not answer 2xx/3xx.
-  body_line=$(authed_marker_line "$LAST_STDOUT" AUTHED_BODY)
-  body_line=${body_line#AUTHED_BODY }
-  check_authed_session_cookie "$line" "$body_line"
+  # Only present when the read did not answer 200.
+  body_line=$(data_marker_line "$LAST_STDOUT" DATA_BODY)
+  body_line=${body_line#DATA_BODY }
   if printf '%s' "$line" | grep -q "data=200" && printf '%s' "$line" | grep -q "source=$AUTH_EXPECT_SOURCE"; then
-    item_check 2 authed_round_trip PASS "in-sandbox authed read: $line"
+    item_check 2 data_round_trip PASS "in-sandbox read: $line"
   else
-    item_check 2 authed_round_trip FAIL "in-sandbox authed read did not reach 200 source:$AUTH_EXPECT_SOURCE — $line"
+    item_check 2 data_round_trip FAIL "in-sandbox read did not reach 200 source:$AUTH_EXPECT_SOURCE — $line${body_line:+; body: $body_line}"
   fi
 }
 
@@ -2671,14 +2471,14 @@ self_test() {
   : >"$VERDICT_FILE"
   verdict 1 PASS "one line
 with a newline	and a tab"
-  check 2 authed_round_trip SKIPPED "no secret"
+  check 2 data_round_trip SKIPPED "no gateway"
   record_command_to_ready 187 0 200 /dev/null
   if [ "$(grep -c '^ITEM=[1-8] VERDICT=\(PASS\|FAIL\|SKIPPED\) EVIDENCE=' "$VERDICT_FILE")" -eq 1 ]; then
     selftest_ok "verdict line matches the documented grammar"
   else
     selftest_fail "verdict line does not match ^ITEM=<n> VERDICT=<v> EVIDENCE=<one line>"
   fi
-  if [ "$(grep -c '^CHECK ITEM=2 NAME=authed_round_trip VERDICT=SKIPPED EVIDENCE=' "$VERDICT_FILE")" -eq 1 ]; then
+  if [ "$(grep -c '^CHECK ITEM=2 NAME=data_round_trip VERDICT=SKIPPED EVIDENCE=' "$VERDICT_FILE")" -eq 1 ]; then
     selftest_ok "check line matches the documented grammar"
   else
     selftest_fail "check line does not match its grammar"
@@ -3027,10 +2827,10 @@ case "$2" in
     case "$*" in
       # The capability probe.
       *"/bin/sh -c"*) exit 0 ;;
-      # The authed lane, answering the way a sandbox whose sign-in failed does.
+      # The data lane, answering the way a sandbox whose upstream is down does.
       *)
-        printf '{"event":"hosted_exec_output","data":{"line":"AUTHED login=400 login_port=3517 signin_header=sent signed_in_jar=none data=200 source=pepper"}}\n'
-        printf '{"event":"hosted_exec_output","data":{"line":"AUTHED_BODY Bad Request: dev login is a GET"}}\n'
+        printf '{"event":"hosted_exec_output","data":{"line":"DATA data=502 source=none"}}\n'
+        printf '{"event":"hosted_exec_output","data":{"line":"DATA_BODY Bad Gateway: upstream refused"}}\n'
         printf '{"event":"result","data":{"exit_code":0}}\n'
         exit 0 ;;
     esac ;;
@@ -3063,335 +2863,105 @@ RECORDER
     selftest_fail "a binary that cannot be asked about the environment was not reported as SKIPPED"
   fi
 
-  # The same run with the sandbox authed lane on, against a recorder whose
-  # sign-in fails: this is the whole failure-capture path — the sandbox emits
-  # the markers, the gate extracts them from the exec capture, and the verdict
+  # The same run with the sandbox data lane on, against a recorder whose read
+  # fails: this is the whole failure-capture path — the sandbox emits the
+  # markers, the gate extracts them from the exec capture, and the verdict
   # carries the body. Driving the parser alone would miss a caller that stopped
   # asking for the body at all.
   GOLDEN_DOGFOOD_SELFTEST_CALLS="$calls" "$0" --phase 2 --auth-mode sandbox \
-    --env-prefix gd-selftest --results-dir "$tmp/fallback/authed" \
+    --env-prefix gd-selftest --results-dir "$tmp/fallback/data" \
     --binary "$tmp/fallback/recorder" "$tmp/fallback/wt" \
-    >"$tmp/fallback/authed.txt" 2>&1 || true
-  if grep -q 'NAME=authed_session_cookie VERDICT=FAIL EVIDENCE=.*login_port=3517.*body: Bad Request: dev login is a GET' \
-    "$tmp/fallback/authed.txt"; then
+    >"$tmp/fallback/data.txt" 2>&1 || true
+  if grep -q 'NAME=data_round_trip VERDICT=FAIL EVIDENCE=.*body: Bad Gateway: upstream refused' \
+    "$tmp/fallback/data.txt"; then
     selftest_ok "a failed in-sandbox sign-in carries its port and its response body from the exec capture into the verdict, end to end"
   else
-    printf 'SELFTEST detail:\n'; grep 'authed_' "$tmp/fallback/authed.txt" | sed 's/^/  /'
+    printf 'SELFTEST detail:\n'; grep 'data_round_trip' "$tmp/fallback/data.txt" | sed 's/^/  /'
     selftest_fail "the failed sign-in's body did not reach the verdict through the real lane"
   fi
 
-  # --- the sign-in reads a cookie jar, not a substring ---------------------
+  # --- the in-sandbox read is the one the gateway serves -------------------
   #
-  # #270: the sandbox lane reported `login=400 signed_in_jar=no` on every run
-  # while the read that followed passed. Four things were wrong with the
-  # request and one with the assertion — it grepped the whole jar for
-  # `wos-session`, which is both the wrong name for the certified posture and a
-  # match that a path or a domain could satisfy. A Netscape jar keeps the name
-  # in the sixth tab-separated field, so that is the field this reads.
-  local jar="$fixtures/jar"
-  printf '# Netscape HTTP Cookie File\n' >"$jar"
-  printf '127.0.0.1\tFALSE\t/\tFALSE\t0\tneura-sandbox-session\t1\n' >>"$jar"
-  printf '# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t0\twos-session\tabc\n' \
-    >"$fixtures/jar-wos"
-  # The trap: the name present only as a path and as a value, never as a name.
-  printf '# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/wos-session\tFALSE\t0\tcsrf\twos-session\n' \
-    >"$fixtures/jar-decoy"
-  printf '# Netscape HTTP Cookie File\n' >"$fixtures/jar-empty"
-  if [ "$(session_cookie_in_jar "$jar")" = neura-sandbox-session ] &&
-     [ "$(session_cookie_in_jar "$fixtures/jar-wos")" = wos-session ] &&
-     [ -z "$(session_cookie_in_jar "$fixtures/jar-decoy")" ] &&
-     [ -z "$(session_cookie_in_jar "$fixtures/jar-empty")" ] &&
-     [ -z "$(session_cookie_in_jar "$fixtures/does-not-exist")" ]; then
-    selftest_ok "the session cookie is read out of the jar's name field, so a path or a value carrying the name is not a sign-in"
-  else
-    selftest_fail "the cookie jar check does not read the name field: a decoy path or value passes for a session"
-  fi
-
-  # --- and the in-sandbox request is the certified one ---------------------
+  # This lane needs a live sandbox to run at all, so reading the script text is
+  # the only offline guard against its request drifting.
   local sandbox_script
-  sandbox_script=$(sandbox_authed_script)
+  sandbox_script=$(sandbox_data_script)
   if printf '%s' "$sandbox_script" | sh -n 2>/dev/null; then
-    selftest_ok "the in-sandbox sign-in script parses as POSIX sh, which is what stack exec will run it with"
+    selftest_ok "the in-sandbox read script parses as POSIX sh, which is what stack exec will run it with"
   else
-    selftest_fail "the in-sandbox sign-in script is not valid POSIX sh"
+    selftest_fail "the in-sandbox read script is not valid POSIX sh"
   fi
   local shape_ok=1 missing="" fragment
-  # The jar fragment names the sandbox script's own variable, which this shell
-  # must not expand — it is text being searched for, not a path being read.
+  # The fragments name the sandbox script's own variables, which this shell
+  # must not expand — they are text being searched for, not paths being read.
   # shellcheck disable=SC2016
-  for fragment in '?persona=default&to=/tickets' ' -L ' '-c "$d/jar" -b "$d/jar"' 'AUTHED_BODY'; do
+  for fragment in "$AUTH_DATA_PATH" '-w "%{http_code}"' 'DATA_BODY'; do
     case "$sandbox_script" in
       *"$fragment"*) ;;
       *) shape_ok=0; missing="${missing:+$missing, }$fragment" ;;
     esac
   done
   if [ "$shape_ok" -eq 1 ]; then
-    selftest_ok "the in-sandbox sign-in mirrors the certified caller: GET with persona and to, following the redirect, jar read and written, body kept on failure"
+    selftest_ok "the in-sandbox read asks for the data path, keeps the status, and keeps the body on failure"
   else
-    selftest_fail "the in-sandbox sign-in no longer matches the certified caller; missing: $missing"
+    selftest_fail "the in-sandbox read no longer matches its contract; missing: $missing"
   fi
-  case "$sandbox_script" in
-    *"-X POST"*)
-      selftest_fail "the in-sandbox sign-in still sends the POST the route does not answer" ;;
-    *)
-      selftest_ok "the in-sandbox sign-in sends no POST, because the route answers a GET" ;;
-  esac
 
-  # --- the dev-login secret rides in a config file, never anywhere else -----
+  # --- and it reads through the gateway, carrying no credential ------------
   #
-  # The certified posture exports DEV_LOGIN_LOOPBACK=false, so the secret is the
-  # only thing that clears the route — but a credential has exactly one safe
-  # path out of this gate. Not argv, which is world-readable in /proc; not the
-  # query string, which is a shape the leak scanner hunts; not any evidence
-  # line. These assert the shape, and the block below asserts the behaviour.
-  # The patterns name the sandbox script's own variables; this shell must not
-  # expand them, because they are text being searched for.
-  # shellcheck disable=SC2016
-  case "$sandbox_script" in
-    *'--config "$d/curlrc"'*) selftest_ok "the sign-in reads its header from a curl config file" ;;
-    *) selftest_fail "the sign-in does not take its dev-login header from a config file" ;;
-  esac
-  case "$sandbox_script" in
-    *"-H "*x-dev-login-secret*|*"--header "*x-dev-login-secret*)
-      selftest_fail "the dev-login secret is passed on argv, which is world-readable in /proc" ;;
-    *) selftest_ok "the dev-login secret never appears as a curl argument" ;;
-  esac
-  case "$sandbox_script" in
-    *"secret="*"$AUTH_LOGIN_PATH"*|*"$AUTH_LOGIN_QUERY"*"secret="*|*"?secret="*|*"&secret="*)
-      selftest_fail "the sign-in uses the ?secret= query form, which the leak scanner hunts for good reason" ;;
-    *) selftest_ok "the sign-in never puts the secret in the query string, though the route would accept it there" ;;
-  esac
-
-  # Behaviour: run the block with a canary, and prove the canary reaches the
-  # 0600 config file and nothing else.
-  local secret_block canary='EXAMPLE-not-a-real-dev-login-secret'
-  secret_block=$(printf '%s' "$sandbox_script" |
-    sed -n '/^# --- secret header ---$/,/^# --- end secret header ---$/p')
-  if [ -z "$secret_block" ]; then
-    selftest_fail "the sandbox script carries no secret-header block to exercise"
-  else
-    local sdir sent_h absent_h
-    sdir=$(mktemp -d)
-    sent_h=$(cd "$sdir" && DEV_LOGIN_SECRET="$canary" d=. sh -c "$secret_block"'
-printf %s "$h"')
-    if [ "$sent_h" = sent ] && grep -q "x-dev-login-secret: $canary" "$sdir/curlrc"; then
-      selftest_ok "the secret reaches the curl config file, which is where curl reads it from"
-    else
-      selftest_fail "the secret did not reach the config file the sign-in reads"
-    fi
-    if [ "$(stat -c '%a' "$sdir/curlrc" 2>/dev/null || printf '?')" = 600 ]; then
-      selftest_ok "that config file is mode 600, so nothing else on the box can read the secret out of it"
-    else
-      selftest_fail "the curl config carrying the secret is not mode 600"
-    fi
-    # shellcheck disable=SC2016 # $h is read by the inner sh, not by this one
-    absent_h=$(cd "$sdir" && env -u DEV_LOGIN_SECRET d=. sh -c "$secret_block"'
-printf %s "$h"')
-    if [ "$absent_h" = absent ] && [ ! -s "$sdir/curlrc" ]; then
-      selftest_ok "with no DEV_LOGIN_SECRET the header is reported absent and no config is written, rather than an empty header sent"
-    else
-      selftest_fail "a missing DEV_LOGIN_SECRET did not report itself as absent"
-    fi
-    rm -rf "$sdir"
-  fi
-  case "$sandbox_script" in
-    *"$canary"*) selftest_fail "the gate interpolated a secret into the script text it sends" ;;
-    *) selftest_ok "the script carries the variable name, never a value: the expansion happens inside the sandbox" ;;
-  esac
-
-  # --- and it signs in on the frontend's port, not through nginx -----------
-  #
-  # #277: the same request is a 403 through nginx on 8080 and a sign-in against
-  # the frontend. The proxy sets `X-Forwarded-Proto https` unconditionally and
-  # the route's loopback bypass refuses on that header alone, before it looks at
-  # the host — so the E2E branch, which sits after that check, never runs. The
-  # data round trip stays on 8080 deliberately: that is the surface the gateway
-  # serves, and a cookie is scoped to a host, not a port.
-  local login_line data_line
-  login_line=$(printf '%s' "$sandbox_script" | grep -n "$AUTH_LOGIN_PATH" | head -1)
+  # The read goes to 8080 because that is the surface the gateway serves and
+  # the surface the host lane asks for; the two lanes must prove one claim.
+  local data_line
   data_line=$(printf '%s' "$sandbox_script" | grep -n "$AUTH_DATA_PATH" | head -1)
-  # The pattern names the sandbox script's own variable; this shell must not
-  # expand it, because it is text being searched for.
-  # shellcheck disable=SC2016
-  case "$login_line" in
-    *':$p'*) selftest_ok "the sign-in goes to the frontend port the script resolved, not to a literal" ;;
-    *) printf 'SELFTEST detail: %s\n' "$login_line"
-       selftest_fail "the sign-in does not use the resolved frontend port" ;;
-  esac
-  case "$login_line" in
-    *:8080*) selftest_fail "the sign-in still goes through nginx on 8080, which answers it 403" ;;
-    *) selftest_ok "the sign-in does not go through nginx, whose X-Forwarded-Proto the loopback bypass refuses" ;;
-  esac
   case "$data_line" in
-    *:8080*) selftest_ok "the data round trip still goes through the gateway on 8080, which is the surface it proves" ;;
+    *:8080*) selftest_ok "the data round trip goes through the gateway on 8080, which is the surface it proves" ;;
     *) printf 'SELFTEST detail: %s\n' "$data_line"
        selftest_fail "the data round trip moved off the gateway" ;;
   esac
-  # The resolution block is executed rather than read: it is the one piece of
-  # the sandbox script whose behaviour, not just its text, decides which port
-  # the sign-in reaches, and precedence bugs do not show up in a substring.
-  local resolve
-  resolve=$(printf '%s' "$sandbox_script" |
-    sed -n '/^# --- port resolution ---$/,/^# --- end port resolution ---$/p')
-  if [ -z "$resolve" ]; then
-    selftest_fail "the sandbox script carries no port resolution block to exercise"
-  else
-    local got_default got_env got_bad
-    got_default=$(FE_PORT='' sh -c "$resolve"'
-printf %s "$p"')
-    got_env=$(FE_PORT=4001 sh -c "$resolve"'
-printf %s "$p"')
-    got_bad=$(FE_PORT=not-a-port sh -c "$resolve"'
-printf %s "$p"')
-    if [ "$got_default" = "$AUTH_FRONTEND_PORT" ] && [ "$got_env" = 4001 ] &&
-       [ "$got_bad" = "$AUTH_FRONTEND_PORT" ]; then
-      selftest_ok "the port is FE_PORT when the sandbox exports a usable one, $AUTH_FRONTEND_PORT otherwise, and a malformed FE_PORT is ignored rather than sent"
-    else
-      printf 'SELFTEST detail: default=%s env=%s malformed=%s\n' "$got_default" "$got_env" "$got_bad"
-      selftest_fail "the frontend port is not resolved the way the certified callers derive theirs"
-    fi
-    # And an explicit --auth-frontend-port beats whatever the sandbox says.
-    local explicit_script explicit_resolve got_explicit
-    explicit_script=$(AUTH_FRONTEND_PORT=4999 AUTH_FRONTEND_PORT_EXPLICIT=1 sandbox_authed_script)
-    explicit_resolve=$(printf '%s' "$explicit_script" |
-      sed -n '/^# --- port resolution ---$/,/^# --- end port resolution ---$/p')
-    got_explicit=$(FE_PORT=4001 sh -c "$explicit_resolve"'
-printf %s "$p"')
-    if [ "$got_explicit" = 4999 ]; then
-      selftest_ok "an explicit --auth-frontend-port beats a FE_PORT the sandbox exports, because an operator reaching for the flag is correcting something"
-    else
-      printf 'SELFTEST detail: explicit gave %s\n' "$got_explicit"
-      selftest_fail "the sandbox's FE_PORT overrode the operator's --auth-frontend-port"
-    fi
-  fi
+  # The dev-login route is gone; nothing in this lane may reach for its
+  # credential, its header or its query form ever again.
   case "$sandbox_script" in
-    *"login_port=\$p"*) selftest_ok "the assertion line carries the port it signed in on, so the evidence can name it" ;;
-    *) selftest_fail "the assertion line does not report which port answered" ;;
+    *DEV_LOGIN*|*dev-login*|*dev_login*)
+      selftest_fail "the in-sandbox read still reaches for a dev-login credential, which no longer exists" ;;
+    *) selftest_ok "the in-sandbox read carries no dev-login credential, because the route it belonged to is gone" ;;
+  esac
+  case "$sandbox_script" in
+    *"?secret="*|*"&secret="*)
+      selftest_fail "the read puts a credential in the query string, which the leak scanner hunts for good reason" ;;
+    *) selftest_ok "the read puts no credential in the query string" ;;
   esac
 
-  # --- and a failed sign-in keeps the body that says why -------------------
+  # --- a failed read keeps the body that says why --------------------------
   #
-  # The 400 in runs B and C went to /dev/null, so the one response that could
-  # have explained it was discarded. These drive the verdict from recorded
-  # assertion lines, which is the only way to reach the failure branch without
-  # a sandbox that fails.
   # Driven through the same parser production uses, from a capture shaped like
   # the JSONL `stack exec` streams: the markers travel inside JSON strings, and
   # a regression in *extracting* them would drop the body just as surely as one
   # in emitting it.
   {
-    printf '{"event":"hosted_exec_output","data":{"line":"AUTHED login=400 login_port=3517 signin_header=sent signed_in_jar=none data=200 source=pepper"}}\n'
-    printf '{"event":"hosted_exec_output","data":{"line":"AUTHED_BODY Bad Request: dev login is a GET"}}\n'
+    printf '{"event":"hosted_exec_output","data":{"line":"DATA data=502 source=none"}}\n'
+    printf '{"event":"hosted_exec_output","data":{"line":"DATA_BODY Bad Gateway: upstream refused"}}\n'
     printf '{"event":"result","data":{"exit_code":0}}\n'
-  } >"$fixtures/authed-exec.jsonl"
-  printf '{"event":"hosted_exec_output","data":{"line":"AUTHED login=200 signed_in_jar=neura-sandbox-session data=200 source=pepper"}}\n' \
-    >"$fixtures/authed-exec-ok.jsonl"
+  } >"$fixtures/data-exec.jsonl"
+  printf '{"event":"hosted_exec_output","data":{"line":"DATA data=200 source=pepper"}}\n' \
+    >"$fixtures/data-exec-ok.jsonl"
   local parsed_line parsed_body
-  parsed_line=$(authed_marker_line "$fixtures/authed-exec.jsonl" AUTHED)
-  parsed_body=$(authed_marker_line "$fixtures/authed-exec.jsonl" AUTHED_BODY)
-  parsed_body=${parsed_body#AUTHED_BODY }
-  if [ "$parsed_line" = "AUTHED login=400 login_port=3517 signin_header=sent signed_in_jar=none data=200 source=pepper" ] &&
-     [ "$parsed_body" = "Bad Request: dev login is a GET" ]; then
+  parsed_line=$(data_marker_line "$fixtures/data-exec.jsonl" DATA)
+  parsed_body=$(data_marker_line "$fixtures/data-exec.jsonl" DATA_BODY)
+  parsed_body=${parsed_body#DATA_BODY }
+  if [ "$parsed_line" = "DATA data=502 source=none" ] &&
+     [ "$parsed_body" = "Bad Gateway: upstream refused" ]; then
     selftest_ok "both markers are extracted whole from a stack exec capture, and the body keeps its own text"
   else
     printf 'SELFTEST detail: line=[%s] body=[%s]\n' "$parsed_line" "$parsed_body"
-    selftest_fail "the AUTHED markers are not extracted from the capture the exec streams"
+    selftest_fail "the DATA markers are not extracted from the capture the exec streams"
   fi
-  if [ -z "$(authed_marker_line "$fixtures/authed-exec-ok.jsonl" AUTHED_BODY)" ] &&
-     [ -z "$(authed_marker_line "$fixtures/does-not-exist" AUTHED)" ]; then
-    selftest_ok "a sign-in that answered 2xx carries no body marker, and a missing capture yields nothing rather than erroring"
+  if [ -z "$(data_marker_line "$fixtures/data-exec-ok.jsonl" DATA_BODY)" ] &&
+     [ -z "$(data_marker_line "$fixtures/does-not-exist" DATA)" ]; then
+    selftest_ok "a read that answered 200 carries no body marker, and a missing capture yields nothing rather than erroring"
   else
     selftest_fail "a capture with no body marker, or no capture at all, did not yield an empty body"
   fi
-
-  : >"$VERDICT_FILE"
-  # The complete failure path: capture in, verdict out.
-  check_authed_session_cookie "$parsed_line" "$parsed_body"
-  if grep -q 'VERDICT=FAIL EVIDENCE=.*signed_in_jar=none.*; body: Bad Request: dev login is a GET' "$VERDICT_FILE"; then
-    selftest_ok "a failed sign-in carries its body from the exec capture all the way into the verdict line"
-  else
-    printf 'SELFTEST detail:\n'; sed 's/^/  /' "$VERDICT_FILE"
-    selftest_fail "the login body did not survive the trip from capture to verdict"
-  fi
-
-  : >"$VERDICT_FILE"
-  check_authed_session_cookie \
-    "AUTHED login=200 login_port=3517 signin_header=sent signed_in_jar=neura-sandbox-session data=200 source=pepper" ""
-  check_authed_session_cookie \
-    "AUTHED login=400 signed_in_jar=none data=200 source=pepper" \
-    "Bad Request: dev login is a GET"
-  check_authed_session_cookie \
-    "AUTHED login=000 login_port=3517 signin_header=sent signed_in_jar=none data=000 source=none" ""
-  # A missing credential is its own failure, named by variable, not "no cookie".
-  check_authed_session_cookie \
-    "AUTHED login=403 login_port=3517 signin_header=absent signed_in_jar=none data=200 source=pepper" \
-    "Forbidden"
-  if [ "$(grep -c 'NAME=authed_session_cookie VERDICT=PASS' "$VERDICT_FILE")" -eq 1 ] &&
-     [ "$(grep -c 'NAME=authed_session_cookie VERDICT=FAIL' "$VERDICT_FILE")" -eq 3 ]; then
-    selftest_ok "a jar carrying the certified cookie passes, and one carrying none fails"
-  else
-    printf 'SELFTEST detail:\n'; sed 's/^/  /' "$VERDICT_FILE"
-    selftest_fail "the in-sandbox cookie verdict does not follow the assertion line"
-  fi
-  if grep -q 'body: Bad Request: dev login is a GET' "$VERDICT_FILE"; then
-    selftest_ok "a failed sign-in carries the response body into its evidence, which is what -o /dev/null was throwing away"
-  else
-    printf 'SELFTEST detail:\n'; grep 'authed_session_cookie' "$VERDICT_FILE" | sed 's/^/  /'
-    selftest_fail "a failed sign-in dropped the body that says why"
-  fi
-  if [ "$(grep -c 'signed_in_jar=none.*; body:' "$VERDICT_FILE")" -eq 2 ]; then
-    selftest_ok "and a failure with no body says so plainly rather than trailing an empty one"
-  else
-    selftest_fail "the evidence carries an empty body clause when there is no body"
-  fi
-  if grep -q 'DEV_LOGIN_SECRET is not in the sandbox environment' "$VERDICT_FILE" &&
-     grep -q 'DEV_LOGIN_LOOPBACK=false' "$VERDICT_FILE"; then
-    selftest_ok "a sign-in with no secret to send is failed by naming DEV_LOGIN_SECRET and the posture that makes it necessary, not as a missing cookie"
-  else
-    printf 'SELFTEST detail:\n'; grep 'authed_session_cookie' "$VERDICT_FILE" | sed 's/^/  /'
-    selftest_fail "a missing DEV_LOGIN_SECRET is reported as though the route refused a well-formed sign-in"
-  fi
-  if grep -q 'VERDICT=PASS EVIDENCE=.*dev-login secret header sent' "$VERDICT_FILE"; then
-    selftest_ok "a passing sign-in records that the header was sent, without recording what it was"
-  else
-    selftest_fail "the passing evidence does not say whether the secret header was sent"
-  fi
-  if grep -q 'NAME=authed_session_cookie VERDICT=PASS EVIDENCE=.*on port 3517.*neura-sandbox-session' "$VERDICT_FILE"; then
-    selftest_ok "the passing evidence names the port it signed in on and which cookie it found, because both decide what the run proved"
-  else
-    selftest_fail "the passing evidence does not name the cookie it found"
-  fi
   VERDICT_FILE="$tmp/verdicts.txt"
-
-  # --- the host lane sends that same request ------------------------------
-  #
-  # The host lane needs a live stack and a DEV_LOGIN_SECRET to run at all, so
-  # nothing else here or in CI ever sends its request. Reading the argv is the
-  # only offline guard against it drifting back to the POST that runs B and C
-  # reported as `login=400`.
-  local -a host_args=()
-  mapfile -t host_args < <(host_login_curl_args "$fixtures/curlrc" "$jar" "$fixtures/login.body" https://example.invalid/)
-  local host_argv=" ${host_args[*]} "
-  local host_ok=1 host_missing=""
-  for fragment in "--location" "--cookie-jar $jar" "--cookie $jar" \
-    "--output $fixtures/login.body" "https://example.invalid$AUTH_LOGIN_PATH?$AUTH_LOGIN_QUERY"; do
-    case "$host_argv" in
-      *"$fragment"*) ;;
-      *) host_ok=0; host_missing="${host_missing:+$host_missing, }$fragment" ;;
-    esac
-  done
-  if [ "$host_ok" -eq 1 ]; then
-    selftest_ok "the host lane sends the certified request too: GET with persona and to, following the redirect, jar read and written, body kept"
-  else
-    printf 'SELFTEST detail: argv was: %s\n' "$host_argv"
-    selftest_fail "the host lane's sign-in no longer matches the certified caller; missing: $host_missing"
-  fi
-  case "$host_argv" in
-    *" --request "*|*" -X "*)
-      selftest_fail "the host lane's sign-in names a method again; the route answers a GET" ;;
-    *)
-      selftest_ok "the host lane names no method, so it sends the GET the route answers" ;;
-  esac
 
   # --- stack url and stack status have to name the same gateway ------------
   #
@@ -3528,15 +3098,15 @@ printf %s "$p"')
     # these four shapes arrive by the hundred on an ordinary healthy run.
     printf 'Authorization: Bearer %s\n' '[redacted: credential]'
     printf 'set-cookie: header name is WORKOS_COOKIE_NAME\n'
-    # The in-sandbox authed lane's own result marker. `cookie=yes` was masked
-    # to `cookie=[redacted]` by repobox's redactor, so the check could never
-    # observe its own success — and so was `session_cookie_present=yes`, because
-    # `name_is_secret_ish` drops any name *containing* COOKIE or SESSION. This
-    # name carries neither. The binding proof is a unit test beside that rule
-    # (`the_golden_dogfood_authed_marker_survives_redaction`), because these
-    # fixtures only exercise the gate's mirror of the rules; this line keeps the
-    # gate's own scanner honest about it too.
-    printf 'AUTHED login=200 %s=yes data=200 source=pepper\n' 'signed_in_jar'
+    # The in-sandbox data lane's own result marker. Historically this line
+    # carried `cookie=yes`, which repobox's redactor masked to
+    # `cookie=[redacted]` so the check could never observe its own success —
+    # `name_is_secret_ish` drops any name *containing* COOKIE or SESSION. The
+    # marker's field names still avoid both. The binding proof is a unit test
+    # beside that rule (`the_golden_dogfood_data_marker_survives_redaction`),
+    # because these fixtures only exercise the gate's mirror of the rules; this
+    # line keeps the gate's own scanner honest about it too.
+    printf 'DATA data=200 %s=pepper\n' 'source'
     printf 'the Cookie: header is masked by the redactor\n'
     printf 'integrity sha512-%s\n' 'Kk8vLKlPuBHDMTIni6MRr4wGuMk2mFaBGMLnotarealintegrityvalue0123456789'
     printf 'webpack asset main.%s.js\n' '9c2e4f8a1b7d60359c2e4f8a1b7d6035ab'
@@ -3689,8 +3259,6 @@ printf %s "$p"')
 --env-prefix gd-selftest --phase 99 %WT%|an unknown --phase token
 --env-prefix gd-selftest --phase|a --phase with no value
 --env-prefix gd-selftest --prune-older-than always %WT%|a --prune-older-than that is not a duration
---env-prefix gd-selftest --auth-frontend-port 0 %WT%|a --auth-frontend-port outside the TCP range
---env-prefix gd-selftest --auth-frontend-port nginx %WT%|a --auth-frontend-port that is not a number
 --env-prefix gd-selftest --binary /tmp %WT%|a --binary that is a directory, not a file
 --env-prefix gd-selftest %WT% %WT%|the same worktree named twice
 --env-prefix gd-selftest %TMP%|a worktree with no repobox.workspace.yml
@@ -3740,18 +3308,10 @@ dry_run_plan() {
   fi
   if phase_selected 2; then
     case "$AUTH_MODE" in
-      off) plan 2 RUN "status, url and logs only; the authed leg is off by request" ;;
-      host) if env_present DEV_LOGIN_SECRET; then
-              plan 2 RUN "host-side authed leg, secret read from DEV_LOGIN_SECRET by name"
-            else
-              plan 2 RUN "status, url and logs would run; the authed leg would be SKIPPED (DEV_LOGIN_SECRET absent)"
-            fi ;;
-      sandbox) plan 2 RUN "in-sandbox authed leg, gated on ADR 0001 PR7 exec at run time" ;;
-      auto) if env_present DEV_LOGIN_SECRET; then
-              plan 2 RUN "authed leg would take the host lane (DEV_LOGIN_SECRET present by name)"
-            else
-              plan 2 RUN "authed leg would take the sandbox lane if exec is present, else SKIPPED"
-            fi ;;
+      off) plan 2 RUN "status, url and logs only; the data leg is off by request" ;;
+      host) plan 2 RUN "host-side data leg, read through the gateway the launch published" ;;
+      sandbox) plan 2 RUN "in-sandbox data leg, gated on ADR 0001 PR7 exec at run time" ;;
+      auto) plan 2 RUN "data leg would take the host lane when a gateway URL resolves, else the sandbox lane if exec is present, else SKIPPED" ;;
     esac
   fi
   if phase_selected 3; then

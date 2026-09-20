@@ -1,5 +1,16 @@
 # ADR 0002: `repobox-runtime-daytona` — `--runtime <name>` grammar, synced worktree, long-lived sandbox, shared hosted core
 
+
+> [!NOTE]
+> **2026-09-20 — the dev-login path described below is gone.** The frontend's
+> `/api/dev/login` route, its `DEV_LOGIN_*` environment names, and the hosted
+> supervisor's `DEV_LOGIN_ENABLED` / `DEV_LOGIN_SECRET` injection were removed
+> when password sign-in became the only non-SSO path. `DEV_LOGIN_EMAIL` and
+> `DEV_LOGIN_PASSWORD` left the certified secret allowlist (24 names to 22),
+> and no stable dev-login secret is derived for a hosted launch any more. The
+> text below is kept as the record of what was decided at the time; it no
+> longer describes the code.
+
 - **Status:** accepted
 - **Date:** 2026-09-19
 - **Deciders:** Daytona design panel (boot contract, SDK surface, crate design, supervisor contract, 23 documentation answers); reconciled against two live spike runs on 2026-09-19; **founder accepted 2026-09-19**; amended by the PR 295 review round (A1, 2026-09-20 — §7b) and by the pre-implementation gap map and the live risk probes (A2–A5, 2026-09-20 — §7c–§7f)

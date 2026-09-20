@@ -13,6 +13,16 @@
 > values, §4, §7) move to `abhirupghosh/platform/docs/`. The Vercel deployment only
 > serves `site/`, so `docs/` is not web-published either way.
 
+> [!NOTE]
+> **2026-09-20 — the dev-login path described below is gone.** The frontend's
+> `/api/dev/login` route, its `DEV_LOGIN_*` environment names, and the hosted
+> supervisor's `DEV_LOGIN_ENABLED` / `DEV_LOGIN_SECRET` injection were removed
+> when password sign-in became the only non-SSO path. `DEV_LOGIN_EMAIL` and
+> `DEV_LOGIN_PASSWORD` left the certified secret allowlist (24 names to 22),
+> and no stable dev-login secret is derived for a hosted launch any more. The
+> text below is kept as the record of what was decided at the time; it no
+> longer describes the code.
+
 ---
 
 ## 1. Executive summary

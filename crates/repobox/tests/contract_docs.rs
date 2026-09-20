@@ -397,7 +397,7 @@ fn hosted_supervisor_contract_event_is_documented_names_only() {
             "the seed_role vocabulary must document {value}"
         );
     }
-    for name in ["DEV_LOGIN_SECRET", "MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD"] {
+    for name in ["MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD"] {
         assert!(
             contract.contains(name),
             "the generated credential {name} must be documented as never emitted"
@@ -406,10 +406,6 @@ fn hosted_supervisor_contract_event_is_documented_names_only() {
     assert!(
         contract.contains("are never emitted"),
         "hosted_supervisor_contract must document that generated values stay out of the stream"
-    );
-    assert!(
-        contract.contains("dev_login_secret_source"),
-        "the contract event must document where DEV_LOGIN_SECRET came from"
     );
 }
 
