@@ -16,10 +16,10 @@
 //!
 //! Three corrections from the live probe run (`11-risk-probes.md`, experiment
 //! 2) are load-bearing, each documented where it is applied: the `git add -A`
-//! exit-1 wart ([`filter_excludes`]), the `git bundle verify` exit code that
+//! exit-1 wart (`filter_excludes`), the `git bundle verify` exit code that
 //! is 1 rather than 64 ([`APPLY_PREREQUISITE_MISSING`]), and the fetch that
 //! cannot target the checked-out `snap` branch ([`apply_script`]). A fourth
-//! correction, found by this module's own tests, is in [`reparent`].
+//! correction, found by this module's own tests, is in `reparent`.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -318,7 +318,7 @@ pub enum BundleShape {
     Standalone,
     /// `^prerequisite..snap`: ~5 MiB for all three repos, under half a second.
     /// The snapshot commit is re-parented onto the prerequisite when it does
-    /// not already descend from it — see [`reparent`] for why skipping that
+    /// not already descend from it — see `reparent` for why skipping that
     /// produces a silently full-history bundle.
     Thin,
 }

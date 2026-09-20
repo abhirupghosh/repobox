@@ -497,7 +497,21 @@ def verb_exec(daytona, request: dict) -> None:
     path is a port rather than a second implementation: `line` events carrying
     `{stream, line}`, then one `result` carrying `{sandbox_id, argv_head,
     workdir, returncode}` and `output_truncated` when output was lost.
+
+    **It streams.** The first version ran `run_async=False` and demultiplexed
+    the single buffered `output` string at the end, on the reasoning that the
+    whole response had already arrived and a second round trip was one more
+    chance to read a session a concurrent teardown had removed. That reasoning
+    holds for a command that finishes quickly and is wrong for every other one:
+    the caller sees nothing until the command exits, and a command that
+    outlives the toolbox's synchronous read budget fails while discarding
+    everything it had already printed — which is exactly when its output is
+    worth the most. `run_async=True` plus `get_session_command_logs_async` is
+    the same machinery `logs` uses, so this is one mechanism rather than two,
+    and the exit code still comes from `get_session_command` afterwards.
     """
+    import asyncio
+
     argv = require_argv(request)
     sandbox_id = require_sandbox_id(request)
     workdir = str(request.get("workdir") or EXEC_WORKDIR)
@@ -520,29 +534,47 @@ def verb_exec(daytona, request: dict) -> None:
                 session_id,
                 SessionExecuteRequest(
                     command=session_command(argv, workdir, env),
-                    run_async=False,
+                    run_async=True,
                 ),
                 timeout=timeout_s,
             )
         except BaseException as exc:  # noqa: BLE001 - report, never guess
             fail(f"exec failed: {type(exc).__name__}: {exc}")
-        raw = getattr(started, "output", None)
-        if raw is None:
-            # A response that carries no output is indistinguishable at the
-            # caller from a command that printed nothing, so say which it was.
+        # Deliberately NO `cancel_on_stdin_close` here, unlike `logs`. The
+        # launcher closes this verb's stdin the instant the request line is
+        # written (`exec.rs`: `keep_stdin_open = false`), because a hosted exec
+        # has no pipe cancel channel — the remote command carries its own
+        # budget. Watching stdin would therefore cancel every exec at once.
+        command_id = getattr(started, "cmd_id", None)
+
+        def pump(stream: str):
+            def handler(chunk) -> None:
+                if isinstance(chunk, bytes):
+                    chunk = chunk.decode("utf-8", "replace")
+                for line in str(chunk).split("\n"):
+                    if line:
+                        emit({
+                            "ok": True,
+                            "verb": "exec",
+                            "event": "line",
+                            "stream": stream,
+                            "line": bounded_line(line),
+                        })
+
+            return handler
+
+        try:
+            asyncio.run(
+                sandbox.process.get_session_command_logs_async(
+                    session_id, str(command_id), pump("stdout"), pump("stderr")
+                )
+            )
+        except BaseException:  # noqa: BLE001 - a broken stream loses output
+            # Not a failure of the command, and not silence either: the
+            # caller has to know that what it read is incomplete before it
+            # decides anything on the strength of it.
             truncated = True
-            raw = ""
-        for stream, line in demultiplex_session_output(raw):
-            emit({
-                "ok": True,
-                "verb": "exec",
-                "event": "line",
-                "stream": stream,
-                "line": line,
-            })
-        returncode = session_exit_code(sandbox, session_id, getattr(started, "cmd_id", None))
-        if returncode is None:
-            returncode = normalized_returncode(getattr(started, "exit_code", None))
+        returncode = session_exit_code(sandbox, session_id, command_id)
     finally:
         close_session(sandbox, session_id)
     payload = {
@@ -1010,9 +1042,18 @@ def verb_poll(daytona, request: dict) -> None:
 def verb_snapshot_resolve(daytona, request: dict) -> None:
     """Resolve a snapshot by exact name, or by the greatest name under a prefix.
 
-    `snapshot.list()` is a generator, so the drain happens inside the `try`: a
-    listing that raises on its third page is a failure to look, and reporting it
-    as "no such snapshot" would send an agent to rebuild a snapshot that exists.
+    The drain happens inside the `try` because a listing that raises partway is
+    a failure to *look*, and reporting that as "no such snapshot" would send an
+    agent to rebuild a snapshot that already exists.
+
+    `snapshot.list()` returns a `PaginatedSnapshots` — it is NOT the generator
+    `Daytona.list()` (sandboxes) is, and an earlier version of this comment
+    conflated the two. `getattr(listing, "items", listing)` therefore reads the
+    page rather than defending against a generator. **It reads only the FIRST
+    page**, which is the SDK's default; a prefix resolve against an account
+    holding more snapshots than one page would miss the newer ones. Not fixed
+    here because paging changes what `exact=False` means and wants its own
+    increment, but it is a real bound and not a defensive idiom.
     """
     name = str(request.get("name") or "").strip()
     if not name:
@@ -1281,9 +1322,22 @@ def verb_supervisor_start(daytona, request: dict) -> None:
         except OSError:
             pass
 
+    # From here the plaintext bundle exists INSIDE the sandbox, and the only
+    # thing that removes it is the boot command's own `rm -f`. Every failure
+    # between the upload and that command running therefore has to remove it
+    # here, or a sandbox that failed to boot keeps every WorkOS key and the
+    # session cookie password on disk, readable by the next `stack exec` and
+    # by the web terminal, for as long as the sandbox lives.
+    def abandon_remote_env() -> None:
+        try:
+            sandbox.process.exec(f"rm -f {shlex.quote(remote_env)}", timeout=60)
+        except BaseException:  # noqa: BLE001 - best effort; the report is the failure
+            pass
+
     try:
         sandbox.process.create_session(session_id)
     except BaseException as exc:  # noqa: BLE001
+        abandon_remote_env()
         if looks_absent(exc):
             fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
         fail(f"supervisor_start could not create session {session_id}: {type(exc).__name__}: {exc}")
@@ -1297,13 +1351,16 @@ def verb_supervisor_start(daytona, request: dict) -> None:
         )
     except BaseException as exc:  # noqa: BLE001
         close_session(sandbox, session_id)
+        abandon_remote_env()
         fail(f"supervisor_start could not start the supervisor: {type(exc).__name__}: {exc}")
     command_id = getattr(response, "cmd_id", None) or getattr(response, "id", None)
     if not command_id:
         # Without a command id there is no supervisor axis at all: the gate
         # would poll a corpse's gateway for the whole budget. Refuse rather
-        # than start a supervisor nothing can observe.
+        # than start a supervisor nothing can observe. `delete_session` kills
+        # the command, so the boot's own `rm -f` may never have run.
         close_session(sandbox, session_id)
+        abandon_remote_env()
         fail("supervisor_start started a command the toolbox gave no id for")
     result(
         {

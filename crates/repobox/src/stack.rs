@@ -1205,9 +1205,22 @@ async fn launch_hosted_daytona(
     // read back what the launch understood, not infer it from a boot that has
     // not been written yet.
     output.stream("hosted_launch_options", &options.event())?;
+    // `--public` against a sandbox that already exists is a request this
+    // runtime cannot honour, and the honest answer is a refusal rather than a
+    // quiet downgrade. `public` is a create-time parameter with no
+    // `set_public`, so a resume keeps whatever the create recorded — and the
+    // announcement below used to be emitted before anything knew which of the
+    // two was happening, so `stack up --public` over an existing private
+    // sandbox promised public access and then contradicted itself two events
+    // later with `"public": false`.
+    refuse_public_over_existing_private_sandbox(
+        &daytona_runtime(context, &table.environment),
+        options.public,
+    )?;
     // Announced BEFORE the create, because the create is what makes it true
     // and nothing afterwards can undo it: the Daytona SDK has no `set_public`,
     // so a public sandbox is un-published by deleting it and making another.
+    // Reached only when a create is what will happen, per the refusal above.
     if options.public {
         output.stream(
             "hosted_preview_public",
@@ -1613,6 +1626,42 @@ fn hosted_daytona_ready_event(
             "repobox stack down",
         ],
     })
+}
+
+/// Refuse `--public` when this environment already holds a private sandbox.
+///
+/// The flag is create-time and the SDK has no `set_public`, so the only two
+/// honest answers are "this launch creates a public sandbox" and "this flag
+/// cannot be applied to the sandbox you have". Ignoring it silently is the
+/// third, and it is the one that hands an operator a private URL while their
+/// own command line says public.
+///
+/// A record that is *already* public is not refused: the flag and the sandbox
+/// agree, and a resume is exactly what the operator wants. A record that names
+/// no sandbox proves nothing and falls through to the create, as does a
+/// listing that could not be read — a failure to look is not evidence, and
+/// refusing on one would block a legitimate first launch.
+fn refuse_public_over_existing_private_sandbox(
+    runtime: &DaytonaRuntime,
+    requested: bool,
+) -> Result<()> {
+    if !requested {
+        return Ok(());
+    }
+    let Ok(Some(record)) = runtime.latest_record() else {
+        return Ok(());
+    };
+    if record.public || !hosted_record_proves_a_sandbox(&record) {
+        return Ok(());
+    }
+    Err(StackErrorCode::HostedOperationUnsupported
+        .error(format!(
+            "`--public` cannot be applied to Daytona sandbox `{name}`, which this environment already has and which was created private: `public` is a create-time parameter and the SDK has no `set_public`, so a resume cannot change it",
+            name = record.sandbox_name,
+        ))
+        .with_suggestion(
+            "Run `repobox stack up --runtime daytona` without `--public` to resume the private sandbox, or `repobox stack down --delete` and launch again with `--public` — which discards that sandbox's synced worktrees, its built frontend and its hostname.",
+        ))
 }
 
 /// The roots a `stack sync` re-stages: the launch's own, when it recorded them.
