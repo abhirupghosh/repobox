@@ -11,8 +11,6 @@ second source of truth that only diverges when it matters.
 # otherwise default (`minioadmin`) or generate where the host cannot see them.
 # Never sourced from Infisical — the host writes every one of these.
 SUPERVISOR_CONTROL = {
-    "DEV_LOGIN_ENABLED",
-    "DEV_LOGIN_SECRET",
     "MINIO_ROOT_PASSWORD",
     "MINIO_ROOT_USER",
     "NEURA_MODAL_DB",
@@ -57,8 +55,6 @@ SECRET_ALLOWLIST = {
     "NEXT_PUBLIC_WORKOS_REDIRECT_URI",
     "PEPPER_API_URL",
     "NEURA_API_BASE_URL",
-    "DEV_LOGIN_EMAIL",
-    "DEV_LOGIN_PASSWORD",
     "E2E_TEST_EMAIL",
     "E2E_TEST_PASSWORD",
     "E2E_TEST_ORG_ID",

@@ -68,8 +68,7 @@ IGNORE_PATTERNS = [
     # published.
     "**/.env",
     "**/.env.*",
-    # Playwright/dev-login state. `.auth/dev-login-secret` is a literal
-    # credential file, and the storage-state JSON beside it carries live
+    # Playwright sign-in state: the storage-state JSON here carries live
     # session cookies for a real environment.
     ".auth/**",
     "**/.netrc",

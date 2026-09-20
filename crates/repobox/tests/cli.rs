@@ -463,9 +463,7 @@ fn assert_stack_error(
 
 /// The names the certified `scripts/modal_neura_start.sh` needs that no
 /// secret store owns; the launcher generates or derives every one of them.
-const SUPERVISOR_CONTROL_NAMES: [&str; 7] = [
-    "DEV_LOGIN_ENABLED",
-    "DEV_LOGIN_SECRET",
+const SUPERVISOR_CONTROL_NAMES: [&str; 5] = [
     "MINIO_ROOT_PASSWORD",
     "MINIO_ROOT_USER",
     "NEURA_MODAL_DB",
@@ -475,9 +473,7 @@ const SUPERVISOR_CONTROL_NAMES: [&str; 7] = [
 
 /// The exact environment a `--local postgres` hosted launch must inject when
 /// the Infisical bundle carries `NPM_TOKEN` and `WORKOS_API_KEY`.
-const EXPECTED_SANDBOX_ENV_NAMES: [&str; 9] = [
-    "DEV_LOGIN_ENABLED",
-    "DEV_LOGIN_SECRET",
+const EXPECTED_SANDBOX_ENV_NAMES: [&str; 7] = [
     "MINIO_ROOT_PASSWORD",
     "MINIO_ROOT_USER",
     "NPM_TOKEN",
@@ -2282,10 +2278,7 @@ fn live_hosted_modal_secret_plan_filters_deny_list_and_unlinks_file() {
         let name = row["name"].as_str().expect("assignment name");
         let expected_secret = !matches!(
             name,
-            "DEV_LOGIN_ENABLED"
-                | "NEURA_MODAL_DB"
-                | "NEURA_SANDBOX_DATA_MODE"
-                | "NEURA_SANDBOX_STACK"
+            "NEURA_MODAL_DB" | "NEURA_SANDBOX_DATA_MODE" | "NEURA_SANDBOX_STACK"
         );
         assert_eq!(
             row["secret"].as_bool(),
