@@ -35,7 +35,7 @@ It is not the definition of green above, so an orchestrator branching on `$?` mu
 | # | The claim | What the script does | Contracted by |
 |---:|---|---|---|
 | 1 | Cold-agent boot: one command exits 0 **only** at genuine readiness, within budget | `stack up --hosted modal --local postgres`, then asserts `hosted_ready` `http_class: 200`, result `runtime.readiness: ready`, a `seed_role_verified` supervisor phase stamp, and wall-clock ≤ the warm budget. The wall clock is a time to *ready*, so when no `200` was observed the budget sub-check is `SKIPPED` and `command_to_ready_seconds` is `n/a` beside the failure's `error.code`, never a number | [`agent-contract.md`](agent-contract.md) "After the tunnels exist… `000` and `502` are not ready, only `200` is ready"; `hosted_not_ready_timeout` (exit 1) never exits 0 for a stack that never served; supervisor `phase()` writes `/tmp/neura-logs/phases.tsv` and echoes each stamp into `supervisor.log` |
-| 2 | Observability is true: status, url, logs and an authed read all answer from the running sandbox | `stack status` code-binding `health_state: healthy` plus the additive `liveness` object; the gateway read from that same environment-scoped status, asserted to carry no query string, then a host GET of the health path = 200, with a bare `stack url` reported separately as its own sub-check; `stack logs supervisor --follow` interrupted after a window, asserting the stream closed with `hosted_log_eof reason: interrupted` and that lines survived the redactor whole; sign-in then data read `200 source:pepper` | [`agent-contract.md`](agent-contract.md) "Hosted stacks on the read surfaces" and "Hosted stack logs"; the `source:pepper` assertion mirrors the certified `scripts/modal_neura_verify.py` endpoint table |
+| 2 | Observability is true: status, url, logs and a live data read all answer from the running sandbox | `stack status` code-binding `health_state: healthy` plus the additive `liveness` object; the gateway read from that same environment-scoped status, asserted to carry no query string, then a host GET of the health path = 200, with a bare `stack url` reported separately as its own sub-check; `stack logs supervisor --follow` interrupted after a window, asserting the stream closed with `hosted_log_eof reason: interrupted` and that lines survived the redactor whole; a data read answering `200 source:pepper` | [`agent-contract.md`](agent-contract.md) "Hosted stacks on the read surfaces" and "Hosted stack logs"; the `source:pepper` assertion mirrors the certified `scripts/modal_neura_verify.py` endpoint table |
 | 3 | `stack exec -- <cmd>` returns the child's real exit code, both directions | Feature-probes exec, then asserts exit 0, exit 42, and `128+SIGTERM` = 143 — and asserts, not merely reports, that the `hosted_exec` `returncode` equals the process exit each time. The sidecar's `normalized_returncode` already maps a negative wait status to `128 + signal`, so the two are one number in all three directions | [`agent-contract.md`](agent-contract.md) Exit codes: "a `result` event means the process exit is the child's code… including Unix signal death mapped as `128+signal`"; [ADR 0001](decisions/0001-runtime-modal.md) §11, PR7 |
 | 4 | ≥3 concurrent stacks from distinct worktrees, zero cross-interference, zero collisions | Launches one stack per extra worktree in parallel with the primary; asserts every launch exited 0, no `hosted_checkout_lock_held`, distinct `sandbox_id`s, and that each worktree's `stack status` reports its own sandbox | [`agent-contract.md`](agent-contract.md) `hosted_checkout_lock` — "per-worktree but records its owning environment *and* a per-acquire nonce" |
 | 5 | Failure honesty: kill the sandbox → status flips to exited, logs say why, no surface asserts unchecked liveness | Terminates the recorded sandbox through the Modal SDK, polls `stack status` until `liveness.state: exited`, asserts `health_state: unhealthy`, asserts post-kill `stack logs` fails with a **named** error rather than an empty success, and asserts bare `stack list` still reports `readiness: not_checked` | [`agent-contract.md`](agent-contract.md) "Readiness is not liveness" and "a corpse is not a stack that is still starting"; [ADR 0001](decisions/0001-runtime-modal.md) §17 (A5) records the live P0 this item exists to prevent recurring |
@@ -217,7 +217,7 @@ confused.
 
 **Credentials, by name.** Exactly the posture item 1's preflight requires and nothing more:
 `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`, whatever secret source `repobox.workspace.yml` declares, and
-`uv` on `PATH`. Never a value, never `DEV_LOGIN_SECRET` (the agent has no authed leg to run).
+`uv` on `PATH`. Never a value.
 
 **Verdict.** PASS requires all four:
 
@@ -262,7 +262,7 @@ and reports its absence with the evidence that proved it, because reporting a mi
 
 | Item | Probe | When absent |
 |---|---|---|
-| 3, item 2's in-sandbox authed lane, and item 1's `phases.tsv` read | Behavioural: `stack exec -- /bin/sh -c 'exit 0'` against the live sandbox. `hosted_exec_unsupported` or `hosted_operation_unsupported` means absent. The probe needs a live sandbox, so it cannot run at start-up; it runs **lazily at each of the three consumers**, never only at item 3's. Probing at item 3 alone meant the two earlier consumers reported the capability absent on the strength of a probe that had not run — the exact failure class this gate exists to catch. | `SKIPPED`, naming the error code the probe actually received. In-sandbox `exec` is [ADR 0001](decisions/0001-runtime-modal.md) PR7, open as of A5. |
+| 3, item 2's in-sandbox data lane, and item 1's `phases.tsv` read | Behavioural: `stack exec -- /bin/sh -c 'exit 0'` against the live sandbox. `hosted_exec_unsupported` or `hosted_operation_unsupported` means absent. The probe needs a live sandbox, so it cannot run at start-up; it runs **lazily at each of the three consumers**, never only at item 3's. Probing at item 3 alone meant the two earlier consumers reported the capability absent on the strength of a probe that had not run — the exact failure class this gate exists to catch. | `SKIPPED`, naming the error code the probe actually received. In-sandbox `exec` is [ADR 0001](decisions/0001-runtime-modal.md) PR7, open as of A5. |
 | 6's reap proof | `stack prune --help` for its `HOSTED MODAL:` section, confirmed by whether `--dry-run` emits `hosted_reap_planned` | `SKIPPED`, naming the probe. The TTL reap is [ADR 0001](decisions/0001-runtime-modal.md) §9 / PR6, open as of A5. |
 
 Items 1, 2, 4, 5 and 6's disposal half run against `main` as it stands.
@@ -314,81 +314,47 @@ to prove its own point.
 
 ---
 
-## The authed round-trip, and what it can and cannot prove
+## The data round-trip, and what it can and cannot prove
 
-Item 2's sign-in leg has two lanes, because `DEV_LOGIN_SECRET` is a credential repobox deliberately
-never emits: it is derived per launch and never reaches a record, an event or a log line
-([`agent-contract.md`](agent-contract.md), `hosted_supervisor_contract`).
+Item 2's data leg has two lanes, because the sandbox is not always reachable the same way:
 
-- **host lane** — the gate's own environment already carries `DEV_LOGIN_SECRET`. The value reaches
-  `curl` through a `0600` config file in a temp directory, never through argv, and the config file is
-  unlinked as soon as the request is made. The header form is used; `?secret=` is never used, because
-  a query-string credential is one of the shapes the leak scanner is looking for.
-- **sandbox lane** — the sign-in runs inside the sandbox through `stack exec`, where the value is
-  already in the environment and never crosses to the host. Needs PR7.
-- **neither** — `SKIPPED`. The gate does not fabricate an authed read.
+- **host lane** — the gate reads the data path through the gateway URL the launch published.
+- **sandbox lane** — the read runs inside the sandbox through `stack exec`, on loopback. Needs
+  [ADR 0001](decisions/0001-runtime-modal.md) PR7.
+- **neither** — `SKIPPED`. The gate does not fabricate a data read.
 
-**The cookie is the proof, not the 200.** The certified sandbox runs with
-`NEURA_SANDBOX_E2E_AUTH=1` (frontend auth bypass) on publicly reachable tunnels, so an
-*unauthenticated* read of the data path also answers `200 source:pepper`. The sub-check that makes
-this a round trip is `authed_session_cookie`: a session cookie set by the sign-in. Treat a hosted
-sandbox as an unauthenticated environment and put nothing in it you would not publish.
+Both lanes ask for the same path on the same port (8080, the surface the gateway serves), so the two
+prove one claim by one route.
 
-**The sign-in needs the dev-login secret, because loopback alone does not clear the route.** The
-certified posture exports `DEV_LOGIN_LOOPBACK=false` to the frontend
-(`modal_neura_start.sh`, `FRONTEND_ENV`), so `loopbackBypassAllowed` returns false before it tests
-anything about the request, and `if (!loopbackBypassAllowed(req) && !secretOk(provided))` leaves the
-secret as the only thing that can clear it. On a `GET` the route reads `x-dev-login-secret` first and
-`?secret=` second; the gate sends **the header, never the query form**, because a credential in a
-query string is one of the shapes the leak scanner exists to catch.
+### This leg no longer signs in
 
-The value is read from the sandbox's own environment into a **mode-600 curl config inside the
-sandbox** and never crosses to the host: not into argv, which is world-readable in `/proc`; not into
-the transcript; not into any evidence line. What crosses back is `signin_header=sent|absent` —
-whether there was a secret to send, never what it was.
+It used to. The gate minted a session through the frontend's `/api/dev/login` route with a
+`DEV_LOGIN_SECRET` the launcher injected, and two sub-checks — `authed_signin` and
+`authed_session_cookie` — proved a sign-in had happened.
 
-That field is named `signin_header` and not the obvious `secret_header` because the sandbox's own
-redactor masks any assignment whose name *contains* `SECRET`, so the obvious spelling comes back
-`secret_header=[redacted]` and the gate could never observe its own result — the same trap that
-`cookie=yes` fell into. `dev_login_header` is worse: `DEV_LOGIN` drops the **whole line**. The name
-that survives is pinned by a unit test beside that rule in
-`crates/repobox-runtime-modal/src/sidecar.rs`, which asserts the complete assertion line passes
-through untouched and that all four abandoned spellings do not. When `DEV_LOGIN_SECRET` is not in the sandbox
-environment the sub-check fails **naming that variable and the posture that makes it necessary**,
-because "no cookie" would send a reader after the route when the credential was the problem.
+**That route was removed on 2026-09-20**, when password sign-in through the real form became the only
+non-SSO path. The form is a Next.js Server Action: its action id changes with every build and its
+payload is encrypted with `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY`, so no `curl`-driven lane can drive
+it. A shell gate therefore has no sign-in it can perform, and both sub-checks are gone with the
+route. Browser-driven sign-in proof now lives where a browser exists: the Playwright suites in
+`neura-frontend`, which type the real credentials into the real form.
 
-**The request is the certified callers' one, verbatim — including where it is sent.** platform's
-supervisor patches `/api/dev/login` into a **GET** that reads `persona` and `to` and answers a
-**redirect** which sets the cookie. So the gate signs in the way
-`scripts/certify-stack.sh` does — `curl -c jar -b jar -L
-".../api/dev/login?persona=default&to=/tickets"` — and asserts the cookie by **name field** in the
-jar, not by grepping the file, because a path or a value carrying the name is not a sign-in.
+### What the leg still proves, and why that is the substantive half
 
-It sends that request to the **frontend's own port**, not through nginx, because the same request is
-a sign-in on one and a `403` on the other. The proxy sets `X-Forwarded-Proto https` unconditionally,
-and `loopbackBypassAllowed` returns false the moment that header says https — before it ever looks at
-the host. The `NEURA_SANDBOX_E2E_AUTH` branch sits *after* that check, so no posture rescues a
-request the loopback test has already rejected: run D's `authed_session_cookie` was
-`login=403 signed_in_jar=none`, body `Forbidden`, and it was the only failing sub-check of eight
-([#277](https://github.com/abhirupghosh/repobox/issues/277)). The port is resolved the way the
-certified callers resolve theirs — `FE_PORT` if the sandbox exports one, else **3517**, which
-`certify-stack.sh` and `branch_smoke.sh` default to and which the supervisor hard-codes into
-`next start -p 3517`. `--auth-frontend-port` beats both, because an operator reaching for the flag is
-correcting something and a stale or malformed sandbox value is exactly what they would be correcting;
-a `FE_PORT` that is not a TCP port is ignored rather than sent. The evidence line names the port that
-answered. The **data** round trip stays on 8080 deliberately: that is the surface the gateway serves,
-and a cookie is scoped to a host, not a port, so the jar the sign-in filled is sent there unchanged.
+The certified sandbox runs with `NEURA_SANDBOX_E2E_AUTH=1`, so the data path answers `200` to an
+**unauthenticated** read. That was always true — it is exactly why the session cookie, and not the
+`200`, used to be the sign-in proof. The same posture is what lets this leg still prove the thing
+item 2 exists for: the sandbox serves **live backend data**, `source:pepper`, rather than a fixture.
 
-Two cookie names are accepted and the evidence says which was found, because they mean different
-postures: `neura-sandbox-session` is what the certified sandbox sets under
-`NEURA_SANDBOX_E2E_AUTH=1`, and `wos-session` is the real WorkOS session of a non-E2E one. What
-the gate used to send — a `POST`, no query string, no redirect follow, and one header the route does
-not read — is not a request that route answers, and it reported `login=400 signed_in_jar=no` on every
-run while the read that followed passed
-([#270](https://github.com/abhirupghosh/repobox/issues/270)). On a non-2xx/3xx the login response
-body is kept — in the results directory for the host lane, truncated onto the assertion line for the
-sandbox lane — because that body is the one diagnostic that says why, and `-o /dev/null` was throwing
-it away.
+The check is named `data_round_trip` rather than `authed_round_trip` because calling an
+unauthenticated read "authed" would put a false claim in the evidence.
+
+What it cannot prove, and does not claim: that anyone can sign in. A hosted run that is green on
+item 2 says the data path is wired to the real backend. It says nothing about the auth path.
+
+On a non-`200` the response body is kept — in the results directory for the host lane, truncated onto
+the assertion line for the sandbox lane — because that body is the one diagnostic that says why, and
+`-o /dev/null` was throwing it away.
 
 ---
 
@@ -438,13 +404,14 @@ not one line ([#256](https://github.com/abhirupghosh/repobox/issues/256)) — an
 count, since an empty payload splits into exactly one of them and would otherwise pass this check on
 a stream that said nothing at all.
 
-The in-sandbox authed lane reports its result as `signed_in_jar=yes|no`. The obvious spelling,
-`cookie=yes`, is masked to `cookie=[redacted]` by repobox's own redactor, so the check could never
-observe its own success and run B failed `authed_session_cookie` on a sign-in that had worked — and
-so is `session_cookie_present=yes`, because `name_is_secret_ish` drops any name *containing* `COOKIE`
-or `SESSION`, not only the exact introducer names. `signed_in_jar` carries neither. The binding proof
-is a unit test beside that rule in `crates/repobox-runtime-modal/src/sidecar.rs`
-(`the_golden_dogfood_authed_marker_survives_redaction`), because the gate's own fixtures exercise the
+The in-sandbox data lane reports its result as `data=<status> source=<name>`. Both field names avoid
+`COOKIE` and `SESSION` deliberately. When this lane still signed in it reported `signed_in_jar=yes|no`,
+and the obvious spelling `cookie=yes` was masked to `cookie=[redacted]` by repobox's own redactor, so
+the check could never observe its own success and run B failed `authed_session_cookie` on a sign-in
+that had worked; `session_cookie_present=yes` failed the same way, because `name_is_secret_ish` drops
+any name *containing* `COOKIE` or `SESSION`, not only the exact introducer names. The binding proof is
+a unit test beside that rule in `crates/repobox-runtime-modal/src/sidecar.rs`
+(`the_golden_dogfood_data_marker_survives_redaction`), because the gate's own fixtures exercise the
 gate's *mirror* of those rules and cannot see a change in the production redactor; the benign leak
 fixture carries the marker too, which keeps the gate's own scanner honest about it.
 
@@ -679,17 +646,13 @@ Verified against `2b941b0` (main at the time of writing) with:
   detached-HEAD environment told apart from one refused about the environment the gate named, and the
   fallback itself driven end to end against a recorder binary that predates both features — asserting
   the retry carries `REPOBOX_ENV`, that no other child does, and that the verdict is `SKIPPED`; the
-  session cookie read out of a jar's name field rather than matched as a substring, so a decoy path
-  or value is not a sign-in, and the in-sandbox request asserted to be the certified caller's — a
-  parsing `sh -n`, the query string, `-L`, the jar, the kept body, and no `POST` or dev-login secret,
-  with the host lane's own argv read the same way — it needs a live stack and a secret to run, so
-  that is the only place its request can be checked offline — and the cookie verdict driven from
-  recorded assertion lines and again through the real lane against a recorder whose sign-in fails, so
-  the body's whole trip — sandbox marker, capture, extraction, verdict — is exercised without a
-  sandbox that fails; the sign-in asserted to go to the resolved frontend port and not to nginx while
-  the data read stays on 8080, and the port carried into the evidence; the dev-login secret proven to
-  reach a mode-600 curl config and nothing else — not argv, not the query string, not the script text
-  the gate sends — and a missing `DEV_LOGIN_SECRET` failing by name rather than as a missing cookie;
+  in-sandbox read script asserted against its contract — parsing `sh -n`, asking for the data path,
+  keeping the status and keeping the body on failure — and asserted to carry no dev-login credential
+  and no credential in the query string, since it needs a live stack to run and that is the only
+  place its request can be checked offline; the read asserted to stay on 8080, the gateway's own
+  surface; and the failure verdict driven from recorded assertion lines and again through the real
+  lane against a recorder whose read fails, so the body's whole trip — sandbox marker, capture,
+  extraction, verdict — is exercised without a sandbox that fails;
   a presence guard on a denied name producing no finding while a real `NAME=value` still fires; all
   fourteen
   leak rules firing on their

@@ -132,13 +132,6 @@
       {
         "build_arg": false,
         "layer": "attachment",
-        "name": "DEV_LOGIN_SECRET",
-        "secret": true,
-        "source": "generated_stable"
-      },
-      {
-        "build_arg": false,
-        "layer": "attachment",
         "name": "LANGFUSE_TRACING_ENVIRONMENT",
         "secret": true,
         "source": "manifest_override"
