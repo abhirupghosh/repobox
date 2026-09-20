@@ -68,6 +68,7 @@ pub enum StackErrorCode {
     HostedDataDumpUnavailable,
     HostedDataDumpInvalid,
     HostedNotReadyTimeout,
+    HostedPreviewUnavailable,
     HostedSandboxExited,
     HostedSandboxAbsent,
     HostedSandboxStopped,
@@ -152,6 +153,7 @@ impl StackErrorCode {
         Self::HostedDataDumpUnavailable,
         Self::HostedDataDumpInvalid,
         Self::HostedNotReadyTimeout,
+        Self::HostedPreviewUnavailable,
         Self::HostedSandboxExited,
         Self::HostedSandboxAbsent,
         Self::HostedSandboxStopped,
@@ -241,6 +243,7 @@ impl StackErrorCode {
             Self::HostedBundleFailed => "hosted_bundle_failed",
             Self::HostedSyncFailed => "hosted_sync_failed",
             Self::HostedNotReadyTimeout => "hosted_not_ready_timeout",
+            Self::HostedPreviewUnavailable => "hosted_preview_unavailable",
             Self::HostedSandboxExited => "hosted_sandbox_exited",
             Self::HostedSandboxAbsent => "hosted_sandbox_absent",
             Self::HostedLogSourceUnknown => "hosted_log_source_unknown",
@@ -302,6 +305,7 @@ impl StackErrorCode {
             | Self::HostedDataDumpUnsupported
             | Self::HostedDataDumpUnavailable
             | Self::HostedDataDumpInvalid
+            | Self::HostedPreviewUnavailable
             | Self::HostedTerminateUnproven
             | Self::HostedRestartUnsupported
             | Self::HostedBranchUnsupported
@@ -529,6 +533,9 @@ impl StackErrorCode {
             }
             Self::HostedDataDumpInvalid => {
                 "Fix the refresh job so `preprod.dump.meta.json` carries exactly the eight RLS gate keys and nothing else, re-publish the dump, then retry."
+            }
+            Self::HostedPreviewUnavailable => {
+                "Run `repobox stack status --json` to read the sandbox's state, `repobox stack up --runtime daytona` to resume it if it is stopped, and retry; if the message names the expiry bounds instead, re-run `repobox stack url` with `--expires` between 60 and 86400 seconds."
             }
             Self::HostedSandboxStopped => {
                 "Run `repobox stack up --runtime daytona` to resume the stopped sandbox this workspace recorded, or `repobox stack down --delete` to remove it; a stopped sandbox still costs disk."

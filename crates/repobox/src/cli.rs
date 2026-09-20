@@ -324,7 +324,7 @@ pub enum StackCommand {
     Status(EnvironmentSelector),
     /// Print the resolved URL for a binding.
     #[command(
-        after_long_help = "EXAMPLES:\n  repobox stack url\n  repobox stack url web --json\n  repobox stack url --environment feature/demo --json --no-input"
+        after_long_help = "EXAMPLES:\n  repobox stack url\n  repobox stack url web --json\n  repobox stack url --environment feature/demo --json --no-input\n  repobox stack url --expires 900 --header --json\n\nDAYTONA PREVIEW URLS:\n  A Daytona sandbox is PRIVATE by default: its stable hostname\n  `{port}-{sandboxId}.<proxy-domain>` answers 401 without a credential. So\n  every URL this command prints for one is a freshly minted SIGNED preview\n  URL, bound to ONE port and expiring after `--expires` seconds (default\n  3600, maximum 86400 -- Daytona's ceiling, not repobox's). A value outside\n  those bounds is refused with `hosted_preview_unavailable` rather than\n  clamped. The sandbox-wide preview token is never printed, stored or\n  logged: it also opens the web terminal and the toolbox API, so holding it\n  is holding a root shell.\n\n  Every signed URL is a CREDENTIAL for its lifetime. Treat `--json` output\n  accordingly. `previews[]` carries the stable `host` beside each\n  `signed_url`; on a sandbox created with `stack up --public` the bare host\n  is usable on its own and `token_scope` reports `none`.\n\n  `--header` prints the `X-Daytona-Skip-Preview-Warning: true` pair, which\n  suppresses the interstitial a browser sees on a first load.\n\n  A sandbox that is not running signs nothing and is refused with\n  `hosted_preview_unavailable`, because a URL for a port that is not\n  serving fails in a browser with no diagnosis."
     )]
     Url(StackUrlArgs),
     /// Run a command inside the resolved sandbox environment.
@@ -484,6 +484,14 @@ pub struct StackUrlArgs {
 
     #[command(flatten)]
     pub environment: EnvironmentSelector,
+
+    /// Lifetime of each signed Daytona preview URL, in seconds (60..=86400).
+    #[arg(long = "expires", value_name = "SECS", default_value_t = repobox_runtime_daytona::DEFAULT_EXPIRES_SECONDS)]
+    pub expires: u64,
+
+    /// Also print the header that suppresses the browser preview warning.
+    #[arg(long = "header")]
+    pub header: bool,
 }
 
 #[derive(Clone, Debug, Args)]
