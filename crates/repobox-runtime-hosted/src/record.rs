@@ -144,6 +144,23 @@ pub struct HostedRecord {
     /// the ones the host expected to send.
     #[serde(default)]
     pub synced_commits: BTreeMap<String, String>,
+    /// The session and command this launch started the supervisor in.
+    ///
+    /// The pair is the whole supervisor axis: the sandbox being `started` says
+    /// nothing about whether the stack inside it is alive, because nginx binds
+    /// last and a supervisor that died at any earlier step leaves `:8080`
+    /// answering 502 forever while the control plane reports a healthy
+    /// sandbox. `get_session_command(session, command).exit_code` is what
+    /// separates `running` from `exited(code)`, and these two fields are the
+    /// only way a later `stack status` finds the session to ask about.
+    ///
+    /// Written **after** the supervisor starts, so a record that names a
+    /// session is a record whose session exists. `None` on every record
+    /// written before the boot shipped, and on a launch that never reached it.
+    #[serde(default)]
+    pub boot_session_id: Option<String>,
+    #[serde(default)]
+    pub boot_command_id: Option<String>,
 }
 
 impl HostedRecord {
@@ -182,6 +199,8 @@ impl HostedRecord {
             auto_delete_minutes: None,
             delete_requested: false,
             synced_commits: BTreeMap::new(),
+            boot_session_id: None,
+            boot_command_id: None,
         }
     }
 
