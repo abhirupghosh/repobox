@@ -1562,3 +1562,128 @@ fn create_passes_public_through_to_the_create_parameters() {
         "public must reach CreateSandboxFromSnapshotParams; there is no later call that can set it"
     );
 }
+
+/// The desktop verb reads the noVNC port out of the sandbox and reports which
+/// rung of the ladder answered.
+///
+/// websockify's own startup line is the authoritative rung, and it is only
+/// believed when the port it names is ALSO listening — a log line from a
+/// process that has since died would otherwise sign a dead port.
+#[test]
+fn the_desktop_verb_probes_the_novnc_port_and_names_its_source() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "desktop",
+        &[],
+        &json!({"sandbox_id": "sb-1", "action": "start"}),
+    );
+    let started = data(&lines);
+    assert_eq!(started["status"], "active");
+    assert_eq!(started["novnc_port"], 6080);
+    assert_eq!(started["desktop_port_source"], "logs");
+    assert_eq!(
+        started["vnc_port"], 5901,
+        "the managed x11vnc runs -rfbport 5901; 5900 exists only as an IPv6 bind"
+    );
+    assert_eq!(started["display"], ":0");
+    assert_eq!(harness.calls("computer_use.start").len(), 1);
+    // The probe must always pass a timeout: the server-side default is 10s.
+    let probe = &harness.calls("exec")[0];
+    assert_eq!(probe[3], 60);
+
+    // A log line naming a port nothing is listening on falls through to the
+    // socket rung rather than being believed.
+    let stale = harness.run(
+        "desktop",
+        &[("DAYTONA_FAKE_NOVNC_LOG_PORT", "6999")],
+        &json!({"sandbox_id": "sb-1", "action": "status"}),
+    );
+    assert_eq!(data(&stale)["novnc_port"], 6080);
+    assert_eq!(data(&stale)["desktop_port_source"], "probe");
+
+    // An unreadable log is not a verdict either: the socket rung still answers.
+    let unreadable = harness.run(
+        "desktop",
+        &[("DAYTONA_FAKE_DESKTOP_LOGS", "unreadable")],
+        &json!({"sandbox_id": "sb-1", "action": "status"}),
+    );
+    assert_eq!(data(&unreadable)["desktop_port_source"], "probe");
+}
+
+/// Nothing listening means no port and no source — never 6080 on faith.
+///
+/// The reserved Daytona ports are still bound in this posture, which is the
+/// whole trap: "something is listening" is not "the desktop is listening".
+#[test]
+fn the_desktop_verb_reports_no_port_when_nothing_is_listening() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "desktop",
+        &[("DAYTONA_FAKE_DESKTOP", "bare")],
+        &json!({"sandbox_id": "sb-1", "action": "start"}),
+    );
+    assert_eq!(data(&lines)["novnc_port"], Value::Null);
+    assert_eq!(data(&lines)["desktop_port_source"], Value::Null);
+    assert_eq!(data(&lines)["listening_ports"], json!([2280, 22222]));
+}
+
+/// A `computer_use` surface that refuses is a POSTURE, not a crash: it comes
+/// back as `status: "unavailable"` with a reason so the launcher can answer
+/// `hosted_desktop_unavailable` instead of a generic sidecar failure.
+#[test]
+fn a_refusing_computer_use_is_reported_as_unavailable_with_a_reason() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "desktop",
+        &[("DAYTONA_FAKE_DESKTOP", "fail")],
+        &json!({"sandbox_id": "sb-1", "action": "start"}),
+    );
+    assert_eq!(response(&lines)["ok"], true, "it is a posture, not a crash");
+    assert_eq!(data(&lines)["status"], "unavailable");
+    assert!(data(&lines)["reason"].as_str().unwrap().contains("Daytona"));
+    assert_eq!(data(&lines)["novnc_port"], Value::Null);
+
+    // A sandbox that is not running is the same answer for the same reason.
+    let stopped = harness.run(
+        "desktop",
+        &[("DAYTONA_FAKE_STATE", "stopped")],
+        &json!({"sandbox_id": "sb-1", "action": "status"}),
+    );
+    assert_eq!(data(&stopped)["status"], "unavailable");
+    assert!(
+        harness.calls("computer_use.start").is_empty(),
+        "a stopped sandbox is never started into a desktop by a read"
+    );
+
+    let unknown = harness.run(
+        "desktop",
+        &[],
+        &json!({"sandbox_id": "sb-1", "action": "reboot"}),
+    );
+    assert_eq!(response(&unknown)["ok"], false);
+}
+
+/// `stop` tears the desktop down and signs nothing on the way out.
+#[test]
+fn stopping_the_desktop_reports_no_port_to_sign() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "desktop",
+        &[],
+        &json!({"sandbox_id": "sb-1", "action": "stop"}),
+    );
+    assert_eq!(harness.calls("computer_use.stop").len(), 1);
+    assert_eq!(data(&lines)["novnc_port"], Value::Null);
+    assert!(
+        harness.calls("exec").is_empty(),
+        "a stop has nothing to probe for"
+    );
+}

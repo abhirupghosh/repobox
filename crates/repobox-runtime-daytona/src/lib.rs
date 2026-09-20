@@ -17,6 +17,7 @@
 //! (PR6), start the supervisor or gate readiness (PR7), exec (PR8), publish a
 //! preview URL (PR9) or build a snapshot (PR10).
 
+pub mod desktop;
 pub mod dump;
 pub mod lifecycle;
 pub mod preview;
@@ -43,6 +44,7 @@ use repobox_runtime_hosted::runtime::{
 };
 use repobox_runtime_hosted::sidecar::StreamSink;
 
+pub use desktop::{Desktop, DesktopAction, DesktopPortSource};
 pub use dump::{DumpFetched, R2_ENV_NAMES, fetch_dump};
 pub use lifecycle::{SandboxPhase, SupervisorStatus, looks_absent};
 pub use preview::{

@@ -200,6 +200,89 @@ class _ExecResponse:
     def __init__(self, exit_code, result):
         self.exit_code = exit_code
         self.result = result
+        self.artifacts = None
+
+
+# MEASURED 2026-09-20 on the repobox base image with the desktop running. The
+# spacing, the three bind spellings (`0.0.0.0:`, `*:`, `[::]:`) and the
+# `users:((...))` column are all reproduced, because a parser tested against a
+# tidier table than `ss` really prints is a parser that has not been tested.
+FAKE_SS_DESKTOP = """State  Recv-Q Send-Q Local Address:Port  Peer Address:PortProcess
+LISTEN 0      100          0.0.0.0:6080       0.0.0.0:*    users:(("websockify",pid=1002,fd=3))
+LISTEN 0      32           0.0.0.0:5901       0.0.0.0:*    users:(("x11vnc",pid=991,fd=8))
+LISTEN 0      4096               *:22222            *:*    users:(("daytona",pid=1,fd=13))
+LISTEN 0      4096               *:2280             *:*    users:(("daytona",pid=1,fd=29))
+LISTEN 0      32              [::]:5901          [::]:*    users:(("x11vnc",pid=991,fd=10))
+LISTEN 0      32              [::]:5900          [::]:*    users:(("x11vnc",pid=991,fd=9))
+--- ps ---
+Xvfb :0 -screen 0 1440x900x24
+"""
+
+# The same probe on a sandbox whose desktop never bound anything. The reserved
+# Daytona ports are still there, which is exactly the trap: "something is
+# listening" is not "the desktop is listening".
+FAKE_SS_BARE = """State  Recv-Q Send-Q Local Address:Port  Peer Address:PortProcess
+LISTEN 0      4096               *:22222            *:*    users:(("daytona",pid=1,fd=13))
+LISTEN 0      4096               *:2280             *:*    users:(("daytona",pid=1,fd=29))
+--- ps ---
+"""
+
+
+class _ComputerUse:
+    """Daytona's own desktop, not the supervisor's.
+
+    `DAYTONA_FAKE_DESKTOP` selects the posture: `active` (the default),
+    `inactive`, `bare` (active but nothing bound), or `fail` (computer_use
+    refuses, which must become `hosted_desktop_unavailable` rather than a
+    generic sidecar failure).
+    """
+
+    def __init__(self):
+        self.mode = os.environ.get("DAYTONA_FAKE_DESKTOP", "active")
+
+    def _guard(self):
+        if self.mode == "fail":
+            raise DaytonaError("computer use is unavailable", status_code=500)
+
+    def start(self):
+        self._guard()
+        _log(["computer_use.start"])
+        return {"message": "Computer use processes started successfully"}
+
+    def stop(self):
+        self._guard()
+        _log(["computer_use.stop"])
+        return {"message": "stopped"}
+
+    def get_status(self):
+        self._guard()
+        _log(["computer_use.get_status"])
+        status = "inactive" if self.mode == "inactive" else "active"
+        return type("_Status", (), {"status": status})()
+
+    def get_process_logs(self, name):
+        _log(["computer_use.get_process_logs", name])
+        if os.environ.get("DAYTONA_FAKE_DESKTOP_LOGS") == "unreadable":
+            raise DaytonaError("no logs", status_code=404)
+        # MEASURED: websockify prints its listen port on startup, twice over
+        # after an auto-restart, so the parser has to take the LAST one.
+        return type(
+            "_Logs",
+            (),
+            {
+                "logs": (
+                    "Warning: could not find self.pem\n"
+                    # The port from BEFORE the auto-restart, deliberately one
+                    # nothing is listening on: a parser that took the first
+                    # match instead of the last would sign a dead port.
+                    "Starting webserver and WebSockets proxy on port 6079\n"
+                    "Terminating WebSockets proxy (1243)\n"
+                    "Starting webserver and WebSockets proxy on port "
+                    + os.environ.get("DAYTONA_FAKE_NOVNC_LOG_PORT", "6080")
+                    + "\n"
+                )
+            },
+        )()
 
 
 class _Process:
@@ -214,6 +297,11 @@ class _Process:
             if known is None:
                 return _ExecResponse(1, f"sha256sum: {path}: No such file")
             return _ExecResponse(0, f"{known[0]}  {path}\n{known[1]}\n")
+        if "ss -ltnp" in command:
+            mode = os.environ.get("DAYTONA_FAKE_DESKTOP", "active")
+            return _ExecResponse(
+                0, FAKE_SS_BARE if mode == "bare" else FAKE_SS_DESKTOP
+            )
         return _exec_response(command)
 
     def create_session(self, sid):
@@ -254,6 +342,7 @@ class Sandbox:
         self._create_env = dict(env or {})
         self.fs = _Fs()
         self.process = _Process()
+        self.computer_use = _ComputerUse()
 
     @property
     def env(self):
