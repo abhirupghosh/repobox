@@ -1,0 +1,34 @@
+# Gitleaks configuration for repobox.
+#
+# The CI and release workflows both run `gitleaks git --redact --no-banner` over
+# the full repository history, which loads this file automatically from the repo
+# root. It extends the default rule set rather than replacing it: nothing here
+# turns a rule off, and the one allowlist below is scoped to a single file and a
+# single literal shape so it cannot quietly widen later.
+
+title = "repobox"
+
+[extend]
+useDefault = true
+
+# The pinned sandbox base image verifies every artifact it downloads against a
+# published sha256, including the PostgreSQL APT repository's signing key. The
+# ARG carrying that digest is spelled `PGDG_KEY_SHA256`, and `generic-api-key`
+# matches on the word KEY followed by a high-entropy value -- so the digest of a
+# *public* key reads to the scanner as a credential.
+#
+# It is not one. The value is the sha256 of
+# https://www.postgresql.org/media/keys/ACCC4CF8.asc, a key PostgreSQL publishes
+# precisely so that anyone can verify it; the whole point of the line is that the
+# image refuses to trust the key on URL alone. Renaming the ARG would not fix the
+# scan: it walks history, the digest is already in `a9ee8f7`, and this branch
+# does not rewrite commits.
+#
+# Scope: this one path, and only a `*_SHA256=<64 hex>` assignment inside it. Any
+# other finding in the same file, and every finding anywhere else, still fails.
+[[allowlists]]
+description = "Published sha256 digests of pinned download artifacts in the Daytona sandbox base image"
+condition = "AND"
+paths = ['''crates/repobox-runtime-daytona/image/Dockerfile''']
+regexTarget = "match"
+regexes = ['''[A-Z0-9_]+_SHA256=[a-f0-9]{64}''']
