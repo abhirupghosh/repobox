@@ -21,6 +21,7 @@ pub mod desktop;
 pub mod dump;
 pub mod exec;
 pub mod lifecycle;
+pub mod logs;
 pub mod preview;
 pub mod quota;
 pub mod sidecar;
@@ -1034,16 +1035,15 @@ impl HostedRuntime for DaytonaRuntime {
 
     async fn stream_hosted_logs<'a>(
         &'a self,
-        _record: &'a HostedRecord,
-        _source: &'a str,
-        _tail: usize,
-        _follow: bool,
-        _interrupt: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>,
-        _on_line: LogSink<'a>,
+        record: &'a HostedRecord,
+        source: &'a str,
+        tail: usize,
+        follow: bool,
+        interrupt: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>,
+        on_line: LogSink<'a>,
     ) -> Result<repobox_runtime_hosted::logs::HostedLogOutcome> {
-        Err(StackErrorCode::HostedOperationUnsupported.error(
-            "`repobox stack logs` does not reach a Daytona sandbox in this build; the log stream ships with the session runtime",
-        ))
+        self.stream_log_source(record, source, tail, follow, interrupt, on_line)
+            .await
     }
 
     async fn exec<'a>(

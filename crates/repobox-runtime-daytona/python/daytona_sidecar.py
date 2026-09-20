@@ -291,6 +291,35 @@ EXEC_WORKDIR = "/workspace/platform"
 # classifier sees a whole line before anything truncates it for display.
 STREAM_LINE_CHARS = 20_000
 
+# A remote `tail -n N` must not be able to hand the launcher an unbounded first
+# burst; `--follow` is bounded by the host closing stdin.
+MAX_TAIL_LINES = 10_000
+
+# The certified supervisor's log surface: `modal_neura_start.sh` sets
+# `LOG_DIR=/tmp/neura-logs` and every long-running child redirects into it.
+# Kept equal to the Rust `HOSTED_LOG_SOURCES` table; drift fails a parity test.
+LOG_DIR = "/tmp/neura-logs"
+
+LOG_SOURCES = {
+    "alembic": "alembic.log",
+    "api": "api.log",
+    "branch-baseline": "branch-baseline.log",
+    "frontend": "frontend.log",
+    "frontend-build": "frontend-build.log",
+    "minio": "minio.log",
+    "nginx": "nginx.log",
+    "nginx-access": "nginx-access.log",
+    "pg-restore": "pg-restore.log",
+    "postgres": "postgres.log",
+    "rls-gate-post": "rls-gate-post.log",
+    "seed": "seed.log",
+    "supervisor": "supervisor.log",
+    "temporal": "temporal.log",
+    "temporal-worker": "temporal-worker.log",
+    "tenant-probe-baseline": "tenant-probe-baseline.log",
+    "tenant-probe-post": "tenant-probe-post.log",
+}
+
 # MEASURED 2026-09-19: a session's raw `output` multiplexes both streams, and
 # each LINE carries a three-byte prefix naming the stream it came from.
 # `r.output == '\x01\x01\x01out\n\x02\x02\x02err\n'`.
@@ -298,7 +327,7 @@ STDOUT_MARKER = "\x01\x01\x01"
 STDERR_MARKER = "\x02\x02\x02"
 
 # Which verbs leave stdin open after their request line. See `read_request`.
-STREAMING_VERBS = ("exec",)
+STREAMING_VERBS = ("exec", "logs")
 
 
 def bounded_line(line: str) -> str:
@@ -527,6 +556,117 @@ def verb_exec(daytona, request: dict) -> None:
     if truncated:
         payload["output_truncated"] = True
     emit(payload)
+
+
+def cancel_on_stdin_close(sandbox, session_id: str, cancelled) -> None:
+    """Delete the session when the host closes stdin.
+
+    The host keeps stdin open for the life of a follow and closes it to cancel.
+    `delete_session` is what that turns into, and it is the one call MEASURED to
+    kill the running child. The sidecar's own process group is never signalled:
+    that would not stop anything inside the sandbox.
+    """
+
+    def watch() -> None:
+        try:
+            sys.stdin.read()
+        except BaseException:  # noqa: BLE001 - any read failure means "cancel"
+            pass
+        cancelled.set()
+        close_session(sandbox, session_id)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
+def verb_logs(daytona, request: dict) -> None:
+    """Tail one certified log file, optionally following it.
+
+    The first streaming verb in this sidecar. `get_session_command_logs_async`
+    is a genuine `async def` on the synchronous class and takes FOUR arguments
+    (`session_id, command_id, on_stdout, on_stderr`) — one handler raises — so
+    it is wrapped in `asyncio.run` here. It returns when the command exits, so
+    it is a live tail rather than a poll.
+    """
+    import asyncio
+
+    source = request.get("source")
+    if source not in LOG_SOURCES:
+        fail(f"unknown hosted log source: {source!r}")
+    sandbox_id = require_sandbox_id(request)
+    try:
+        tail = int(request.get("tail") or 0)
+    except (TypeError, ValueError):
+        fail("logs tail must be an integer")
+    tail = max(0, min(tail, MAX_TAIL_LINES))
+    follow = bool(request.get("follow"))
+    sandbox = get_sandbox(daytona, sandbox_id)
+    if sandbox is None:
+        fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+    from daytona import SessionExecuteRequest
+
+    argv = ["tail", "-n", str(tail)]
+    if follow:
+        # `-F` (not `-f`) so a log the supervisor has not created yet is picked
+        # up when it appears, instead of failing the whole follow.
+        argv.append("-F")
+    argv.append(f"{LOG_DIR}/{LOG_SOURCES[source]}")
+    session_id = open_session(sandbox, "logs")
+    cancelled = threading.Event()
+    try:
+        try:
+            started = sandbox.process.execute_session_command(
+                session_id,
+                SessionExecuteRequest(command=shlex.join(argv), run_async=True),
+            )
+        except BaseException as exc:  # noqa: BLE001 - report, never guess
+            fail(f"logs exec failed: {type(exc).__name__}: {exc}")
+        if follow:
+            cancel_on_stdin_close(sandbox, session_id, cancelled)
+        command_id = getattr(started, "cmd_id", None)
+
+        def pump(stream: str):
+            def handler(chunk) -> None:
+                if isinstance(chunk, bytes):
+                    chunk = chunk.decode("utf-8", "replace")
+                for line in str(chunk).split("\n"):
+                    if line:
+                        emit({
+                            "ok": True,
+                            "verb": "logs",
+                            "event": "line",
+                            "stream": stream,
+                            "line": bounded_line(line),
+                        })
+
+            return handler
+
+        try:
+            asyncio.run(
+                sandbox.process.get_session_command_logs_async(
+                    session_id, str(command_id), pump("stdout"), pump("stderr")
+                )
+            )
+        except BaseException as exc:  # noqa: BLE001 - a broken stream is EOF
+            if not cancelled.is_set():
+                emit({
+                    "ok": True,
+                    "verb": "logs",
+                    "event": "stream_error",
+                    "stream": "stderr",
+                    "line": f"[log stream ended: {type(exc).__name__}]",
+                })
+        returncode = None if cancelled.is_set() else session_exit_code(
+            sandbox, session_id, command_id
+        )
+    finally:
+        close_session(sandbox, session_id)
+    emit({
+        "ok": True,
+        "verb": "logs",
+        "event": "eof",
+        "source": source,
+        "returncode": returncode,
+    })
 
 
 def read_request(verb: str) -> dict:
@@ -1797,6 +1937,7 @@ VERBS = {
     "preview": verb_preview,
     "desktop": verb_desktop,
     "exec": verb_exec,
+    "logs": verb_logs,
 }
 
 
