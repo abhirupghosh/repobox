@@ -118,12 +118,16 @@ All help pages include concrete examples. Long prose is available through `repob
   spelling of a cascade every hosted runtime already applies. `--public` is
   **create-time and irreversible** — the Daytona SDK has no `set_public`, so a
   sandbox is made public by deleting and recreating it, never by a later call.
-  In this release all four are parsed, validated, and reported on a
-  `hosted_launch_options` event `{frontend_root, harness_root, data, public,
-  snapshot}` before the sandbox is created. `--harness-root` now also acts: the
-  harness worktree is staged into `/workspace/neura-harness`, and its absence
-  means the pinned tag rather than a defaulted root, so nothing is uploaded for
-  it. `--data`, `--public` and `--snapshot` are still recorded and not yet acted
+  Each is reported on a `hosted_launch_options` event `{frontend_root,
+  harness_root, data, public, snapshot}` before the sandbox is created. Two of
+  the four now **act**. `--harness-root` stages the harness worktree into
+  `/workspace/neura-harness`, and its absence means the pinned tag rather
+  than a defaulted root, so nothing is uploaded for it. `--public` reaches
+  `CreateSandboxFromSnapshotParams.public`, is stamped on the launch record,
+  and emits a `hosted_preview_public` event before the create and a
+  `hosted_preview_public` plan warning after it, both stating that the posture
+  is create-time and that the only way back is `stack down --delete` plus a
+  fresh launch. `--data` and `--snapshot` are still parsed and not yet acted
   on, and the launch still ends in the `hosted_stack_not_booted` warning.
 - `stack sync` re-stages the three host worktrees into a **running** Daytona
   sandbox, and `stack up --runtime daytona` runs the same sync itself once the
@@ -406,7 +410,30 @@ rather than report a sandbox that never existed.
   shared Postgres outright, so `stack status` reports the data plane the launch
   baked — `local` for the in-sandbox server, `branch` for a host Xata fork —
   with `mode_source: guard`, even when the manifest default is `shared`.
-- `stack url --json` adds `gateway` (the `:8080` tunnel), `tunnels`
+- **`stack url` on a Daytona record mints signed, port-scoped, expiring URLs
+  and persists none of them.** A Daytona sandbox is private by default: its
+  stable hostname `{port}-{sandboxId}.<proxy-domain>` answers 401 without a
+  credential, and the credential that opens it — the standard preview token —
+  is **sandbox-wide**, opening the web terminal on `22222` and the toolbox API
+  on `2280` as readily as the port it was asked for. Holding it is holding a
+  root shell, so repobox never prints it, never logs it and never writes it to
+  a record. What `stack url` hands out instead is a `create_signed_preview_url`
+  per port: bound to one port, expiring after `--expires` seconds (default
+  `3600`, bounds `60..=86400`, Daytona's ceiling and not repobox's), refused by
+  name with `hosted_preview_unavailable` outside those bounds rather than
+  clamped. The envelope adds `previews[]` (`{port, host, signed_url,
+  expires_at}` — `host` is the stable tokenless hostname beside the expiring
+  URL, so a build-time consumer takes the one that does not expire),
+  `expires_at`, `expires_in_seconds`, `token_scope`, and `public`. **Every
+  `signed_url` is a credential for its lifetime**; treat `stack url --json`
+  output as one. `token_scope` is `port` on a private sandbox and `none` on a
+  `--public` one, where the bare host is usable and is what `urls` carries. It
+  is never `sandbox`: no surface in this release emits the sandbox-wide token.
+  `--header` adds `header`, the `X-Daytona-Skip-Preview-Warning: true` pair
+  that suppresses the interstitial a browser sees on a first load, with its
+  `curl` spelling. A sandbox that is not running signs nothing and is refused
+  with `hosted_preview_unavailable`.
+- On a Modal record `stack url --json` adds `gateway` (the `:8080` tunnel), `tunnels`
   (`8080`/`9000`), and `runtime` to the existing `{environment, urls}` envelope,
   with `urls.web` = `{gateway}/`, `urls.api` = `{gateway}/api-backend/`,
   `urls.health` = `{gateway}/api-health`, and `urls.minio` = the `:9000` tunnel.
@@ -928,6 +955,7 @@ The `Agent action` column is each code's catalogue suggestion. Two codes special
 | `hosted_stack_active` | 2 | A hosted sandbox is recorded for this environment, so starting another stack for the same environment is refused: the two stacks do not see each other and the sandbox keeps billing behind whichever one the read surfaces report. The message names the **recorded** provider, which is the one `stack down` has to reach — one runtime may be live per workspace and environment, so this covers a hosted record under a local launch and a hosted record under a launch naming a different hosted runtime. | Run `repobox stack down` to terminate the hosted sandbox recorded for this environment before starting another stack for it, adding `--force` if the teardown cannot prove the sandbox is gone. |
 | `local_stack_active` | 2 | A live local stack owns this environment, so launching a hosted sandbox for the same environment is refused. The message names the requested runtime. | Run `repobox stack down` to stop the local stack for this environment before launching a hosted sandbox for it. |
 | `hosted_not_ready_timeout` | 1 | The host-side readiness gate never observed HTTP 200 on the hosted gateway (or the MinIO browser leg) before the budget expired. The message reports the liveness the gate actually observed, and the launch record is kept. | Read `repobox stack logs --json` for the sandbox supervisor log, re-probe with `repobox stack status --json`, whose `liveness` says whether the sandbox is still running, then run `repobox stack down` to terminate the sandbox this launch left recorded. |
+| `hosted_preview_unavailable` | 2 | No Daytona preview URL could be signed: either the sandbox is not running — signing a port that is not serving yields a link that fails in a browser with no diagnosis — or `--expires` fell outside Daytona's own bounds of 60..=86400 seconds, which is refused rather than clamped so nobody schedules around a lifetime the URL does not have. | Run `repobox stack status --json` to read the sandbox's state, `repobox stack up --runtime daytona` to resume it if it is stopped, and retry; if the message names the expiry bounds instead, re-run `repobox stack url` with `--expires` between 60 and 86400 seconds. |
 | `hosted_sandbox_exited` | 1 | A control-plane liveness poll found the hosted Modal sandbox's task already finished while the readiness gate was waiting; the message names the sandbox and its exit code. The launch record is kept and this checkout's lock is released, so every command below runs and a replacement `stack up` is not refused. | Read `repobox stack logs --json` for the supervisor output that ends at this exit, then run `repobox stack down` to clear the record the exited sandbox left behind, adding `--force` if the teardown cannot prove the sandbox is gone. |
 | `hosted_sandbox_absent` | 1 | The sidecar's recovery ladder ran against a readable sandbox inventory and the recorded sandbox name was in neither `Sandbox.list()` nor the name index, so there is no sandbox left to terminate. Raised inside the TTL reap, which reports it per record rather than failing the command. | No action is required for the sandbox itself: the Modal control plane reports no sandbox under the recorded name, so there is nothing left to terminate. Re-run `repobox stack prune --older-than 0h` if a launch record naming it is still on this machine. |
 | `hosted_log_source_unknown` | 2 | `repobox stack logs NAME` named something that is neither a hosted log source nor a manifest binding that maps to one; the message lists every source. | Re-run `repobox stack logs SOURCE --json` with one of the hosted log sources listed in this message, or omit the argument to read the sandbox supervisor log. |

@@ -1189,6 +1189,116 @@ def verb_dump_fetch(daytona, request: dict) -> None:
             pass
 
 
+# --- E6: preview URLs -------------------------------------------------------
+# Kept self-contained — one constant block, one helper, one verb — because the
+# sidecar grows several verbs in parallel and a shared edit is a conflict.
+
+# Daytona's own bounds on a signed preview URL, restated here as a second gate.
+# The launcher validates `--expires` before it ever reaches this process; this
+# check exists because the SDK's own default is 60 seconds and a request that
+# arrived with a nonsense TTL must be refused by name rather than silently
+# minted at whatever the server felt like.
+PREVIEW_EXPIRES_MIN_SECONDS = 60
+PREVIEW_EXPIRES_MAX_SECONDS = 86_400
+
+
+def signed_preview(sandbox, port: int, expires_s: int) -> str:
+    """One PORT-SCOPED signed URL, https and query-free.
+
+    This — not `get_preview_link` — is what a person or an agent is handed.
+    Measured 2026-09-20: the standard link's token is a 32-character
+    **sandbox-wide** credential that also opens the web terminal on 22222, the
+    toolbox API on 2280 and the recordings dashboard on 33333, so handing it
+    out is handing out a root shell. The signed URL carries a 16-character
+    token inside the hostname label instead, and the same token answers 401 on
+    every other port.
+    """
+    try:
+        signed = sandbox.create_signed_preview_url(int(port), int(expires_s))
+    except BaseException as exc:  # noqa: BLE001 - reported, never swallowed
+        fail(f"signing port {port} failed: {type(exc).__name__}: {exc}")
+    # The SDK returns `SignedPortPreviewUrl`; a plain string is accepted too so
+    # that a future SDK that simplifies the return type does not break this.
+    raw = signed if isinstance(signed, str) else getattr(signed, "url", "")
+    url = https_without_query(raw)
+    if not url:
+        fail(f"the signed preview URL for port {port} is not https without a query")
+    return url
+
+
+def verb_preview(daytona, request: dict) -> None:
+    """Hostnames and signed URLs for the requested ports. Nothing persisted.
+
+    Two different objects per port, with two different jobs:
+
+    - `host` is the **standard** hostname `{port}-{sandboxId}.<proxy-domain>`,
+      stable because the sandbox id is invariant. It carries no credential —
+      the token `get_preview_link` returns alongside it is dropped here and
+      never emitted — so on a private sandbox a bare fetch of it is a 401. It
+      is the value a record stores and the value a build-time constant needs.
+    - `signed_url` is minted per call, expires, and is bound to ONE port. It is
+      the value a human opens.
+
+    A sandbox that is not running mints nothing and says so: signing a port on
+    a stopped sandbox produces a URL that fails in a browser with no
+    diagnosis. The launcher turns the empty answer into
+    `hosted_preview_unavailable`.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    sandbox_id = require_sandbox_id(request)
+    sandbox = get_sandbox(daytona, sandbox_id)
+    if sandbox is None:
+        fail(f"sandbox {sandbox_id} is gone", kind="sandbox_absent")
+    ports = [int(port) for port in (request.get("ports") or [])]
+    if not ports:
+        fail("preview requires at least one port")
+    expires_s = int(request.get("expires_s") or 0)
+    if not PREVIEW_EXPIRES_MIN_SECONDS <= expires_s <= PREVIEW_EXPIRES_MAX_SECONDS:
+        fail(
+            f"expires_s must be between {PREVIEW_EXPIRES_MIN_SECONDS} and "
+            f"{PREVIEW_EXPIRES_MAX_SECONDS} seconds; got {expires_s}"
+        )
+    # Read off the sandbox, not echoed back from the request: `public` is
+    # create-time and immutable, so the control plane's answer is the only one
+    # that can be true, and a launcher that passed the wrong flag must be able
+    # to read the real posture back.
+    public = bool(getattr(sandbox, "public", False))
+    phase = repobox_state(sandbox.state)
+    if phase != "running":
+        result(
+            {
+                "previews": [],
+                "public": public,
+                "state": state_token(sandbox.state),
+                "repobox_state": phase,
+            }
+        )
+        return
+    hosts = standard_hostnames(sandbox, ports)
+    expires_at = (
+        datetime.now(timezone.utc).replace(microsecond=0)
+        + timedelta(seconds=expires_s)
+    ).isoformat().replace("+00:00", "Z")
+    previews = [
+        {
+            "port": port,
+            "host": hosts[str(port)],
+            "signed_url": signed_preview(sandbox, port, expires_s),
+            "expires_at": expires_at,
+        }
+        for port in ports
+    ]
+    result(
+        {
+            "previews": previews,
+            "public": public,
+            "state": state_token(sandbox.state),
+            "repobox_state": phase,
+        }
+    )
+
+
 VERBS = {
     "reserve": None,
     "create": verb_create,
@@ -1203,6 +1313,7 @@ VERBS = {
     "bundle_apply": verb_bundle_apply,
     "quota": verb_quota,
     "dump_fetch": verb_dump_fetch,
+    "preview": verb_preview,
 }
 
 

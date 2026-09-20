@@ -19,7 +19,7 @@
     "15": {"status": "yes", "evidence": "repobox-core/src/error.rs is the single ErrorKind to exit-code mapping"},
     "16": {"status": "yes", "evidence": "auth login uses PlanetScale OAuth device authorization for humans and JSONL agent handoff; PLANETSCALE_SERVICE_TOKEN_ID/TOKEN provide unattended CI auth"},
     "17": {"status": "yes", "evidence": "auth status is the provider-specific whoami equivalent and returns authentication exit 4 when missing or invalid"},
-    "18": {"status": "yes", "evidence": "service_token_secret_is_not_an_argv_flag proves service secrets are env/hidden-prompt only; OAuth access tokens have no input flag"},
+    "18": {"status": "yes", "evidence": "service_token_secret_is_not_an_argv_flag proves service secrets are env/hidden-prompt only; OAuth access tokens have no input flag; DAYTONA_API_KEY is env-only and on the sandbox deny list, and the sandbox-wide Daytona preview token is never printed, persisted or logged \u2014 stack url emits port-scoped signed URLs instead, which redact.rs masks by hostname shape wherever a log line could carry one"},
     "19": {"status": "yes", "evidence": "confirm, service-token auth, init, and config input gates inspect IsTerminal and --no-input before prompting; device auth reads no stdin"},
     "20": {"status": "yes", "evidence": "pull, env delete/prune, auth logout, and job cancel call confirm; global --yes/-y skips it"},
     "21": {"status": "yes", "evidence": "Output permits ANSI only on a TTY even for --color always; NO_COLOR disables it"},
