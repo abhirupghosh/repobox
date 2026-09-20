@@ -60,6 +60,7 @@ pub enum StackErrorCode {
     HostedSecretNotAllowlisted,
     HostedNpmrcLiteralCredential,
     HostedStartScriptMissing,
+    HostedStartScriptIncompatible,
     HostedRootMissing,
     HostedSnapshotMissing,
     HostedSnapshotInactive,
@@ -147,6 +148,7 @@ impl StackErrorCode {
         Self::HostedSecretNotAllowlisted,
         Self::HostedNpmrcLiteralCredential,
         Self::HostedStartScriptMissing,
+        Self::HostedStartScriptIncompatible,
         Self::HostedRootMissing,
         Self::HostedSnapshotMissing,
         Self::HostedSnapshotInactive,
@@ -236,6 +238,7 @@ impl StackErrorCode {
             Self::HostedSecretNotAllowlisted => "hosted_secret_not_allowlisted",
             Self::HostedNpmrcLiteralCredential => "hosted_npmrc_literal_credential",
             Self::HostedStartScriptMissing => "hosted_start_script_missing",
+            Self::HostedStartScriptIncompatible => "hosted_start_script_incompatible",
             Self::HostedRootMissing => "hosted_root_missing",
             Self::HostedSnapshotMissing => "hosted_snapshot_missing",
             Self::HostedSnapshotInactive => "hosted_snapshot_inactive",
@@ -303,6 +306,7 @@ impl StackErrorCode {
             | Self::HostedSecretNotAllowlisted
             | Self::HostedNpmrcLiteralCredential
             | Self::HostedStartScriptMissing
+            | Self::HostedStartScriptIncompatible
             | Self::HostedRootMissing
             | Self::DaytonaApiKeyMissing
             | Self::HostedSnapshotMissing
@@ -520,6 +524,9 @@ impl StackErrorCode {
             }
             Self::HostedStartScriptMissing => {
                 "Add `scripts/modal_neura_start.sh` to the checkout (platform artifact), then retry `repobox stack up --hosted modal`."
+            }
+            Self::HostedStartScriptIncompatible => {
+                "Merge platform PR #1516 (or a later `origin/staging`) into the checkout this launch stages so `scripts/modal_neura_start.sh` carries `# repobox-start-contract: 2`, then retry; `repobox stack up --runtime daytona --data seed` is not a way around it, because the marker also gates the harness-from-worktree install."
             }
             Self::HostedRootMissing => {
                 "Point the flag named in this message at a git worktree that exists on this host. `--frontend-root` and `--harness-root` are explicit and are never discovered, so a moved or not-yet-cloned checkout is refused here rather than staged as an empty tree."
