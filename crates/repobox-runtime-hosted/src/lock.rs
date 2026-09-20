@@ -158,6 +158,67 @@ pub struct CheckoutLock {
 
 impl CheckoutLock {
     pub fn acquire(paths: &RepoboxPaths, checkout: &Path, environment: &str) -> Result<Self> {
+        Self::try_acquire(paths, checkout, environment)?
+            .ok_or_else(|| Self::held_error(&lock_path(paths, checkout)))
+    }
+
+    /// Acquire, reclaiming the lock a *completed* launch of ours retained.
+    ///
+    /// `acquire` alone is correct for a runtime whose `stack up` always creates:
+    /// the retained lock is what stops a second launch billing a second sandbox.
+    /// It is wrong for a runtime whose `stack up` **resumes**. A Daytona sandbox
+    /// is long-lived per worktree and auto-stops after an idle hour without
+    /// telling anyone; the next `stack up --runtime daytona` is supposed to
+    /// start that same sandbox, but the lock the first launch retained is still
+    /// on disk, so the resume was refused `hosted_checkout_lock_held` before it
+    /// could read the record. The advertised resume flow needed a `stack down`
+    /// first, purely to unlock — which is not a workaround an operator should
+    /// have to know, and `stack down --delete` a keystroke away from it.
+    ///
+    /// `recorded` is the `checkout_lock` of the launch record this caller
+    /// already decided it is resuming. The reclaim happens only when the lock on
+    /// disk is **exactly** the lock that record names, nonce included, and it
+    /// goes through `remove_if_mine` — the same nonce-checked critical section
+    /// every other removal uses — so the module still has one removal path.
+    ///
+    /// Why that predicate is safe against a concurrent launch. A launch that is
+    /// still running holds a nonce no *resumable* record names: a create stamps
+    /// its reservation before calling the control plane, but a reservation has
+    /// no `sandbox_id`, so no caller offers it here; and a resume publishes a
+    /// fresh nonce and only writes it into the record once the sandbox is back.
+    /// The caller therefore reads the record before acquiring, which is what
+    /// keeps the offered nonce one launch behind a live one. The residual
+    /// window — a second `stack up` that reads the record in the moment between
+    /// a successful resume's record write and its process exiting — costs a
+    /// duplicate *resume*, which is idempotent, and never a duplicate create.
+    pub fn acquire_reclaiming(
+        paths: &RepoboxPaths,
+        checkout: &Path,
+        environment: &str,
+        recorded: Option<&CheckoutLockRef>,
+    ) -> Result<Self> {
+        if let Some(lock) = Self::try_acquire(paths, checkout, environment)? {
+            return Ok(lock);
+        }
+        let path = lock_path(paths, checkout);
+        let reclaimable = recorded
+            .filter(|reference| reference.resolve(paths).as_deref() == Some(path.as_path()));
+        if let Some(reference) = reclaimable
+            && remove_if_mine(&path, &reference.nonce, None)?.removed()
+            && let Some(lock) = Self::try_acquire(paths, checkout, environment)?
+        {
+            return Ok(lock);
+        }
+        Err(Self::held_error(&path))
+    }
+
+    /// The acquire itself. `Ok(None)` is "somebody else holds it" and is the
+    /// only outcome the two public entry points treat differently.
+    fn try_acquire(
+        paths: &RepoboxPaths,
+        checkout: &Path,
+        environment: &str,
+    ) -> Result<Option<Self>> {
         let path = lock_path(paths, checkout);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(lock_io)?;
@@ -197,14 +258,12 @@ impl CheckoutLock {
         let _ = fs::remove_file(&staging);
 
         match linked {
-            Ok(()) => Ok(Self {
+            Ok(()) => Ok(Some(Self {
                 path,
                 armed: true,
                 nonce,
-            }),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                Err(Self::held_error(&path))
-            }
+            })),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(None),
             Err(error) => Err(lock_io(error)),
         }
     }
@@ -654,6 +713,96 @@ mod tests {
         fs::create_dir_all(legacy.parent().unwrap()).unwrap();
         fs::rename(locks_dir(paths).join(&fingerprint), &legacy).unwrap();
         legacy
+    }
+
+    /// The bug Greptile found on PR 295: a Daytona sandbox auto-stops after an
+    /// idle hour, and the next `stack up --runtime daytona` is meant to resume
+    /// it — but the lock the first launch retained was still there, so the
+    /// resume was refused `hosted_checkout_lock_held` before it could even read
+    /// the record. Plain `acquire` still refuses, which is the Modal contract;
+    /// `acquire_reclaiming` given the record's own lock reference takes it back.
+    #[test]
+    fn a_resume_reclaims_the_lock_its_own_previous_launch_retained() {
+        let (_directory, paths, checkout) = fixture();
+        let first = CheckoutLock::acquire(&paths, &checkout, "feature/one").expect("first acquire");
+        let recorded = first.identity();
+        first.retain();
+
+        let refused = CheckoutLock::acquire(&paths, &checkout, "feature/one")
+            .expect_err("a retained lock still refuses a plain acquire");
+        assert_eq!(refused.code, StackErrorCode::HostedCheckoutLockHeld.code());
+
+        let resumed =
+            CheckoutLock::acquire_reclaiming(&paths, &checkout, "feature/one", Some(&recorded))
+                .expect("the resume reclaims the lock its own record names");
+        assert_ne!(
+            resumed.identity().nonce,
+            recorded.nonce,
+            "the reclaim republishes a fresh nonce; reusing the old one would let \
+             a teardown for the previous launch release this one"
+        );
+        assert_eq!(
+            read_owner(&lock_path(&paths, &checkout))
+                .expect("owner")
+                .nonce,
+            resumed.identity().nonce,
+            "the on-disk lock is the new one"
+        );
+    }
+
+    /// The reclaim is not "resume may always take the lock". It is keyed on the
+    /// exact nonce the record names, which is what keeps a launch that is still
+    /// running safe: its nonce is not yet in any resumable record.
+    #[test]
+    fn a_reclaim_refuses_every_lock_the_record_does_not_name() {
+        let (_directory, paths, checkout) = fixture();
+        let live = CheckoutLock::acquire(&paths, &checkout, "feature/one").expect("acquire");
+        let live_nonce = live.identity().nonce.clone();
+        let mut stale = live.identity();
+        stale.nonce = "a-nonce-from-some-earlier-launch".to_owned();
+        live.retain();
+
+        for recorded in [None, Some(&stale)] {
+            let refused =
+                CheckoutLock::acquire_reclaiming(&paths, &checkout, "feature/one", recorded)
+                    .expect_err("a lock the record does not name is not reclaimable");
+            assert_eq!(refused.code, StackErrorCode::HostedCheckoutLockHeld.code());
+        }
+        assert_eq!(
+            read_owner(&lock_path(&paths, &checkout))
+                .expect("the lock survived every refused reclaim")
+                .nonce,
+            live_nonce,
+        );
+    }
+
+    /// A reference whose fingerprint names a *different* checkout must not
+    /// reach this checkout's lock. `resolve` already refuses to join a
+    /// malformed fingerprint onto the locks directory; this pins that the
+    /// reclaim compares the resolved path rather than trusting the nonce alone.
+    #[test]
+    fn a_reclaim_refuses_a_reference_fingerprinted_for_another_checkout() {
+        let (directory, paths, checkout) = fixture();
+        let other = directory.path().join("other-checkout");
+        fs::create_dir_all(&other).unwrap();
+
+        let here = CheckoutLock::acquire(&paths, &checkout, "feature/one").expect("acquire here");
+        let mut foreign = here.identity();
+        foreign.fingerprint = lock_path(&paths, &other)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        here.retain();
+
+        let refused =
+            CheckoutLock::acquire_reclaiming(&paths, &checkout, "feature/one", Some(&foreign))
+                .expect_err("a reference for another checkout reclaims nothing");
+        assert_eq!(refused.code, StackErrorCode::HostedCheckoutLockHeld.code());
+        assert!(
+            lock_path(&paths, &checkout).exists(),
+            "the lock this checkout holds is untouched"
+        );
     }
 
     /// A developer with a live Modal launch must not lose its lock to the

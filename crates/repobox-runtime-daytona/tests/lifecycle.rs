@@ -187,6 +187,105 @@ fn the_interval_values_appear_in_exactly_one_place() {
 
 /// One function's body, located by its signature and bounded by its own
 /// braces.
+/// Three findings from the PR 295 review, each of which turned a failure into
+/// a reported success or a lost recovery handle. The control plane is not
+/// reachable from a test, so what is pinned is the shape of the code that
+/// decides — the same idiom the teardown rule above uses.
+#[test]
+fn a_launch_never_reports_success_for_a_sandbox_that_is_not_running() {
+    let resume = function_body("async fn launch_or_resume_locked");
+    // The earlier shape refused only `is_resumable`, so `failed`, `absent`,
+    // `creating` and an unparsed token all fell through as a successful resume
+    // and rewrote the record.
+    assert!(
+        resume.contains("Some(SandboxPhase::Running) => {}"),
+        "a resume succeeds on `running` and on nothing else"
+    );
+    for expected in [
+        "StackErrorCode::HostedSandboxStopped",
+        "StackErrorCode::HostedSandboxAbsent",
+        "StackErrorCode::HostedSidecarFailed",
+    ] {
+        assert!(
+            resume.contains(expected),
+            "every non-running phase is refused by name; {expected} is missing"
+        );
+    }
+
+    let create = function_body("async fn create_sandbox");
+    assert!(
+        create.contains("created_phase != Some(SandboxPhase::Running)"),
+        "a create that answers with a non-running phase is refused too; checking \
+         only for a sandbox_id reported a failed create as a launch"
+    );
+    let write = create
+        .find("write_hosted_record")
+        .expect("the create writes the record");
+    let judge = create
+        .find("created_phase != Some(SandboxPhase::Running)")
+        .expect("the create judges the phase");
+    assert!(
+        write < judge,
+        "the record is written BEFORE the phase is judged: a sandbox the control \
+         plane made must stay reachable by `stack down --delete` even when it \
+         came up failed"
+    );
+}
+
+/// A create that errors may still have made a sandbox — a timeout, a dropped
+/// response, a sidecar that died after the SDK call. Deleting the record there
+/// destroys the only local handle to something that is retained and billing,
+/// because `auto_delete_interval` is disabled and nothing looks sandboxes up by
+/// label in production.
+#[test]
+fn a_failed_create_keeps_the_record_and_a_failed_reserve_does_not() {
+    let create = function_body("async fn create_sandbox");
+    let reserve_arm = create
+        .find("\"reserve\"")
+        .expect("the reserve invocation is in create_sandbox");
+    let create_arm = create
+        .find("\"create\"")
+        .expect("the create invocation is in create_sandbox");
+    let deletions: Vec<usize> = create
+        .match_indices("delete_hosted_record")
+        .map(|(offset, _)| offset)
+        .collect();
+    assert_eq!(
+        deletions.len(),
+        1,
+        "exactly one error branch may delete the record"
+    );
+    assert!(
+        deletions[0] > reserve_arm && deletions[0] < create_arm,
+        "only `reserve`'s error branch deletes the record. `reserve` composes a \
+         label set and makes no network call, so an error there proves no \
+         sandbox exists; `create`'s error proves nothing of the kind"
+    );
+}
+
+/// A resume starts a sandbox by its recorded id and never names a snapshot.
+/// Resolving one anyway made a long-lived sandbox hostage to the image it
+/// happened to be built from — snapshots deactivate after two weeks of disuse,
+/// so a month-old sandbox could not be resumed at all.
+#[test]
+fn a_resume_does_not_require_the_snapshot_it_was_created_from() {
+    let preflight = function_body("pub async fn preflight");
+    assert!(
+        !preflight.contains("snapshot_resolve"),
+        "the preflight must not resolve a snapshot unconditionally"
+    );
+    assert!(
+        preflight.contains("self.resumable_record()?") && preflight.contains("Some(_) => None"),
+        "the snapshot leg is skipped when this launch resolved to a resume"
+    );
+    let create = function_body("async fn create_sandbox");
+    assert!(
+        create.contains("None => self.resolve_snapshot().await?"),
+        "the create path resolves a snapshot itself when the preflight carried \
+         none, so a record deleted between the two cannot launch without one"
+    );
+}
+
 fn function_body(signature: &str) -> String {
     let source = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
         .expect("read the runtime source");
