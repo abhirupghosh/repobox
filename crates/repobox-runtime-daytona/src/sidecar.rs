@@ -27,8 +27,9 @@ const EMBEDDED_EXTRAS: &[(&str, &str)] = &[
 /// Operator override for the sidecar deadline, in whole seconds.
 const SIDECAR_TIMEOUT_ENV: &str = "REPOBOX_DAYTONA_SIDECAR_TIMEOUT_SECONDS";
 /// Operator override for the *remote* command's budget, in whole seconds.
-/// Unused until PR8 ships `exec`; named here because [`SidecarSpec`] requires
-/// it and a shared variable would make a launch budget cap a test suite.
+/// Its own variable because a shared one would make a launch budget cap a test
+/// suite: an operator who raised the create deadline for a cold snapshot pull
+/// has said nothing about how long a caller's command may run.
 const EXEC_TIMEOUT_ENV: &str = "REPOBOX_DAYTONA_EXEC_TIMEOUT_SECONDS";
 
 /// The credential this runtime refuses to start without.
@@ -83,6 +84,45 @@ pub async fn invoke_with_secret_file(
     secret_file: Option<&Path>,
 ) -> Result<serde_json::Value> {
     sidecar::invoke_with_secret_file(&DAYTONA_SIDECAR, verb, request, secret_file).await
+}
+
+/// Drive a verb that answers with a JSONL **stream** rather than one line.
+///
+/// `exec` and `logs` are the only two. The transport — process group, line
+/// bounds, deadline arithmetic, and the stdin-close cancel channel — is the
+/// shared one; nothing about it is Daytona's.
+pub async fn invoke_streaming<F, C>(
+    verb: &str,
+    request: &serde_json::Value,
+    keep_stdin_open: bool,
+    deadline: Option<Duration>,
+    interrupt: C,
+    on_event: F,
+) -> Result<sidecar::StreamOutcome>
+where
+    F: FnMut(&serde_json::Value) -> Result<()>,
+    C: std::future::Future<Output = ()>,
+{
+    sidecar::invoke_streaming(
+        &DAYTONA_SIDECAR,
+        verb,
+        request,
+        keep_stdin_open,
+        deadline,
+        interrupt,
+        on_event,
+    )
+    .await
+}
+
+/// The budget handed to the *remote* command for `exec`.
+pub fn exec_remote_timeout_seconds() -> u64 {
+    sidecar::exec_remote_timeout_seconds(&DAYTONA_SIDECAR)
+}
+
+/// How long the sidecar may run before the child is killed and the call fails.
+pub fn sidecar_deadline(verb: &str) -> Duration {
+    sidecar::sidecar_deadline(&DAYTONA_SIDECAR, verb)
 }
 
 /// The bound a read surface's liveness poll runs under.
