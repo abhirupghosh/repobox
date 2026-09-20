@@ -144,7 +144,7 @@ fn create_sends_the_documented_intervals_and_is_private_by_default() {
         &[],
         &json!({
             "snapshot": "neura-base-20260919-2",
-            "labels": {"purpose": "repobox-hosted"},
+            "labels": {"purpose": "repobox-hosted", "launch_id": "launch-1"},
             "intervals": {
                 "ttl_minutes": 0,
                 "auto_stop_interval": 60,
@@ -178,6 +178,7 @@ fn create_sends_the_documented_intervals_and_is_private_by_default() {
         &[],
         &json!({
             "snapshot": "s",
+            "labels": {"purpose": "repobox-hosted", "launch_id": "launch-2"},
             "public": true,
             "intervals": {
                 "ttl_minutes": 0,
@@ -218,6 +219,7 @@ fn create_injects_no_denied_and_no_daytona_name() {
         )],
         &json!({
             "snapshot": "s",
+            "labels": {"purpose": "repobox-hosted", "launch_id": "launch-3"},
             "intervals": {
                 "ttl_minutes": 0,
                 "auto_stop_interval": 60,
@@ -549,6 +551,101 @@ fn start_resumes_a_stopped_sandbox_and_re_reads_its_hostnames() {
     assert_eq!(harness.calls("start").len(), 1, "no second start");
 }
 
+/// The gap PR 295's review found: a `create` can fail after the control plane
+/// already made the sandbox, and the reservation the launcher keeps carries no
+/// `sandbox_id`, so the handle reaches nothing. `recover` finds it by the one
+/// label that identifies a single launch.
+#[test]
+fn recover_finds_the_sandbox_an_ambiguous_create_left_behind() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "recover",
+        &[(
+            "DAYTONA_FAKE_SANDBOXES",
+            "sb-someone-else=launch-9,sb-orphan=launch-1,sb-third=launch-4",
+        )],
+        &json!({ "launch_id": "launch-1" }),
+    );
+    assert_eq!(data(&lines)["looked"], true);
+    assert_eq!(data(&lines)["found"], true);
+    assert_eq!(
+        data(&lines)["sandbox_id"],
+        "sb-orphan",
+        "the match is on launch_id, not on position or on the shared labels"
+    );
+    assert_eq!(data(&lines)["repobox_state"], "running");
+}
+
+/// A drained listing that contains no match is the only answer that means
+/// "no sandbox". It is reported separately from a listing that could not be
+/// read, because the launcher may act on one and must not act on the other.
+#[test]
+fn recover_reports_an_empty_listing_as_looked_and_not_found() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "recover",
+        &[("DAYTONA_FAKE_SANDBOXES", "sb-other=launch-9")],
+        &json!({ "launch_id": "launch-1" }),
+    );
+    assert_eq!(data(&lines)["looked"], true);
+    assert_eq!(data(&lines)["found"], false);
+    assert!(data(&lines).get("sandbox_id").is_none());
+}
+
+/// `Daytona.list()` is a generator. A mid-iteration 502 must report a failure
+/// to LOOK, never an observed absence — the same inversion the delete verb's
+/// contract turns on, in the direction that matters here: concluding "no
+/// sandbox" from an unreadable listing is how a billed orphan loses its record.
+#[test]
+fn recover_reports_an_unreadable_listing_as_a_failure_to_look() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "recover",
+        &[
+            ("DAYTONA_FAKE_SANDBOXES", "sb-a=launch-1,sb-b=launch-2"),
+            ("DAYTONA_FAKE_LIST_FAIL_AT", "0"),
+        ],
+        &json!({ "launch_id": "launch-1" }),
+    );
+    assert_eq!(
+        data(&lines)["looked"],
+        false,
+        "a raise anywhere in the walk is a failure to look, even though the \
+         matching sandbox was the very first entry"
+    );
+    assert_eq!(data(&lines)["found"], false);
+    assert!(data(&lines).get("sandbox_id").is_none());
+}
+
+/// One launch labels one sandbox. More than one match means something outside
+/// repobox reused the label, and adopting an arbitrary member of that set would
+/// point `stack down --delete` at a sandbox this launch did not make.
+#[test]
+fn recover_adopts_nothing_when_two_sandboxes_share_a_launch_label() {
+    let Some(harness) = Harness::new() else {
+        return;
+    };
+    let lines = harness.run(
+        "recover",
+        &[("DAYTONA_FAKE_SANDBOXES", "sb-a=launch-1,sb-b=launch-1")],
+        &json!({ "launch_id": "launch-1" }),
+    );
+    assert_eq!(data(&lines)["looked"], true);
+    assert_eq!(data(&lines)["found"], false);
+    assert!(
+        data(&lines)["note"]
+            .as_str()
+            .expect("a note explaining the refusal")
+            .contains("2 sandboxes")
+    );
+}
+
 /// `reserve` composes the label set and makes no network call, so it answers
 /// on a host with no credential at all.
 #[test]
@@ -570,6 +667,13 @@ fn reserve_composes_labels_without_a_credential() {
     assert_eq!(data(&lines)["labels"]["purpose"], "repobox-hosted");
     assert_eq!(data(&lines)["labels"]["workspace_id"], "ws-1");
     assert_eq!(data(&lines)["labels"]["environment"], "feature/wt-7");
+    assert_eq!(
+        data(&lines)["labels"]["launch_id"],
+        "launch-1",
+        "launch_id is the only label that identifies ONE launch; recovery after \
+         an ambiguous create is keyed on it, and the other three are shared by \
+         every sandbox this host made for this workspace and environment"
+    );
     assert!(harness.call_log().is_empty(), "reserve makes no SDK call");
 }
 
