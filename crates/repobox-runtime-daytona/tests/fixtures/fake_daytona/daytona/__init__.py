@@ -471,6 +471,11 @@ class Daytona:
         return Sandbox(sandbox_id)
 
     def list(self, query=None):
+        # The server-side filter, modelled: a `recover` that drains every
+        # sandbox in the organization to find one label is the risk this
+        # parameter closes, and a fake that ignored `query` would let the
+        # unfiltered call keep passing.
+        _log(["list", (query.labels if query is not None else None)])
         # A GENERATOR. `id in list(...)` outside a try converts a mid-iteration
         # failure into a proof of absence, which is the inversion this shape
         # exists to make testable.
@@ -487,7 +492,9 @@ class Daytona:
             # `id` or `id=launch_id`, so a listing can carry the one label
             # recovery is keyed on without a second environment variable.
             sandbox_id, _, launch_id = entry.partition("=")
-            yield Sandbox(
-                sandbox_id,
-                labels={"launch_id": launch_id} if launch_id else {},
-            )
+            labels = {"launch_id": launch_id} if launch_id else {}
+            if query is not None and any(
+                labels.get(name) != value for name, value in query.labels.items()
+            ):
+                continue
+            yield Sandbox(sandbox_id, labels=labels)
