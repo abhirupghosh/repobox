@@ -129,6 +129,21 @@ pub struct HostedRecord {
     /// this set and the next pass's 404 is what deletes it.
     #[serde(default)]
     pub delete_requested: bool,
+    /// `{repository name: the commit that repository is at inside the sandbox}`.
+    ///
+    /// The only source for a thin bundle's prerequisite, and it must stay that
+    /// way. A thin bundle is `^prerequisite..snap` and is correct only if the
+    /// sandbox really holds that commit; deriving the prerequisite from the
+    /// worktree's own history instead would send a 5 MiB bundle to a sandbox
+    /// that has never seen its base, and `git bundle verify` would be the
+    /// first thing to notice.
+    ///
+    /// Empty on a record written before the sync shipped, and on a freshly
+    /// created sandbox — which is exactly what makes a first boot standalone.
+    /// Entries are the commits the sandbox *reported* after each apply, not
+    /// the ones the host expected to send.
+    #[serde(default)]
+    pub synced_commits: BTreeMap<String, String>,
 }
 
 impl HostedRecord {
@@ -166,6 +181,7 @@ impl HostedRecord {
             auto_archive_minutes: None,
             auto_delete_minutes: None,
             delete_requested: false,
+            synced_commits: BTreeMap::new(),
         }
     }
 
