@@ -563,7 +563,7 @@ impl StackErrorCode {
                 "The desktop reported a status but nothing is listening on a noVNC port, so no URL was signed. Retry `repobox stack url --desktop` once -- websockify takes a few seconds to bind -- and if the port list in the message still shows no 6080, read `repobox stack logs --json` and restart the sandbox with `repobox stack down` then `repobox stack up --runtime daytona`."
             }
             Self::HostedSupervisorExited => {
-                "The sandbox is healthy and the stack inside it is not. Read `repobox stack logs --runtime daytona --source supervisor` for the phase it died on, fix the cause in the checkout, then `repobox stack up --runtime daytona` again -- a resume re-runs the supervisor over the same filesystem. Do not `stack down --delete` for this: the sandbox is fine."
+                "The sandbox is healthy and the stack inside it is not. Read `repobox stack logs supervisor` for the phase it died on, fix the cause in the checkout, then `repobox stack up --runtime daytona` again -- a resume re-runs the supervisor over the same filesystem. Do not `stack down --delete` for this: the sandbox is fine."
             }
             Self::HostedSandboxStopped => {
                 "Run `repobox stack up --runtime daytona` to resume the stopped sandbox this workspace recorded, or `repobox stack down --delete` to remove it; a stopped sandbox still costs disk."
