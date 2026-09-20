@@ -91,8 +91,8 @@ mod tests {
     /// These are untracked-and-gitignored on a real checkout, which is exactly
     /// why they need naming: `.gitignore` is not consulted when the tree is
     /// staged. `.codex-output` was found carrying a customer telemetry
-    /// spreadsheet into a hosted sandbox, and `.auth` holds a literal
-    /// `dev-login-secret`.
+    /// spreadsheet into a hosted sandbox, and `.auth` holds Playwright
+    /// storage state with live session cookies.
     #[test]
     fn the_list_covers_agent_scratch_directories() {
         for scratch in [

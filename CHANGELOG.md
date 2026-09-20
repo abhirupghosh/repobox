@@ -4,6 +4,64 @@ All notable changes to Repobox will be documented here.
 
 ## Unreleased
 
+### Removed
+
+- **The dev-login path is gone from every hosted surface.** Password sign-in
+  through the real form is now the only non-SSO path, so the frontend's
+  `/api/dev/login` route is being removed and nothing here may depend on it.
+  The certified secret allowlist drops `DEV_LOGIN_EMAIL` and
+  `DEV_LOGIN_PASSWORD`, going from 24 names to 22; `SUPERVISOR_CONTROL_NAMES`
+  drops `DEV_LOGIN_ENABLED` and `DEV_LOGIN_SECRET`, 7 to 5; and
+  `SUPERVISOR_GENERATED_NAMES` drops `DEV_LOGIN_SECRET`, 3 to 2. A hosted
+  launch therefore injects two fewer names into the sandbox and mints one fewer
+  credential. `E2E_TEST_EMAIL`, `E2E_TEST_PASSWORD` and `E2E_TEST_ORG_ID` were
+  already on the allowlist and stay: they are what a browser-driven password
+  sign-in uses.
+
+  `hosted_supervisor_contract` still carries `dev_login_secret_source`, now
+  **deprecated and pinned to the single value `none`**. It reported whether
+  `DEV_LOGIN_SECRET` had been derived from the workspace master key or
+  randomized per launch; with no such credential there is nothing left to
+  distinguish. The key is kept rather than dropped because `schema_version: 1`
+  is an additive-only boundary and `docs/agent-contract.md` says field removal
+  requires a major version — widening a value set is additive, removing a
+  documented key is not. It is emitted on a launch exactly as before and stays
+  absent on the `--dry-run` preview. Remove it at the next major version.
+  `schema_version` stays 1 and no consumer breaks.
+
+  A hosted launch no longer derives any stable secret. The `generated_stable`
+  manifest key and the HKDF derivation behind it remain, and remain used by the
+  **local** stack; `DEV_LOGIN_SECRET` was their only hosted consumer, so the
+  hosted path now has none. `EnvAssignment.source` consequently never reports
+  `generated_stable` on a hosted plan.
+
+- **Item 2 of the golden dogfood no longer signs in.** Its authed leg minted a
+  session through `/api/dev/login`; that route is gone, and the password form
+  that replaces it is a Next.js Server Action whose action id changes per build
+  and whose payload is encrypted, so no `curl`-driven lane can drive it. The
+  sub-checks that proved a sign-in happened — `authed_signin` and
+  `authed_session_cookie` — are removed, and `authed_round_trip` is renamed
+  `data_round_trip`.
+
+  The substantive half survives. The certified sandbox runs with
+  `NEURA_SANDBOX_E2E_AUTH=1`, so the data path answers 200 unauthenticated —
+  which is precisely why the cookie, not the 200, used to be the sign-in proof.
+  Item 2 still proves the sandbox serves live backend data, `source:pepper`,
+  rather than a fixture. The check is renamed rather than left alone because
+  calling an unauthenticated read "authed" would put a false claim in the
+  evidence. Browser-driven sign-in proof moves to the Playwright suites in
+  `neura-frontend`.
+
+  Removed flags: `--auth-login-path` and `--auth-frontend-port`, both of which
+  only described the sign-in request. The in-sandbox assertion marker changes
+  from `AUTHED …` to `DATA data=<status> source=<name>`; the unit test pinning
+  it against the redactor is renamed to match.
+
+  The leak scanner keeps its `dev_login_url` rule and the redactor keeps
+  `DEV_LOGIN` in its name list, deliberately: a scanner that stops recognising
+  a retired credential shape stops catching it in an old artifact — a kept log,
+  a replayed capture, a stale evidence bundle — and the rule costs one regex.
+
 ### Changed
 
 - **Modal behaviour change.** The hosted secret allowlist, the deny list and

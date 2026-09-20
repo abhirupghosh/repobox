@@ -1038,39 +1038,41 @@ class Sandbox:
         );
     }
 
-    /// The golden-dogfood gate's in-sandbox authed lane reports whether the
-    /// sign-in populated its cookie jar, and it reads that answer back out of
-    /// this redactor's output. Any name carrying `SESSION` or `COOKIE` is
-    /// dropped by [`name_is_secret_ish`], so the obvious spellings make the
-    /// gate unable to observe its own success: `cookie=yes` and
-    /// `session_cookie_present=yes` both come back `[redacted]`, and
-    /// `authed_session_cookie` then fails a sign-in that worked.
+    /// The golden-dogfood gate's in-sandbox data lane reports the status and
+    /// the source of a live read, and it reads those answers back out of this
+    /// redactor's output. Any name carrying `SESSION` or `COOKIE` is dropped
+    /// by [`name_is_secret_ish`], so a marker field named for either would
+    /// come back `[redacted]` and the gate could not observe its own success.
+    ///
+    /// The lane used to sign in and report `signed_in_jar=…`; the dev-login
+    /// route it used is gone (2026-09-20), and the surviving marker carries
+    /// only `data` and `source`. The abandoned spellings are still asserted
+    /// below, because they record why the field names are what they are.
     ///
     /// This test is here, in the crate that owns the rule, because the gate's
     /// own fixtures exercise the gate's mirror of these rules rather than this
     /// function. If a future rule swallows the marker, this fails rather than
     /// the next hosted run.
     #[test]
-    fn the_golden_dogfood_authed_marker_survives_redaction() {
+    fn the_golden_dogfood_data_marker_survives_redaction() {
         // The whole assertion line, as the gate's in-sandbox lane emits it: the
         // gate parses every field back out of this, so any one of them being
         // masked makes a sub-check unable to observe its own result.
-        let line = "AUTHED login=200 login_port=3517 signin_header=sent \
-signed_in_jar=neura-sandbox-session data=200 source=pepper";
+        let line = "DATA data=200 source=pepper";
         assert_eq!(
             redact_streamed_log_line(line),
             line,
-            "scripts/golden-dogfood.sh parses signin_header and signed_in_jar out of this line"
+            "scripts/golden-dogfood.sh parses data and source out of this line"
         );
         // Each of these is a spelling that was tried and had to be abandoned.
         // `name_is_secret_ish` matches on a name *containing* the marker, so
         // the obvious words all lose: COOKIE and SESSION mask the value, and
         // DEV_LOGIN drops the entire line.
         for swallowed in [
-            "AUTHED login=200 cookie=yes data=200 source=pepper",
-            "AUTHED login=200 session_cookie_present=yes data=200 source=pepper",
-            "AUTHED login=200 secret_header=sent data=200 source=pepper",
-            "AUTHED login=200 dev_login_header=sent data=200 source=pepper",
+            "DATA data=200 cookie=yes source=pepper",
+            "DATA data=200 session_cookie_present=yes source=pepper",
+            "DATA data=200 secret_header=sent source=pepper",
+            "DATA data=200 dev_login_header=sent source=pepper",
         ] {
             assert_ne!(
                 redact_streamed_log_line(swallowed),
