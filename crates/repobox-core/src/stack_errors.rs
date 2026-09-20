@@ -69,6 +69,8 @@ pub enum StackErrorCode {
     HostedDataDumpInvalid,
     HostedNotReadyTimeout,
     HostedPreviewUnavailable,
+    HostedDesktopUnavailable,
+    HostedDesktopPortUnknown,
     HostedSandboxExited,
     HostedSandboxAbsent,
     HostedSandboxStopped,
@@ -154,6 +156,8 @@ impl StackErrorCode {
         Self::HostedDataDumpInvalid,
         Self::HostedNotReadyTimeout,
         Self::HostedPreviewUnavailable,
+        Self::HostedDesktopUnavailable,
+        Self::HostedDesktopPortUnknown,
         Self::HostedSandboxExited,
         Self::HostedSandboxAbsent,
         Self::HostedSandboxStopped,
@@ -244,6 +248,8 @@ impl StackErrorCode {
             Self::HostedSyncFailed => "hosted_sync_failed",
             Self::HostedNotReadyTimeout => "hosted_not_ready_timeout",
             Self::HostedPreviewUnavailable => "hosted_preview_unavailable",
+            Self::HostedDesktopUnavailable => "hosted_desktop_unavailable",
+            Self::HostedDesktopPortUnknown => "hosted_desktop_port_unknown",
             Self::HostedSandboxExited => "hosted_sandbox_exited",
             Self::HostedSandboxAbsent => "hosted_sandbox_absent",
             Self::HostedLogSourceUnknown => "hosted_log_source_unknown",
@@ -306,6 +312,8 @@ impl StackErrorCode {
             | Self::HostedDataDumpUnavailable
             | Self::HostedDataDumpInvalid
             | Self::HostedPreviewUnavailable
+            | Self::HostedDesktopUnavailable
+            | Self::HostedDesktopPortUnknown
             | Self::HostedTerminateUnproven
             | Self::HostedRestartUnsupported
             | Self::HostedBranchUnsupported
@@ -536,6 +544,12 @@ impl StackErrorCode {
             }
             Self::HostedPreviewUnavailable => {
                 "Run `repobox stack status --json` to read the sandbox's state, `repobox stack up --runtime daytona` to resume it if it is stopped, and retry; if the message names the expiry bounds instead, re-run `repobox stack url` with `--expires` between 60 and 86400 seconds."
+            }
+            Self::HostedDesktopUnavailable => {
+                "Run `repobox stack status --json` to confirm the sandbox is running, then retry `repobox stack url --desktop`, which starts the desktop itself; if computer_use keeps refusing, the sandbox's image has no desktop stack and needs rebuilding from the repobox base snapshot."
+            }
+            Self::HostedDesktopPortUnknown => {
+                "The desktop reported a status but nothing is listening on a noVNC port, so no URL was signed. Retry `repobox stack url --desktop` once -- websockify takes a few seconds to bind -- and if the port list in the message still shows no 6080, read `repobox stack logs --json` and restart the sandbox with `repobox stack down` then `repobox stack up --runtime daytona`."
             }
             Self::HostedSandboxStopped => {
                 "Run `repobox stack up --runtime daytona` to resume the stopped sandbox this workspace recorded, or `repobox stack down --delete` to remove it; a stopped sandbox still costs disk."
