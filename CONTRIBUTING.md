@@ -1,6 +1,9 @@
 # Contributing
 
-Repobox uses stable Rust pinned by `rust-toolchain.toml`.
+Repobox uses stable Rust pinned by `rust-toolchain.toml`. Install Node.js 22 on
+`PATH` for the browser worker contract tests run by `cargo test`. These tests use
+Node's built-in test runner; ordinary CI needs no npm dependencies or installed
+browser.
 
 Before opening a pull request, run:
 

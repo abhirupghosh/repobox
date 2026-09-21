@@ -1,0 +1,12 @@
+{
+  "name": "repobox-browser-worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Private persistent browser worker for repobox Daytona sessions",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test tests/unit.test.cjs",
+    "test:live": "REPOBOX_BROWSER_LIVE=1 node --test tests/live.test.cjs"
+  },
+  "dependencies": { "playwright": "1.60.0" }
+}

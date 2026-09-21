@@ -1,9 +1,12 @@
 mod agent_guides;
 mod app;
+mod browser;
+mod browser_cli;
 mod cli;
 mod context;
 mod credentials;
 mod environment;
+mod evidence_publish;
 mod git;
 mod initialize;
 mod output;
@@ -132,6 +135,10 @@ async fn main() -> ExitCode {
         Some(cli::Command::Run(_)) => Some(InterruptRecovery::Runtime),
         _ => None,
     };
+    let browser_on_interrupt = matches!(
+        cli.command.as_ref(),
+        Some(cli::Command::Browser(_) | cli::Command::Evidence(_))
+    );
     let authentication_on_interrupt = matches!(
         cli.command.as_ref(),
         Some(cli::Command::Auth(cli::AuthCommand::Login(_)))
@@ -150,6 +157,12 @@ async fn main() -> ExitCode {
             recovery,
         ))
         .await
+    } else if browser_on_interrupt {
+        tokio::select! {
+            result = app::run(cli, &output, &cancellation) => result,
+            () = termination_signal() => Err(RepoboxError::new(ErrorKind::Runtime,"browser_operation_interrupted","Browser operation interrupted; its remote outcome may be unknown.")
+                .with_suggestion("Inspect `repobox browser status latest --json` and `repobox evidence view latest --json`. Observe before repeating clicks; repeat stop or publish only with the exact run ID to reconcile.")),
+        }
     } else if authentication_on_interrupt {
         tokio::select! {
             result = app::run(cli, &output, &cancellation) => result,

@@ -2160,6 +2160,15 @@ VERBS = {
 
 
 def main() -> None:
+    import importlib.util
+
+    companion = os.path.join(os.path.dirname(os.path.abspath(__file__)), "browser_sidecar.py")
+    spec = importlib.util.spec_from_file_location("repobox_browser_sidecar", companion)
+    if spec is None or spec.loader is None:
+        fail("the packaged browser transport is missing; reinstall repobox")
+    browser = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(browser)
+    VERBS.update(browser.make_verbs(get_sandbox=get_sandbox, repobox_state=repobox_state, result=result))
     if len(sys.argv) < 2:
         fail("sidecar verb required")
     verb = sys.argv[1]

@@ -93,6 +93,12 @@ pub async fn run(cli: Cli, output: &Output, cancellation: &OperationCancellation
                 }
             }
         }
+        Command::Browser(command) => {
+            crate::browser::browser_command(&cli, output, &repository, command).await
+        }
+        Command::Evidence(command) => {
+            crate::browser::evidence_command(&cli, output, &repository, command).await
+        }
         Command::Auth(command) => auth(&cli, output, &repository, command).await,
         Command::Env(command) => {
             environment(&cli, output, &repository, command, cancellation).await
@@ -2637,13 +2643,24 @@ async fn agent_context(output: &Output, repository: &Path, schemas: bool) -> Res
         },
         "database_connection": database_connection_guidance(context.as_ref().map(|context| &context.config)),
         "commands": command_manifest(&Cli::command()),
+        "browser_guidance": {
+            "runtime": "daytona",
+            "skill_command": "repobox browser skill",
+            "presets": {"phone": {"css_width":390,"css_height":844,"device_scale_factor":3},"laptop":{"css_width":1440,"css_height":900,"device_scale_factor":2}},
+            "session_model": "Persistent browser; calling agent chooses actions. Explicit recording runs.",
+            "recording": "Continuous viewport MP4 with cursor; verified downloads; optional captions.",
+            "publish": "Explicit PR URL, host gh 2.99+ login, one evidence comment per run.",
+            "recovery": "Observe after uncertain actions. Repeat evidence stop for downloads; publish reconciles its exact comment."
+        },
         "output_schema_refs": {
             "success": "docs/schemas/success-v1.json",
             "error": "docs/schemas/error-v1.json",
             "stream": "docs/schemas/stream-v1.json",
             "mutation": "docs/schemas/mutation-v1.json",
             "stack_plan": "docs/schemas/stack-plan-v1.json",
-            "stack_status": "docs/schemas/stack-status-v1.json"
+            "stack_status": "docs/schemas/stack-status-v1.json",
+            "browser_session": "docs/schemas/browser-session-v1.json",
+            "evidence_run": "docs/schemas/evidence-run-v1.json"
         },
         "environment_variables": [
             {"name": "REPOBOX_ENV", "secret": false, "purpose": "select the data environment"},
@@ -2724,6 +2741,8 @@ fn contract_schemas() -> serde_json::Value {
         "stack_plan": schemars::schema_for!(repobox_core::stack::StackPlan),
         "stack_status": schemars::schema_for!(repobox_core::stack::StackStatus),
         "stack_list": schemars::schema_for!(repobox_core::stack::StackList),
+        "browser_session": schemars::schema_for!(crate::browser::BrowserSession),
+        "evidence_run": schemars::schema_for!(crate::browser::EvidenceRun),
     })
 }
 

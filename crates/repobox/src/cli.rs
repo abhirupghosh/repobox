@@ -106,6 +106,20 @@ pub enum Command {
     )]
     Stack(StackCommand),
 
+    /// Drive a persistent browser in an existing Daytona sandbox.
+    #[command(
+        subcommand,
+        after_long_help = "EXAMPLES:\n  repobox browser open --preset laptop --json\n  repobox browser exec bs_UUID -- snapshot"
+    )]
+    Browser(crate::browser_cli::BrowserCommand),
+
+    /// Capture, download, and publish browser evidence to an explicit PR.
+    #[command(
+        subcommand,
+        after_long_help = "EXAMPLES:\n  repobox evidence start --session bs_UUID --json\n  repobox evidence publish ev_UUID --pr https://github.com/acme/app/pull/42 --json"
+    )]
+    Evidence(crate::browser_cli::EvidenceCommand),
+
     /// Authenticate with infrastructure providers.
     #[command(
         subcommand,

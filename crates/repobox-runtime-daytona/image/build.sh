@@ -20,10 +20,16 @@ PNPM_VERSION=11.27.0
 BUN_VERSION=1.3.14
 UV_VERSION=0.12.17
 PYTHON_VERSION=3.12.13
+PLAYWRIGHT_VERSION=1.60.0
 
 if [[ "${1:-}" != "--smoke-only" ]]; then
   echo "==> docker build ${IMAGE}"
-  docker build --platform=linux/amd64 -t "${IMAGE}" "${HERE}"
+  BUILD_CONTEXT="$(mktemp -d /tmp/repobox-image.XXXXXX)"
+  trap 'rm -rf "$BUILD_CONTEXT"' EXIT
+  mkdir "$BUILD_CONTEXT/browser"
+  cp "$HERE/Dockerfile" "$BUILD_CONTEXT/Dockerfile"
+  cp "$HERE/../browser/package.json" "$HERE/../browser/package-lock.json" "$BUILD_CONTEXT/browser/"
+  docker build --platform=linux/amd64 -t "${IMAGE}" "$BUILD_CONTEXT"
 fi
 
 echo "==> smoke: pinned toolchain versions"
@@ -73,6 +79,9 @@ expect uv        "${UV_VERSION}"       uv --version
 present nginx        nginx -v
 present redis-server redis-server --version
 present chromium     chromium --version
+present ffmpeg       ffmpeg -version
+expect playwright "${PLAYWRIGHT_VERSION}" node /opt/repobox-browser/node_modules/playwright/cli.js --version
+expect browser "browser-ready" node -e 'const {chromium}=require("/opt/repobox-browser/node_modules/playwright"); (async()=>{const browser=await chromium.launch({headless:true});const page=await browser.newPage();await page.setContent("<h1>Browser ready</h1>");await page.screenshot();await browser.close();console.log("browser-ready")})().catch(()=>process.exit(1));'
 present x11vnc       x11vnc -version
 present Xvfb         Xvfb -help
 present websockify   websockify --help

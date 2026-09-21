@@ -15,6 +15,16 @@ const SIDECAR_PATH_ENV: &str = "REPOBOX_DAYTONA_SIDECAR";
 const EMBEDDED_SIDECAR: &str = include_str!("../python/daytona_sidecar.py");
 const EMBEDDED_EXTRAS: &[(&str, &str)] = &[
     (
+        "browser_sidecar.py",
+        include_str!("../python/browser_sidecar.py"),
+    ),
+    ("worker.cjs", include_str!("../browser/worker.cjs")),
+    ("package.json", include_str!("../browser/package.json")),
+    (
+        "package-lock.json",
+        include_str!("../browser/package-lock.json"),
+    ),
+    (
         repobox_runtime_hosted::python::SHARED_PYTHON_FILES[0].0,
         repobox_runtime_hosted::python::SHARED_PYTHON_FILES[0].1,
     ),
