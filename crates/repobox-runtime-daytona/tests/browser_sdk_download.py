@@ -27,7 +27,7 @@ spec.loader.exec_module(browser)
 class DownloadSdkTests(unittest.TestCase):
     def test_real_sdk_streams_to_existing_private_partial_with_bounded_timeout(self):
         with tempfile.TemporaryDirectory(prefix="rb-sdk-") as directory:
-            base = Path(directory) / "remote"
+            base = Path(directory).resolve() / "remote"
             base.mkdir(mode=0o700)
             session = "bs_" + str(uuid.uuid4())
             run = "ev_" + str(uuid.uuid4())
