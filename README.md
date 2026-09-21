@@ -152,8 +152,8 @@ repobox job resume EXACT_UUID --yes --json --no-input
 
 The offline v0.1 implementation and test suite are complete. v0.2.0 was the
 first tagged GitHub Release (private while this repository is private), with
-linux/mac x86_64 and arm64 archives; **v0.4.0 is the current cut**, published
-and installed from its own tag on 2026-09-21. The
+linux/mac x86_64 and arm64 archives; **v0.4.0 is the current cut**, tagged
+2026-09-20, then published and installed from its own tag on 2026-09-21. The
 [Releases page](https://github.com/abhirupghosh/repobox/releases) stays the
 source of truth for which tag is current. crates.io
 and Homebrew stay optional until publication credentials exist. A public
