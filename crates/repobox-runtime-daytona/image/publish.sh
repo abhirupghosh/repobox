@@ -47,6 +47,8 @@ fi
 SCRATCH="$(mktemp -d /tmp/repobox-publish.XXXXXX)"
 trap 'rm -rf "$SCRATCH"' EXIT
 cp "$HERE/Dockerfile" "$SCRATCH/Dockerfile"
+mkdir "$SCRATCH/browser"
+cp "$HERE/../browser/package.json" "$HERE/../browser/package-lock.json" "$SCRATCH/browser/"
 
 export SNAPSHOT_NAME="$NAME" SNAPSHOT_CPU="$CPU" SNAPSHOT_MEMORY_GIB="$MEMORY_GIB" SNAPSHOT_DISK_GIB="$DISK_GIB"
 cd "$SCRATCH" && uv run --quiet --with daytona python - <<'PY'

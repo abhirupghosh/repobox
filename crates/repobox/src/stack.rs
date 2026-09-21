@@ -1103,7 +1103,7 @@ fn hosted_write_reservation(
 }
 
 /// One `DaytonaRuntime` for this workspace environment.
-fn daytona_runtime(context: &WorkspaceContext, environment: &str) -> DaytonaRuntime {
+pub(crate) fn daytona_runtime(context: &WorkspaceContext, environment: &str) -> DaytonaRuntime {
     DaytonaRuntime::for_workspace(
         context.workspace_root.clone(),
         context.config.workspace.id,
@@ -2759,7 +2759,7 @@ fn hosted_liveness_event(record: &HostedRecord, liveness: &Liveness) -> serde_js
 /// it would shadow a live *local* stack in this workspace forever. Those
 /// records fall through to the local path. Teardown is unaffected:
 /// `terminate_stub` walks every record on disk, proven or not.
-fn hosted_record_for(
+pub(crate) fn hosted_record_for(
     context: &WorkspaceContext,
     environment: &str,
 ) -> Result<Option<HostedRecord>> {

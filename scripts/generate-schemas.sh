@@ -21,7 +21,7 @@ trap 'rm -rf "$schema_tmp"' EXIT
 
 "$binary" agent-context --schemas --json --no-input > "$schema_tmp/context.json"
 
-for name in config workspace_config success error stream mutation dry_run stack_plan stack_status stack_list; do
+for name in config workspace_config success error stream mutation dry_run stack_plan stack_status stack_list browser_session evidence_run; do
   output_name=${name//_/-}-v1.json
   jq --sort-keys ".data.schemas.$name" "$schema_tmp/context.json" > "$schema_tmp/$output_name"
   install -m 0644 "$schema_tmp/$output_name" "$repository_root/docs/schemas/$output_name"
