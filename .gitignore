@@ -14,3 +14,5 @@ __pycache__/
 /.pr-lens/
 
 /scripts/pr-lens/node_modules/
+
+/crates/repobox-runtime-daytona/browser/node_modules/

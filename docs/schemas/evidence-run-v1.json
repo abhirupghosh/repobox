@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "created_at": {
+      "type": "string"
+    },
+    "directory": {
+      "type": "string"
+    },
+    "downloaded": {
+      "type": "boolean"
+    },
+    "environment": {
+      "type": "string"
+    },
+    "id": {
+      "type": "string"
+    },
+    "label": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "local_artifacts": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "type": "object"
+    },
+    "manifest": true,
+    "provenance": true,
+    "sandbox_id": {
+      "type": "string"
+    },
+    "schema_version": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "session_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "id",
+    "session_id",
+    "environment",
+    "sandbox_id",
+    "created_at",
+    "provenance",
+    "manifest",
+    "downloaded",
+    "directory",
+    "local_artifacts"
+  ],
+  "title": "EvidenceRun",
+  "type": "object"
+}

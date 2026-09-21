@@ -55,7 +55,7 @@ is the newest release with a linux-amd64 binary, and `mc`'s is `RELEASE.2025-08-
 | `postgresql-18`, `postgresql-client-18` | `18.4-1.pgdg12+1` | PGDG repo signature (key sha256-pinned above) |
 | `postgresql-18-pgvector` | `0.8.6-1.pgdg12+1` | same |
 | Debian base set (`bash build-essential ca-certificates curl git gnupg libmagic1 locales lsb-release nginx openssl procps redis-server sed sudo unzip xz-utils`) | suite `bookworm` | Debian repo signature |
-| VNC/desktop set (`chromium dbus-x11 novnc websockify x11vnc xfce4 xfce4-terminal xvfb`) | suite `bookworm` | Debian repo signature |
+| VNC/desktop and capture set (`chromium ffmpeg xauth dbus-x11 novnc websockify x11vnc xfce4 xfce4-terminal xvfb`) | suite `bookworm` | Debian repo signature |
 
 **PostgreSQL is pinned to 18.4 on purpose**: `PG_MAJOR = 18` exists only to match Xata preprod
 18.4 so a `preprod-clone` dump restores without version skew
@@ -79,6 +79,32 @@ versions. This is deliberate:
 Instead the build records what apt actually resolved into **`/etc/neura-image-pins.txt`** inside
 the image, so a snapshot can be audited after the fact. If byte-reproducibility ever becomes a
 requirement, the route is `snapshot.debian.org` with a frozen timestamp, not per-package pins.
+
+## Browser automation toolchain
+
+The browser worker uses Playwright **1.60.0**, pinned with its transitive package
+integrity hashes in `../browser/package-lock.json`. Both image scripts stage only
+that lockfile, its package manifest and the Dockerfile into a temporary build
+context. They do not send browser profiles, node_modules or application files.
+
+`npm ci --ignore-scripts` verifies the locked npm tarballs. Playwright's explicit
+Chromium install downloads the browser revision named by that exact package;
+this revision is pinned by Playwright, not by a separately maintained sha256 in
+this Dockerfile. The browser files live at
+`/opt/repobox-browser/browsers`, and the Node packages at
+`/opt/repobox-browser/node_modules`. `ffmpeg` and `xauth` use the signed Debian
+bookworm package policy described above. `build.sh` verifies the Playwright
+version and launches its Chromium for a real screenshot smoke check.
+
+When changing Playwright, update `../browser/package.json`, regenerate its
+lockfile, update `PLAYWRIGHT_VERSION` in `build.sh` and
+`../python/browser_sidecar.py`, and repeat the worker's recording tests. Existing
+sandboxes without these dependencies receive `browser_dependencies_missing`.
+Use `repobox browser setup -e ENV` to explicitly install the same committed pins
+into an existing sandbox. Setup preserves browser profiles and evidence, requires
+the base snapshot's Node/npm tools and root privileges for Debian dependencies,
+and refuses dependency changes while an owned browser is running. Browser open
+does not install dependencies implicitly.
 
 ## How to bump a pin
 

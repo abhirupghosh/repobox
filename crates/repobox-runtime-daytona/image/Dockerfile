@@ -174,6 +174,8 @@ RUN curl -fsSL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       chromium \
+      ffmpeg \
+      xauth \
       dbus-x11 \
       novnc \
       websockify \
@@ -182,6 +184,15 @@ RUN apt-get update \
       xfce4-terminal \
       xvfb \
  && rm -rf /var/lib/apt/lists/*
+
+# The worker itself is uploaded per session; only its pinned dependencies and
+# matching Chromium build belong in the shared toolchain image.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/repobox-browser/browsers
+COPY browser/package.json browser/package-lock.json /opt/repobox-browser/
+RUN cd /opt/repobox-browser \
+ && npm ci --ignore-scripts --omit=dev --no-audit --no-fund \
+ && node node_modules/playwright/cli.js install --with-deps chromium \
+ && chmod -R a+rX /opt/repobox-browser
 
 ENV VNC_RESOLUTION=1440x900 \
     DISPLAY=:0
@@ -204,7 +215,7 @@ RUN groupadd -g 1000 daytona \
 # Record what apt actually resolved, so a built snapshot can be audited later.
 RUN { echo "# resolved at build time"; \
       dpkg-query -W -f='${Package}=${Version}\n' \
-        chromium nginx redis-server novnc x11vnc xvfb xfce4 dbus-x11 \
+        chromium ffmpeg xauth nginx redis-server novnc x11vnc xvfb xfce4 dbus-x11 \
         postgresql-18 postgresql-client-18 postgresql-18-pgvector 2>/dev/null; \
     } > /etc/neura-image-pins.txt
 

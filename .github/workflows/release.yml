@@ -195,6 +195,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes jq shellcheck
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+      - name: Install browser worker test runtime
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Lint
@@ -231,6 +235,10 @@ jobs:
         with:
           toolchain: 1.97.1
       - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - name: Install browser worker test runtime
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
       - run: cargo test --workspace --all-targets --locked
 
   dependency-audit:

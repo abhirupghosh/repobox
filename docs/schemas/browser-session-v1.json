@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "boot_command_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "created_at": {
+      "type": "string"
+    },
+    "environment": {
+      "type": "string"
+    },
+    "id": {
+      "type": "string"
+    },
+    "preset": {
+      "type": "string"
+    },
+    "remote": true,
+    "sandbox_id": {
+      "type": "string"
+    },
+    "schema_version": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "status": {
+      "type": "string"
+    },
+    "workspace_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "id",
+    "environment",
+    "sandbox_id",
+    "preset",
+    "status",
+    "created_at",
+    "workspace_id",
+    "remote"
+  ],
+  "title": "BrowserSession",
+  "type": "object"
+}

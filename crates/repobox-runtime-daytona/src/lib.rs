@@ -18,6 +18,7 @@
 //! preview URL (PR9) or build a snapshot (PR10).
 
 pub mod boot;
+pub mod browser;
 pub mod desktop;
 pub mod dump;
 pub mod exec;

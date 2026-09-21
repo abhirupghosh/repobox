@@ -2968,6 +2968,8 @@ fn committed_schema_snapshots_match_the_binary() {
         ("stack_plan", "stack-plan-v1.json"),
         ("stack_status", "stack-status-v1.json"),
         ("stack_list", "stack-list-v1.json"),
+        ("browser_session", "browser-session-v1.json"),
+        ("evidence_run", "evidence-run-v1.json"),
         ("workspace_config", "workspace-config-v1.json"),
     ] {
         let expected: serde_json::Value = serde_json::from_slice(
