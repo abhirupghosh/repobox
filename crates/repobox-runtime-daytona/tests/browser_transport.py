@@ -166,8 +166,9 @@ class Files:
 
 class BrowserTransportTests(unittest.TestCase):
     def setUp(self):
-        # Short paths keep sockaddr_un below its platform bound.
-        self.directory = tempfile.TemporaryDirectory(prefix="rb-")
+        # Ignore long host TMPDIR paths and resolve /tmp -> /private/tmp on
+        # macOS: these fixtures model canonical paths inside the Linux sandbox.
+        self.directory = tempfile.TemporaryDirectory(prefix="rb-", dir=Path("/tmp").resolve())
         self.base = Path(self.directory.name) / "b"
         self.base.mkdir(mode=0o700)
         self.root_patch = patch.object(browser, "REMOTE_BASE", str(self.base))
