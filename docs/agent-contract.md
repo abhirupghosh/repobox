@@ -31,6 +31,22 @@ repobox
 │   ├── logs
 │   ├── sync
 │   └── restart
+├── browser
+│   ├── setup
+│   ├── skill
+│   ├── open
+│   ├── list
+│   ├── status
+│   ├── exec
+│   └── close
+├── evidence
+│   ├── start
+│   ├── screenshot
+│   ├── annotate
+│   ├── stop
+│   ├── list
+│   ├── view
+│   └── publish
 ├── auth
 │   ├── login
 │   ├── status
@@ -78,7 +94,7 @@ All help pages include concrete examples. Long prose is available through `repob
 - `--json` selects versioned JSON or JSONL.
 - `--dry-run` plans mutations without provider calls or local writes.
 - `--yes` approves confirmation gates.
-- `--no-input` forbids prompts, browser launch, and TUI entry.
+- `--no-input` forbids prompts, interactive authentication browser launch, and TUI entry. Explicit sandbox browser commands remain available.
 - `--repo PATH` selects the repository.
 - `--color auto|always|never` controls human stderr styling; `NO_COLOR` always disables it.
 - `--environment NAME` selects a data environment on relevant commands. It
@@ -1076,3 +1092,72 @@ The `Agent action` column is each code's catalogue suggestion. Two codes special
 - Stack payloads use the same additive-only `schema_version: 1` boundary and
   the same committed-schema CI diff.
 - Update checks are at most daily, go to stderr, skip JSON/CI, and can be disabled with `REPOBOX_NO_UPDATE_CHECK=1`.
+
+## Browser sessions and PR evidence (Daytona)
+
+`browser` controls an application browser in an existing running Daytona stack.
+It never provisions a sandbox or data branch. The calling Claude/Codex session
+chooses Playwright actions. Read the bundled skill with `repobox browser skill`
+(no workspace needed); its JSON form exposes the same Markdown.
+
+For an older snapshot, `browser setup -e ENV` installs the pinned Playwright
+1.60.0 Chromium build, Xvfb and FFmpeg inside that sandbox. New browser-enabled
+images already contain these tools. `browser open -e ENV --preset phone|laptop`
+returns a durable `bs_UUID`. Phone is 390×844 CSS pixels at DPR3 (1170×2532
+capture); laptop is 1440×900 at DPR2 (2880×1800 capture). These are responsive
+Chromium layouts. The capture is the application viewport without browser chrome;
+scroll to demonstrate offscreen content.
+
+`browser exec SESSION -- ACTION ...` drives the persistent page. `snapshot`
+returns an ARIA tree; native semantic/CSS selectors address elements, without an
+additional model or generated automation script. `--stdin -- fill SELECTOR` and
+`--stdin -- type SELECTOR` read a value from stdin, stripping one final newline;
+this is the required input path for credentials. Values are not echoed in action
+receipts. The recorder captures the actual rendered page: authenticate before
+recording when credentials must not appear in media.
+
+`evidence start --session SESSION` acknowledges after a first frame and returns an
+`ev_UUID`. Use `browser exec SESSION --recording RUN -- ACTION ...` to refuse an
+action unless that exact run is capturing. An interruption during an action may
+leave its application outcome unknown; observe before retrying. The recorder
+uses H.264 MP4 at 30fps, a visible cursor, a fixed raster, optional caption overlays,
+and no time compression. `evidence screenshot RUN` adds a viewport PNG;
+`evidence annotate RUN --text TEXT` adds a temporary caption. Runs are bounded by
+`--max-seconds` (default 180, maximum 600), approximately 512 MiB total output, and 49
+screenshots plus one video. Reaching a limit seals the run with an explicit
+`stop_reason`; it never resumes invisibly.
+
+`evidence stop RUN` seals and validates the video, downloads artifacts to private
+host state, verifies SHA256 and byte counts, and returns absolute paths. Retry it
+to recover interrupted downloads. A dead worker's unsealed manifest becomes
+incomplete only after transport proves that its exact process exited. It cannot
+be published as successful evidence. `browser close SESSION` refuses an active
+run; stop and retrieve it first. Closing leaves the application sandbox running.
+
+Setup, open, capture start/stop and publication emit JSONL through a final
+`result` event. Short actions, screenshot, annotation, reads, and dry runs emit
+one JSON envelope. Mutations carry `undo_command` or `undo_reason`. Session/run
+metadata lives in the workspace's private `browser-evidence/` host-state directory,
+separate from hosted launch records. Cookies and profiles remain in the sandbox.
+`browser list` and `evidence list/view` report locally recorded state; browser
+status probes the live worker. Only status/view accept `latest`; mutations
+require canonical exact IDs. `evidence view RUN --exit-status` fails unless the
+run is complete and downloaded. Global `--dry-run` performs no mutations.
+`--no-input` permits an explicitly requested sandbox browser; it suppresses
+interactive authentication browsers, prompts and TUIs.
+
+`evidence publish RUN --pr https://github.com/OWNER/REPO/pull/NUMBER` uses the host's
+`gh` 2.99+ authentication and attachment upload. `--body-file` adds a narrative.
+It checks local hashes and sizes, creates a durable publication intent, and
+reconciles a run marker before posting. Each run gets one comment. Repeating the
+same run and PR returns that comment; a different PR is a conflict. Partial
+attachment success returns the existing URL and a nonzero result, without posting
+a duplicate. An uncertain POST is never automatically replayed. GitHub.com and
+GitHub cloud residency hosts support attachments; GitHub Enterprise Server does
+not currently support this gh attachment route. Image uploads are limited to
+10MB and videos to 100 MB (free repositories may impose 10 MB for video).
+
+Capture provenance reports sandbox synced snapshot commits from the launch
+record. Syncing source without restarting production services does not prove
+that source was serving. The PR head observed at publication is recorded
+separately and is never substituted for the captured source revision.

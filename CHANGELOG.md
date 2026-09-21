@@ -4,6 +4,19 @@ All notable changes to Repobox will be documented here.
 
 ## Unreleased
 
+### Added
+
+- Persistent Daytona `browser` sessions controlled by the calling agent through
+  Playwright actions, with responsive phone and laptop presets and a bundled
+  `browser skill` workflow.
+- `evidence` recording, sharp viewport PNGs, optional captions, verified local
+  downloads, and explicit-PR GitHub attachment publishing with one comment per
+  run and reconciliation after interrupted or partial publication.
+- Additive v1 browser-session and evidence-run JSON schemas. Capture needs the
+  updated Daytona image with pinned Playwright Chromium and FFmpeg; publishing
+  needs host `gh` 2.99 or newer. Existing command contracts are unchanged.
+
+
 ## [0.4.0] - 2026-09-20
 
 The hosted Daytona release. v0.3.1 could run an application stack on Modal,

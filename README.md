@@ -203,3 +203,27 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for schema and release checks.
 ## License
 
 MIT
+
+### Browser capture and PR evidence
+
+Claude/Codex can drive a persistent Playwright browser inside an existing Daytona
+stack, record phone or laptop walkthroughs, and attach verified media to a PR.
+Run `repobox browser skill` for the bundled agent workflow or read
+[the browser guide](docs/browser-evidence.md).
+
+```sh
+repobox browser setup -e demo --json
+repobox browser open -e demo --preset laptop --json
+repobox browser exec bs_UUID -- goto http://localhost:3517
+repobox evidence start --session bs_UUID --json
+repobox browser exec bs_UUID --recording ev_UUID -- click 'role=button[name=Save]'
+repobox evidence screenshot ev_UUID --json
+repobox evidence stop ev_UUID --json
+repobox evidence publish ev_UUID --pr https://github.com/OWNER/REPO/pull/NUMBER --json
+repobox browser close bs_UUID --json
+```
+
+Replace the IDs with those returned by open/start. Setup installs pinned browser
+tools once in older snapshots. Videos capture the application viewport with a
+visible cursor; phone and laptop presets render at 3× and 2× density respectively.
+Publishing uses host `gh` 2.99+ and creates one evidence comment per run.
