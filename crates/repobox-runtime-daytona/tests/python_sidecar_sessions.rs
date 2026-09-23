@@ -18,7 +18,7 @@
 //! only thing standing where Modal had a type.
 
 use std::fs;
-use std::io::Write as _;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -486,12 +486,22 @@ fn a_follow_is_cancelled_by_closing_stdin_and_deletes_the_session() {
     )
     .unwrap();
     stdin.flush().unwrap();
-    // The verb is still following: nothing has closed the pipe. Give the
-    // sidecar a moment to reach the hang, then cancel the way the host does.
-    std::thread::sleep(std::time::Duration::from_millis(600));
+    // The first streamed line is the receipt that the sidecar reached the
+    // live follow before the host closes its cancellation pipe. Sleeping here
+    // raced the cancel watcher against the asynchronous log reader on a busy
+    // runner, occasionally deleting the session before it could emit `first`.
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    stdout
+        .read_line(&mut first)
+        .expect("the follow emits its first line");
     drop(stdin);
-    let output = child.wait_with_output().expect("the follow ends on EOF");
-    let lines = parse(&String::from_utf8_lossy(&output.stdout));
+    assert!(child.wait().expect("the follow ends on EOF").success());
+    let mut remaining = String::new();
+    stdout
+        .read_to_string(&mut remaining)
+        .expect("read follow output");
+    let lines = parse(&format!("{first}{remaining}"));
     assert_eq!(
         streamed(&lines),
         vec![("stdout".to_owned(), "first".to_owned())]
