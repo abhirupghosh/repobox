@@ -40,6 +40,9 @@ SECRET_ALLOWLIST = {
     # repo launcher has carried it since platform chat shipped; repobox did
     # not, so a repobox-hosted sandbox could not run platform chat at all.
     "VERCEL_AI_GATEWAY_API_KEY",
+    "NEURA_MESSAGING_SLACK_CLIENT_ID",
+    "NEURA_MESSAGING_SLACK_CLIENT_SECRET",
+    "NEURA_MESSAGING_SLACK_SIGNING_SECRET",
     "WORKOS_API_KEY",
     "WORKOS_CLIENT_ID",
     "WORKOS_WEBHOOK_SECRET",

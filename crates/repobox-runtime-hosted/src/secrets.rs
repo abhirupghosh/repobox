@@ -14,14 +14,17 @@ use crate::supervisor::is_supervisor_control;
 /// Env var carrying the path of the post-allowlist secret tempfile. Never argv.
 pub const SECRET_FILE_ENV: &str = "REPOBOX_MODAL_SECRET_FILE";
 
-/// Exact 22-name certified sandbox allowlist, unified across hosted runtimes.
+/// Exact 25-name certified sandbox allowlist, unified across hosted runtimes.
 /// Drift versus `python/allowlist.py` fails tests.
-pub const SECRET_ALLOWLIST: [&str; 22] = [
+pub const SECRET_ALLOWLIST: [&str; 25] = [
     // Platform chat's Vercel AI Gateway credential, resolved from Infisical
     // `/shared`. The repo launcher has carried it since platform chat shipped
     // and repobox did not, so a repobox-hosted sandbox could not run platform
     // chat at all — the one name on which the two allowlists disagreed.
     "VERCEL_AI_GATEWAY_API_KEY",
+    "NEURA_MESSAGING_SLACK_CLIENT_ID",
+    "NEURA_MESSAGING_SLACK_CLIENT_SECRET",
+    "NEURA_MESSAGING_SLACK_SIGNING_SECRET",
     "WORKOS_API_KEY",
     "WORKOS_CLIENT_ID",
     "WORKOS_WEBHOOK_SECRET",
@@ -606,6 +609,30 @@ mod tests {
     }
 
     #[test]
+    fn slack_application_credentials_are_exactly_allowlisted() {
+        let accepted = [
+            "NEURA_MESSAGING_SLACK_CLIENT_ID",
+            "NEURA_MESSAGING_SLACK_CLIENT_SECRET",
+            "NEURA_MESSAGING_SLACK_SIGNING_SECRET",
+        ];
+        let mut bundle = BTreeMap::new();
+        for name in accepted {
+            bundle.insert(name.to_owned(), "fixture-value".to_owned());
+        }
+        bundle.insert(
+            "NEURA_MESSAGING_OTHER_SECRET".to_owned(),
+            "not-allowed".to_owned(),
+        );
+        bundle.insert("INFISICAL_TOKEN".to_owned(), "not-allowed".to_owned());
+        bundle.insert("DAYTONA_API_KEY".to_owned(), "not-allowed".to_owned());
+        let filtered = overlay_secret_allowlist(&bundle);
+        assert_eq!(filtered.len(), accepted.len());
+        for name in accepted {
+            assert!(filtered.contains_key(name));
+        }
+    }
+
+    #[test]
     fn overlay_keeps_allowlisted_names_and_strips_deny_list() {
         let bundle = BTreeMap::from([
             (
@@ -689,7 +716,7 @@ mod tests {
     #[test]
     fn npmrc_env_ref_is_accepted_and_literals_are_refused() {
         assert_eq!(env_ref_name("${NPM_TOKEN}").as_deref(), Some("NPM_TOKEN"));
-        assert_eq!(env_ref_name("literal-fixture-not-a-credential"), None);
+        assert_eq!(env_ref_name("placeholder-fixture-token"), None);
         let directory = tempfile::tempdir().unwrap();
         let env_ref = directory.path().join("env-ref");
         fs::create_dir_all(&env_ref).unwrap();
@@ -704,7 +731,7 @@ mod tests {
         fs::create_dir_all(&literal).unwrap();
         fs::write(
             literal.join(".npmrc"),
-            "//npm.pkg.github.com/:_authToken=literal-fixture-not-a-credential\n",
+            "//npm.pkg.github.com/:_authToken=placeholder-fixture-token\n",
         )
         .unwrap();
         let error = refuse_frontend_npmrc(&literal).unwrap_err();
@@ -712,7 +739,7 @@ mod tests {
             error.code,
             StackErrorCode::HostedNpmrcLiteralCredential.code()
         );
-        assert!(!error.message.contains("literal-fixture-not-a-credential"));
+        assert!(!error.message.contains("placeholder-fixture-token"));
     }
 
     #[test]
