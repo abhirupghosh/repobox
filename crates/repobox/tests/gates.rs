@@ -10,8 +10,7 @@ fn repository_root() -> PathBuf {
 
 /// Returns the body of the `quality:` job from `.github/workflows/ci.yml`,
 /// bounded to that job so a gate that survives elsewhere in the file (for
-/// example the `cargo test` command the macOS job also runs) cannot make the
-/// drift check pass falsely.
+/// example in another job's steps) cannot make the drift check pass falsely.
 fn quality_job_block(workflow: &str) -> String {
     let mut lines = workflow.lines();
     let mut block = String::new();

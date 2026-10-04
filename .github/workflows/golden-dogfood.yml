@@ -23,6 +23,7 @@ jobs:
   offline:
     name: Lint and self-test the gate
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     # One repository variable gates the cron, matching the pattern
     # abhirupghosh/platform's sandbox-reaper.yml uses:
     #   REPOBOX_GOLDEN_DOGFOOD_ENABLED == 'true' -> the weekly run may happen.
