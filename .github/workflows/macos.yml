@@ -24,14 +24,16 @@ on:
     - cron: '17 5 * * 1'
   workflow_dispatch:
 
-# A newer push to the same pull request cancels the run it supersedes. Runs
-# triggered by some other label on the PR get a group of their own, so adding
-# an unrelated label can never cancel a macOS run that is in progress.
-# Label-triggered runs never cancel: their event can be queued after a newer
-# push's run, and cancelling would leave the latest head without a macOS result.
+# Push-type runs (opened/synchronize/reopened) on the same pull request share
+# one group, so a newer push cancels the run it supersedes. Every
+# label-triggered run gets a group of its own (keyed by run id): a `labeled`
+# event can be delivered after a newer push, and if it shared the group it
+# could cancel that run or replace it while pending (GitHub keeps only one
+# pending run per group), leaving the latest head without a macOS result. In
+# its own group it can neither cancel nor be cancelled by push runs.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}${{ github.event.action == 'labeled' && github.event.label.name != 'macos' && format('-{0}', github.run_id) || '' }}
-  cancel-in-progress: ${{ github.event.action != 'labeled' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}${{ github.event.action == 'labeled' && format('-label-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
