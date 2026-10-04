@@ -142,9 +142,12 @@ STOP CONDITIONS
 ## CI gates
 
 Job and step names below are copied verbatim from
-[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml). A reviewing agent greps for these
-exact strings — do not paraphrase or invent gate names. Every gate must be green before human
-review.
+[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) and, for `macOS tests`,
+[`.github/workflows/macos.yml`](../../.github/workflows/macos.yml). A reviewing agent greps for
+these exact strings — do not paraphrase or invent gate names. Every gate must be green before human
+review. `macOS tests` runs on a pull request only when the PR carries the `macos` label (it always
+runs on pushes to `main`, weekly, and on manual dispatch); add the label when a change touches
+platform-specific code.
 
 **Jobs**
 
