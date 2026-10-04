@@ -27,9 +27,11 @@ on:
 # A newer push to the same pull request cancels the run it supersedes. Runs
 # triggered by some other label on the PR get a group of their own, so adding
 # an unrelated label can never cancel a macOS run that is in progress.
+# Label-triggered runs never cancel: their event can be queued after a newer
+# push's run, and cancelling would leave the latest head without a macOS result.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}${{ github.event.action == 'labeled' && github.event.label.name != 'macos' && format('-{0}', github.run_id) || '' }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event.action != 'labeled' }}
 
 permissions:
   contents: read

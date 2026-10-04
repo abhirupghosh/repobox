@@ -610,7 +610,10 @@ jobs:
       - preflight
       - release-stage
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Each of the 7 crates may poll up to 10 min (API) + 10 min (index) below;
+    # keep this above that worst case so a slow registry can never cut a release
+    # off half-published.
+    timeout-minutes: 180
     env:
       RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
     steps:
