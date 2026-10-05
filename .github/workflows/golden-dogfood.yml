@@ -22,7 +22,7 @@ env:
 jobs:
   offline:
     name: Lint and self-test the gate
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 20
     # One repository variable gates the cron, matching the pattern
     # abhirupghosh/platform's sandbox-reaper.yml uses:
