@@ -1,0 +1,66 @@
+name: macOS
+
+# The macOS leg of CI, split out of ci.yml because it is the most expensive job
+# this repository runs: GitHub bills macOS minutes at roughly 10x Linux, and
+# running it on every pull request cost about $43 in September 2026 alone. It
+# now runs only where a macOS regression is worth the minutes:
+#
+#   - every push to main, so nothing lands untested on macOS for long;
+#   - weekly, to catch runner-image drift on a quiet main;
+#   - on demand (Actions -> macOS -> Run workflow, or `gh workflow run macos.yml
+#     --ref <branch>`);
+#   - on a pull request carrying the `macos` label. Adding the label starts a
+#     run immediately; every later push to the labelled PR runs it again.
+#
+# It lives in its own workflow so that labelling a PR re-runs only this job,
+# never the Linux gates in ci.yml.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+# Push-type runs (opened/synchronize/reopened) on the same pull request share
+# one group, so a newer push cancels the run it supersedes. Every
+# label-triggered run gets a group of its own (keyed by run id): a `labeled`
+# event can be delivered after a newer push, and if it shared the group it
+# could cancel that run or replace it while pending (GitHub keeps only one
+# pending run per group), leaving the latest head without a macOS result. In
+# its own group it can neither cancel nor be cancelled by push runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}${{ github.event.action == 'labeled' && format('-label-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  REPOBOX_NO_UPDATE_CHECK: "1"
+
+jobs:
+  macos:
+    name: macOS tests
+    # On pull requests: run when the `macos` label is the one just added, or on
+    # a push/reopen of a PR that already carries it.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'macos') ||
+      (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'macos'))
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master (toolchain 1.97.1)
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - name: Install browser worker test runtime
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+      - run: cargo test --workspace --all-targets --locked
