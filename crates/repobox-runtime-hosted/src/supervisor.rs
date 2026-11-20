@@ -83,10 +83,11 @@ pub const SUPERVISOR_CONTROL_NAMES: [&str; 5] = [
 /// under one of these names would let the vault choose the sandbox's public
 /// origin, which is the origin its cookies and its presigned URLs are signed
 /// for. Sorted, for the same diffability reason.
-pub const SUPERVISOR_BOOT_NAMES: [&str; 8] = [
+pub const SUPERVISOR_BOOT_NAMES: [&str; 9] = [
     "DEV_ALLOWED_ORIGINS",
     "NEURA_HARNESS_SDK_PATH",
     "NEURA_PG_MAJOR",
+    "NEURA_SANDBOX_SCENARIO_PACK",
     "SANDBOX_GIT_SHA",
     "SANDBOX_HOSTED_PROVIDER",
     "SANDBOX_MINIO_PUBLIC_URL",
@@ -267,6 +268,26 @@ pub struct HostedBootContract {
     pub reset: bool,
     /// The staged harness checkout's `packages/sdk`, when one was staged.
     pub harness_sdk_path: Option<String>,
+    /// The scenario pack `seed` data loads (`stack up --scenario`), when one
+    /// was named. Absent means the supervisor's own default (`e2e-minimal`
+    /// since platform spec 045 item 10). Validated by [`is_scenario_pack_name`].
+    pub scenario_pack: Option<String>,
+}
+
+/// Whether `name` is a scenario pack name: lowercase letters, digits and
+/// hyphens, starting with a letter or digit, at most 63 characters.
+///
+/// The same grammar the supervisor checks before it runs
+/// `neura-admin scenario load`; checked here too so a typo is refused on
+/// the host, before a sandbox is billed, rather than as a FATAL inside it.
+pub fn is_scenario_pack_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 63
+        && bytes[0] != b'-'
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
 }
 
 impl HostedBootContract {
@@ -321,6 +342,9 @@ pub fn boot_control_env(contract: &HostedBootContract) -> BTreeMap<String, Strin
     // and an empty string is set.
     if let Some(path) = &contract.harness_sdk_path {
         environment.insert("NEURA_HARNESS_SDK_PATH".to_owned(), path.clone());
+    }
+    if let Some(pack) = &contract.scenario_pack {
+        environment.insert("NEURA_SANDBOX_SCENARIO_PACK".to_owned(), pack.clone());
     }
     environment
 }
@@ -715,6 +739,7 @@ mod tests {
             git_sha: "a".repeat(40),
             reset: false,
             harness_sdk_path: None,
+            scenario_pack: None,
         }
     }
 
@@ -727,6 +752,7 @@ mod tests {
         // Absent rather than empty: the supervisor treats a set-but-wrong
         // harness path as FATAL, and an empty string is set.
         assert!(!environment.contains_key("NEURA_HARNESS_SDK_PATH"));
+        assert!(!environment.contains_key("NEURA_SANDBOX_SCENARIO_PACK"));
         for name in environment.keys() {
             assert!(SUPERVISOR_BOOT_NAMES.contains(&name.as_str()), "{name}");
         }
@@ -734,9 +760,11 @@ mod tests {
         let warm = boot_control_env(&HostedBootContract {
             reset: true,
             harness_sdk_path: Some("/workspace/neura-harness/packages/sdk".to_owned()),
+            scenario_pack: Some("helpdesk-midsize".to_owned()),
             ..boot_contract()
         });
         assert_eq!(warm["SANDBOX_RESET"], "1");
+        assert_eq!(warm["NEURA_SANDBOX_SCENARIO_PACK"], "helpdesk-midsize");
         assert_eq!(
             warm["NEURA_HARNESS_SDK_PATH"],
             "/workspace/neura-harness/packages/sdk"
@@ -770,6 +798,24 @@ mod tests {
             supervisor_control_env(&cloned)["NEURA_SANDBOX_DATA_MODE"],
             "preprod-clone"
         );
+    }
+
+    #[test]
+    fn scenario_pack_names_follow_the_supervisor_grammar() {
+        for good in ["e2e-minimal", "helpdesk-midsize", "a", "pack-2"] {
+            assert!(super::is_scenario_pack_name(good), "{good}");
+        }
+        for bad in [
+            "",
+            "-x",
+            "Helpdesk",
+            "../etc",
+            "a b",
+            "a_b",
+            &"a".repeat(64),
+        ] {
+            assert!(!super::is_scenario_pack_name(bad), "{bad}");
+        }
     }
 
     #[test]

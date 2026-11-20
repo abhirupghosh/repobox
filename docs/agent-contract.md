@@ -131,8 +131,8 @@ All help pages include concrete examples. Long prose is available through `repob
   a refusal underneath a fallback would change launches that passed no new flag.
   Without `--harness-root` the sandbox installs `axon-harness` from its pinned
   tag.
-- `--harness-root`, `--data seed|clone`, `--public` and `--snapshot NAME` are
-  **Daytona-only**. Under any other runtime each is refused by name with
+- `--harness-root`, `--data seed|clone`, `--scenario PACK`, `--public` and
+  `--snapshot NAME` are **Daytona-only**. Under any other runtime each is refused by name with
   `hosted_operation_unsupported` (exit 2) rather than parsed and ignored, so a
   `--public` that changed nothing can never be read back as a public sandbox.
   `--frontend-root` is the exception and is accepted everywhere: it is the flag
@@ -140,7 +140,7 @@ All help pages include concrete examples. Long prose is available through `repob
   **create-time and irreversible** — the Daytona SDK has no `set_public`, so a
   sandbox is made public by deleting and recreating it, never by a later call.
   Each is reported on a `hosted_launch_options` event `{frontend_root,
-  harness_root, data, public, snapshot}` before the sandbox is created. Two of
+  harness_root, data, scenario, public, snapshot}` before the sandbox is created. Two of
   the four now **act**. `--harness-root` stages the harness worktree into
   `/workspace/neura-harness`, and its absence means the pinned tag rather
   than a defaulted root, so nothing is uploaded for it. `--public` reaches
@@ -153,6 +153,12 @@ All help pages include concrete examples. Long prose is available through `repob
   than accepted and ignored. `--data seed|clone` acts: `clone` fetches the
   published preprod dump, verifies its sha256 on the host and again in the
   sandbox, and the supervisor restores it behind the RLS parity gate.
+  `--scenario PACK` names the scenario pack `seed` loads into the empty
+  database (platform spec 045): it reaches the supervisor as
+  `NEURA_SANDBOX_SCENARIO_PACK`, a boot name Infisical can never supply,
+  and absent means the checkout's default (`e2e-minimal`). A name outside
+  lowercase letters, digits and hyphens, and `--scenario` with `--data clone`,
+  are refused at parse time with `hosted_operation_unsupported` (exit 2).
   `--snapshot NAME` selects the base snapshot. The desktop is on by default;
   `--no-desktop` opts out.
 - `stack sync` re-stages the three host worktrees into a **running** Daytona

@@ -2342,6 +2342,7 @@ fn daytona_boot_contract(
         // `ON_ERROR_STOP=1`, so a warm boot without the teardown dies on
         // `role already exists` before it reaches the RLS gate.
         reset: !created,
+        scenario_pack: options.scenario.clone(),
         harness_sdk_path: options
             .roots
             .harness
@@ -3445,6 +3446,7 @@ fn hosted_roots(context: &WorkspaceContext, args: Option<&StackUpArgs>) -> Hoste
 pub(crate) struct DaytonaLaunchOptions {
     pub(crate) roots: HostedRoots,
     pub(crate) data: HostedDataMode,
+    pub(crate) scenario: Option<String>,
     pub(crate) public: bool,
     pub(crate) snapshot: Option<String>,
     pub(crate) desktop: bool,
@@ -3459,6 +3461,7 @@ impl DaytonaLaunchOptions {
             // runtime that cannot honour it is still refused rather than
             // silently agreed with.
             data: args.data.unwrap_or(HostedDataMode::Seed),
+            scenario: args.scenario.clone(),
             public: args.public,
             snapshot: args.snapshot.clone(),
             // On unless opted out. The founder wants the desktop from day one
@@ -3473,6 +3476,7 @@ impl DaytonaLaunchOptions {
             "frontend_root": self.roots.frontend,
             "harness_root": self.roots.harness,
             "data": self.data.as_str(),
+            "scenario": self.scenario,
             "public": self.public,
             "snapshot": self.snapshot,
             "desktop": self.desktop,
@@ -3494,6 +3498,7 @@ fn refuse_daytona_only_flags(runtime: RuntimeSelector, args: &StackUpArgs) -> Re
     let named = [
         ("--harness-root", args.harness_root.is_some()),
         ("--data", args.data.is_some()),
+        ("--scenario", args.scenario.is_some()),
         ("--public", args.public),
         ("--snapshot", args.snapshot.is_some()),
         ("--no-desktop", args.no_desktop),
@@ -3511,6 +3516,29 @@ fn refuse_daytona_only_flags(runtime: RuntimeSelector, args: &StackUpArgs) -> Re
         runtime = runtime.as_str(),
         pronoun = if named.len() == 1 { "it" } else { "them" },
     )))
+}
+
+/// Refuse a `--scenario` the supervisor could not load.
+///
+/// Parse-time, like the Daytona-only refusal: a pack name outside the
+/// supervisor's grammar is FATAL inside the sandbox, and a pack under
+/// `--data clone` would be silently ignored because the dump already holds
+/// the rows. Either is refused before anything is billed.
+fn refuse_unusable_scenario(args: &StackUpArgs) -> Result<()> {
+    let Some(pack) = &args.scenario else {
+        return Ok(());
+    };
+    if !repobox_runtime_hosted::supervisor::is_scenario_pack_name(pack) {
+        return Err(StackErrorCode::HostedOperationUnsupported.error(format!(
+            "`--scenario {pack}` is not a scenario pack name (lowercase letters, digits and hyphens); `neura-admin scenario list` names the packs"
+        )));
+    }
+    if matches!(args.data, Some(HostedDataMode::Clone)) {
+        return Err(StackErrorCode::HostedOperationUnsupported.error(
+            "`--scenario` loads a pack into an empty database and applies to `--data seed` only; `--data clone` restores a dump instead",
+        ));
+    }
+    Ok(())
 }
 
 /// Read the manifest's declared secret paths for the hosted sandbox.
@@ -11539,6 +11567,7 @@ pub(crate) async fn plan_stack_up(
         frontend_root: None,
         harness_root: None,
         data: None,
+        scenario: None,
         public: false,
         no_desktop: false,
         snapshot: None,
@@ -11601,6 +11630,7 @@ pub(crate) async fn dispatch_with_workspace_branch(
             // launch these would have stopped: a flag the selected runtime
             // cannot honour, and a root that is not a worktree on this host.
             refuse_daytona_only_flags(hosted_runtime.unwrap_or(RuntimeSelector::Local), &args)?;
+            refuse_unusable_scenario(&args)?;
             hosted_roots(&context, Some(&args)).validate()?;
             validate_explicit_mode_flags(&context.config, &args)?;
             // Before the environment is resolved, and so before `--dry-run`
@@ -15425,6 +15455,7 @@ services:
             frontend_root: None,
             harness_root: None,
             data: None,
+            scenario: None,
             public: false,
             no_desktop: false,
             snapshot: None,
