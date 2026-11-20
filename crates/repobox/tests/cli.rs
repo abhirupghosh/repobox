@@ -1910,6 +1910,7 @@ fn live_stack_up_refuses_daytona_only_flags_under_modal() {
     for (flag, value) in [
         ("--harness-root", Some("/tmp/harness")),
         ("--data", Some("clone")),
+        ("--scenario", Some("helpdesk-midsize")),
         ("--public", None),
         ("--snapshot", Some("some-snapshot")),
     ] {
@@ -1948,6 +1949,68 @@ fn live_stack_up_refuses_daytona_only_flags_under_modal() {
             );
         }
     }
+}
+
+/// `--scenario` names the pack `--data seed` loads (platform spec 045 item
+/// 10). A name the supervisor would refuse, and a pack under `--data clone`
+/// that the dump would make meaningless, are refused before any plan; a good
+/// name under `seed` parses.
+#[test]
+fn live_stack_up_scenario_is_checked_at_parse_time() {
+    let directory = hosted_workspace();
+    let run = |extra: &[&str]| {
+        let mut argv = vec!["stack", "up", "--runtime", "daytona"];
+        argv.extend_from_slice(extra);
+        argv.extend([
+            "--local",
+            "postgres",
+            "--environment",
+            "feature/modal",
+            "--dry-run",
+            "--yes",
+            "--json",
+            "--no-input",
+        ]);
+        isolated_hosted_command(directory.path())
+            .env("DAYTONA_API_KEY", "dt-not-used-on-a-dry-run")
+            .args(&argv)
+            .output()
+            .unwrap()
+    };
+    for (extra, fragment) in [
+        (
+            vec!["--scenario", "Helpdesk_Midsize"],
+            "not a scenario pack name",
+        ),
+        (
+            vec!["--data", "clone", "--scenario", "helpdesk-midsize"],
+            "`--data seed` only",
+        ),
+    ] {
+        let output = run(&extra);
+        assert!(output.stdout.is_empty(), "{extra:?} must not emit a plan");
+        let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
+        let envelope: serde_json::Value =
+            serde_json::from_str(stderr.lines().last().expect("an envelope")).unwrap();
+        assert_stack_error(
+            output.status.code().expect("process exited normally"),
+            &envelope,
+            2,
+            repobox_core::stack_errors::StackErrorCode::HostedOperationUnsupported,
+        );
+        assert!(
+            envelope["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(fragment)),
+            "{extra:?}: {envelope}"
+        );
+    }
+    let output = run(&["--data", "seed", "--scenario", "helpdesk-midsize"]);
+    assert!(
+        output.status.success(),
+        "a valid pack under seed must parse: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// The other half of the matrix: under `--runtime daytona` the same flags

@@ -6,6 +6,10 @@ All notable changes to Repobox will be documented here.
 
 ### Added
 
+- `stack up --runtime daytona --data seed --scenario PACK` loads a named
+  platform scenario pack into the sandbox's empty database
+  (`NEURA_SANDBOX_SCENARIO_PACK`, platform spec 045 item 10). Absent means
+  the checkout's default, `e2e-minimal`.
 - Persistent Daytona `browser` sessions controlled by the calling agent through
   Playwright actions, with responsive phone and laptop presets and a bundled
   `browser skill` workflow.
