@@ -6,7 +6,6 @@
 //! [`SidecarSpec`]; the process supervision, the deadline arithmetic, the
 //! cancel semantics and the line bounds do not, and live here.
 
-use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -161,30 +160,7 @@ pub async fn invoke_with_secret_file_within(
     secret_file: Option<&Path>,
     deadline: Duration,
 ) -> Result<serde_json::Value> {
-    invoke_with_environment(spec, verb, request, secret_file, &BTreeMap::new(), deadline).await
-}
-
-/// [`invoke_with_secret_file_within`] plus names set in the **sidecar's own
-/// process environment**.
-///
-/// One caller: `dump_fetch`, whose six `REPOBOX_R2_*` keys the sidecar reads
-/// from `os.environ` because that is the one channel that cannot end up in a
-/// request, a record or an event by accident. The host resolves them from the
-/// vault and hands them over here.
-///
-/// Deliberately **not** a general escape hatch for passing secrets to a verb.
-/// A value here reaches one short-lived child process and nothing else: it is
-/// never written to the sandbox's `env_vars`, never persisted, and the shared
-/// redactor already masks these names wherever a line could carry one.
-pub async fn invoke_with_environment(
-    spec: &SidecarSpec,
-    verb: &str,
-    request: &serde_json::Value,
-    secret_file: Option<&Path>,
-    environment: &BTreeMap<String, String>,
-    deadline: Duration,
-) -> Result<serde_json::Value> {
-    invoke_uncorrected(spec, verb, request, secret_file, environment, deadline)
+    invoke_uncorrected(spec, verb, request, secret_file, deadline)
         .await
         .map_err(|error| retarget_suggestion(error, verb))
 }
@@ -194,7 +170,6 @@ async fn invoke_uncorrected(
     verb: &str,
     request: &serde_json::Value,
     secret_file: Option<&Path>,
-    environment: &BTreeMap<String, String>,
     deadline: Duration,
 ) -> Result<serde_json::Value> {
     let payload = serde_json::to_vec(request).map_err(|error| {
@@ -205,8 +180,8 @@ async fn invoke_uncorrected(
         )
     })?;
     let mut command = sidecar_command(spec, verb)?;
-    for (name, value) in child_environment(secret_file, environment) {
-        command.env(name, value);
+    if let Some(path) = secret_file {
+        command.env(SECRET_FILE_ENV, path);
     }
     command
         .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -883,36 +858,6 @@ fn sidecar_failure(
         stderr,
     ))
 }
-/// Everything the transport sets on the sidecar child, in order.
-///
-/// A value rather than a sequence of `command.env` calls so it can be asserted
-/// without spawning anything: the workspace forbids `unsafe`, so a test cannot
-/// point a spec at a fake binary by setting an environment variable, and the
-/// property worth pinning is *which names reach the child* rather than how the
-/// `Command` was built.
-///
-/// This is the seam the live run found empty. The six `REPOBOX_R2_*` keys are
-/// read by the sidecar from `os.environ`, and nothing put them there — so a
-/// host with Infisical logged in and all six correctly published at
-/// `preprod:/repobox` was refused by an error asking for what was already
-/// true, and the only invocation that worked wrapped the whole launch in
-/// `infisical run`.
-fn child_environment<'a>(
-    secret_file: Option<&'a Path>,
-    environment: &'a BTreeMap<String, String>,
-) -> Vec<(&'a str, std::ffi::OsString)> {
-    let mut pairs = Vec::with_capacity(environment.len() + 1);
-    if let Some(path) = secret_file {
-        pairs.push((SECRET_FILE_ENV, path.as_os_str().to_owned()));
-    }
-    pairs.extend(
-        environment
-            .iter()
-            .map(|(name, value)| (name.as_str(), std::ffi::OsString::from(value))),
-    );
-    pairs
-}
-
 fn sidecar_command(spec: &SidecarSpec, verb: &str) -> Result<Command> {
     if let Some(path) = std::env::var_os(spec.path_env) {
         let path = PathBuf::from(path);
@@ -1098,57 +1043,4 @@ fn sidecar_cache_error(spec: &SidecarSpec, error: std::io::Error) -> repobox_cor
         "could not cache the hosted {} sidecar: {error}",
         spec.label
     ))
-}
-
-#[cfg(test)]
-mod child_environment_tests {
-    use std::collections::BTreeMap;
-    use std::path::Path;
-
-    use super::{SECRET_FILE_ENV, child_environment};
-
-    /// The transport hands the sidecar exactly the names it was given, and
-    /// nothing else.
-    ///
-    /// The defect this pins: `dump_fetch`'s six `REPOBOX_R2_*` keys reach the
-    /// object client through `os.environ`, and before this landed nothing on
-    /// the Rust side wrote them there. The Python half was tested against a
-    /// fake boto3 with the keys already exported by the test harness, so the
-    /// missing wiring was invisible from both sides at once.
-    #[test]
-    fn every_named_value_reaches_the_child_and_no_other_does() {
-        assert!(child_environment(None, &BTreeMap::new()).is_empty());
-
-        let keys = BTreeMap::from([
-            (
-                "REPOBOX_R2_BUCKET".to_owned(),
-                "neura-loki-preprod".to_owned(),
-            ),
-            (
-                "REPOBOX_R2_SECRET_ACCESS_KEY".to_owned(),
-                "zzz-bucket-scoped-secret-zzz".to_owned(),
-            ),
-        ]);
-        let bundle = Path::new("/tmp/repobox/bundle.json");
-        let pairs = child_environment(Some(bundle), &keys);
-
-        let names = pairs.iter().map(|(name, _)| *name).collect::<Vec<_>>();
-        assert_eq!(
-            names,
-            vec![
-                SECRET_FILE_ENV,
-                "REPOBOX_R2_BUCKET",
-                "REPOBOX_R2_SECRET_ACCESS_KEY"
-            ],
-            "the secret file first, then the named values, and nothing invented"
-        );
-        assert_eq!(pairs[0].1, bundle.as_os_str());
-        assert_eq!(pairs[2].1, "zzz-bucket-scoped-secret-zzz");
-
-        // The two channels stay separate: a key travels in the child's
-        // environment and never in the request the transport writes to stdin,
-        // which is what keeps it out of every event, record and log line.
-        let request = serde_json::json!({"sandbox_id": "sb-1", "source_env": "preprod"});
-        assert!(!request.to_string().contains("zzz-bucket-scoped-secret-zzz"));
-    }
 }

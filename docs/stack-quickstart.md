@@ -594,7 +594,7 @@ Daytona is the **default hosted runtime**. Modal is retained: `--runtime modal`,
 ```sh
 # UNTESTED. Needs DAYTONA_API_KEY in the environment that runs repobox.
 repobox stack up --runtime daytona --frontend-root ../neura-frontend
-repobox stack up --runtime daytona --harness-root ../neura-harness --data clone
+repobox stack up --runtime daytona --harness-root ../neura-harness --data seed --scenario e2e-minimal
 repobox stack down            # STOPS the sandbox and keeps it resumable
 repobox stack down --delete   # removes it; not reversible
 ```
@@ -608,9 +608,10 @@ Four things behave differently from a local stack, and each has a runbook:
   per-port signed URL instead. `--public` is create-time and irreversible.
 - **Signing in needs a one-time registration** of the sandbox's callback URI with preprod WorkOS.
   See [WorkOS redirect URI](runbooks/daytona-workos-redirect.md).
-- **Data comes from a published dump, not the snapshot.** `--data seed` is the default;
-  `--data clone` needs a current object set. See [dump refresh](runbooks/daytona-dump-refresh.md).
-  The base snapshot itself is toolchain-only and is rebuilt only on a pin change — see
+- **Data is a scenario pack, never real tenant data.** `--data seed` is the only data mode: the
+  sandbox's Postgres starts empty and `--scenario PACK` (default `e2e-minimal`) loads a
+  deterministic pack into it. `--data clone` and `--data branch` were removed and are refused at
+  parse time with the replacement named. The base snapshot itself is toolchain-only and is rebuilt only on a pin change — see
   [snapshot rebuild](runbooks/daytona-snapshot-rebuild.md).
 
 ## Where to go next
@@ -623,12 +624,9 @@ Four things behave differently from a local stack, and each has a runbook:
   reference and the shipped Neura-shaped manifest.
 - [Adoption standard](adoption-standard.md) — what a *consuming* repo's `TESTING-WITH-REPOBOX.md`
   must contain, including the §4 limitations table this page defers to.
-- [R2 artifact convention](r2-convention.md) — the `/repobox` keys, object layout and rules a
-  consuming repo's database dumps follow. A contract ahead of its implementation.
 - [Architecture](architecture.md) — crate boundaries, the Compose and secret boundaries, the hosted
   runtime seam.
-- [Runbooks](runbooks/) — Daytona operations: snapshot rebuild and re-activation, dump refresh,
-  the WorkOS redirect URI, and the sandbox lifecycle.
+- [Runbooks](runbooks/) — Daytona operations: snapshot rebuild and re-activation, the WorkOS redirect URI, and the sandbox lifecycle.
 
 ## Freshness
 

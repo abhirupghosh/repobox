@@ -778,11 +778,9 @@ fn a_boot_with_no_environment_is_refused_before_a_session_exists() {
 
 /// No secret value reaches stdout, from any verb that holds one.
 ///
-/// The sidecar's whole output surface is `emit`, which prints. Two verbs are
-/// handed real credentials — `supervisor_start` reads the 0600 bundle, and
-/// `dump_fetch` reads six bucket-scoped `REPOBOX_R2_*` keys out of its own
-/// environment — and both of them report **names**: `env_var_names` for the
-/// first, the `missing` list for the second. A names list derived from a dict
+/// The sidecar's whole output surface is `emit`, which prints. The verbs
+/// handed real credentials (`supervisor_start` and `create` read the 0600
+/// bundle) report **names**: `env_var_names`. A names list derived from a dict
 /// of secret values is indistinguishable, to a taint analysis, from the values
 /// themselves; `CodeQL` flags `emit` for exactly that reason and cannot see that
 /// only the keys survive.
@@ -799,8 +797,6 @@ fn no_verb_prints_a_secret_value_on_stdout() {
     // and each is planted under a name whose *presence* is legitimately
     // reportable — which is what makes the difference worth testing.
     const BUNDLE_SECRET: &str = "zzz-bundle-secret-must-never-be-printed-zzz";
-    const R2_SECRET: &str = "zzz-r2-secret-must-never-be-printed-zzz";
-    const R2_KEY_ID: &str = "zzz-r2-access-key-id-must-never-be-printed-zzz";
 
     let Some(harness) = Harness::new() else {
         return;
@@ -849,47 +845,6 @@ fn no_verb_prints_a_secret_value_on_stdout() {
         }),
     ));
 
-    // `dump_fetch`, with the credentials present: the refusal path that
-    // reports which of the six keys are absent reads every one of them.
-    transcripts.push(harness.run(
-        "dump_fetch",
-        &[
-            ("REPOBOX_R2_ACCOUNT_ID", "acct"),
-            (
-                "REPOBOX_R2_ENDPOINT",
-                "https://acct.r2.cloudflarestorage.com",
-            ),
-            ("REPOBOX_R2_BUCKET", "bucket"),
-            ("REPOBOX_R2_PREFIX", "repobox/x/"),
-            ("REPOBOX_R2_ACCESS_KEY_ID", R2_KEY_ID),
-            ("REPOBOX_R2_SECRET_ACCESS_KEY", R2_SECRET),
-        ],
-        &json!({
-            "sandbox_id": "sb-live", "source_env": "preprod",
-            "remote_dir": "/workspace",
-            "upload_timeout_s": 60, "verify_timeout_s": 60,
-        }),
-    ));
-
-    // `dump_fetch` again with one key blank, which is the arm that builds the
-    // `missing` list out of the dict the other five values live in.
-    transcripts.push(harness.run(
-        "dump_fetch",
-        &[
-            ("REPOBOX_R2_ACCOUNT_ID", "acct"),
-            ("REPOBOX_R2_ENDPOINT", ""),
-            ("REPOBOX_R2_BUCKET", "bucket"),
-            ("REPOBOX_R2_PREFIX", "repobox/x/"),
-            ("REPOBOX_R2_ACCESS_KEY_ID", R2_KEY_ID),
-            ("REPOBOX_R2_SECRET_ACCESS_KEY", R2_SECRET),
-        ],
-        &json!({
-            "sandbox_id": "sb-live", "source_env": "preprod",
-            "remote_dir": "/workspace",
-            "upload_timeout_s": 60, "verify_timeout_s": 60,
-        }),
-    ));
-
     let stdout = transcripts
         .iter()
         .flatten()
@@ -900,16 +855,14 @@ fn no_verb_prints_a_secret_value_on_stdout() {
         !stdout.is_empty(),
         "every verb must have answered something, or this test proves nothing"
     );
-    for secret in [BUNDLE_SECRET, R2_SECRET, R2_KEY_ID] {
-        assert!(
-            !stdout.contains(secret),
-            "a secret value reached stdout: {stdout}"
-        );
-    }
+    assert!(
+        !stdout.contains(BUNDLE_SECRET),
+        "a secret value reached stdout: {stdout}"
+    );
     // And the names DID travel, so the absence above is the invariant holding
     // rather than the verbs having quietly reported nothing at all.
     assert!(
-        stdout.contains("WORKOS_API_KEY") && stdout.contains("REPOBOX_R2_ENDPOINT"),
+        stdout.contains("WORKOS_API_KEY"),
         "the name lists must still be reported: {stdout}"
     );
 }

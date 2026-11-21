@@ -2,6 +2,20 @@
 
 
 > [!NOTE]
+> **2026-11-20, addendum A6: `--data clone` is removed; `--data seed` is the only data mode.**
+> Neura is retiring Xata and has ruled that a sandbox never copies real tenant data again
+> (platform spec 045). `--data seed` loads a deterministic scenario pack (`--scenario PACK`,
+> default `e2e-minimal`). Everything below that exists only for clone mode no longer describes
+> the code: the host-side `dump_fetch` sidecar verb and `dump.rs`, the six `REPOBOX_R2_*` keys and
+> their resolution from Infisical `<env>:/repobox`, the `preprod-clone` supervisor token, the
+> `hosted_data_dump_keys` and `hosted_data_dump` events, the error codes
+> `hosted_data_dump_unsupported`, `hosted_data_dump_unavailable` and `hosted_data_dump_invalid`
+> (§10), the R2 convention doc and the dump-refresh runbook. `--data clone` and `--data branch`
+> are refused at parse time (`cli_usage_error`, exit 2) with a message naming
+> `--data seed --scenario <pack>`. The `SANDBOX_RESET` and `NEURA_PG_MAJOR` boot names stay.
+> The decisions below are kept as the record of what was decided at the time.
+
+> [!NOTE]
 > **2026-09-20 — the dev-login path described below is gone.** The frontend's
 > `/api/dev/login` route, its `DEV_LOGIN_*` environment names, and the hosted
 > supervisor's `DEV_LOGIN_ENABLED` / `DEV_LOGIN_SECRET` injection were removed
@@ -335,7 +349,7 @@ It is backed by an **adversarial test table**: `;rm -rf /`, `$(id)`, backticks, 
 
 ## 10. New error codes
 
-**Twenty**, each with a row in `docs/agent-contract.md` and a pin in `contract_docs.rs`. Full text and agent actions in `03-crate-design.md` §5. A code exists from the increment that introduces it: the eighteen marked **landed** are on this branch today; the other two arrive with their own PR, and nothing may cite them as current behaviour before then. Each exit here is the one the catalog assigns, which the contract-docs test pins — three of them are not the exit this table predicted before the code existed.
+**Twenty**, each with a row in `docs/agent-contract.md` and a pin in `contract_docs.rs`. Full text and agent actions in `03-crate-design.md` §5. A code exists from the increment that introduces it: the fifteen marked **landed** are on this branch today; the three marked **removed** were deleted with `--data clone` (addendum A6) and are not in the catalog; the other two arrive with their own PR, and nothing may cite them as current behaviour before then. Each exit here is the one the catalog assigns, which the contract-docs test pins — three of them are not the exit this table predicted before the code existed.
 
 | Code | Exit | First PR | On the branch |
 |---|---:|---|---|
@@ -346,9 +360,9 @@ It is backed by an **adversarial test table**: `;rm -rf /`, `$(id)`, backticks, 
 | **`hosted_snapshot_inactive`** | 2 | PR5 | landed |
 | `hosted_sandbox_stopped` | 1 | PR5 | landed |
 | `hosted_quota_exhausted` | 2 | PR5 | landed |
-| `hosted_data_dump_unsupported` | 2 | PR10 | landed |
-| `hosted_data_dump_unavailable` | 2 | PR10 | landed |
-| `hosted_data_dump_invalid` | 2 | PR10 | landed |
+| `hosted_data_dump_unsupported` | 2 | PR10 | removed |
+| `hosted_data_dump_unavailable` | 2 | PR10 | removed |
+| `hosted_data_dump_invalid` | 2 | PR10 | removed |
 | `hosted_bundle_failed` | 1 | PR6 | landed |
 | `hosted_sync_failed` | 1 | PR6 | landed |
 | **`hosted_restart_failed`** | 1 | PR11 | landed |
@@ -557,6 +571,8 @@ Each ≤600 non-test lines, with pre-declared splits. Full "must not" lists are 
 **What live re-run #3 must confirm** (blocked on PR0): a **frontend 200** on the standard preview host with the release gate open and nginx bound; the **dev-login bridge** answering `/api/dev/*` under `NEURA_SANDBOX_E2E_AUTH=1` rather than 404ing; and **`source: "pepper"`** on the records a signed-in session writes — the application layer above the S3 round-trip the spike already proved. Everything else in `03-crate-design.md` §9.3 can follow run 3; none of it can precede it.
 
 ## 16. Revision history
+
+**2026-11-20 — A6: clone mode removed.** `--data clone`, its R2 dump fetch, and its three error codes are deleted; `--data seed` with `--scenario PACK` is the only data mode, and `--data clone` / `--data branch` fail at parse time naming the replacement. See the note at the top of this ADR.
 
 **2026-09-20 — A2–A5: the mechanism round (§7c–§7f).** The pre-implementation gap map and a second live probe run, both taken before any of the sync, boot or preview increments were written, moved four things. **A2** replaces §4.1's manifest/delta tarball with a git bundle cloned in the sandbox, names the three roots as explicit flags, and records that nothing is pushed to GitHub. **A3** drops the `neura-data-*` snapshot lineage and its tenancy-gated promotion: the base snapshot is toolchain-only and data is restored at boot from a 16 MiB R2 dump — and a running container sandbox turns out to be snapshottable in about five seconds, while `fork` is server-refused. **A4** confirms the private-by-default posture live and sharpens it: per-port signed URLs are the sharing primitive, the sandbox-wide token is shell access, `--public` is irreversible, and the desktop is `computer_use` with noVNC at `/vnc.html` and VNC on 5901. **A5** corrects the Sources line — the spike no longer exists on disk — and closes five open questions — `/tmp` persistence and the 10 GiB headroom both by live measurement — one of them by deciding how a local harness installs, and records the `NEURA_PG_MAJOR=18` requirement clone mode exposed. The decisions in §2, §6 and §7 are otherwise unchanged; superseded passages are marked in place rather than deleted.
 

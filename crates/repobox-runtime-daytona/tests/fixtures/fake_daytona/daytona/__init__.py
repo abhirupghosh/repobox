@@ -19,10 +19,8 @@ against the live API on 2026-09-19:
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
-import shlex
 
 
 def _log(entry) -> None:
@@ -164,14 +162,6 @@ class _PreviewLink:
         self.token = os.environ.get("DAYTONA_FAKE_TOKEN", "tok-rotating")
 
 
-# What the sandbox's disk holds, as `{remote path: (sha256, size)}`. An
-# in-memory filesystem rather than a bare call log, because `dump_fetch` proves
-# its upload by hashing the file **in the sandbox** and a fake that only
-# recorded the call would let a truncated upload pass the very check that
-# exists to catch one.
-_SANDBOX_FILES: dict = {}
-
-
 class _SignedPreviewUrl:
     def __init__(self, port, sandbox_id):
         self.sandbox_id = sandbox_id
@@ -185,20 +175,9 @@ class _Fs:
         assert timeout is not None, "an unbounded upload can outlive the launch"
         with open(local, "rb") as handle:
             body = handle.read()
-        # DAYTONA_FAKE_UPLOAD_TRUNCATE drops the tail of every upload, which is
-        # the silent partial that restores cleanly and passes the RLS gate.
-        drop = int(os.environ.get("DAYTONA_FAKE_UPLOAD_TRUNCATE", "0"))
-        if drop:
-            body = body[:-drop] if drop < len(body) else b""
-        _SANDBOX_FILES[str(remote)] = (
-            hashlib.sha256(body).hexdigest(),
-            len(body),
-        )
-        # Both paths and the UPLOADED length. The local path, because the
+        # Both paths and the uploaded length. The local path, because the
         # streaming overload takes one and a log that showed only the
-        # destination could not tell a bundle from an empty file. The length as
-        # it arrived rather than as it was on disk, because a truncated upload
-        # is the failure the dump fetch hashes in-sandbox to catch.
+        # destination could not tell a bundle from an empty file.
         _log(["upload", str(local), str(remote), len(body), timeout])
         # DAYTONA_FAKE_UPLOAD_ECHO records the bytes as text, which is how the
         # supervisor-boot test proves the environment travelled in the FILE and
@@ -333,14 +312,6 @@ class _Process:
     def exec(self, command, cwd=None, env=None, timeout=None):
         assert timeout is not None, "server default is 10s; always pass timeout"
         _log(["exec", command, cwd, timeout])
-        if command.startswith("sha256sum "):
-            # `sha256sum <p> && stat -c %s <p>` answered off the in-memory
-            # filesystem, so the host's verification is a real comparison.
-            path = shlex.split(command)[1]
-            known = _SANDBOX_FILES.get(path)
-            if known is None:
-                return _ExecResponse(1, f"sha256sum: {path}: No such file")
-            return _ExecResponse(0, f"{known[0]}  {path}\n{known[1]}\n")
         if "ss -ltnp" in command:
             mode = os.environ.get("DAYTONA_FAKE_DESKTOP", "active")
             return _ExecResponse(

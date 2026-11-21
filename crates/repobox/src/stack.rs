@@ -1262,10 +1262,9 @@ fn restart_targets_for_sync(
 ///    the sandbox still held last week's checkout would be worse than one that
 ///    failed, since the preview hostname answers either way and only the sha
 ///    says which;
-/// 4. the dump, for `--data clone` only, verified on the host;
-/// 5. the preview URLs, which are what the supervisor is told its own public
+/// 4. the preview URLs, which are what the supervisor is told its own public
 ///    origins are;
-/// 6. the supervisor, in a session this launch names and records.
+/// 5. the supervisor, in a session this launch names and records.
 ///
 /// Readiness is the next increment's; this one leaves the stack booting.
 async fn launch_hosted_daytona(
@@ -1276,9 +1275,8 @@ async fn launch_hosted_daytona(
     cancellation: &OperationCancellation,
 ) -> Result<()> {
     // Reported before the sandbox exists, and reported whether or not this
-    // build acts on any of it: an agent that passed `--data clone` needs to
-    // read back what the launch understood, not infer it from a boot that has
-    // not been written yet.
+    // build acts on any of it: an agent needs to read back what the launch
+    // understood, not infer it from a boot that has not been written yet.
     output.stream("hosted_launch_options", &options.event())?;
     // `--public` against a sandbox that already exists is a request this
     // runtime cannot honour, and the honest answer is a refusal rather than a
@@ -1292,36 +1290,6 @@ async fn launch_hosted_daytona(
         &daytona_runtime(context, &table.environment),
         options.public,
     )?;
-    // `--data clone` cannot work without the six R2 keys, and that is knowable
-    // here — before a sandbox exists, before three worktrees are staged into
-    // it, and before the checkout lock is taken. The live run that found this
-    // was refused after all three, with the sandbox left running.
-    let r2_keys = if matches!(options.data, HostedDataMode::Clone) {
-        let (resolved, vault_read) = hosted_daytona_r2_keys(context, cancellation).await?;
-        let missing = repobox_runtime_daytona::dump::missing_r2_names(&resolved);
-        if !missing.is_empty() {
-            return Err(repobox_runtime_daytona::dump::r2_keys_unavailable(
-                &missing,
-                &context.config.data.base_environment,
-                &vault_read,
-            ));
-        }
-        output.stream(
-            "hosted_data_dump_keys",
-            // Names only, and the count. The values are a bucket-scoped
-            // credential with read and write over every tenant of a shared
-            // bucket, which is why they travel to one child process and
-            // nowhere else.
-            &serde_json::json!({
-                "names": resolved.keys().collect::<Vec<_>>(),
-                "count": resolved.len(),
-                "source_env": context.config.data.base_environment,
-            }),
-        )?;
-        resolved
-    } else {
-        BTreeMap::new()
-    };
     // Announced BEFORE the create, because the create is what makes it true
     // and nothing afterwards can undo it: the Daytona SDK has no `set_public`,
     // so a public sandbox is un-published by deleting it and making another.
@@ -1341,11 +1309,9 @@ async fn launch_hosted_daytona(
     // whole value of the marker is that it answers now instead of after a
     // 46 MiB sync and a cold boot.
     let start_contract = ensure_start_contract(&options.roots.checkout)?;
-    // The composition this launch will hand the supervisor, including the data
-    // provenance `from_db_mode` cannot know about — Modal bakes no dump, so it
-    // pins `seed`; a runtime that stages one says so here.
-    let contract =
-        hosted_supervisor_contract(table).with_data_mode(options.data.supervisor_token());
+    // The composition this launch will hand the supervisor. `seed` is the only
+    // data provenance there is, so `from_db_mode` already pins it.
+    let contract = hosted_supervisor_contract(table);
     // Read before the create. An Infisical failure after a sandbox exists is a
     // billed sandbox nobody asked for.
     let bundle = hosted_secret_bundle(context, cancellation).await?;
@@ -1401,21 +1367,6 @@ async fn launch_hosted_daytona(
     // A launch has nothing to restart: the supervisor has not started yet, and
     // the boot below is what makes every root live for the first time.
     output.stream("hosted_sync_summary", &sync_summary(&sync, false, &[]))?;
-    // `--data clone` only. The credential never enters the sandbox: the host
-    // resolves `latest.json`, verifies the sha256 against the manifest, and
-    // uploads the dump and its eight-key meta file. `--data seed` skips it
-    // entirely, and the supervisor's own refusal for a missing dump is the
-    // backstop rather than the mechanism.
-    if contract.needs_staged_dump() {
-        let dump = repobox_runtime_daytona::fetch_dump(
-            &daytona_sandbox_id(&record)?,
-            &context.config.data.base_environment,
-            repobox_runtime_daytona::dump::DEFAULT_REMOTE_DIR,
-            &r2_keys,
-        )
-        .await?;
-        output.stream("hosted_data_dump", &dump.to_json())?;
-    }
     // The supervisor is told its own public origins rather than left to poll
     // `/tmp/public-url` for 120 seconds, which is the whole reason the hostname
     // being derivable before the boot matters. The signed URLs minted in the
@@ -2158,101 +2109,6 @@ fn refuse_public_over_existing_private_sandbox(
     ))
 }
 
-/// The six `REPOBOX_R2_*` keys a `--data clone` launch needs, resolved.
-///
-/// This is the wiring the live run found missing. `docs/r2-convention.md` and
-/// `dump.rs` both say the keys live at Infisical `<env>:/repobox` — the same
-/// tooling bundle `XATA_ORG_API_KEY` is read from — but nothing resolved them,
-/// and the sidecar read `os.environ` alone. So a host with Infisical logged in
-/// and all six keys correctly published was refused, by an error whose
-/// suggestion asked for exactly what was already true. The only way it worked
-/// was wrapping the whole launch in `infisical run --path=/repobox`, which
-/// happens to put the bundle where the sidecar was looking.
-///
-/// **A value already in repobox's own environment wins.** That keeps every
-/// `infisical run` wrapper, every CI export and every operator override
-/// working unchanged, and it means the vault is not consulted at all when the
-/// environment already answers — which is also the cheaper path, since an
-/// Infisical read is a process spawn.
-///
-/// The vault is read only for the names the environment did not supply, and a
-/// failed read is not fatal on its own: what matters is whether the six names
-/// ended up resolvable, and `r2_keys_unavailable` says which ones did not and
-/// what the vault read did. A manifest that does not use Infisical simply has
-/// no vault half.
-async fn hosted_daytona_r2_keys(
-    context: &WorkspaceContext,
-    cancellation: &OperationCancellation,
-) -> Result<(BTreeMap<String, String>, String)> {
-    let mut resolved = BTreeMap::new();
-    for name in repobox_runtime_daytona::R2_ENV_NAMES {
-        if let Ok(value) = env::var(name)
-            && !value.trim().is_empty()
-        {
-            resolved.insert(name.to_owned(), value);
-        }
-    }
-    if resolved.len() == repobox_runtime_daytona::R2_ENV_NAMES.len() {
-        return Ok((
-            resolved,
-            "every name was already in repobox's own environment, so the vault was not read"
-                .to_owned(),
-        ));
-    }
-    if context.config.secrets.source != SecretSource::Infisical {
-        return Ok((
-            resolved,
-            format!(
-                "this workspace's secret source is `{source:?}`, so there is no Infisical `/repobox` bundle to read",
-                source = context.config.secrets.source,
-            ),
-        ));
-    }
-    match materialize_bundle_cancellable(
-        &InfisicalSource,
-        &context.config.data.base_environment,
-        crate::secrets::TOOLING_BUNDLE_PATH,
-        cancellation,
-    )
-    .await
-    {
-        Ok((bundle, _)) => {
-            for name in repobox_runtime_daytona::R2_ENV_NAMES {
-                if resolved.contains_key(name) {
-                    continue;
-                }
-                if let Some(value) = bundle.get(name)
-                    && !value.trim().is_empty()
-                {
-                    resolved.insert(name.to_owned(), value.clone());
-                }
-            }
-            Ok((
-                resolved,
-                "the Infisical `/repobox` bundle was read and did not carry them".to_owned(),
-            ))
-        }
-        // A cancellation is the operator's answer, not a fact about this
-        // repo's configuration. Absorbing it here would leave the six names
-        // unresolved and surface Ctrl-C as `hosted_data_dump_unsupported` —
-        // telling a human, and any automation reading the code, that their R2
-        // credentials are missing when all that happened is that they stopped
-        // the command.
-        Err(error) if crate::environment::interruption_error(&error) => Err(error),
-        // Every other failure is bounded and already redacted by the bundle
-        // layer. Reported rather than raised, because the question is whether
-        // the six names are resolvable and a vault that could not be read is
-        // only one reason they might not be.
-        Err(error) => Ok((
-            resolved,
-            format!(
-                "the Infisical `/repobox` bundle could not be read ({code})",
-                code = error.code
-            ),
-        )),
-    }
-}
-
 /// The roots a `stack sync` re-stages: the launch's own, when it recorded them.
 ///
 /// A re-resolve from scratch is the wrong default here even though it is the
@@ -2336,11 +2192,8 @@ fn daytona_boot_contract(
         minio_public_url: origin(9000, "MinIO presign")?,
         git_sha,
         // `1` on every boot over a filesystem a previous boot left behind, `0`
-        // only on a sandbox this launch created. It is not an optimization
-        // either way: in `preprod-clone` the supervisor re-runs its restore on
-        // every boot, and its `CREATE ROLE pepper_app` heredoc runs under
-        // `ON_ERROR_STOP=1`, so a warm boot without the teardown dies on
-        // `role already exists` before it reaches the RLS gate.
+        // only on a sandbox this launch created, so a warm boot tears down
+        // what the previous boot created instead of colliding with it.
         reset: !created,
         scenario_pack: options.scenario.clone(),
         harness_sdk_path: options
@@ -3440,7 +3293,7 @@ fn hosted_roots(context: &WorkspaceContext, args: Option<&StackUpArgs>) -> Hoste
 ///
 /// Held together rather than passed as four arguments because they are one
 /// statement about the sandbox to create, and because the increments that make
-/// them act — the dump restore, the preview posture, the snapshot lineage —
+/// them act — the scenario pack, the preview posture, the snapshot lineage —
 /// each read more than one of them.
 #[derive(Clone, Debug)]
 pub(crate) struct DaytonaLaunchOptions {
@@ -3521,9 +3374,8 @@ fn refuse_daytona_only_flags(runtime: RuntimeSelector, args: &StackUpArgs) -> Re
 /// Refuse a `--scenario` the supervisor could not load.
 ///
 /// Parse-time, like the Daytona-only refusal: a pack name outside the
-/// supervisor's grammar is FATAL inside the sandbox, and a pack under
-/// `--data clone` would be silently ignored because the dump already holds
-/// the rows. Either is refused before anything is billed.
+/// supervisor's grammar is FATAL inside the sandbox, so it is refused before
+/// anything is billed.
 fn refuse_unusable_scenario(args: &StackUpArgs) -> Result<()> {
     let Some(pack) = &args.scenario else {
         return Ok(());
@@ -3532,11 +3384,6 @@ fn refuse_unusable_scenario(args: &StackUpArgs) -> Result<()> {
         return Err(StackErrorCode::HostedOperationUnsupported.error(format!(
             "`--scenario {pack}` is not a scenario pack name (lowercase letters, digits and hyphens); `neura-admin scenario list` names the packs"
         )));
-    }
-    if matches!(args.data, Some(HostedDataMode::Clone)) {
-        return Err(StackErrorCode::HostedOperationUnsupported.error(
-            "`--scenario` loads a pack into an empty database and applies to `--data seed` only; `--data clone` restores a dump instead",
-        ));
     }
     Ok(())
 }
@@ -14603,134 +14450,6 @@ services:
         assert_eq!(state.direct_url_calls, 0);
         assert_eq!(state.delete_calls, 0);
         assert_eq!(*stamp.inspect_calls.lock().unwrap(), 0);
-    }
-
-    /// A cancellation is the operator's answer, never a fact about the repo.
-    mod r2_key_interruption {
-        use repobox_core::{ErrorKind, RepoboxError};
-
-        use crate::environment::interruption_error;
-
-        /// The bug this guards: the vault read's catch-all absorbed every
-        /// error, so a Ctrl-C during `stack up --data clone` left the six
-        /// names unresolved and surfaced as `hosted_data_dump_unsupported` —
-        /// telling a human, and any automation reading the code, that their R2
-        /// credentials were missing when all they did was stop the command.
-        #[test]
-        fn only_an_interruption_is_re_raised_rather_than_reported() {
-            for code in [
-                "operation_interrupted",
-                "operation_interrupted_cleanup_incomplete",
-            ] {
-                assert!(
-                    interruption_error(&RepoboxError::new(ErrorKind::Runtime, code, "stopped")),
-                    "{code} must be re-raised"
-                );
-            }
-            // A vault that genuinely could not be read is one reason among
-            // several why a name might be unresolvable, so it is reported in
-            // the refusal rather than replacing it.
-            for code in ["secret_bundle_failed", "hosted_secret_source_unsupported"] {
-                assert!(
-                    !interruption_error(&RepoboxError::new(ErrorKind::Runtime, code, "broken")),
-                    "{code} must be reported, not raised"
-                );
-            }
-        }
-    }
-
-    /// `--public` is create-time, so a launch that will resume cannot honour it.
-    mod daytona_public_posture {
-        use repobox_core::paths::RepoboxPaths;
-        use repobox_runtime_daytona::DaytonaRuntime;
-        use tempfile::tempdir;
-
-        use super::super::refuse_public_over_existing_private_sandbox;
-
-        /// Seed one Daytona launch record with a chosen posture and delete state.
-        fn seed_daytona_record(
-            paths: &RepoboxPaths,
-            environment: &str,
-            public: bool,
-            delete_requested: bool,
-        ) {
-            let workspace_id = uuid::Uuid::nil();
-            let launch_id = "posture";
-            let mut record = repobox_runtime_modal::HostedRecord::reservation_for(
-                repobox_runtime_daytona::PROVIDER,
-                "sb-posture",
-                workspace_id,
-                environment,
-            );
-            record.sandbox_id = Some("sb-posture".to_owned());
-            record.public = public;
-            record.delete_requested = delete_requested;
-            let path = repobox_runtime_hosted::record::record_path(
-                paths,
-                repobox_runtime_daytona::PROVIDER,
-                workspace_id,
-                environment,
-                launch_id,
-            );
-            repobox_runtime_modal::write_hosted_record(&path, &record)
-                .expect("seed daytona record");
-        }
-
-        fn posture_runtime(paths: &RepoboxPaths, environment: &str) -> DaytonaRuntime {
-            DaytonaRuntime::for_workspace(
-                paths.state_dir.join("checkout"),
-                uuid::Uuid::nil(),
-                environment,
-                paths.clone(),
-            )
-        }
-
-        /// `--public` cannot be applied to a sandbox that already exists, so it is
-        /// refused rather than ignored — but the refusal must not outlive the
-        /// sandbox it is about.
-        ///
-        /// The delete case is the one worth pinning. This refusal's own suggestion
-        /// is "`stack down --delete` and launch again with `--public`", and
-        /// `--delete` sets `delete_requested` while KEEPING the record until a
-        /// later pass observes the sandbox gone. A guard that asked
-        /// `latest_record` would therefore refuse the operator's next command —
-        /// the remedy failing when followed, which is the worst shape a refusal
-        /// can have. It asks the launch's own `resumable_launch_record` instead.
-        #[test]
-        fn public_is_refused_only_while_a_private_sandbox_is_still_resumable() {
-            let temp = tempdir().unwrap();
-            let paths = RepoboxPaths {
-                config_dir: temp.path().join("config"),
-                state_dir: temp.path().join("state"),
-                cache_dir: temp.path().join("cache"),
-            };
-
-            // Nothing recorded: the launch will create, so the flag applies.
-            let runtime = posture_runtime(&paths, "posture-empty");
-            refuse_public_over_existing_private_sandbox(&runtime, true).expect("a first launch");
-
-            // A live private sandbox: refused, and the message names it.
-            seed_daytona_record(&paths, "posture-private", false, false);
-            let runtime = posture_runtime(&paths, "posture-private");
-            let error =
-                refuse_public_over_existing_private_sandbox(&runtime, true).expect_err("private");
-            assert_eq!(error.code, "hosted_operation_unsupported");
-            assert!(error.message.contains("sb-posture"), "{}", error.message);
-            // Without the flag there is nothing to refuse.
-            refuse_public_over_existing_private_sandbox(&runtime, false).expect("no flag");
-
-            // Already public: the flag and the sandbox agree.
-            seed_daytona_record(&paths, "posture-public", true, false);
-            let runtime = posture_runtime(&paths, "posture-public");
-            refuse_public_over_existing_private_sandbox(&runtime, true).expect("already public");
-
-            // Deletion accepted for a private sandbox: the next launch creates a
-            // fresh one, so `--public` is exactly what the operator was told to do.
-            seed_daytona_record(&paths, "posture-deleting", false, true);
-            let runtime = posture_runtime(&paths, "posture-deleting");
-            refuse_public_over_existing_private_sandbox(&runtime, true)
-                .expect("a record whose delete was accepted is not resumable, so the flag applies");
-        }
     }
 
     /// Seed one hosted launch record for the machine-wide reap to find.

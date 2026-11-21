@@ -20,7 +20,6 @@
 pub mod boot;
 pub mod browser;
 pub mod desktop;
-pub mod dump;
 pub mod exec;
 pub mod lifecycle;
 pub mod logs;
@@ -51,7 +50,6 @@ use repobox_runtime_hosted::sidecar::StreamSink;
 
 pub use boot::{SupervisorStarted, boot_session_id, supervisor_start};
 pub use desktop::{Desktop, DesktopAction, DesktopPortSource};
-pub use dump::{DumpFetched, R2_ENV_NAMES, fetch_dump};
 pub use exec::HOSTED_EXEC_WORKDIR;
 pub use lifecycle::{SandboxPhase, SupervisorStatus, looks_absent};
 pub use preview::{

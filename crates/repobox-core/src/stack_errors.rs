@@ -65,9 +65,6 @@ pub enum StackErrorCode {
     HostedSnapshotMissing,
     HostedSnapshotInactive,
     HostedQuotaExhausted,
-    HostedDataDumpUnsupported,
-    HostedDataDumpUnavailable,
-    HostedDataDumpInvalid,
     HostedNotReadyTimeout,
     HostedPreviewUnavailable,
     HostedDesktopUnavailable,
@@ -155,9 +152,6 @@ impl StackErrorCode {
         Self::HostedSnapshotMissing,
         Self::HostedSnapshotInactive,
         Self::HostedQuotaExhausted,
-        Self::HostedDataDumpUnsupported,
-        Self::HostedDataDumpUnavailable,
-        Self::HostedDataDumpInvalid,
         Self::HostedNotReadyTimeout,
         Self::HostedPreviewUnavailable,
         Self::HostedDesktopUnavailable,
@@ -247,9 +241,6 @@ impl StackErrorCode {
             Self::HostedSnapshotMissing => "hosted_snapshot_missing",
             Self::HostedSnapshotInactive => "hosted_snapshot_inactive",
             Self::HostedQuotaExhausted => "hosted_quota_exhausted",
-            Self::HostedDataDumpUnsupported => "hosted_data_dump_unsupported",
-            Self::HostedDataDumpUnavailable => "hosted_data_dump_unavailable",
-            Self::HostedDataDumpInvalid => "hosted_data_dump_invalid",
             Self::HostedSandboxStopped => "hosted_sandbox_stopped",
             Self::HostedBundleFailed => "hosted_bundle_failed",
             Self::HostedSyncFailed => "hosted_sync_failed",
@@ -318,9 +309,6 @@ impl StackErrorCode {
             | Self::HostedSnapshotMissing
             | Self::HostedSnapshotInactive
             | Self::HostedQuotaExhausted
-            | Self::HostedDataDumpUnsupported
-            | Self::HostedDataDumpUnavailable
-            | Self::HostedDataDumpInvalid
             | Self::HostedPreviewUnavailable
             | Self::HostedDesktopUnavailable
             | Self::HostedDesktopPortUnknown
@@ -547,15 +535,6 @@ impl StackErrorCode {
             }
             Self::HostedQuotaExhausted => {
                 "Run `repobox stack down --delete` on a workspace you are finished with to free the CPU, memory, or disk this message names, or ask Daytona support to raise the per-sandbox cap it names, then retry."
-            }
-            Self::HostedDataDumpUnsupported => {
-                "Add the six `REPOBOX_R2_*` keys to this repo's Infisical `<env>:/repobox` path (see docs/r2-convention.md), or launch with the seeded data mode instead of the published dump."
-            }
-            Self::HostedDataDumpUnavailable => {
-                "Re-run the dump refresh job for the source environment this message names so `latest.json` and its timestamped directory agree again, then retry; do not fall back to an older dump directory."
-            }
-            Self::HostedDataDumpInvalid => {
-                "Fix the refresh job so `preprod.dump.meta.json` carries exactly the eight RLS gate keys and nothing else, re-publish the dump, then retry."
             }
             Self::HostedPreviewUnavailable => {
                 "Run `repobox stack status --json` to read the sandbox's state, `repobox stack up --runtime daytona` to resume it if it is stopped, and retry; if the message names the expiry bounds instead, re-run `repobox stack url` with `--expires` between 60 and 86400 seconds."
