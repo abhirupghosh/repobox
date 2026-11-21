@@ -1909,7 +1909,7 @@ fn live_stack_up_refuses_daytona_only_flags_under_modal() {
     let directory = hosted_workspace();
     for (flag, value) in [
         ("--harness-root", Some("/tmp/harness")),
-        ("--data", Some("clone")),
+        ("--data", Some("seed")),
         ("--scenario", Some("helpdesk-midsize")),
         ("--public", None),
         ("--snapshot", Some("some-snapshot")),
@@ -1952,8 +1952,7 @@ fn live_stack_up_refuses_daytona_only_flags_under_modal() {
 }
 
 /// `--scenario` names the pack `--data seed` loads (platform spec 045 item
-/// 10). A name the supervisor would refuse, and a pack under `--data clone`
-/// that the dump would make meaningless, are refused before any plan; a good
+/// 10). A name the supervisor would refuse is refused before any plan; a good
 /// name under `seed` parses.
 #[test]
 fn live_stack_up_scenario_is_checked_at_parse_time() {
@@ -1977,34 +1976,23 @@ fn live_stack_up_scenario_is_checked_at_parse_time() {
             .output()
             .unwrap()
     };
-    for (extra, fragment) in [
-        (
-            vec!["--scenario", "Helpdesk_Midsize"],
-            "not a scenario pack name",
-        ),
-        (
-            vec!["--data", "clone", "--scenario", "helpdesk-midsize"],
-            "`--data seed` only",
-        ),
-    ] {
-        let output = run(&extra);
-        assert!(output.stdout.is_empty(), "{extra:?} must not emit a plan");
-        let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
-        let envelope: serde_json::Value =
-            serde_json::from_str(stderr.lines().last().expect("an envelope")).unwrap();
-        assert_stack_error(
-            output.status.code().expect("process exited normally"),
-            &envelope,
-            2,
-            repobox_core::stack_errors::StackErrorCode::HostedOperationUnsupported,
-        );
-        assert!(
-            envelope["error"]["message"]
-                .as_str()
-                .is_some_and(|message| message.contains(fragment)),
-            "{extra:?}: {envelope}"
-        );
-    }
+    let output = run(&["--scenario", "Helpdesk_Midsize"]);
+    assert!(output.stdout.is_empty(), "a bad pack must not emit a plan");
+    let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
+    let envelope: serde_json::Value =
+        serde_json::from_str(stderr.lines().last().expect("an envelope")).unwrap();
+    assert_stack_error(
+        output.status.code().expect("process exited normally"),
+        &envelope,
+        2,
+        repobox_core::stack_errors::StackErrorCode::HostedOperationUnsupported,
+    );
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("not a scenario pack name")),
+        "{envelope}"
+    );
     let output = run(&["--data", "seed", "--scenario", "helpdesk-midsize"]);
     assert!(
         output.status.success(),
@@ -2031,7 +2019,9 @@ fn live_stack_up_accepts_daytona_only_flags_under_daytona() {
             "--harness-root",
             harness.to_str().unwrap(),
             "--data",
-            "clone",
+            "seed",
+            "--scenario",
+            "helpdesk-midsize",
             "--public",
             "--snapshot",
             "some-snapshot",
@@ -2054,8 +2044,7 @@ fn live_stack_up_accepts_daytona_only_flags_under_daytona() {
     assert!(hosted_record_files(directory.path()).is_empty());
 }
 
-/// `--data` takes exactly `seed` or `clone`, and clap names both in the error
-/// rather than leaving an agent to guess the vocabulary.
+/// `--data` takes exactly `seed`; an unknown token names the only mode.
 #[test]
 fn live_stack_up_data_mode_rejects_an_unknown_token() {
     let directory = hosted_workspace();
@@ -2073,12 +2062,51 @@ fn live_stack_up_data_mode_rejects_an_unknown_token() {
         ])
         .output()
         .unwrap();
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
     assert!(
-        stderr.contains("seed") && stderr.contains("clone"),
-        "the usage error must list both modes: {stderr}"
+        stderr.contains("`--data seed --scenario <pack>`"),
+        "the usage error must name the only mode: {stderr}"
     );
+}
+
+/// The removed modes are refused at parse time, under any runtime, with the
+/// replacement named, so an old invocation learns what to run instead of a
+/// bare "invalid value". Nothing is planned and no record is written.
+#[test]
+fn live_stack_up_refuses_the_removed_data_modes_with_the_replacement() {
+    let directory = hosted_workspace();
+    for runtime in ["daytona", "modal"] {
+        for mode in ["clone", "branch"] {
+            let output = isolated_hosted_command(directory.path())
+                .env("DAYTONA_API_KEY", "dt-not-used-on-a-dry-run")
+                .args([
+                    "stack",
+                    "up",
+                    "--runtime",
+                    runtime,
+                    "--data",
+                    mode,
+                    "--dry-run",
+                    "--json",
+                    "--no-input",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{runtime} --data {mode}");
+            assert!(
+                output.stdout.is_empty(),
+                "--data {mode} must not emit a plan"
+            );
+            let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
+            assert!(
+                stderr.contains(&format!("`--data {mode}` was removed"))
+                    && stderr.contains("`--data seed --scenario <pack>`"),
+                "the refusal must name the mode and its replacement: {stderr}"
+            );
+            assert!(hosted_record_files(directory.path()).is_empty());
+        }
+    }
 }
 
 /// `--data seed` is the default value, and it is still refused under Modal.

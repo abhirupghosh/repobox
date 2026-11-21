@@ -57,9 +57,9 @@ is the newest release with a linux-amd64 binary, and `mc`'s is `RELEASE.2025-08-
 | Debian base set (`bash build-essential ca-certificates curl git gnupg libmagic1 locales lsb-release nginx openssl procps redis-server sed sudo unzip xz-utils`) | suite `bookworm` | Debian repo signature |
 | VNC/desktop and capture set (`chromium ffmpeg xauth dbus-x11 novnc websockify x11vnc xfce4 xfce4-terminal xvfb`) | suite `bookworm` | Debian repo signature |
 
-**PostgreSQL is pinned to 18.4 on purpose**: `PG_MAJOR = 18` exists only to match Xata preprod
-18.4 so a `preprod-clone` dump restores without version skew
-(`modal_neura_sandbox.py:226`). PGDG bookworm currently also offers 18.3 and 18.6.
+**PostgreSQL is pinned to 18.4 on purpose**: `PG_MAJOR = 18` was chosen to match Xata preprod
+18.4 (`modal_neura_sandbox.py:226`); the dump restore that needed it was removed, and the
+pin stays so the seeded schema runs on the same major as the shared environment. PGDG bookworm currently also offers 18.3 and 18.6.
 
 `postgresql-contrib-18` (which `image.py` installs by name) is a **virtual** package Provided by
 `postgresql-18` itself on PGDG bookworm. It cannot take a version pin, and installing

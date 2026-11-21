@@ -4,6 +4,22 @@ All notable changes to Repobox will be documented here.
 
 ## Unreleased
 
+### Removed
+
+- **Breaking:** `stack up --runtime daytona --data clone` is removed. Sandboxes no
+  longer copy real tenant data (platform spec 045); `--data seed`, which loads a
+  deterministic scenario pack (`--scenario PACK`, default `e2e-minimal`), is the
+  only data mode. `--data clone` and `--data branch` are refused at parse time
+  (`cli_usage_error`, exit 2) with a message naming
+  `--data seed --scenario <pack>`. `--data seed` keeps working unchanged.
+- Removed with it: the Daytona sidecar's `dump_fetch` verb and its `boto3`
+  dependency, the six `REPOBOX_R2_*` keys and their Infisical resolution, the
+  `preprod-clone` supervisor data-mode token, the `hosted_data_dump_keys` and
+  `hosted_data_dump` stream events, and the error codes
+  `hosted_data_dump_unsupported`, `hosted_data_dump_unavailable` and
+  `hosted_data_dump_invalid`. The R2 convention doc and the dump-refresh
+  runbook are deleted. The boot contract names are otherwise unchanged.
+
 ### Added
 
 - `stack up --runtime daytona --data seed --scenario PACK` loads a named

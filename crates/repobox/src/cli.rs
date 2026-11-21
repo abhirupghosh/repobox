@@ -326,7 +326,7 @@ pub struct LogsArgs {
 pub enum StackCommand {
     /// Resolve bindings and start the sandbox stack.
     #[command(
-        after_long_help = "EXAMPLES:\n  repobox stack up\n  repobox stack up --local web --local api --branch postgres\n  repobox stack up --image api --branch postgres --dry-run --json --no-input\n  repobox stack up --shared redis --share tailscale --detach --yes --json --no-input\n  repobox stack up --runtime modal --dry-run --json --no-input\n  repobox stack up --runtime local\n  repobox stack up --runtime daytona --frontend-root ../neura-frontend\n  repobox stack up --runtime daytona --harness-root ../neura-harness --data clone\n\nTHREE ROOTS:\n  A platform stack is three checkouts. `--frontend-root PATH` and\n  `--harness-root PATH` name the other two; both are explicit and neither is\n  discovered. Each must be a git worktree that exists on this host, or the\n  launch is refused with `hosted_root_missing` (exit 2) naming the flag.\n  Without `--frontend-root` the existing cascade still applies:\n  NEURA_MODAL_FRONTEND_ROOT, then the manifest's `frontend` member, then\n  the `neura-frontend` sibling of the checkout. Without `--harness-root`\n  the sandbox installs `axon-harness` from its pinned tag.\n\nDAYTONA-ONLY FLAGS:\n  `--harness-root`, `--data seed|clone`, `--scenario PACK`, `--public` and\n  `--snapshot NAME` apply to `--runtime daytona` only; any other runtime refuses them with\n  `hosted_operation_unsupported` (exit 2) rather than accepting and ignoring\n  them. `--public` is create-time and IRREVERSIBLE: a sandbox cannot be made\n  public later without deleting and recreating it. All five act. `--harness-root`\n  stages the harness worktree into /workspace/neura-harness and the sandbox\n  installs `axon-harness` from it; `--data clone` fetches the published preprod\n  dump, host-verified by sha256, which the supervisor restores behind the RLS\n  parity gate; `--scenario PACK` names the pack `--data seed` loads (default\n  e2e-minimal); `--snapshot` selects the base snapshot. `--public` over an\n  environment that already holds a private sandbox is refused rather than\n  ignored, because a resume cannot change the posture.\n\nRUNTIME:\n  --runtime selects the whole-stack runtime: `local` (this host), `modal` or\n  `daytona` (one cloud sandbox per stack). Omitted, it takes the manifest's\n  `runtime.default` and then `local`, so a bare `stack up` in a checkout that\n  configures nothing never reaches for a cloud provider. `--hosted modal` is a\n  deprecated alias for `--runtime modal` and warns once per invocation; naming\n  two different runtimes is refused with `hosted_runtime_conflict` rather than\n  resolved by precedence. `--runtime daytona` needs DAYTONA_API_KEY in the\n  environment that runs repobox and is refused with `daytona_api_key_missing`\n  without it; it creates or resumes one sandbox per worktree, stages the\n  three host worktrees into it, boots the platform supervisor and waits for\n  the stack to serve before it exits 0. Use `repobox stack sync` to re-stage\n  the worktrees after later edits; it re-sends only what changed. The read\n  verbs -- status, url, logs, down -- take no --runtime; they dispatch on the\n  launch record's own provider."
+        after_long_help = "EXAMPLES:\n  repobox stack up\n  repobox stack up --local web --local api --branch postgres\n  repobox stack up --image api --branch postgres --dry-run --json --no-input\n  repobox stack up --shared redis --share tailscale --detach --yes --json --no-input\n  repobox stack up --runtime modal --dry-run --json --no-input\n  repobox stack up --runtime local\n  repobox stack up --runtime daytona --frontend-root ../neura-frontend\n  repobox stack up --runtime daytona --harness-root ../neura-harness --data seed --scenario e2e-minimal\n\nTHREE ROOTS:\n  A platform stack is three checkouts. `--frontend-root PATH` and\n  `--harness-root PATH` name the other two; both are explicit and neither is\n  discovered. Each must be a git worktree that exists on this host, or the\n  launch is refused with `hosted_root_missing` (exit 2) naming the flag.\n  Without `--frontend-root` the existing cascade still applies:\n  NEURA_MODAL_FRONTEND_ROOT, then the manifest's `frontend` member, then\n  the `neura-frontend` sibling of the checkout. Without `--harness-root`\n  the sandbox installs `axon-harness` from its pinned tag.\n\nDAYTONA-ONLY FLAGS:\n  `--harness-root`, `--data seed`, `--scenario PACK`, `--public` and\n  `--snapshot NAME` apply to `--runtime daytona` only; any other runtime refuses them with\n  `hosted_operation_unsupported` (exit 2) rather than accepting and ignoring\n  them. `--public` is create-time and IRREVERSIBLE: a sandbox cannot be made\n  public later without deleting and recreating it. All five act. `--harness-root`\n  stages the harness worktree into /workspace/neura-harness and the sandbox\n  installs `axon-harness` from it; `--data seed` (the only data mode) loads a\n  deterministic scenario pack into the sandbox's empty database and\n  `--scenario PACK` names the pack (default e2e-minimal). `--data clone` and\n  `--data branch` were removed: no sandbox copies real tenant data. `--snapshot` selects the base snapshot. `--public` over an\n  environment that already holds a private sandbox is refused rather than\n  ignored, because a resume cannot change the posture.\n\nRUNTIME:\n  --runtime selects the whole-stack runtime: `local` (this host), `modal` or\n  `daytona` (one cloud sandbox per stack). Omitted, it takes the manifest's\n  `runtime.default` and then `local`, so a bare `stack up` in a checkout that\n  configures nothing never reaches for a cloud provider. `--hosted modal` is a\n  deprecated alias for `--runtime modal` and warns once per invocation; naming\n  two different runtimes is refused with `hosted_runtime_conflict` rather than\n  resolved by precedence. `--runtime daytona` needs DAYTONA_API_KEY in the\n  environment that runs repobox and is refused with `daytona_api_key_missing`\n  without it; it creates or resumes one sandbox per worktree, stages the\n  three host worktrees into it, boots the platform supervisor and waits for\n  the stack to serve before it exits 0. Use `repobox stack sync` to re-stage\n  the worktrees after later edits; it re-sends only what changed. The read\n  verbs -- status, url, logs, down -- take no --runtime; they dispatch on the\n  launch record's own provider."
     )]
     Up(StackUpArgs),
     /// Stop the sandbox stack and release its bindings.
@@ -445,10 +445,11 @@ pub struct StackUpArgs {
     #[arg(long, value_name = "PATH")]
     pub harness_root: Option<PathBuf>,
 
-    /// How the sandbox's Postgres is populated: `seed` runs the checkout's
-    /// seeders, `clone` restores a dump of the shared environment. Daytona
-    /// only. Defaults to `seed`.
-    #[arg(long, value_name = "MODE")]
+    /// How the sandbox's Postgres is populated. `seed` is the only mode: an
+    /// empty database loaded with a deterministic scenario pack (see
+    /// `--scenario`). Daytona only. Defaults to `seed`. `clone` and `branch`
+    /// were removed and are refused at parse time.
+    #[arg(long, value_name = "MODE", value_parser = parse_hosted_data_mode)]
     pub data: Option<HostedDataMode>,
 
     /// Scenario pack the `seed` data mode loads into the sandbox's empty
@@ -486,12 +487,29 @@ pub struct StackUpArgs {
 }
 
 /// How a hosted sandbox's Postgres is populated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+///
+/// One mode. `clone` (a restored preprod dump) and `branch` (a fork of the
+/// shared Xata environment) both put real tenant rows in a sandbox and were
+/// removed; [`parse_hosted_data_mode`] refuses them by name so an old
+/// invocation learns the replacement instead of a bare "invalid value".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostedDataMode {
-    /// Run the checkout's own seeders against an empty database.
+    /// An empty database loaded with a deterministic scenario pack.
     Seed,
-    /// Restore a dump of the shared environment's database.
-    Clone,
+}
+
+/// The message a removed `--data` mode is refused with.
+pub const REMOVED_DATA_MODE_MESSAGE: &str = "was removed: sandboxes no longer copy real tenant data (no preprod dump, no Xata branch). Use `--data seed --scenario <pack>` instead; `--scenario` defaults to `e2e-minimal`";
+
+/// Parse `--data`, refusing the removed modes with their replacement.
+pub fn parse_hosted_data_mode(value: &str) -> Result<HostedDataMode, String> {
+    match value {
+        "seed" => Ok(HostedDataMode::Seed),
+        "clone" | "branch" => Err(format!("`--data {value}` {REMOVED_DATA_MODE_MESSAGE}")),
+        other => Err(format!(
+            "`{other}` is not a data mode; the only mode is `seed` (`--data seed --scenario <pack>`)"
+        )),
+    }
 }
 
 impl HostedDataMode {
@@ -500,20 +518,6 @@ impl HostedDataMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Seed => "seed",
-            Self::Clone => "clone",
-        }
-    }
-
-    /// The supervisor's own spelling of the same mode.
-    ///
-    /// It says `preprod-clone`, naming the environment the rows came from;
-    /// the flag says `clone`, because on the command line the environment is
-    /// already chosen. One translation, here, so nothing else has to know
-    /// there are two words for one thing.
-    pub fn supervisor_token(self) -> &'static str {
-        match self {
-            Self::Seed => repobox_runtime_modal::SUPERVISOR_DATA_MODE_SEED,
-            Self::Clone => repobox_runtime_modal::SUPERVISOR_DATA_MODE_PREPROD_CLONE,
         }
     }
 }

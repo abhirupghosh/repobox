@@ -1410,6 +1410,7 @@ fn adr_0002_error_ledger_matches_the_catalog() {
         .collect::<std::collections::BTreeMap<_, _>>();
 
     let mut landed = 0_usize;
+    let mut removed = 0_usize;
     for (code, exit, state) in &rows {
         match state.as_str() {
             "landed" => {
@@ -1426,8 +1427,17 @@ fn adr_0002_error_ledger_matches_the_catalog() {
                 !catalog.contains_key(code.as_str()),
                 "ADR 0002 still marks `{code}` as planned, but it is in the catalog now"
             ),
+            // A code a later addendum deleted with the behaviour it reported.
+            // The row stays as the record; the catalog must not carry it.
+            "removed" => {
+                removed += 1;
+                assert!(
+                    !catalog.contains_key(code.as_str()),
+                    "ADR 0002 marks `{code}` as removed, but it is still in the catalog"
+                );
+            }
             other => panic!(
-                "ADR 0002's `on the branch` column must be `landed` or `planned`, not `{other}` (for `{code}`)"
+                "ADR 0002's `on the branch` column must be `landed`, `planned` or `removed`, not `{other}` (for `{code}`)"
             ),
         }
     }
@@ -1460,7 +1470,7 @@ fn adr_0002_error_ledger_matches_the_catalog() {
     .into_iter()
     .collect::<std::collections::BTreeMap<usize, &str>>();
     let expect_landed = spelled[&landed];
-    let expect_planned = spelled[&(rows.len() - landed)];
+    let expect_planned = spelled[&(rows.len() - landed - removed)];
     assert!(
         section.contains(&format!("the {expect_landed} marked **landed**")),
         "the ADR says something other than `the {expect_landed} marked **landed**`, but {landed} of its {} rows are landed",
@@ -1469,6 +1479,11 @@ fn adr_0002_error_ledger_matches_the_catalog() {
     assert!(
         section.contains(&format!("the other {expect_planned} arrive")),
         "the ADR says something other than `the other {expect_planned} arrive`, but {} of its rows are planned",
-        rows.len() - landed
+        rows.len() - landed - removed
+    );
+    let expect_removed = spelled[&removed];
+    assert!(
+        removed == 0 || section.contains(&format!("the {expect_removed} marked **removed**")),
+        "the ADR says something other than `the {expect_removed} marked **removed**`, but {removed} of its rows are removed"
     );
 }

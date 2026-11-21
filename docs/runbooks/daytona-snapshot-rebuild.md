@@ -9,7 +9,7 @@ A staging push therefore never needs a new snapshot.
 Rebuild **only** when `crates/repobox-runtime-daytona/image/Dockerfile` or its pinned versions
 (`PINS.md`, mirrored as `ARG` defaults and asserted by `build.sh`) change.
 
-Do **not** rebuild for: a code change in any repo, a new preprod dump, a stale sandbox, or a
+Do **not** rebuild for: a code change in any repo, a stale sandbox, or a
 snapshot that has merely deactivated — see *Re-activation* below.
 
 ## Steps

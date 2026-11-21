@@ -42,13 +42,6 @@ pub const SUPERVISOR_DB_XATA: &str = "xata";
 pub const SUPERVISOR_STACK_FULL: &str = "full";
 /// Data provenance axis: empty schema plus the in-sandbox E2E seed.
 pub const SUPERVISOR_DATA_MODE_SEED: &str = "seed";
-/// Data provenance axis: a restored `pg_dump` of the shared environment.
-///
-/// The supervisor spells it `preprod-clone`, not `clone`: the mode names the
-/// environment the rows came from, and `stack up --data clone` is the CLI's
-/// shorter spelling of the same thing. The translation happens once, here.
-pub const SUPERVISOR_DATA_MODE_PREPROD_CLONE: &str = "preprod-clone";
-
 /// Certified supervisor entrypoint, relative to the platform checkout.
 ///
 /// Modal-named because it names a file in a repository we do not own; renaming
@@ -129,8 +122,8 @@ impl SupervisorContract {
     /// Derive the supervisor axes from the resolved hosted database mode.
     ///
     /// `stack` is `full` because ADR 0001 §6 keeps the Next-only shape out of
-    /// v1, and `data_mode` is `seed` because repobox bakes no preprod dump and
-    /// points the sandbox at no live database.
+    /// v1, and `data_mode` is `seed` because it is the only data mode: a
+    /// sandbox never receives real tenant rows.
     pub fn from_db_mode(db_mode: &str) -> Self {
         Self {
             db_mode: db_mode.to_owned(),
@@ -139,26 +132,9 @@ impl SupervisorContract {
         }
     }
 
-    /// The same axes with the data provenance replaced.
-    ///
-    /// `from_db_mode` pins `seed` because that is the only mode a Modal launch
-    /// can reach — it bakes no dump. A runtime that stages one says so here,
-    /// and nowhere else, so there is one translation from the CLI's `clone` to
-    /// the supervisor's `preprod-clone`.
-    #[must_use]
-    pub fn with_data_mode(mut self, data_mode: &str) -> Self {
-        data_mode.clone_into(&mut self.data_mode);
-        self
-    }
-
     /// Whether `start.sh` will boot `PostgreSQL` inside the sandbox.
     pub fn uses_in_sandbox_postgres(&self) -> bool {
         self.db_mode != SUPERVISOR_DB_XATA
-    }
-
-    /// Whether this composition restores a dump the launcher must stage.
-    pub fn needs_staged_dump(&self) -> bool {
-        self.data_mode == SUPERVISOR_DATA_MODE_PREPROD_CLONE
     }
 }
 
@@ -785,19 +761,6 @@ mod tests {
             ..boot_contract()
         };
         assert_eq!(single.dev_allowed_origins(), "localhost");
-    }
-
-    #[test]
-    fn the_data_mode_axis_translates_the_cli_spelling_exactly_once() {
-        let seeded = SupervisorContract::from_db_mode(SUPERVISOR_DB_POSTGRES);
-        assert!(!seeded.needs_staged_dump());
-        let cloned = seeded.with_data_mode(super::SUPERVISOR_DATA_MODE_PREPROD_CLONE);
-        assert_eq!(cloned.data_mode, "preprod-clone");
-        assert!(cloned.needs_staged_dump());
-        assert_eq!(
-            supervisor_control_env(&cloned)["NEURA_SANDBOX_DATA_MODE"],
-            "preprod-clone"
-        );
     }
 
     #[test]

@@ -14,6 +14,14 @@
 > serves `site/`, so `docs/` is not web-published either way.
 
 > [!NOTE]
+> **2026-11-20 — hosted sandboxes no longer copy real tenant data.** Under `--runtime daytona`,
+> `--data seed` (a deterministic scenario pack, `--scenario PACK`, default `e2e-minimal`) is the
+> only data mode; `--data clone` (a restored preprod dump) is removed and `--data clone|branch`
+> are refused at parse time naming `--data seed --scenario <pack>`. See ADR 0002 addendum A6.
+> The workspace-manifest `shared` and `branch` Postgres modes on Xata described below are a
+> separate surface and are unchanged by that removal.
+
+> [!NOTE]
 > **2026-09-20 — the dev-login path described below is gone.** The frontend's
 > `/api/dev/login` route, its `DEV_LOGIN_*` environment names, and the hosted
 > supervisor's `DEV_LOGIN_ENABLED` / `DEV_LOGIN_SECRET` injection were removed
