@@ -10,9 +10,7 @@
 __pycache__/
 *.py[cod]
 
-# Rebuild PR Lens evidence from each committed PR diff.
+# Leftover local .pr-lens/ directories (retired tool).
 /.pr-lens/
-
-/scripts/pr-lens/node_modules/
 
 /crates/repobox-runtime-daytona/browser/node_modules/
