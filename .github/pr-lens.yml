@@ -1,5 +1,0 @@
-# PR Lens CLI 0.4.0; repository corrections belong here, not in generated SVGs.
-schemaVersion: 0.1.1
-lenses:
-  - architecture
-  - data-flow
