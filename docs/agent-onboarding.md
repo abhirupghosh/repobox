@@ -398,10 +398,7 @@ REPOBOX_NO_UPDATE_CHECK=1 "$REPOBOX" config validate --json --no-input --repo "$
 The scaffold is not a working stack. Edit it. Field reference:
 [configuration.md](configuration.md#workspace-manifest). Copy **shape**, not
 coordinates, not URLs, not secret names you did not find in *this* target.
-The URLs and Xata ids on that page (`https://api.staging.example.com`,
-organization `org000`, project `prj_00000000000000000000000000`) are
-**non-copyable**. Never open the live `abhirupghosh/platform`
-`repobox.workspace.yml`.
+Any example URLs or provider IDs on that page are **illustrative only**.
 
 **Code bindings** (`bindings.<name>` from this inventory, not `api` unless
 the target uses that name):

@@ -36,9 +36,10 @@ repobox browser exec bs_UUID -- snapshot
 repobox browser exec bs_UUID -- click 'role=button[name=Continue]'
 ```
 
-Use the actual application URL inside your sandbox. For Neura, port 3517 is
-the direct frontend origin; the 8080 gateway currently drops the local port from
-forwarded headers, which makes Next.js refuse local form submissions. The snapshot supplies an ARIA
+Use the actual application URL inside your sandbox. Prefer the frontend's own
+origin (port 3517 in the example above) over a gateway port: a gateway that drops the
+local port from forwarded headers can make frameworks such as Next.js refuse local
+form submissions. The snapshot supplies an ARIA
 tree; supported selectors include roles, labels, text, placeholders, test IDs,
 and CSS. Consult `repobox browser exec --help` for the complete action grammar.
 The calling agent chooses the actions; Repobox does not start another AI agent.

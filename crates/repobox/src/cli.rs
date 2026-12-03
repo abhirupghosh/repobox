@@ -326,7 +326,7 @@ pub struct LogsArgs {
 pub enum StackCommand {
     /// Resolve bindings and start the sandbox stack.
     #[command(
-        after_long_help = "EXAMPLES:\n  repobox stack up\n  repobox stack up --local web --local api --branch postgres\n  repobox stack up --image api --branch postgres --dry-run --json --no-input\n  repobox stack up --shared redis --share tailscale --detach --yes --json --no-input\n  repobox stack up --runtime modal --dry-run --json --no-input\n  repobox stack up --runtime local\n  repobox stack up --runtime daytona --frontend-root ../neura-frontend\n  repobox stack up --runtime daytona --harness-root ../neura-harness --data seed --scenario e2e-minimal\n\nTHREE ROOTS:\n  A platform stack is three checkouts. `--frontend-root PATH` and\n  `--harness-root PATH` name the other two; both are explicit and neither is\n  discovered. Each must be a git worktree that exists on this host, or the\n  launch is refused with `hosted_root_missing` (exit 2) naming the flag.\n  Without `--frontend-root` the existing cascade still applies:\n  NEURA_MODAL_FRONTEND_ROOT, then the manifest's `frontend` member, then\n  the `neura-frontend` sibling of the checkout. Without `--harness-root`\n  the sandbox installs `axon-harness` from its pinned tag.\n\nDAYTONA-ONLY FLAGS:\n  `--harness-root`, `--data seed`, `--scenario PACK`, `--public` and\n  `--snapshot NAME` apply to `--runtime daytona` only; any other runtime refuses them with\n  `hosted_operation_unsupported` (exit 2) rather than accepting and ignoring\n  them. `--public` is create-time and IRREVERSIBLE: a sandbox cannot be made\n  public later without deleting and recreating it. All five act. `--harness-root`\n  stages the harness worktree into /workspace/neura-harness and the sandbox\n  installs `axon-harness` from it; `--data seed` (the only data mode) loads a\n  deterministic scenario pack into the sandbox's empty database and\n  `--scenario PACK` names the pack (default e2e-minimal). `--data clone` and\n  `--data branch` were removed: no sandbox copies real tenant data. `--snapshot` selects the base snapshot. `--public` over an\n  environment that already holds a private sandbox is refused rather than\n  ignored, because a resume cannot change the posture.\n\nRUNTIME:\n  --runtime selects the whole-stack runtime: `local` (this host), `modal` or\n  `daytona` (one cloud sandbox per stack). Omitted, it takes the manifest's\n  `runtime.default` and then `local`, so a bare `stack up` in a checkout that\n  configures nothing never reaches for a cloud provider. `--hosted modal` is a\n  deprecated alias for `--runtime modal` and warns once per invocation; naming\n  two different runtimes is refused with `hosted_runtime_conflict` rather than\n  resolved by precedence. `--runtime daytona` needs DAYTONA_API_KEY in the\n  environment that runs repobox and is refused with `daytona_api_key_missing`\n  without it; it creates or resumes one sandbox per worktree, stages the\n  three host worktrees into it, boots the platform supervisor and waits for\n  the stack to serve before it exits 0. Use `repobox stack sync` to re-stage\n  the worktrees after later edits; it re-sends only what changed. The read\n  verbs -- status, url, logs, down -- take no --runtime; they dispatch on the\n  launch record's own provider."
+        after_long_help = "EXAMPLES:\n  repobox stack up\n  repobox stack up --local web --local api --branch postgres\n  repobox stack up --image api --branch postgres --dry-run --json --no-input\n  repobox stack up --shared redis --share tailscale --detach --yes --json --no-input\n  repobox stack up --runtime modal --dry-run --json --no-input\n  repobox stack up --runtime local\n  repobox stack up --runtime daytona --frontend-root ../frontend\n  repobox stack up --runtime daytona --harness-root ../harness --data seed --scenario e2e-minimal\n\nTHREE ROOTS:\n  A multi-repo hosted stack can stage up to three checkouts. `--frontend-root PATH` and\n  `--harness-root PATH` name the frontend and harness checkouts; both are explicit and\n  neither is auto-discovered. Each must be a git worktree that exists on this host, or the\n  launch is refused with `hosted_root_missing` (exit 2) naming the flag.\n  Without `--frontend-root` the existing cascade still applies:\n  NEURA_MODAL_FRONTEND_ROOT, then the manifest's `frontend` member, then\n  the sibling frontend directory of the checkout. Without `--harness-root`\n  the sandbox installs the harness SDK from its pinned tag.\n\nDAYTONA-ONLY FLAGS:\n  `--harness-root`, `--data seed`, `--scenario PACK`, `--public` and\n  `--snapshot NAME` apply to `--runtime daytona` only; any other runtime refuses them with\n  `hosted_operation_unsupported` (exit 2) rather than accepting and ignoring\n  them. `--public` is create-time and IRREVERSIBLE: a sandbox cannot be made\n  public later without deleting and recreating it. All five act. `--harness-root`\n  stages the harness worktree into the sandbox and installs the harness SDK\n  from source; `--data seed` (the only data mode) loads a\n  deterministic scenario pack into the sandbox's empty database and\n  `--scenario PACK` names the pack (default e2e-minimal). `--data clone` and\n  `--data branch` were removed: no sandbox copies real tenant data. `--snapshot` selects the base snapshot. `--public` over an\n  environment that already holds a private sandbox is refused rather than\n  ignored, because a resume cannot change the posture.\n\nRUNTIME:\n  --runtime selects the whole-stack runtime: `local` (this host), `modal` or\n  `daytona` (one cloud sandbox per stack). Omitted, it takes the manifest's\n  `runtime.default` and then `local`, so a bare `stack up` in a checkout that\n  configures nothing never reaches for a cloud provider. `--hosted modal` is a\n  deprecated alias for `--runtime modal` and warns once per invocation; naming\n  two different runtimes is refused with `hosted_runtime_conflict` rather than\n  resolved by precedence. `--runtime daytona` needs DAYTONA_API_KEY in the\n  environment that runs repobox and is refused with `daytona_api_key_missing`\n  without it; it creates or resumes one sandbox per worktree, stages the\n  host worktrees into it, boots the sandbox supervisor and waits for\n  the stack to serve before it exits 0. Use `repobox stack sync` to re-stage\n  the worktrees after later edits; it re-sends only what changed. The read\n  verbs -- status, url, logs, down -- take no --runtime; they dispatch on the\n  launch record's own provider."
     )]
     Up(StackUpArgs),
     /// Stop the sandbox stack and release its bindings.
@@ -371,7 +371,7 @@ pub enum StackCommand {
     Logs(StackLogsArgs),
     /// Restart a sandbox member.
     #[command(
-        after_long_help = "EXAMPLES:\n  repobox stack restart web\n  repobox stack restart worker --json\n  repobox stack restart --runtime daytona --json --no-input\n  repobox stack restart frontend --runtime daytona\n\nWHY A RESTART EXISTS:\n  A sandbox serves a production Next build through `next start` and runs\n  uvicorn WITHOUT `--reload`. `repobox stack sync` therefore puts new source\n  on disk and changes nothing the sandbox is serving. This re-runs the build\n  and restarts the process, so a synced edit becomes visible without the\n  teardown-and-relaunch that throws away the warm database.\n\nDAYTONA SERVICES:\n  frontend (bun run build, then next start), api (uvicorn), worker\n  (neura-temporal-worker), or all -- api, then worker, then frontend.\n  Omitted, it restarts `all`, which means every service THIS BOOT started: a\n  composition that leaves one off is reported as skipped rather than failing.\n  `web` and `temporal-worker` are accepted as the names `stack status` and\n  `stack logs` print. After the restart the\n  readiness legs that service affects are re-run: /api-health for the api,\n  /api-health and /sign-in for the frontend. The worker binds no port and has\n  no leg -- read `repobox stack logs worker` for it.\n\n  NOT a relaunch: no `uv sync`, no `bun install`, no `alembic upgrade head`\n  and no re-seed. A change that needs a migration or a new dependency still\n  needs `stack down` then `stack up`. A sandbox whose RUNNING supervisor\n  predates the restart contract is refused with\n  `hosted_start_script_incompatible` (exit 2) -- updating the checkout does not\n  update it, and the remedy is one `stack up --runtime daytona`, which resumes\n  the sandbox rather than replacing it. And a service that does not come\n  back is `hosted_restart_failed` (exit 1), carrying the reason the\n  supervisor named.\n\nOTHER RUNTIMES:\n  A Modal record is refused with `hosted_restart_unsupported` (exit 2): a\n  Modal sandbox's entrypoint IS the sandbox, so replacing it means a new id\n  and new tunnels. With no hosted record the argument names a local Native or\n  Compose binding, as it always has."
+        after_long_help = "EXAMPLES:\n  repobox stack restart web\n  repobox stack restart worker --json\n  repobox stack restart --runtime daytona --json --no-input\n  repobox stack restart frontend --runtime daytona\n\nWHY A RESTART EXISTS:\n  A sandbox serves a production frontend build through `next start` and runs\n  uvicorn WITHOUT `--reload`. `repobox stack sync` therefore puts new source\n  on disk and changes nothing the sandbox is serving. This re-runs the build\n  and restarts the process, so a synced edit becomes visible without the\n  teardown-and-relaunch that throws away the warm database.\n\nDAYTONA SERVICES:\n  frontend (bun run build, then next start), api (uvicorn), worker\n  (temporal worker), or all -- api, then worker, then frontend.\n  Omitted, it restarts `all`, which means every service THIS BOOT started: a\n  composition that leaves one off is reported as skipped rather than failing.\n  `web` and `temporal-worker` are accepted as the names `stack status` and\n  `stack logs` print. After the restart the\n  readiness legs that service affects are re-run: /api-health for the api,\n  /api-health and /sign-in for the frontend. The worker binds no port and has\n  no leg -- read `repobox stack logs worker` for it.\n\n  NOT a relaunch: no `uv sync`, no `bun install`, no `alembic upgrade head`\n  and no re-seed. A change that needs a migration or a new dependency still\n  needs `stack down` then `stack up`. A sandbox whose RUNNING supervisor\n  predates the restart contract is refused with\n  `hosted_start_script_incompatible` (exit 2) -- updating the checkout does not\n  update it, and the remedy is one `stack up --runtime daytona`, which resumes\n  the sandbox rather than replacing it. And a service that does not come\n  back is `hosted_restart_failed` (exit 1), carrying the reason the\n  supervisor named.\n\nOTHER RUNTIMES:\n  A Modal record is refused with `hosted_restart_unsupported` (exit 2): a\n  Modal sandbox's entrypoint IS the sandbox, so replacing it means a new id\n  and new tunnels. With no hosted record the argument names a local Native or\n  Compose binding, as it always has."
     )]
     Restart(StackRestartArgs),
 }
@@ -385,7 +385,7 @@ pub struct StackUpArgs {
     #[arg(long, value_name = "BINDING", value_delimiter = ',', action = ArgAction::Append)]
     pub local: Vec<String>,
 
-    /// Bind SERVICE to the shared preprod deployment. Repeatable.
+    /// Bind SERVICE to the shared staging deployment. Repeatable.
     #[arg(long, value_name = "BINDING", action = ArgAction::Append)]
     pub shared: Vec<String>,
 
@@ -411,7 +411,7 @@ pub struct StackUpArgs {
     #[arg(long, value_name = "BINDING", action = ArgAction::Append)]
     pub off: Vec<String>,
 
-    /// Run SERVICE from preprod's pinned image. Repeatable.
+    /// Run SERVICE from the shared deployment's pinned image. Repeatable.
     #[arg(long, value_name = "BINDING", action = ArgAction::Append)]
     pub image: Vec<String>,
 
@@ -430,15 +430,15 @@ pub struct StackUpArgs {
     #[arg(long)]
     pub no_tui: bool,
 
-    /// Path to the `neura-frontend` worktree this launch stages. Explicit:
+    /// Path to the frontend worktree this launch stages. Explicit:
     /// there is no discovery beyond the existing fallbacks, which stay in
     /// place — `NEURA_MODAL_FRONTEND_ROOT`, then the manifest's `frontend`
-    /// member, then the `neura-frontend` sibling of the checkout.
+    /// member, then the sibling frontend directory of the checkout.
     #[arg(long, value_name = "PATH")]
     pub frontend_root: Option<PathBuf>,
 
-    /// Path to the `neura-harness` worktree this launch stages, so the
-    /// sandbox installs `axon-harness` from source instead of from its pinned
+    /// Path to the harness worktree this launch stages, so the
+    /// sandbox installs the harness SDK from source instead of from its pinned
     /// tag. Daytona only. Explicit: absent means the pinned tag, which is a
     /// different stack rather than a defaulted one, so there is no discovery
     /// and no environment fallback.
@@ -453,9 +453,8 @@ pub struct StackUpArgs {
     pub data: Option<HostedDataMode>,
 
     /// Scenario pack the `seed` data mode loads into the sandbox's empty
-    /// database through `neura-admin scenario load` (platform spec 045).
-    /// Daytona only, `--data seed` only. Absent means the checkout's default,
-    /// `e2e-minimal`.
+    /// database. Daytona only, `--data seed` only. Absent means the checkout's
+    /// default, `e2e-minimal`.
     #[arg(long, value_name = "PACK")]
     pub scenario: Option<String>,
 

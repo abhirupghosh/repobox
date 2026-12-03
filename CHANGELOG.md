@@ -7,14 +7,14 @@ All notable changes to Repobox will be documented here.
 ### Removed
 
 - **Breaking:** `stack up --runtime daytona --data clone` is removed. Sandboxes no
-  longer copy real tenant data (platform spec 045); `--data seed`, which loads a
+  longer copy real tenant data; `--data seed`, which loads a
   deterministic scenario pack (`--scenario PACK`, default `e2e-minimal`), is the
   only data mode. `--data clone` and `--data branch` are refused at parse time
   (`cli_usage_error`, exit 2) with a message naming
   `--data seed --scenario <pack>`. `--data seed` keeps working unchanged.
 - Removed with it: the Daytona sidecar's `dump_fetch` verb and its `boto3`
-  dependency, the six `REPOBOX_R2_*` keys and their Infisical resolution, the
-  `preprod-clone` supervisor data-mode token, the `hosted_data_dump_keys` and
+  dependency, the six `REPOBOX_R2_*` keys and their secret-source resolution, the
+  clone supervisor data-mode token, the `hosted_data_dump_keys` and
   `hosted_data_dump` stream events, and the error codes
   `hosted_data_dump_unsupported`, `hosted_data_dump_unavailable` and
   `hosted_data_dump_invalid`. The R2 convention doc and the dump-refresh
@@ -23,8 +23,8 @@ All notable changes to Repobox will be documented here.
 ### Added
 
 - `stack up --runtime daytona --data seed --scenario PACK` loads a named
-  platform scenario pack into the sandbox's empty database
-  (`NEURA_SANDBOX_SCENARIO_PACK`, platform spec 045 item 10). Absent means
+  scenario pack into the sandbox's empty database
+  (`NEURA_SANDBOX_SCENARIO_PACK`). Absent means
   the checkout's default, `e2e-minimal`.
 - Persistent Daytona `browser` sessions controlled by the calling agent through
   Playwright actions, with responsive phone and laptop presets and a bundled
@@ -47,7 +47,7 @@ long-term replacement for its own expedient `--hosted modal` token. One command
 — `repobox stack up --runtime daytona --data clone --local postgres
 --frontend-root PATH --harness-root PATH` — creates or resumes a sandbox,
 stages three host worktrees into it as real git clones, restores a published
-preprod dump behind the RLS parity gate, boots the certified supervisor, and
+base-environment dump behind the RLS parity gate, boots the certified supervisor, and
 does not exit 0 until a three-leg readiness gate has proved the stack is
 serving. `stack sync` re-sends only what changed, `stack restart` and
 `stack sync --restart` make an edit live without discarding the warm database,
@@ -66,7 +66,7 @@ pull requests closed.
   own. Until now the only way to see a one-line edit was `stack down` plus
   `stack up` — 85 seconds, and it threw away the warm database, the restored
   clone and every other service. `stack restart` re-runs the supervisor's own
-  `scripts/modal_neura_restart.sh` inside the sandbox for one service and
+  restart script inside the sandbox for one service and
   streams its output as `hosted_log` with `source: "restart"`, bracketed by
   `hosted_restart_start` and `hosted_restart_done`; `stack sync --restart`
   restarts the services whose repository that sync actually changed (the
@@ -111,7 +111,7 @@ pull requests closed.
   report success for a frontend nobody probed.
 
   `all` means every service *this boot started*: a composition that leaves one
-  off — the temporal worker is off in preprod-live — is reported as skipped
+  off (for example a worker the composition does not start) is reported as skipped
   rather than aborting the run, while naming that service directly is still a
   refusal. And a restart is not zero-downtime: the frontend's previous build is
   renamed aside so a failed rebuild restores it, but while the build runs the
@@ -120,9 +120,9 @@ pull requests closed.
 - **`stack up --runtime daytona` brings the whole stack up in one command.**
   `--runtime daytona` used to create a sandbox and stop there, warning
   `hosted_stack_not_booted`. It now stages three host worktrees into the
-  sandbox as real git clones, installs `axon-harness` from the staged harness
-  worktree instead of its pinned tag, optionally restores a published preprod
-  dump behind the RLS parity gate, boots the certified supervisor in a session
+  sandbox as real git clones, installs the harness package from the staged harness
+  worktree instead of its pinned tag, optionally restores a published
+  base-environment dump behind the RLS parity gate, boots the certified supervisor in a session
   repobox owns, and does not exit 0 until a three-leg readiness gate has proved
   the stack is serving. Measured live: 120 s cold seed, 80 s warm resume, 142 s
   cold clone, the last restoring 69 organizations and 4 588 work items.
@@ -223,7 +223,7 @@ pull requests closed.
   hosted path now has none. `EnvAssignment.source` consequently never reports
   `generated_stable` on a hosted plan.
 
-- **Item 2 of the golden dogfood no longer signs in.** Its authed leg minted a
+- **Item 2 of the live acceptance gate no longer signs in.** Its authed leg minted a
   session through `/api/dev/login`; that route is gone, and the password form
   that replaces it is a Next.js Server Action whose action id changes per build
   and whose payload is encrypted, so no `curl`-driven lane can drive it. The
@@ -234,11 +234,11 @@ pull requests closed.
   The substantive half survives. The certified sandbox runs with
   `NEURA_SANDBOX_E2E_AUTH=1`, so the data path answers 200 unauthenticated —
   which is precisely why the cookie, not the 200, used to be the sign-in proof.
-  Item 2 still proves the sandbox serves live backend data, `source:pepper`,
-  rather than a fixture. The check is renamed rather than left alone because
+  Item 2 still proves the sandbox serves live backend data rather than a
+  fixture. The check is renamed rather than left alone because
   calling an unauthenticated read "authed" would put a false claim in the
-  evidence. Browser-driven sign-in proof moves to the Playwright suites in
-  `neura-frontend`.
+  evidence. Browser-driven sign-in proof moves to the frontend repository's own
+  Playwright suites.
 
   Removed flags: `--auth-login-path` and `--auth-frontend-port`, both of which
   only described the sign-in request. The in-sandbox assertion marker changes
@@ -255,11 +255,11 @@ pull requests closed.
 - **Modal behaviour change.** The hosted secret allowlist, the deny list and
   the host-tree ignore list are now one set each, shared by every hosted
   runtime, and a Modal launch's behaviour changes with them. The allowlist
-  grows from 23 names to 24: `VERCEL_AI_GATEWAY_API_KEY`, which the repo
-  launcher has carried since platform chat shipped and repobox never had, so a
-  repobox-hosted sandbox could not run platform chat at all. It resolves from
-  Infisical `/shared`, which the workspace manifest already declares ahead of
-  `/api`. The ignore list becomes the **union** of the two that existed:
+  grows from 23 names to 24: `VERCEL_AI_GATEWAY_API_KEY`, which the consuming
+  repo's own launcher already carried and repobox never had, so a
+  repobox-hosted sandbox could not run the application's chat feature at all.
+  It resolves from the secret source's shared path, which the workspace
+  manifest already declares ahead of the api path. The ignore list becomes the **union** of the two that existed:
   repobox's bake list carried every credential pattern and none of the
   generated review-artifact directories, the repo launcher's carried the
   reverse, and each shipped a hole the other had already closed — so
@@ -283,7 +283,7 @@ pull requests closed.
   configuration divert was conditioned on this machine already holding a hosted
   record, so on a checkout with no workspace manifest the listing exited 0 and
   named the Xata surface skipped with `config_not_found` while the prune exited
-  3 and reaped nothing — found by the platform v0.3.1 pin-bump lane running both
+  3 and reaped nothing, found by a downstream v0.3.1 pin-bump run exercising both
   at repobox `9386d157`. A machine holding no hosted record is a complete answer
   to what the reap asks (nothing here is billing) and is the same answer the
   listing gives at exit 0, so the prune now plans and performs the hosted reap,
@@ -307,7 +307,7 @@ pull requests closed.
   and a zombie the platform cannot identify is accepted only on that claim; every
   CLI read still decides from the pid alone, and a zombie the platform *can*
   identify is still decided on its identity whoever asks. (#260)
-- `scripts/golden-dogfood.sh`'s leak scanner no longer reads a shell parameter
+- The live acceptance gate script's leak scanner no longer reads a shell parameter
   expansion as an assignment. `secret_assignment` and `denied_name_assignment`
   now exclude a `${NAME…}` expansion only when it carries no value — `${NAME}`,
   `${NAME:-}`, `${NAME:?why}`, `${NAME:+y}`, `${NAME:0:4}`, `${NAME#trim}`,
@@ -322,7 +322,7 @@ pull requests closed.
   same line as a denied name still fires, and the fixtures pin both directions.
   (#281)
 
-- `scripts/golden-dogfood.sh` sends `x-dev-login-secret` with item 2's
+- The live acceptance gate script sends `x-dev-login-secret` with item 2's
   in-sandbox sign-in. The certified posture exports `DEV_LOGIN_LOOPBACK=false`
   to the frontend, so `loopbackBypassAllowed` is false before it tests anything
   about the request and the secret is the only thing that clears
@@ -338,7 +338,7 @@ pull requests closed.
   could never have observed its own result — and a unit test beside that rule
   pins the surviving name. (#279)
 
-- `scripts/golden-dogfood.sh` sends item 2's in-sandbox sign-in to the
+- The live acceptance gate script sends item 2's in-sandbox sign-in to the
   frontend's own port rather than through nginx on 8080. The proxy sets
   `X-Forwarded-Proto https` unconditionally and the route's
   `loopbackBypassAllowed` returns false on that header alone, before it looks at
@@ -346,17 +346,17 @@ pull requests closed.
   check — never ran: run D recorded `login=403 signed_in_jar=none`, body
   `Forbidden`, as the only failing sub-check of eight. The port is resolved the
   way the certified callers resolve theirs (`FE_PORT` if the sandbox exports
-  one, else 3517, which `certify-stack.sh` and `branch_smoke.sh` default to and
+  one, else 3517, which the consuming repo's own smoke scripts default to and
   the supervisor hard-codes into `next start -p 3517`), `--auth-frontend-port`
   overrides it, and the evidence names the port that answered. The data round
   trip stays on 8080, which is the surface the gateway serves.
   `--auth-frontend-port` takes precedence over both, and a `FE_PORT` that is not
   a TCP port is ignored rather than sent. (#277)
-- `scripts/golden-dogfood.sh` signs in the way platform's certified callers do:
+- The live acceptance gate script signs in the way the consuming repo's certified callers do:
   a GET of `/api/dev/login?persona=default&to=/tickets`, following the redirect
   that sets the cookie, with the jar read and written. The supervisor patches
   that route into a GET that answers a redirect, and from loopback it needs no
-  secret — `x-dev-login-secret` appears nowhere in platform — so the previous
+  secret — `x-dev-login-secret` appears nowhere in that repo — so the previous
   request (a POST, no query string, no redirect follow, one header the route
   does not read) reported `login=400 signed_in_jar=no` on every run while the
   read that followed passed. The cookie is now asserted by name field in the
@@ -364,7 +364,7 @@ pull requests closed.
   certified `NEURA_SANDBOX_E2E_AUTH=1` posture) or `wos-session` and naming
   which was found; a non-2xx/3xx login keeps its response body instead of
   sending it to `/dev/null`. (#270)
-- `scripts/golden-dogfood.sh` runs its pre-#255 `stack url` fallback with
+- The live acceptance gate script runs its pre-#255 `stack url` fallback with
   `REPOBOX_ENV=<environment>` set for that child. Dropping `--environment` was
   not enough: the resolver's precedence is flag, then `REPOBOX_ENV`, then the
   git branch, and the gate's worktrees sit at a detached HEAD — so the bare call
@@ -392,7 +392,7 @@ pull requests closed.
 
 ## [0.3.1] - 2026-09-06
 
-The golden-dogfood fix train. v0.3.0 shipped a hosted Modal launcher that the
+The live-acceptance-gate fix train. v0.3.0 shipped a hosted Modal launcher that the
 2026-09-06 dogfood runs then exercised end to end for the first time, and this
 release is what those runs found: a gate that could not read its own captures
 or address a named environment, a launcher that stranded a worktree when a
@@ -418,10 +418,10 @@ is additive at `schema_version` 1. Ships #247, #249, #254, #257, #258, #259,
 
 - **Correction to the 0.3.0 notes below.** That section says hosted Modal is
   control-plane-only and that a hosted sandbox's API "does not reach a ready
-  state". It was already wrong when it was written: platform#842 (merged
-  2026-08-31) made the certified supervisor mint a `NOBYPASSRLS` seed app role,
+  state". It was already wrong when it was written: the consuming repo's certified
+  supervisor had begun minting a `NOBYPASSRLS` seed app role on 2026-08-31,
   and on 2026-09-06 two independent cold `stack up --hosted modal` launches
-  against `abhirupghosh/platform` at staging reached a host-observed
+  against that repo reached a host-observed
   `/api-health` 200 in 94 s and 97 s with `runtime.readiness: ready`. The
   0.3.0 entries are left as they were shipped; `docs/agent-contract.md` now
   describes what the code does — `stack up --hosted modal` exits 0 only behind
@@ -455,9 +455,9 @@ is additive at `schema_version` 1. Ships #247, #249, #254, #257, #258, #259,
   `hosted_sidecar_failed` (`FileNotFoundError: local dir ... does not exist`)
   after the sandbox had been created and billed, so the dry run could not serve
   as the preflight the adoption doc points agents at. A `..` member path such
-  as `../neura-frontend` is a sibling checkout and stays supported; only a
+  as `../web` is a sibling checkout and stays supported; only a
   path that does not exist is refused. (#262)
-- `scripts/golden-dogfood.sh` records `command_to_ready_seconds` as `n/a`, with
+- The live acceptance gate script records `command_to_ready_seconds` as `n/a`, with
   the failure's `error.code` beside it in the console `DETAIL=` field, in
   metrics.tsv's third column and in item 1's verdict line, whenever the launch
   observed no `200` — it failed, or it exited `0` with no `hosted_ready`
@@ -465,7 +465,7 @@ is additive at `schema_version` 1. Ships #247, #249, #254, #257, #258, #259,
   died with `hosted_sandbox_exited` after 76 s recorded `76`, which reads as a
   pass to anything checking `value <= budget` off metrics.tsv alone. The budget
   sub-check is `SKIPPED` rather than `PASS` in the same case. (#251)
-- `scripts/golden-dogfood.sh` drains a failed launch's registered teardown for
+- The live acceptance gate script drains a failed launch's registered teardown for
   the primary at the end of that phase, before `--launch-if-needed`, item 6's
   disposal subject or its reap subject touch the same worktree, and drops the
   registration so the run-scoped drain does not `stack down` a released stack.
@@ -508,7 +508,7 @@ is additive at `schema_version` 1. Ships #247, #249, #254, #257, #258, #259,
   posture carrying **neither** credential refuses, with `xata_api_key_missing`
   and exit 4 as before. Previously either command refused outright on a
   Modal-only posture and reported nothing at all, which made the
-  golden-dogfood teardown proof unexecutable under the posture the same
+  live acceptance gate's teardown proof unexecutable under the posture the same
   runbook prescribes ([#252]). The same rule reaches `stack list --remote`'s
   configuration gate: a checkout that configures no Xata registry now lists
   the hosted surface too, with the refusal it would have raised reported
@@ -522,7 +522,7 @@ is additive at `schema_version` 1. Ships #247, #249, #254, #257, #258, #259,
 
 [#252]: https://github.com/abhirupghosh/repobox/issues/252
 
-- `scripts/golden-dogfood.sh` parses a capture as a stream of JSON values
+- The live acceptance gate script parses a capture as a stream of JSON values
   rather than line by line. `stack up` streams JSONL, but the one-shot reads
   (`stack status`, `stack list`, `stack url`) pretty-print a single envelope
   across many lines, from which a line-by-line reader extracted nothing at all
@@ -532,7 +532,7 @@ is additive at `schema_version` 1. Ships #247, #249, #254, #257, #258, #259,
   `exited`, `unhealthy` and `not_checked`. Item 4 now reports an unreadable
   sandbox id as a failure of the extraction rather than comparing two empty
   strings as agreement.
-- `scripts/golden-dogfood.sh` reads item 2's gateway from `stack url
+- The live acceptance gate script reads item 2's gateway from `stack url
   --environment`, the flag #255 added, and GETs the `urls.health` it returns.
   Run B recorded "stack url returned no gateway" for a live gateway because the
   flag did not exist yet *and* the envelope was pretty-printed JSON parsed line
@@ -542,7 +542,7 @@ is additive at `schema_version` 1. Ships #247, #249, #254, #257, #258, #259,
   `url_matches_status` sub-check, since #255 contracts the two to agree; a
   status envelope that omits the field while `stack url` names a gateway fails
   rather than being skipped past. (Refs #255)
-- `scripts/golden-dogfood.sh` passes item 2's `logs_follow` on exit 124 when the
+- The live acceptance gate script passes item 2's `logs_follow` on exit 124 when the
   stream closed with `hosted_log_eof reason: interrupted` and no stream errors —
   GNU `timeout` answers 124 whenever it had to signal, and `--follow` has no call
   deadline by contract. `hosted_log_eof` is required however the stream ended and
@@ -551,7 +551,7 @@ is additive at `schema_version` 1. Ships #247, #249, #254, #257, #258, #259,
   Surviving lines are counted inside the event payload, because the whole tail
   arrives as one `hosted_log` event, and blank lines do not count, because an
   empty payload splits into exactly one of them (Refs #256).
-- `scripts/golden-dogfood.sh` reports the in-sandbox authed lane's cookie result
+- The live acceptance gate script reports the in-sandbox authed lane's cookie result
   as `signed_in_jar=yes|no`. The previous `cookie=yes` was masked to
   `cookie=[redacted]` by repobox's redactor, so the check could never observe
   its own success; `name_is_secret_ish` drops any name *containing* `COOKIE` or
@@ -564,10 +564,11 @@ is additive at `schema_version` 1. Ships #247, #249, #254, #257, #258, #259,
 ### Added
 
 - Optional `stamp_runner: { member, package }` on `repobox.workspace.yml`.
-  Identity stamps no longer discover `neura-api` by scraping
-  `apps/api/pyproject.toml`. Omitted `stamp_runner` still stamps Neura
-  after a fail-closed `uv.lock` editable-package proof. Adding the key to
-  Neura is not required (old binaries `deny_unknown_fields`).
+  Identity stamps no longer discover the uv package by scraping
+  `apps/api/pyproject.toml`. Omitted `stamp_runner` still stamps the implicit
+  `neura-api` package after a fail-closed `uv.lock` editable-package proof.
+  Adding the key to an existing workspace is not required (old binaries
+  `deny_unknown_fields`).
 - `repobox init --workspace` scaffolds `repobox.workspace.yml`, returns one
   `stack up` dry-run plan, and does not need PlanetScale `--organization`.
   Planner failure fails the command before a write. `config validate` and
@@ -587,9 +588,9 @@ is additive at `schema_version` 1. Ships #247, #249, #254, #257, #258, #259,
   into the sandbox through a mode-0600 `REPOBOX_MODAL_SECRET_FILE`:
   `secrets.paths.backend` descriptors in declaration order with their
   `required_keys` enforced fail-closed and `allow_overrides` honoured, then
-  `secrets.paths.frontend`, all at `data.base_environment`. Neura's declared
-  `/shared` path — and therefore `SESSION_COOKIE_PASSWORD`, which the certified
-  `start.sh` dereferences — is included. A name declared in
+  `secrets.paths.frontend`, all at `data.base_environment`. A declared shared
+  path (and therefore a value such as `SESSION_COOKIE_PASSWORD` that the
+  certified `start.sh` dereferences) is included. A name declared in
   `secrets.bundle_divergence` resolves to the frontend copy for the whole
   sandbox (one environment cannot split it) and is reported as the
   `hosted_bundle_divergence_collapsed` plan warning; an *undeclared*

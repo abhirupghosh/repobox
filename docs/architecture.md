@@ -10,10 +10,10 @@ Repobox v0.1 is a local control plane. Application processes stay on the develop
 | `repobox-core` | Strict config, deterministic identity, provider/runtime traits, structured envelopes/errors, atomic state, durable jobs, paths, and redaction. |
 | `repobox-process` | Reusable process-group supervision, cooperative cancellation, graceful interruption, reaping, and cleanup diagnostics; depends inward on `repobox-core`. |
 | `repobox-provider-planetscale` | Direct PlanetScale HTTPS adapter with OAuth device authorization, Bearer or service-token API auth, revocation, retries, pagination, and typed database/backup/branch/role operations. |
-| `repobox-provider-xata` | Preprod-only Xata HTTPS control-plane adapter for copy-on-write branch lifecycle operations and direct PostgreSQL connection URLs. |
+| `repobox-provider-xata` | Xata HTTPS control-plane adapter for copy-on-write branch lifecycle operations and direct PostgreSQL connection URLs. |
 | `repobox-runtime-hosted` | Provider-neutral half of the hosted sandbox runtimes: the checkout lock, the 0600 launch record, the TTL reap's proof policy, host-side readiness classification, the secret allowlist and bundle, the host-tree ignore list, the shared redactor, the sidecar transport, and the `python/` modules every provider's sidecar imports. |
 | `repobox-runtime-modal` | Modal hosted runtime: image bake, sandbox lifecycle, tunnels, and the Modal sidecar. Consumes the provider-neutral half from `repobox-runtime-hosted`. |
-| `repobox-runtime-daytona` | Daytona hosted runtime — the default hosted runtime (ADR 0002): create-or-resume from a snapshot, sandbox lifecycle and state classification, quota preflight, and the Daytona sidecar. Worktree sync, preview URLs and the desktop follow in later increments. |
+| `repobox-runtime-daytona` | Daytona hosted runtime — the default hosted runtime (ADR 0002): create-or-resume from a snapshot, sandbox lifecycle and state classification, quota preflight, worktree sync, preview URLs, the noVNC desktop, and the Daytona sidecar. |
 | `repobox-runtime-compose` | Canonical Compose detection, PostgreSQL classification, transient project transformation, runtime control, status, and logs. |
 | `repobox-runtime-native` | Native argv runtime adapter using core runtime contracts and `repobox-process` supervision, process-group control, graceful interruption, and log streaming. |
 
@@ -171,10 +171,14 @@ selected by `repobox stack up --runtime daytona`, and **Modal is retained** behi
 long-lived per worktree and private by default; operational procedures are in
 [docs/runbooks/](runbooks/).
 
-A platform stack is three checkouts, and the sandbox layout mirrors them one for one:
-`/workspace/platform`, `/workspace/neura-frontend` and `/workspace/neura-harness`.
-Each is a real git clone, restored in-sandbox from a bundle of the local worktree, so the
-host's three roots and the sandbox's three trees stay the same three things.
+A hosted stack stages up to three host worktrees, and the sandbox layout mirrors them one
+for one. The checkout `stack up` runs from lands at `/workspace/platform`. The frontend
+worktree (`--frontend-root`, else `NEURA_MODAL_FRONTEND_ROOT`, else the manifest's `frontend`
+member, else a `neura-frontend` sibling of the checkout) lands at `/workspace/neura-frontend`.
+An optional harness worktree (`--harness-root`) lands at `/workspace/neura-harness`. These
+sandbox paths and the sibling fallback are fixed by the current hosted runtimes. Each is a real
+git clone, restored in-sandbox from a bundle of the local worktree, so the host's roots and the
+sandbox's trees stay the same things.
 
 Core's object-safe `RuntimeDriver` is the extension point for later E2B, Modal, or similar
 execution. Every driver exposes a stable instance identity, and orchestration may address runtime

@@ -610,10 +610,10 @@ jobs:
       - preflight
       - release-stage
     runs-on: ubuntu-latest
-    # Each of the 7 crates may poll up to 10 min (API) + 10 min (index) below;
+    # Each of the 10 crates may poll up to 10 min (API) + 10 min (index) below;
     # keep this above that worst case so a slow registry can never cut a release
     # off half-published.
-    timeout-minutes: 180
+    timeout-minutes: 240
     env:
       RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
     steps:
@@ -636,6 +636,9 @@ jobs:
             "target/package/repobox-provider-xata-$version.crate"
             "target/package/repobox-runtime-compose-$version.crate"
             "target/package/repobox-runtime-native-$version.crate"
+            "target/package/repobox-runtime-hosted-$version.crate"
+            "target/package/repobox-runtime-modal-$version.crate"
+            "target/package/repobox-runtime-daytona-$version.crate"
             "target/package/repobox-$version.crate"
           )
           for artifact in "${artifacts[@]}"; do
@@ -836,6 +839,9 @@ jobs:
             repobox-provider-xata
             repobox-runtime-compose
             repobox-runtime-native
+            repobox-runtime-hosted
+            repobox-runtime-modal
+            repobox-runtime-daytona
             repobox
           )
           for package in "${packages[@]}"; do

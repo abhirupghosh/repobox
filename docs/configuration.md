@@ -172,17 +172,18 @@ manifest. Repobox discovers it by walking upward from the working directory,
 just as it discovers `.repobox.yml`. The project configuration is unchanged:
 there is no migration from `.repobox.yml`.
 
-The shipped Neura-shaped workspace looks like this (secret values are never
-part of the manifest):
+A complete workspace for a two-repository stack (an `api` backend with a queue
+worker, and a `web` frontend) looks like this. Secret values are never part of
+the manifest:
 
 ```yaml
 version: 1
 workspace:
   id: 0a6d2cb9-23ea-4b7f-a74f-70855a32e680
-  name: platform
+  name: example
 members:
-  - { name: backend, repo: abhirupghosh/platform, path: ., git: { base_branch: pre-prod } }
-  - { name: frontend, repo: abhirupghosh/neura-frontend, path: ../neura-frontend, git: { base_branch: main } }
+  - { name: backend, repo: example/api, path: ., git: { base_branch: main } }
+  - { name: frontend, repo: example/web, path: ../web, git: { base_branch: main } }
 data:
   base_environment: preprod
 bindings:
@@ -190,31 +191,31 @@ bindings:
     member: backend
     role: http
     shared: { url: https://api.staging.example.com, health: /health }
-    local: { exec: [uv, run, uvicorn, "app.main:app", --port, "8000", --app-dir, apps/api/src], url: http://127.0.0.1:8000, health: /health }
-    publishes: { PEPPER_API_URL: "{url}", NEURA_API_BASE_URL: "{url}" }
+    local: { exec: [uv, run, uvicorn, "app.main:app", --port, "8000"], url: http://127.0.0.1:8000, health: /health }
+    publishes: { API_URL: "{url}" }
   worker:
     member: backend
     role: queue_consumer
-    local: { exec: [uv, run, neura-temporal-worker] }
+    local: { exec: [uv, run, example-worker] }
   web:
     member: frontend
     role: http
     shared: { url: https://app.staging.example.com, health: /api/health }
-    local: { exec: [bun, run, serve, --backend, "{api.url}"], url: http://127.0.0.1:3517, health: /api/health }
+    local: { exec: [bun, run, dev, --port, "3000"], url: http://127.0.0.1:3000, health: /api/health }
     consumes: [api]
-    publishes: { NEURA_APP_BASE_URL: "{url}" }
+    publishes: { APP_BASE_URL: "{url}" }
     env:
-      NEXT_PUBLIC_WORKOS_REDIRECT_URI: { value: "{url}/auth/workos/callback", build_arg: true }
-      NEXT_PUBLIC_GMAIL_WRITEBACK_ENABLED: { build_arg: true }
+      NEXT_PUBLIC_AUTH_REDIRECT_URI: { value: "{url}/auth/callback", build_arg: true }
+      NEXT_PUBLIC_FEATURE_FLAG: { build_arg: true }
       NEXT_SERVER_ACTIONS_ENCRYPTION_KEY: { generated: { stable_per_environment: true, bytes: 32 }, build_arg: true }
       NODE_ENV: { value: development }
 state:
   postgres:
     default_mode: shared
-    shared: { provider: xata, database: platform, branch: preprod, role: readonly }
-    branch: { provider: xata, organization: org000, project: prj_00000000000000000000000000, base_branch: preprod, region: us-west-2, instance_type: xata.small, postgres_version: "18", replicas: 0, runtime_role: pepper_app }
+    shared: { provider: xata, database: example, branch: preprod, role: readonly }
+    branch: { provider: xata, organization: example-org, project: prj_example, base_branch: preprod, region: us-west-2, instance_type: xata.small, postgres_version: "18", replicas: 0, runtime_role: pepper_app }
     local: { image: "pgvector/pgvector:pg18", host_port: 16432, container_port: 5432, command: [postgres] }
-    env: { DATABASE_URL: pooled, ALEMBIC_DATABASE_URL: { direct: true, refuse_when_shared: true }, NEURA_DB_URL: direct }
+    env: { DATABASE_URL: pooled, ALEMBIC_DATABASE_URL: { direct: true, refuse_when_shared: true } }
     preflight: [python, scripts/db_preflight.py, --mode, quick]
   redis:
     default_mode: local
@@ -226,23 +227,29 @@ state:
     "off": { tier_override: { storage: platform } }
     shared: {}
     local: { image: "cgr.dev/chainguard/minio:latest", host_port: 16900, container_port: 9000, command: [server, /data] }
-    env: { S3_ENDPOINT_URL: endpoint, KB_STORAGE_PRESIGN_ENDPOINT: endpoint }
+    env: { S3_ENDPOINT_URL: endpoint }
     namespace_env: S3_KEY_PREFIX
   temporal:
     default_mode: shared
     local: { image: "temporalio/temporal:latest", host_port: 17233, container_port: 7233, command: [server, start-dev, --ip, 0.0.0.0, --namespace, default] }
-    env: { NEURA_TEMPORAL_HOST: hostport, NEURA_TEMPORAL_API_KEY: clear_when_local }
-    namespace_env: NEURA_TEMPORAL_NAMESPACE
+    env: { TEMPORAL_HOST: hostport, TEMPORAL_API_KEY: clear_when_local }
+    namespace_env: TEMPORAL_NAMESPACE
   nats:
     default_mode: "off"
     local: { image: "nats:2.12-alpine", host_port: 16222, container_port: 4222, command: [--jetstream] }
-    env: { NEURA_NATS_URL: url }
+    env: { NATS_URL: url }
 secrets:
   source: infisical
   paths: { backend: /api, frontend: /frontend, tooling: /repobox }
-  generated_stable: [BILLING_DEK_MASTER_KEY, SESSION_COOKIE_PASSWORD, NEXT_SERVER_ACTIONS_ENCRYPTION_KEY]
-  overrides: { BILLING_PROVIDER: "null", NOTIFICATIONS_PROVIDER: console, LANGFUSE_TRACING_ENVIRONMENT: "{namespace}" }
+  generated_stable: [SESSION_COOKIE_PASSWORD, NEXT_SERVER_ACTIONS_ENCRYPTION_KEY]
+  overrides: { NOTIFICATIONS_PROVIDER: console, TRACING_ENVIRONMENT: "{namespace}" }
 ```
+
+`data.base_environment`, `shared.branch`, and `branch.base_branch` name the
+shared source environment; `preprod` is Repobox's default Xata base branch
+name, so use whatever your shared environment is actually called. The
+`branch.runtime_role` value must currently be exactly `pepper_app`: Repobox
+refuses any other role name for a Xata sandbox branch.
 
 `workspace` supplies the stable UUID and human name. `members` identify each
 repository and base branch. `data.base_environment` is the attach-not-branch
@@ -263,17 +270,17 @@ confined root. Workspaces that never stamp omit the block.
 ```yaml
 stamp_runner:
   member: backend
-  package: neura-api
+  package: example-api
 ```
 
 An optional `image:` block lets a code binding that would otherwise be `shared`
-run locally from preprod's published artifact:
+run locally from the shared environment's published artifact:
 
 ```yaml
 image:
   registry: ghcr.io
-  repository: platform/web
-  tag: preprod
+  repository: example/web
+  tag: staging
   digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 ```
 

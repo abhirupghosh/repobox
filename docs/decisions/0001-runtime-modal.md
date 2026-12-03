@@ -15,16 +15,15 @@
 - **Date:** 2026-08-28
 - **Deciders:** Phase C design panel (synthesized + revised against verifier); orchestrator review (A1–A3); user accepted 2026-08-28; Wave-2 fix train (A5–A9, 2026-08-31)
 - **Path:** `docs/decisions/0001-runtime-modal.md`
-- **Build:** `CARGO_TARGET_DIR=/tmp/repobox-target-phase-c`
 - **Stance:** STANCE A retained and tightened. `--hosted modal` is a reserved runtime selector intercepted after clap parse, never a `BindingMode` value and never a workspace binding named `modal`.
 
-This ADR ports the certified external Modal harness into product as `repobox stack up --hosted modal`. It does **not** modify `/home/abhirup/data/e2e-modal-cert` or `agent-skills`. Infisical values, tokens, `DATABASE_URL`s, Xata URLs, and `dev_login_url` are referred to by **field names only**.
+This ADR ports the certified external Modal harness into product as `repobox stack up --hosted modal`. It does **not** modify the external harness it ports from. Infisical values, tokens, `DATABASE_URL`s, Xata URLs, and `dev_login_url` are referred to by **field names only**.
 
 ## 1. Context
 
-Phase C is repobox↔Modal convergence: one Modal sandbox per stack, mirroring the certified shape in `/home/abhirup/data/e2e-modal-cert/platform/scripts/` (`MODAL_SANDBOX.md`, `modal_neura_sandbox.py`, `modal_neura_start.sh`, `modal_neura_stop.py`, `modal_neura_verify.py`, `modal_neura_xata.py`).
+Phase C is repobox↔Modal convergence: one Modal sandbox per stack, mirroring the certified shape of the consuming repo's harness scripts (`MODAL_SANDBOX.md`, `modal_neura_sandbox.py`, `modal_neura_start.sh`, `modal_neura_stop.py`, `modal_neura_verify.py`, `modal_neura_xata.py`).
 
-Dogfood (from a platform worktree; never concurrent launches from one checkout): `repobox stack up --hosted modal`.
+Dogfood (from a consuming repo's worktree; never concurrent launches from one checkout): `repobox stack up --hosted modal`.
 
 Today's surfaces that must fit:
 
@@ -43,16 +42,16 @@ Today's surfaces that must fit:
 Certified physics that this product must encode, not rewrite:
 
 1. One sandbox per stack. `Sandbox.create(..., encrypted_ports=[8080, 9000], ...)` (`modal_neura_sandbox.py` ~634–644). nginx `:8080` is the public gateway (`/`, `/api-backend/`, `/api-health`); MinIO `:9000` is a second public tunnel because nginx path-rewrite breaks SigV4 (`MODAL_SANDBOX.md` MinIO split).
-2. A sandbox cannot reliably reach its own public tunnel (placement-dependent TCP refusal, platform#725). Loopback for in-sandbox clients; public tunnel for host/browser. Never probe `*.modal.host` from inside and trust it.
+2. A sandbox cannot reliably reach its own public tunnel (placement-dependent TCP refusal). Loopback for in-sandbox clients; public tunnel for host/browser. Never probe `*.modal.host` from inside and trust it.
 3. Tunnel-up ≠ service-up. `Sandbox.create` returns once ports are allocated. Host-side HTTP: **000 and 502 are not-ready; only 200 is ready.** Warm 45–60s; first 200 2–4 min; cold budget 45 min.
-4. Image snapshot mutation mid-build aborts the build. Checkout `.modal-neura-sandbox.json` during `add_local_dir(ROOT)` killed 8/12 concurrent launches (platform#791). Records must live outside snapshot scope (XDG).
-5. Bake vs boot. Bake is the image object, frozen before `Sandbox.create`. Boot is `start.sh` (secret-dependent config, `bun install`/`uv sync`, nginx bind, loopback health). Do not bake secrets. Literal `.npmrc` `_authToken`/`_auth`/`_password` is refused before create (platform#735).
-6. `SECRET_ALLOWLIST` (`modal_neura_sandbox.py` ~74–114) filters Infisical `/api`+`/frontend` before `Secret.from_dict`. `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET` (`preprod:/modal`) stay on the host (GBrain `learning-modal-token-infisical-not-in-allowlist`). Railway tokens and Infisical universal-auth never enter the sandbox.
+4. Image snapshot mutation mid-build aborts the build. Checkout `.modal-neura-sandbox.json` during `add_local_dir(ROOT)` killed 8/12 concurrent launches. Records must live outside snapshot scope (XDG).
+5. Bake vs boot. Bake is the image object, frozen before `Sandbox.create`. Boot is `start.sh` (secret-dependent config, `bun install`/`uv sync`, nginx bind, loopback health). Do not bake secrets. Literal `.npmrc` `_authToken`/`_auth`/`_password` is refused before create.
+6. `SECRET_ALLOWLIST` (`modal_neura_sandbox.py` ~74–114) filters Infisical `/api`+`/frontend` before `Secret.from_dict`. `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET` stay on the host. Railway tokens and Infisical universal-auth never enter the sandbox.
 7. Terminate via SDK: `modal.Sandbox.from_id(id).terminate()`. The Modal CLI has **no** `sandbox` subcommand (`modal_neura_stop.py`).
 8. Logs live under `/tmp/neura-logs/` (`modal_neura_start.sh` `LOG_DIR`). Exec is `sandbox.exec(...)` then `proc.wait()` / returncode.
 9. Xata: a branch this launch created is `owned=true` and deleted on down; a caller-supplied branch is `owned=false` and never deleted. Failed provision after create deletes the owned branch before propagating (`modal_neura_xata.py` `provision_xata_branch` / `cleanup_owned_branch`; stop.py `_xata_from_record` requires `owned is True`). Unreachable backends report `null` + note, never a fake zero.
-10. Registry is per-machine today (`~/.neura/sandboxes.db`, platform#792). Phase C matches that honesty in XDG; do not invent a central registry. Stamp `host_id` + TTL so a later global reaper can join without a rewrite. TTL reaper exists but is not driven (platform#716) — `stack prune` must drive it.
-11. Records carried `dev_login_url` world-readable (platform#793 / #711). From day one: mode `0600`, delete-on-down, never emit `dev_login_url` in agent JSON.
+10. Registry is per-machine today (a per-machine SQLite file in the harness). Phase C matches that honesty in XDG; do not invent a central registry. Stamp `host_id` + TTL so a later global reaper can join without a rewrite. TTL reaper exists but is not driven, so `stack prune` must drive it.
+11. Records carried `dev_login_url` world-readable. From day one: mode `0600`, delete-on-down, never emit `dev_login_url` in agent JSON.
 12. `start.sh` blocks on `/tmp/public-url` (~187–191) and `/tmp/minio-public-url` (~483–491) until the host writes both files. A create that boots `start.sh` before those writes hang the supervisor. MinIO binds `--address :9000` (all interfaces); a `127.0.0.1` bind returns 000 through the tunnel.
 
 ## 2. Decision
@@ -72,9 +71,9 @@ Ship a new workspace crate `repobox-runtime-modal` that implements object-safe `
 | **`repobox-process`** | **Untouched in v1.** `RuntimeLogStream` continues to own a `Child`. `RuntimeLogDriver` / `NativeControlDriver` stay native+compose. Do not introduce `Child \| Hosted`, `RuntimeExecDriver`, or `HostedIoDriver` in this phase (the last is the documented follow-up seam, not v1). |
 | **`crates/repobox`** | Depends on the new crate. Surgical `stack.rs`: `extract_hosted_runtime` before `validate_explicit_mode_flags` (~763), hosted dispatch for start/stop/url/logs/exec, prune union. `stack_errors.rs` + `docs/agent-contract.md` + `tests/contract_docs.rs` for new codes. `secrets.rs` stays in the bin crate and is reused, not moved. `cli.rs` clap structs stay (`hosted: Vec<String>`, `ArgAction::Append`); help string and `value_name` name the reserved selector; EXAMPLES gain one line. |
 | **`repobox-provider-xata`** | Host-side Xata fork/delete stays here. Sidecar never speaks Xata. |
-| **platform harness / agent-skills** | Not modified. Sidecar is a **port of physics**, not a call into `/home/abhirup/data/e2e-modal-cert/platform/scripts`. |
+| **consuming repo's harness** | Not modified. Sidecar is a **port of physics**, not a call into the harness scripts. |
 
-Rejected: implementing Modal inside `repobox-runtime-compose` or the bin; putting Modal types in core; adding exec/logs/url onto `RuntimeDriver`; vendoring the platform harness in place.
+Rejected: implementing Modal inside `repobox-runtime-compose` or the bin; putting Modal types in core; adding exec/logs/url onto `RuntimeDriver`; vendoring the consuming repo's harness in place.
 
 ## 4. CLI mapping: `--hosted modal` vs `--hosted BINDING`
 
@@ -186,12 +185,12 @@ its own; any richer `health_state` integration belongs to the readiness/liveness
 
 **BindingMode vs compute location.** BindingMode values in the plan remain `local`/`branch`/`shared`/`off`/`image`. They describe *workspace binding mode* (source and data plane), not *where the process runs*. Do **not** report in-sandbox code as `BindingMode::Hosted` (collides with illegal-for-state at `workspace.rs` ~777, `stack.rs` ~2136 / ~2704, and with P4 railway meaning).
 
-**A1 — bare `--hosted modal` forces the compute/data plane.** Manifest defaults are mostly `shared`. Without a guard, a plan can say `api: shared` (preprod) while nginx in the sandbox serves the snapshotted checkout. `stack up --hosted modal` therefore fires a named guard `hosted_modal_forces_local_code` (`GuardCode` additive; `mode_source: guard`):
+**A1 — bare `--hosted modal` forces the compute/data plane.** Manifest defaults are mostly `shared`. Without a guard, a plan can say `api: shared` (the shared base environment) while nginx in the sandbox serves the snapshotted checkout. `stack up --hosted modal` therefore fires a named guard `hosted_modal_forces_local_code` (`GuardCode` additive; `mode_source: guard`):
 
 - Every **code** binding the certified supervisor runs (`web`, `api`, and any other in-sandbox process) is forced to `BindingMode::Local` regardless of manifest default or omitted `--local`. Status: `pid` JSON `null`, `detail` = `in-sandbox process`.
 - **postgres** cannot be shared, flag or default: in-sandbox Postgres. Both `--shared postgres` and an implicit manifest `default_mode: shared` fail `hosted_shared_postgres_refused`; `--branch postgres` (host Xata) is **superseded by A4** and fails `hosted_branch_unsupported` until §9 provisioning lands.
 - Redis/temporal/minio follow existing guards and run in-sandbox (the certified supervisor already boots them).
-- Plan `warnings` includes one row: compute is the Modal sandbox, not this laptop and not live preprod processes.
+- Plan `warnings` includes one row: compute is the Modal sandbox, not this laptop and not the shared base environment's live processes.
 
 The hosted fact is still the additive stack-level `runtime` object (`RequiredNull` on `StackPlan`/`StackStatus`): the single `HostedRuntimeInfo` type from §3.
 
@@ -258,21 +257,21 @@ Sidecar owns the certified bake/boot split, driven by JSON from Rust (`repo_root
 
 **Boot** (`start.sh`): secrets already in env via `Secret.from_dict`; `bun install` / `uv sync`; nginx `:8080`; MinIO `--address :9000`; loopback health; block on `/tmp/public-url` and `/tmp/minio-public-url`.
 
-Refuse launch if frontend `.npmrc` has literal `_authToken`/`_auth`/`_password` (host-side, before create; platform#735). Env-ref form `${NPM_TOKEN}` is the only accepted credential shape.
+Refuse launch if frontend `.npmrc` has literal `_authToken`/`_auth`/`_password` (host-side, before create). Env-ref form `${NPM_TOKEN}` is the only accepted credential shape.
 
-Frontend root cascade: `NEURA_MODAL_FRONTEND_ROOT`, else workspace member path, else sibling `neura-frontend`. Dogfood frontend snapshot source is the shared read-only `/home/abhirup/data/e2e-modal-cert/neura-frontend`.
+Frontend root cascade: `NEURA_MODAL_FRONTEND_ROOT`, else workspace member path, else sibling `neura-frontend`.
 
-`start.sh` is a neura-checkout artifact. Launching the certified image from a non-neura workspace fails `hosted_start_script_missing`.
+`start.sh` is an artifact of the consuming repo's checkout. Launching the certified image from a workspace without it fails `hosted_start_script_missing`.
 
 v1 stack is **full** (frontend+api+in-sandbox redis/minio/temporal, optional Xata). Do not expose `NEURA_MODAL_STACK=frontend` via leftover `--hosted BINDING`. A pre-built GHCR image is not v1 (would skip certified `add_local_dir` physics).
 
-**Checkout lock (stolen from the high-physics loser, encodes #791 rather than documenting it):** an XDG lock keyed by the realpath fingerprint of the launching checkout forbids concurrent launches from one worktree (`hosted_checkout_lock_held`). Distinct wt-7 / wt-8 are distinct checkouts and may run in parallel. Record location is not the #791 failure mode; dirty writes during `add_local_dir` still are. The lock ships in PR2 even though PR2 does not snapshot the checkout — the lock is cheap and must exist before the first `add_local_dir`.
+**Checkout lock (stolen from the high-physics loser, encodes the snapshot-mutation failure rather than documenting it):** an XDG lock keyed by the realpath fingerprint of the launching checkout forbids concurrent launches from one worktree (`hosted_checkout_lock_held`). Two distinct worktrees are distinct checkouts and may run in parallel. Record location is not the snapshot-mutation failure mode; dirty writes during `add_local_dir` still are. The lock ships in PR2 even though PR2 does not snapshot the checkout — the lock is cheap and must exist before the first `add_local_dir`.
 
 `hosted_image` reports `{cache_hit: bool, db_mode, stack}` only — no layer contents. Emitted from PR4, when a real image exists.
 
 ## 7. Secret materialization
 
-Reuse `crates/repobox/src/secrets.rs` to materialize Infisical `/api` and `/frontend` in-memory (project `neura-k-evu`, env `preprod`). Overlay the certified `SECRET_ALLOWLIST` copied as a **Rust + Python constant pair with an equality test**. The set is the exact 23 names from `modal_neura_sandbox.py` ~74–114, not a shorthand:
+Reuse `crates/repobox/src/secrets.rs` to materialize Infisical `/api` and `/frontend` in-memory. Overlay the certified `SECRET_ALLOWLIST` copied as a **Rust + Python constant pair with an equality test**. The set is the exact 23 names from `modal_neura_sandbox.py` ~74–114, not a shorthand:
 
 ```
 WORKOS_API_KEY
@@ -306,8 +305,8 @@ Pass the post-allowlist map to the sidecar via a `0600` XDG tempfile (path in en
 
 Host-only (never in `from_dict`, records, events, plan values, or sidecar stdin JSON):
 
-- `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` from `preprod:/modal` (already in env via `infisical run`; inherited by the sidecar process)
-- `XATA_ORG_API_KEY` from `/repobox` for host Xata provision only
+- `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` (already in the host environment; inherited by the sidecar process)
+- `XATA_ORG_API_KEY` for host Xata provision only
 
 Defense-in-depth deny-list even if present in a bundle: `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`, `INFISICAL_UNIVERSAL_AUTH_CLIENT_ID`, `INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET`, `INFISICAL_CLIENT_ID`, `INFISICAL_CLIENT_SECRET`, `INFISICAL_TOKEN`, `RAILWAY_*`, `XATA_ORG_API_KEY`.
 
@@ -319,7 +318,7 @@ Rejected: injecting control-plane tokens into the sandbox; passing secrets on si
 
 ## 8. Per-launch state records
 
-Never write under the git checkout. Never write `ROOT/.modal-neura-sandbox.json`. Never use `~/.neura/sandboxes.db` as the product registry.
+Never write under the git checkout. Never write `ROOT/.modal-neura-sandbox.json`. Never use the harness's per-machine registry as the product registry.
 
 Canonical per-launch record:
 
@@ -339,9 +338,9 @@ Checkout lock (not a launch record; PR2):
 {state_dir}/hosted/modal/locks/{checkout_fingerprint}
 ```
 
-Atomic write matches `crates/repobox-core/src/state.rs` ~122–141: same-dir tempfile, `fsync`, unix mode `0600`, rename. `0600` ships in the launch/record PR (PR2), **not** delayed until the TTL PR (platform#793).
+Atomic write matches `crates/repobox-core/src/state.rs` ~122–141: same-dir tempfile, `fsync`, unix mode `0600`, rename. `0600` ships in the launch/record PR (PR2), **not** delayed until the TTL PR.
 
-Delete both record files on successful down. Release the checkout lock on down, on failed create, and on a launch whose sandbox the control plane **proved** exited (platform#250: the readiness gate runs after the lock is retained, so an exited sandbox used to deadlock the checkout behind a `hosted_checkout_lock_held` whose own recovery was a teardown of a launch with nothing left to run). A readiness *timeout* keeps the lock: an unobserved sandbox may still be live and billing, and releasing there would permit a second concurrent launch from one checkout, which §8 forbids.
+Delete both record files on successful down. Release the checkout lock on down, on failed create, and on a launch whose sandbox the control plane **proved** exited (an earlier incident: the readiness gate runs after the lock is retained, so an exited sandbox used to deadlock the checkout behind a `hosted_checkout_lock_held` whose own recovery was a teardown of a launch with nothing left to run). A readiness *timeout* keeps the lock: an unobserved sandbox may still be live and billing, and releasing there would permit a second concurrent launch from one checkout, which §8 forbids.
 
 Contents are secret-free: `schema_version`, `sandbox_id`, `sandbox_name`, `workspace_id`, `environment`, `host_id` (hash of `/etc/machine-id` or hostname), `launched_at`, `expires_at`, ttl/idle seconds, `provider=modal`, tunnels (8080/9000 https only, no query; empty until PR4), `xata {branch_id, branch_name, owned}` with **no URLs**, `image {cache_hit, id}` with no layer contents. No `DATABASE_URL`, no Xata URLs, no tokens, no `dev_login_url`.
 
@@ -360,10 +359,10 @@ Extend existing `stack prune --older-than DURATION` (`cli.rs` `StackPruneArgs` +
 Union this machine's hosted records with existing Xata `select_prune_candidates` (`stack.rs` ~6793). `identity.rs` `rbx-` namespace remains the prune identity for provider branches.
 
 - `--dry-run` emits `hosted_reap_planned` and **never** calls terminate. Existing Xata `prune_*` events stay stable.
-- `--yes`: for each **local reservation** older than TTL (or whose Modal id is gone): sidecar `from_id` / `list`; if live, SDK `Sandbox.from_id(id).terminate()` then delete record and owned Xata; if already gone, `hosted_reaped` + delete record (drives platform#716). Do not mark records down without SDK terminate when `from_id` still exists.
-- `Sandbox.list()` filtered by tags `{purpose=repobox-hosted, host_id=this}` is a **recovery hint only**. Terminate iff a matching local reservation/index row exists (including a pre-create reservation whose process died). Never terminate a listed sandbox merely because its tags match this `host_id`. `host_id` is machine-wide: two workspaces on one laptop share it; the reservation `launch_id` is the discriminator. Host B is not host A's orphans (shared org token, platform#792).
+- `--yes`: for each **local reservation** older than TTL (or whose Modal id is gone): sidecar `from_id` / `list`; if live, SDK `Sandbox.from_id(id).terminate()` then delete record and owned Xata; if already gone, `hosted_reaped` + delete record. Do not mark records down without SDK terminate when `from_id` still exists.
+- `Sandbox.list()` filtered by tags `{purpose=repobox-hosted, host_id=this}` is a **recovery hint only**. Terminate iff a matching local reservation/index row exists (including a pre-create reservation whose process died). Never terminate a listed sandbox merely because its tags match this `host_id`. `host_id` is machine-wide: two workspaces on one laptop share it; the reservation `launch_id` is the discriminator. Host B is not host A's orphans (shared org token).
 - Unreachable Modal or Xata listings report `null` + note, never a fake zero.
-- Owned Xata (`owned=true`) deleted on down/reap/failed-provision. Caller-supplied (`owned=false`) never deleted. Failed create after a branch exists deletes the owned branch before propagating. If Infisical `/repobox` is down at teardown, surface `xata_cleanup_failed` without hiding a live Modal id.
+- Owned Xata (`owned=true`) deleted on down/reap/failed-provision. Caller-supplied (`owned=false`) never deleted. Failed create after a branch exists deletes the owned branch before propagating. If the secret source is down at teardown, surface `xata_cleanup_failed` without hiding a live Modal id.
 
 **A9 — how PR6 shipped, and where it departs from §9/§15 (amended 2026-08-31).**
 
@@ -464,7 +463,7 @@ Union this machine's hosted records with existing Xata `select_prune_candidates`
   hosted record*, and `stack list --remote` was later given the same configuration divert with no such
   condition. The two surfaces then answered one posture differently: on a checkout with no manifest the
   listing exited 0 and named the Xata surface skipped with `config_not_found`, while the prune exited 3
-  and reaped nothing — found by the platform v0.3.1 pin-bump lane. A machine with no hosted record is a
+  and reaped nothing, found while bumping a consuming repo to v0.3.1. A machine with no hosted record is a
   *complete* answer to the question a reap asks — nothing here is billing — and refusing it made a
   per-provider rule apply per-surface. Both surfaces now answer that posture identically
   whenever a Modal credential is resolvable. Two asymmetries stay, and are the point rather than an
@@ -573,14 +572,14 @@ Each rejected with a reason; union of judge `must_drop` is binding.
 | Implementing `RuntimeLogDriver` for Modal by wrapping a dummy Child | Pretends a sidecar Child is a Modal follow-stream. |
 | v1 restart as terminate+create of the same identity | Extra surface; can strand. Named `hosted_restart_unsupported`. |
 | Sharing harness `APP_NAME` `neura-agent-verification-smoke` | Mixes `Sandbox.list` / billing with cert launches. Product app is `repobox-hosted`. |
-| Checkout `.modal-neura-sandbox.json` | platform#791. |
-| `~/.neura/sandboxes.db` as product registry | Admin CLI; per-machine but wrong product (platform#792). |
+| Checkout `.modal-neura-sandbox.json` | Mid-build snapshot mutation aborted concurrent launches. |
+| The harness's per-machine SQLite registry as product registry | Belongs to the harness admin CLI; per-machine but wrong product. |
 | Central multi-host registry as a v1 blocker | Brief forbids inventing one this phase. Stamp `host_id`+TTL instead. |
-| Delaying `0600` atomic writes until the TTL PR | platform#793 wants `0600` from day one of records. |
-| In-sandbox curl of `*.modal.host` as readiness or MinIO-presign gate | platform#725. |
+| Delaying `0600` atomic writes until the TTL PR | Records need `0600` from day one. |
+| In-sandbox curl of `*.modal.host` as readiness or MinIO-presign gate | A sandbox cannot reliably reach its own tunnel. |
 | Treating `Sandbox.create` / first tunnel URL / HTTP 502 as ready | Tunnel-up ≠ service-up. |
 | Control-plane / Infisical UA / Railway tokens in `Secret.from_dict` or argv | Launcher-only. |
-| Emitting `dev_login_url`, query secrets, `DATABASE_URL`, or Xata URLs in agent JSON | platform#793/#711; agents log the envelope. |
+| Emitting `dev_login_url`, query secrets, `DATABASE_URL`, or Xata URLs in agent JSON | Agents log the envelope. |
 | Rust Modal HTTP client or `modal` CLI sandbox subcommand | Unofficial / does not exist; would skip certified bake/boot. |
 | Reaping live sandboxes this machine did not record; fake-zero when `list()` is unreachable | Shared org token; host B is not host A's orphans. `host_id` tag is not terminate authority. |
 | Deleting caller-supplied Xata branches | `owned` must be exactly `True`. |
@@ -588,14 +587,14 @@ Each rejected with a reason; union of judge `must_drop` is binding.
 | PR2 bundling certified bake + sidecar create/terminate + XDG records + checkout lock + stack.rs start/stop | Exceeds the brief's ≤600 non-test-line cap. Bake/`start.sh`/`encrypted_ports` move to PR4. |
 | Booting checkout `start.sh` in PR2 | `start.sh` blocks on `/tmp/public-url` until PR4 writes it. |
 | Big-bang PR | Phase fails by big-bang. |
-| Modifying the platform harness or agent-skills | Brief: port FROM, do not rewrite. Wrap is docs-only last. |
+| Modifying the consuming repo's harness | Brief: port FROM, do not rewrite. |
 
 ## 14. Consequences
 
 **Positive**
 
-- One command from a platform worktree yields a reachable gateway, streamed logs, exec-with-exit-codes, and clean teardown with zero Modal/Xata orphans on **this host**, twice, including parallel wt-7+wt-8.
-- #791 / #793 / #716 / #792 / #725 / #735 are encoded, not rediscovered.
+- One command from a consuming repo's worktree yields a reachable gateway, streamed logs, exec-with-exit-codes, and clean teardown with zero Modal/Xata orphans on **this host**, twice, including two worktrees in parallel.
+- The harness's known failure modes (snapshot mutation, world-readable records, undriven reaper, per-machine registry, self-tunnel refusal, literal `.npmrc` credentials) are encoded, not rediscovered.
 - Existing `--hosted SERVICE` fails closed with a named code until a runtime is selected (honest P4 placeholder). `--help` names the reserved selector.
 - Distinct Modal app `repobox-hosted` isolates product launches from cert harness billing/list.
 - `RuntimeDriver` stays object-safe; native/compose log ownership is undisturbed.
@@ -607,9 +606,9 @@ Each rejected with a reason; union of judge `must_drop` is binding.
 - Per-machine prune will not clean another host's sandboxes sharing the org token. Docs must not claim global cleanliness.
 - Cold image + bun/uv boot can take minutes (budget 45 min). Agents that treat tunnel allocation or HTTP 502 as failure will race unless they follow `hosted_not_ready`.
 - Two launches from one checkout remain forbidden (checkout lock); record location is not a substitute for that lock.
-- `start.sh` remains a neura-checkout artifact; non-neura workspaces get `hosted_start_script_missing`.
+- `start.sh` remains an artifact of the consuming repo's checkout; workspaces without it get `hosted_start_script_missing`.
 - Not generalizing `RuntimeLogStream` now means a later log-follow refactor. The documented follow-up is a parallel `HostedIoDriver`, not a `Child|Hosted` enum.
-- Owned Xata delete depends on Infisical `/repobox` still working at down time.
+- Owned Xata delete depends on the secret source still working at down time.
 - Future P4 `--hosted SERVICE` railway meaning must keep reserved token `modal`; mixed grammar is the long-term footgun.
 - Sidecar stdout may carry secrets from app logs; `SecretRedactor` on `hosted_log` is a shipping gate.
 - Reservation-vs-create crash window can still strand a sandbox until prune sweep; tags+index must be written before create returns.
@@ -618,17 +617,17 @@ Each rejected with a reason; union of judge `must_drop` is binding.
 
 **Neutral**
 
-- `neura-admin sandbox` / modal-sandbox skill wrap is **docs-only** in the last increment (brief already says docs, not code). Harness and agent-skills are not modified.
+- The harness is not modified.
 - Default DB is in-sandbox postgres (harness default). ~~`--branch postgres` selects Xata fork~~ — **superseded by A4** until §9 host Xata provisioning is written.
 - Timeouts default to certified 6h max / 2h idle.
 
 ## 15. PR increment map
 
-Each PR ≤600 non-test lines. Phase A (exec exit codes) merges first. Phase B may change workspace schema; keep `stack.rs` hunks surgical. Do not touch phase-a/phase-b worktrees. Dogfood trees: wt-7/8/9 under `/home/abhirup/data/e2e-modal-cert/lt-worktrees/` once the increment can. Frontend snapshot source is the shared read-only `/home/abhirup/data/e2e-modal-cert/neura-frontend`.
+Each PR ≤600 non-test lines. Phase A (exec exit codes) merges first. Phase B may change workspace schema; keep `stack.rs` hunks surgical.
 
 **PR1 (≤600, no SDK).** Workspace member `crates/repobox-runtime-modal` skeleton; clap `Vec --hosted` unchanged; post-parse extract exact token `modal`; named errors `hosted_runtime_required` / `hosted_runtime_mixed_with_bindings` / `hosted_runtime_name_collides_with_binding` / `hosted_share_unsupported` / `hosted_shared_postgres_refused` (flag and implicit); guard `hosted_modal_forces_local_code` so dry-run plans in-sandbox code as `BindingMode::Local` / `mode_source: guard`; typed `runtime: Option<HostedRuntimeInfo>` on `StackPlan`/`StackStatus` via `RequiredNull`; regenerate `docs/schemas/stack-plan-v1.json` and `stack-status-v1.json`; contract_docs + agent-contract table rows **and** global-controls reserved-token sentence; `--hosted` help/`value_name = BINDING|modal`; EXAMPLES one line. Tests: clap still accumulates `--hosted search`; `modal` is stripped; collision/mix/missing-runtime; implicit shared postgres refused; schema regen clean. Must not: sidecar, records, bake.
 
-**PR2 (≤600, stub lifecycle, no certified bake).** Sidecar verbs `reserve`/`create`/`terminate` only. Image is `debian_slim(python 3.12)` + `sleep infinity`, empty `from_dict`, no `encrypted_ports`. XDG pre-create reservation + 0600 atomic record (`launch_id`, `sandbox_id` after create, `host_id`, timeouts 6h/2h). XDG checkout lock. `stack up --hosted modal --detach` launches the stub and returns after create+record (not after ready). `stack down` SDK-terminates and deletes records. Events: `hosted_runtime` / `hosted_record_written` / `hosted_record_deleted` / `hosted_checkout_lock`. Errors: `hosted_sdk_unavailable` / `hosted_checkout_lock_held` / `hosted_record_permission`. Dogfood wt-7: create+terminate one sandbox. Never write the checkout.
+**PR2 (≤600, stub lifecycle, no certified bake).** Sidecar verbs `reserve`/`create`/`terminate` only. Image is `debian_slim(python 3.12)` + `sleep infinity`, empty `from_dict`, no `encrypted_ports`. XDG pre-create reservation + 0600 atomic record (`launch_id`, `sandbox_id` after create, `host_id`, timeouts 6h/2h). XDG checkout lock. `stack up --hosted modal --detach` launches the stub and returns after create+record (not after ready). `stack down` SDK-terminates and deletes records. Events: `hosted_runtime` / `hosted_record_written` / `hosted_record_deleted` / `hosted_checkout_lock`. Errors: `hosted_sdk_unavailable` / `hosted_checkout_lock_held` / `hosted_record_permission`. Dogfood: create+terminate one sandbox. Never write the checkout.
 
 Must not in PR2: `add_local_dir`, `IGNORE_PATTERNS`, `start.sh`, `encrypted_ports=[8080,9000]`, `/tmp/public-url` writes, reqwest readiness, allowlist overlay, prune union, `hosted_image` / `hosted_ready`.
 
@@ -645,9 +644,7 @@ Must not in PR2: `add_local_dir`, `IGNORE_PATTERNS`, `start.sh`, `encrypted_port
 
 **PR6 (≤600, TTL/reap).** Machine index; prune union with `select_prune_candidates`; `hosted_reap_planned` / `hosted_reaped`; `--dry-run` never terminates; `--yes` SDK terminate then delete record + owned Xata; `Sandbox.list()` recovery sweep filtered by `purpose=repobox-hosted` AND `host_id=this` AND a local reservation row — never terminate on tag match alone; unreachable backends `null`+note; `xata_cleanup_failed` without hiding a live Modal id. Delete-on-down complete.
 
-**PR7 (≤600, status/exec).** `stack status` `health_state` `starting|healthy|unhealthy` from host HTTP class (post-200 502 is unhealthy); status `pid=null` and `detail=in-sandbox process` for in-sandbox code rows; `stack exec` via `sandbox.exec`+`wait` with process exit=returncode from day one of this PR (not `run_stack_process`); `hosted_exec`; `hosted_restart_unsupported` (**permanent per A6**). Final dogfood: wt-7 then parallel wt-7+wt-8, two consecutive clean teardowns, zero Modal/Xata orphans on this host.
-
-**Docs-only closer (not product code, not a 600-line PR):** how `neura-admin sandbox` / modal-sandbox skill would wrap `repobox stack up --hosted modal`. Do not modify the platform harness or agent-skills.
+**PR7 (≤600, status/exec).** `stack status` `health_state` `starting|healthy|unhealthy` from host HTTP class (post-200 502 is unhealthy); status `pid=null` and `detail=in-sandbox process` for in-sandbox code rows; `stack exec` via `sandbox.exec`+`wait` with process exit=returncode from day one of this PR (not `run_stack_process`); `hosted_exec`; `hosted_restart_unsupported` (**permanent per A6**). Final dogfood: one worktree, then two worktrees in parallel, two consecutive clean teardowns, zero Modal/Xata orphans on this host.
 
 ## 16. Open questions
 
@@ -659,7 +656,6 @@ None remaining. User accepted 2026-08-28 including orchestrator amendments A1–
 - Default DB is in-sandbox postgres; ~~`--branch postgres` is host Xata~~ — **superseded by A4** until §9 host Xata provisioning is written.
 - `--share` refused; restart unsupported until a later increment.
 - Bake/boot, 000/502, allowlist, record location, CLI token meaning, and per-machine registry honesty are hard constraints, not product taste.
-- `neura-admin` / modal-sandbox skill wrap is docs-only last (brief forbids modifying harness/agent-skills).
 - A later `--runtime` alias is a P4 follow-up ADR, not a Phase C blocker; v1 does not add it.
 - Certified image bake is PR4, not PR2, so the lifecycle PR stays under 600 non-test lines and does not hang on `/tmp/public-url`.
 - `--help` names the reserved selector; EXAMPLES alone is not enough.

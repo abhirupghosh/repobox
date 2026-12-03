@@ -110,7 +110,7 @@ All help pages include concrete examples. Long prose is available through `repob
   repobox and is refused with `daytona_api_key_missing` without it, at parse
   time and on `--dry-run` too. In this release it creates or resumes the
   worktree's sandbox, stages the three host worktrees into it, starts the
-  platform supervisor in a session it owns, and gates on readiness: `/api-health`,
+  checkout's supervisor (`scripts/modal_neura_start.sh`) in a session it owns, and gates on readiness: `/api-health`,
   `/sign-in` and `/minio/health/ready` must each answer 200 before `stack up`
   exits 0, and it closes with a `hosted_stack_ready` event carrying the entry
   URLs, their expiry and the desktop. A supervisor that exits while the gate
@@ -151,12 +151,12 @@ All help pages include concrete examples. Long prose is available through `repob
   **private** sandbox is refused with `hosted_operation_unsupported` rather
   than accepted and ignored. `--data seed` is the only data mode: the sandbox's
   Postgres starts empty and is loaded with a deterministic scenario pack, so no
-  sandbox ever holds real tenant rows. `--data clone` (a restored preprod dump)
+  sandbox ever holds real tenant rows. `--data clone` (a restored dump of the shared environment)
   and `--data branch` (a fork of the shared Xata environment) were removed and
   are refused at parse time as `cli_usage_error` (exit 2), with a message that
   names `--data seed --scenario <pack>` as the replacement.
   `--scenario PACK` names the scenario pack `seed` loads into the empty
-  database (platform spec 045): it reaches the supervisor as
+  database: it reaches the supervisor as
   `NEURA_SANDBOX_SCENARIO_PACK`, a boot name Infisical can never supply,
   and absent means the checkout's default (`e2e-minimal`). A name outside
   lowercase letters, digits and hyphens is refused at parse time with `hosted_operation_unsupported` (exit 2).
@@ -332,7 +332,7 @@ One hosted plan warning reports a supervisor composition the launcher cannot rep
 
 **A hosted sandbox serves, and `stack up` says so only when it did.** `--hosted modal` creates, images, tunnels, records, and tears down a sandbox, injects the full environment described above, and then gates on the host-side readiness probe described below: the command exits 0 only after `hosted_ready` reports an observed `200` from the gateway's `/api-health`, and `hosted_not_ready_timeout` (exit 1) is what a sandbox that never served gets. So a hosted launch that reported success is a launch whose API answered from the host. That is also the exact limit of what repobox proves — `hosted_ready` proves the gateway returned `200` to a host-side request, not that any particular data plane, seed, migration, or role inside the sandbox is correct.
 
-Whether a sandbox gets that far depends on the **consuming repo's** supervisor, which repobox neither runs nor repairs. The certified `scripts/modal_neura_start.sh` must hand the application a database role that is subject to RLS, because the API refuses to start under one that can bypass it; platform mints a `NOBYPASSRLS` seed app role for exactly this, pinned by its `tests/governance/test_modal_seed_app_role.py` and stamped at run time as the supervisor's `seed_role_verified` phase. A checkout whose supervisor does not provide such a role will not reach `200`, and the refusal is the application's fail-closed guard, which repobox reports rather than replaces. Repobox reports what it can see of that contract as `seed_role` on `hosted_supervisor_contract` (`minted`, `superuser`, or `unknown` when the checkout does not say) and warns only on `superuser`. `repobox stack logs` reads the sandbox's log surface either way, so what the supervisor got to before it stopped is readable from the host. Two further facts about the sandbox's posture, unchanged from the certified launcher and not repobox's to set: `NEURA_SANDBOX_E2E_AUTH` defaults to `1` (frontend auth bypass) and `NEURA_FGA_STUB_ALLOW_ALL` to `1`, on tunnels that are publicly reachable. Treat a hosted sandbox as an unauthenticated environment and put nothing in it you would not publish.
+Whether a sandbox gets that far depends on the **consuming repo's** supervisor, which repobox neither runs nor repairs. The certified `scripts/modal_neura_start.sh` must hand the application a database role that is subject to RLS, because the API refuses to start under one that can bypass it; the reference supervisor mints a `NOBYPASSRLS` seed app role for exactly this, pinned by a governance test (`tests/governance/test_modal_seed_app_role.py` in the reference checkout) and stamped at run time as the supervisor's `seed_role_verified` phase. A checkout whose supervisor does not provide such a role will not reach `200`, and the refusal is the application's fail-closed guard, which repobox reports rather than replaces. Repobox reports what it can see of that contract as `seed_role` on `hosted_supervisor_contract` (`minted`, `superuser`, or `unknown` when the checkout does not say) and warns only on `superuser`. `repobox stack logs` reads the sandbox's log surface either way, so what the supervisor got to before it stopped is readable from the host. Two further facts about the sandbox's posture, unchanged from the certified launcher and not repobox's to set: `NEURA_SANDBOX_E2E_AUTH` defaults to `1` (frontend auth bypass) and `NEURA_FGA_STUB_ALLOW_ALL` to `1`, on tunnels that are publicly reachable. Treat a hosted sandbox as an unauthenticated environment and put nothing in it you would not publish.
 
 After the tunnels exist, `stack up --hosted modal` runs a **host-side** readiness
 gate before it may report success: tunnel-up is not service-up, and a sandbox
@@ -495,7 +495,7 @@ rather than report a sandbox that never existed.
   `curl` spelling. A sandbox that is not running signs nothing and is refused
   with `hosted_preview_unavailable`.
 - **`stack url --desktop` starts Daytona's own desktop and signs a PROBED
-  port.** The desktop does not come from the platform supervisor — there is no
+  port.** The desktop does not come from the checkout's supervisor — there is no
   Xvfb, x11vnc or noVNC anywhere in `modal_neura_start.sh`. It comes from
   the base image, driven through `computer_use`, which manages `xvfb`, `xfce4`,
   `x11vnc` and `novnc` as four auto-restarting processes. `--desktop` starts
@@ -593,8 +593,7 @@ rather than report a sandbox that never existed.
   `all`; `web` and `temporal-worker` are accepted as the names `stack status`
   and `stack logs` print, and anything else is `cli_usage_error` (exit 2)
   naming the four it takes. `all` restarts every service *this boot started*: a
-  composition that deliberately leaves one off — the temporal worker is off in
-  preprod-live — is reported as skipped rather than aborting the run, while
+  composition that deliberately leaves one off is reported as skipped rather than aborting the run, while
   naming that service directly is still a refusal. It runs
   `/workspace/platform/scripts/modal_neura_restart.sh SERVICE` in a session
   and streams the script's own output as `hosted_log`
@@ -860,7 +859,7 @@ member entitled to the frontend copy:
 ```yaml
 secrets:
   bundle_divergence:
-    WORKOS_API_KEY: frontend    # a member declared in members[]
+    AUTH_API_KEY: frontend      # a member declared in members[]
 ```
 
 The two copies then stay separate rather than one winning:
@@ -1008,9 +1007,9 @@ The `Agent action` column is each code's catalogue suggestion. Two codes special
 | `unknown_binding` | 3 | A mode flag or command named no workspace binding. | Run `repobox agent-context --json` to list workspace bindings, then retry with one of those names. |
 | `illegal_mode_for_kind` | 2 | The selected mode is not legal for the binding's code or state kind. | Run `repobox agent-context --json` to inspect the binding's legal modes, then choose a listed mode flag. |
 | `conflicting_mode_flags` | 2 | More than one explicit mode was selected for a binding. | Choose only one of `--shared`, `--local`, `--branch`, `--hosted`, or `--off` for the binding and retry. |
-| `shared_temporal_refused` | 5 | A local queue consumer would poll shared preprod Temporal. | Re-run with `--shared temporal --yes` to accept preprod task-queue polling, or drop `--local worker`. |
+| `shared_temporal_refused` | 5 | A local queue consumer would poll shared Temporal. | Re-run with `--shared temporal --yes` to accept preprod task-queue polling, or drop `--local worker`. |
 | `migration_against_shared_data_refused` | 5 | A migration was requested while Postgres is shared. | Run `repobox stack up --branch postgres`, then re-run the migration with `repobox stack exec`. |
-| `redis_never_shared` | 5 | Shared preprod Redis is not safely reachable from a sandbox. | Re-run with `--local redis`, or use `--off redis` when the selected services do not need Redis. |
+| `redis_never_shared` | 5 | Shared Redis is not safely reachable from a sandbox. | Re-run with `--local redis`, or use `--off redis` when the selected services do not need Redis. |
 | `nats_required_for_outbox` | 5 | A local outbox process requires local NATS. | Re-run with `--local nats`, or drop `--local outbox`. |
 | `shared_frontend_is_shared` | 2 | A shared frontend cannot be repointed at one developer's local API. | Add `--local web` to exercise the local API through the UI, or drop `--local api`. |
 | `write_escalation_requires_approval` | 2 | Shared-data write access was requested without approval. | Review the stack plan, then re-run with `--write --yes` to approve shared-data writes. |
@@ -1078,7 +1077,7 @@ The `Agent action` column is each code's catalogue suggestion. Two codes special
 | `hosted_desktop_unavailable` | 2 | Daytona's `computer_use` surface could not start, inspect or stop the desktop — most often because the sandbox is not running, occasionally because its image carries no desktop stack. Reported as a posture with the control plane's own reason rather than as a generic sidecar failure. | Run `repobox stack status --json` to confirm the sandbox is running, then retry `repobox stack url --desktop`, which starts the desktop itself; if computer_use keeps refusing, the sandbox's image has no desktop stack and needs rebuilding from the repobox base snapshot. |
 | `hosted_desktop_port_unknown` | 2 | The desktop reported a status but no noVNC port was observed **listening**, so nothing was signed. The message names every port that was listening, which is how a reader tells "the desktop never bound" from "the sandbox is empty": Daytona's own reserved ports (`2280`, `22222`, `33333`) are bound either way. `6080` is never assumed — a documented default is not a probe result. | The desktop reported a status but nothing is listening on a noVNC port, so no URL was signed. Retry `repobox stack url --desktop` once -- websockify takes a few seconds to bind -- and if the port list in the message still shows no 6080, read `repobox stack logs --json` and restart the sandbox with `repobox stack down` then `repobox stack up --runtime daytona`. |
 | `hosted_sandbox_exited` | 1 | A control-plane liveness poll found the hosted Modal sandbox's task already finished while the readiness gate was waiting; the message names the sandbox and its exit code. The launch record is kept and this checkout's lock is released, so every command below runs and a replacement `stack up` is not refused. | Read `repobox stack logs --json` for the supervisor output that ends at this exit, then run `repobox stack down` to clear the record the exited sandbox left behind, adding `--force` if the teardown cannot prove the sandbox is gone. |
-| `hosted_supervisor_exited` | 1 | The Daytona sandbox is running and the platform supervisor inside it exited, so `:8080` answers 502 permanently. Distinct from `hosted_sandbox_exited` (a Modal sandbox whose entrypoint died, taking its work with it) and from `hosted_sandbox_stopped` (a resumable sandbox with its filesystem intact). | The sandbox is healthy and the stack inside it is not. Read `repobox stack logs supervisor` for the phase it died on, fix the cause in the checkout, then `repobox stack up --runtime daytona` again -- a resume re-runs the supervisor over the same filesystem. Do not `stack down --delete` for this: the sandbox is fine. |
+| `hosted_supervisor_exited` | 1 | The Daytona sandbox is running and the checkout's supervisor inside it exited, so `:8080` answers 502 permanently. Distinct from `hosted_sandbox_exited` (a Modal sandbox whose entrypoint died, taking its work with it) and from `hosted_sandbox_stopped` (a resumable sandbox with its filesystem intact). | The sandbox is healthy and the stack inside it is not. Read `repobox stack logs supervisor` for the phase it died on, fix the cause in the checkout, then `repobox stack up --runtime daytona` again -- a resume re-runs the supervisor over the same filesystem. Do not `stack down --delete` for this: the sandbox is fine. |
 | `hosted_sandbox_absent` | 1 | The sidecar's recovery ladder ran against a readable sandbox inventory and the recorded sandbox name was in neither `Sandbox.list()` nor the name index, so there is no sandbox left to terminate. Raised inside the TTL reap, which reports it per record rather than failing the command. | No action is required for the sandbox itself: the Modal control plane reports no sandbox under the recorded name, so there is nothing left to terminate. Re-run `repobox stack prune --older-than 0h` if a launch record naming it is still on this machine. |
 | `hosted_log_source_unknown` | 2 | `repobox stack logs NAME` named something that is neither a hosted log source nor a manifest binding that maps to one; the message lists every source. | Re-run `repobox stack logs SOURCE --json` with one of the hosted log sources listed in this message, or omit the argument to read the sandbox supervisor log. |
 | `hosted_log_unavailable` | 1 | The in-sandbox reader for this log source exited non-zero, usually because the certified supervisor never started that service and so never created its log. | Read `repobox stack logs --json` for the supervisor log, which exists from the first second of boot, and check `repobox stack status --json` for whether the sandbox is still running before retrying this source. |
