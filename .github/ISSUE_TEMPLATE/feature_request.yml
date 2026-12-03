@@ -1,0 +1,40 @@
+name: Feature request
+description: Suggest a new capability or an improvement to Repobox.
+title: "feat: "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: For larger changes, agreeing on the design in an issue before writing code saves everyone time.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: The behavior you would like, including example commands and output if it touches the CLI.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: dropdown
+    id: contract
+    attributes:
+      label: Contract impact
+      description: Would this change commands, flags, JSON output, exit codes, or schemas that agents depend on?
+      options: ["No", "Yes, additive only", "Yes, breaking", "Not sure"]
+    validations:
+      required: true
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contribution
+      options:
+        - label: I am willing to open a pull request for this.
