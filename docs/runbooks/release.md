@@ -1,0 +1,104 @@
+# Release runbook (maintainers)
+
+This runbook is for maintainers cutting a release. Contributors do not need it:
+add your change notes under `## Unreleased` in `CHANGELOG.md` and a maintainer
+handles the rest. See [CONTRIBUTING.md](../../CONTRIBUTING.md) for the contributor workflow.
+
+The release workflow always builds the four Linux/macOS archives and can publish a
+GitHub Release with `GITHUB_TOKEN` only. The full publication path additionally
+expects:
+
+- `CARGO_REGISTRY_TOKEN` from a verified crates.io account and authorized to
+  publish new crates;
+- `HOMEBREW_TAP_TOKEN` as a fine-grained GitHub token scoped only to
+  `abhirupghosh/homebrew-tap` with repository Contents read/write permission;
+- a protected, signed-off stable tag named exactly `v<workspace-version>`
+  after the live smoke;
+- an explicit full commit SHA for every release, which the tag must resolve to;
+- a dated `## [<workspace-version>] - YYYY-MM-DD` changelog heading;
+- a tagged commit that is reachable from `origin/main`.
+
+The tap may be empty before the first release. Do not pre-create
+`Formula/repobox.rb`: after the canonical GitHub assets exist, the release
+workflow creates the formula, runs `brew style`, audit, install, and formula
+tests, then pushes it to the tap. Before tagging, verify the configured token
+can push to the tap; public read access alone is insufficient.
+
+Release only through a manual dispatch of the reviewed workflow on `main`. Given an existing
+release tag, use:
+
+```sh
+TAG=v0.3.0
+COMMIT_SHA="$(git rev-parse "${TAG}^{commit}")"
+gh workflow run release.yml --ref main -f tag="$TAG" -f commit="$COMMIT_SHA"
+```
+
+The repository variable `PLANETSCALE_OAUTH_RELEASE_MODE` is a required, auditable release
+decision **for crates.io publication**. GitHub Release-only cuts (GITHUB_TOKEN, no registry or
+tap tokens) skip crates.io and do not require it. For a crates.io cut, set exactly one of:
+
+- `dedicated_client`: the tagged code uses a separately registered, Repobox-owned OAuth client;
+- `planetscale_approved`: PlanetScale has explicitly approved Repobox using the public
+  PlanetScale CLI OAuth client for this release.
+
+For example:
+
+```sh
+gh variable set PLANETSCALE_OAUTH_RELEASE_MODE --body dedicated_client
+```
+
+Do not set `planetscale_approved` without retaining PlanetScale's written approval in the release
+evidence. An unset value skips crates.io. A different non-empty value still fails closed. A
+crates.io token without a valid OAuth mode also fails closed.
+
+Immediately before creating the tag, after the live smoke and OAuth release-mode decision are
+complete, move the release notes out of `Unreleased` into the required dated version heading. The
+workflow rejects a tag whose archived `CHANGELOG.md` has no matching heading.
+
+Automatic tag-push releases are intentionally disabled. The workflow rejects a dispatch whose
+`GITHUB_REF` is not `refs/heads/main`, then proves that the supplied tag resolves to the supplied
+commit and that the commit is reachable from `origin/main` before it reads publication secrets.
+This workflow accepts only plain `vX.Y.Z` tags; prereleases need a separate workflow that marks
+the GitHub release as a prerelease and does not update the stable Homebrew formula.
+
+Protect the `v*` tag namespace with a GitHub repository ruleset that blocks updates and deletion.
+The workflow re-fetches and checks the tag before staging assets, immediately before crates.io,
+and before final publication, but those checks do not replace server-side tag protection.
+
+Every third-party `uses:` reference in the release workflow is pinned to a full commit SHA. The
+trailing comment records the reviewed upstream version (or branch and pinned toolchain for actions
+without immutable release tags). Update a pin only in a reviewed pull request: resolve lightweight
+tags directly and annotated tags through their peeled `^{}` ref, verify that commit in the official
+upstream repository, update the SHA and comment together, and rerun `actionlint` plus the release
+shell simulations. Never replace a release pin with a mutable branch, major-version, or `master`
+reference.
+
+Missing crates.io or Homebrew credentials skip those publishers; they do not block the GitHub
+Release and they do not count as a successful crates.io or tap publish. The four-target matrix is
+unchanged. GitHub pins every checkout to the validated tag commit and reruns the full Linux and
+macOS quality, contract, dependency, and secret gates instead of trusting earlier branch CI. It
+then builds and verifies the four Linux/macOS archives, emits checksums (and, only when the
+repository is public, provenance attestations; GitHub does not persist them for private
+repositories on some GitHub plans), and stages the exact asset set in a commit-bound
+GitHub draft. Only that
+workflow-owned draft can be repaired on a rerun. A conflicting draft or incomplete published
+release fails closed before crates.io. When `CARGO_REGISTRY_TOKEN` is present (and OAuth mode is
+valid), Cargo packages all seven exact `.crate` files with the pinned toolchain and publishes
+them in dependency order. An existing name/version is skipped only when crates.io reports it as
+non-yanked and its published checksum equals the local artifact's SHA-256; any mismatch blocks
+the whole crate sequence. The same checksum check applies after a failed or concurrent publish.
+After crates succeed (or immediately, when crates.io is skipped), the validated draft becomes
+the GitHub release. When `HOMEBREW_TAP_TOKEN` is present, a new Homebrew formula must pass the
+new-formula audit; an update must pass strict online audit. Both Homebrew paths must also pass
+`brew style`, install, and formula tests before the tap is pushed, and neither preflight nor the
+final tap step permits a version downgrade.
+
+Registry publication and GitHub/Homebrew publication cannot be one atomic transaction. The
+workflow reduces partial-release risk by completing all builds and asset validation before the
+first crate publish, serializing release runs, and making later steps safe to rerun. Every GitHub
+release includes `RELEASE-MANIFEST.json`, binding its tag, commit, version, and archive checksums.
+On a rerun, a release with the same tag, commit, and version is authoritative: its archives and
+checksums are verified and reused by Homebrew rather than overwritten with a potentially
+non-reproducible rebuild. A missing, invalid, or identity-mismatched manifest blocks the rerun;
+investigate or explicitly remove an incomplete release only after verifying its provenance. Do not create a tag if live-smoke evidence is missing for a public crates.io cut. A private
+GitHub Release of the four archives may proceed with `GITHUB_TOKEN` only.

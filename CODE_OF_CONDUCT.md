@@ -12,7 +12,9 @@ Positive behavior includes empathy, respectful disagreement, constructive feedba
 
 ## Enforcement
 
-Project maintainers are responsible for clarifying and enforcing acceptable behavior. Report abuse privately through the repository owner's GitHub contact channels. Maintainers will protect reporter privacy where possible and may remove content or restrict participation when behavior violates this code.
+Project maintainers are responsible for clarifying and enforcing acceptable behavior. This code applies in all project spaces (issues, pull requests, discussions, and reviews) and when someone represents the project in public.
+
+Report abuse privately to the repository owner, [abhirupghosh](https://github.com/abhirupghosh), through the contact options on their GitHub profile. If you cannot find a private channel, open a minimal public issue asking for one, without any details of the incident. Maintainers will review every report, protect reporter privacy where possible, and may warn, remove content, or temporarily or permanently restrict participation when behavior violates this code.
 
 ## Attribution
 

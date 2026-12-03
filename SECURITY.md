@@ -6,9 +6,11 @@ Until Repobox has a stable release, security fixes are applied to the latest `ma
 
 ## Reporting a vulnerability
 
-Please use GitHub private vulnerability reporting for this repository. Do not open a public issue containing credentials, connection URLs, provider request payloads, private data, or reproduction steps that create resources in an organization you do not own.
+Please report vulnerabilities privately through [GitHub private vulnerability reporting](https://github.com/abhirupghosh/repobox/security/advisories/new) (the repository's **Security** tab, then **Report a vulnerability**). Reports go to the repository owner. Do not open a public issue, pull request, or discussion containing credentials, connection URLs, provider request payloads, private data, or reproduction steps that create resources in an organization you do not own.
 
 Include the affected version/commit, platform, impact, minimal redacted reproduction, and whether a credential or remote resource may already be exposed. Revoke exposed PlanetScale OAuth access tokens, service tokens, and database roles immediately; do not wait for triage.
+
+You should receive an acknowledgement within a few days. We will keep you informed as the fix progresses, credit you in the advisory if you wish, and coordinate public disclosure with you once a fix is released.
 
 ## Security boundaries
 
