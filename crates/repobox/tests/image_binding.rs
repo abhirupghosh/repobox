@@ -34,8 +34,8 @@ fn image_bindings_never_enter_legacy_config_services() {
     // on the machine, so the member is re-pointed inside the tempdir and given
     // a checkout — `stack up` refuses a member whose `path` is not a directory.
     // The `..` form is covered by `tests/workspace_member_paths.rs`.
-    let workspace_yaml = workspace_with_image_binding()
-        .replace("path: ../neura-frontend", "path: neura-frontend");
+    let workspace_yaml =
+        workspace_with_image_binding().replace("path: ../neura-frontend", "path: neura-frontend");
     fs::create_dir_all(directory.path().join("neura-frontend")).expect("frontend member");
     fs::write(
         directory.path().join("repobox.workspace.yml"),

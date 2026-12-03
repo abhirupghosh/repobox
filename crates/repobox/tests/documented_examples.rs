@@ -86,8 +86,7 @@ fn documented_manifest(document: &str) -> String {
     manifest.to_owned()
 }
 
-const NEURA_FIXTURE: &str =
-    "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml";
+const NEURA_FIXTURE: &str = "crates/repobox/tests/fixtures/neura-workspace/repobox.workspace.yml";
 
 /// A fenced YAML block that documents an optional fragment, not a full
 /// copyable workspace. Those fences must stay out of any `workspace:`+`state:`

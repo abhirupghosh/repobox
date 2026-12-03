@@ -26,7 +26,7 @@ env:
 jobs:
   preflight:
     name: Validate release identity and credentials
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       commit: ${{ steps.release.outputs.commit }}
@@ -181,7 +181,7 @@ jobs:
   quality:
     name: Release quality and contracts
     needs: preflight
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -247,7 +247,7 @@ jobs:
   dependency-audit:
     name: Release dependency audit
     needs: preflight
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
@@ -263,7 +263,7 @@ jobs:
   secret-scan:
     name: Release secret scan
     needs: preflight
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -282,9 +282,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: blacksmith-2vcpu-ubuntu-2404
+          - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-          - os: blacksmith-2vcpu-ubuntu-2404-arm
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
           - os: macos-15-intel
             target: x86_64-apple-darwin
@@ -322,7 +322,7 @@ jobs:
   release-assets:
     name: Validate and checksum release assets
     needs: [preflight, build]
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -393,7 +393,7 @@ jobs:
       - macos-tests
       - dependency-audit
       - secret-scan
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       id-token: write
@@ -609,7 +609,7 @@ jobs:
     needs:
       - preflight
       - release-stage
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     # Each of the 7 crates may poll up to 10 min (API) + 10 min (index) below;
     # keep this above that worst case so a slow registry can never cut a release
     # off half-published.
@@ -859,7 +859,7 @@ jobs:
     name: Publish GitHub release
     needs: [preflight, release-assets, release-stage, crates-io]
     if: always() && !cancelled() && needs.preflight.result == 'success' && needs.release-assets.result == 'success' && needs.release-stage.result == 'success' && (needs.crates-io.result == 'success' || needs.crates-io.result == 'skipped')
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       id-token: write

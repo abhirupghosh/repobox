@@ -15,8 +15,8 @@
       "name": "api",
       "namespace_env": null,
       "publishes": [
-        "PEPPER_API_URL",
-        "NEURA_API_BASE_URL"
+        "NEURA_API_BASE_URL",
+        "PEPPER_API_URL"
       ],
       "role": "http"
     },

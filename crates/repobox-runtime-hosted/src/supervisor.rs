@@ -601,10 +601,7 @@ mod tests {
     fn xata_contract_reports_no_in_sandbox_postgres() {
         let contract = SupervisorContract::from_db_mode(SUPERVISOR_DB_XATA);
         assert!(!contract.uses_in_sandbox_postgres());
-        assert_eq!(
-            supervisor_control_env(&contract)["NEURA_MODAL_DB"],
-            "xata"
-        );
+        assert_eq!(supervisor_control_env(&contract)["NEURA_MODAL_DB"], "xata");
     }
 
     #[test]
