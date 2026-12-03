@@ -54,8 +54,7 @@ impl Fixture {
         fs::create_dir_all(path.join("neura-frontend")).unwrap();
         fs::write(
             path.join("repobox.workspace.yml"),
-            manifest(secrets_block)
-                .replace("path: ../neura-frontend", "path: neura-frontend"),
+            manifest(secrets_block).replace("path: ../neura-frontend", "path: neura-frontend"),
         )
         .unwrap();
         let scripts = path.join("scripts");
@@ -387,10 +386,10 @@ fn manifest_declared_paths_reach_the_sandbox_with_the_supervisor_contract() {
         "GITHUB_TOKEN",
         "MINIO_ROOT_PASSWORD",
         "MINIO_ROOT_USER",
-        "NPM_TOKEN",
         "NEURA_MODAL_DB",
         "NEURA_SANDBOX_DATA_MODE",
         "NEURA_SANDBOX_STACK",
+        "NPM_TOKEN",
         "SESSION_COOKIE_PASSWORD",
         "WORKOS_API_KEY",
         "WORKOS_CLIENT_ID",

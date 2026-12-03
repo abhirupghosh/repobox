@@ -150,10 +150,7 @@ fn frontend_root(
         return (resolved, FrontendRootSource::Member);
     }
     (
-        checkout
-            .parent()
-            .unwrap_or(checkout)
-            .join("neura-frontend"),
+        checkout.parent().unwrap_or(checkout).join("neura-frontend"),
         FrontendRootSource::Sibling,
     )
 }

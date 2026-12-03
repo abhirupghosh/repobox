@@ -137,6 +137,20 @@
         "source": "manifest_override"
       },
       {
+        "build_arg": false,
+        "layer": "attachment",
+        "name": "NEURA_API_BASE_URL",
+        "secret": false,
+        "source": "attachment"
+      },
+      {
+        "build_arg": false,
+        "layer": "attachment",
+        "name": "NEURA_APP_BASE_URL",
+        "secret": false,
+        "source": "attachment"
+      },
+      {
         "build_arg": true,
         "layer": "attachment",
         "name": "NEXT_PUBLIC_WORKOS_REDIRECT_URI",
@@ -184,20 +198,6 @@
         "name": "REDIS_URL",
         "secret": false,
         "source": "state:redis"
-      },
-      {
-        "build_arg": false,
-        "layer": "attachment",
-        "name": "NEURA_API_BASE_URL",
-        "secret": false,
-        "source": "attachment"
-      },
-      {
-        "build_arg": false,
-        "layer": "attachment",
-        "name": "NEURA_APP_BASE_URL",
-        "secret": false,
-        "source": "attachment"
       },
       {
         "build_arg": false,

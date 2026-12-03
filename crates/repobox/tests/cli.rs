@@ -476,10 +476,10 @@ const SUPERVISOR_CONTROL_NAMES: [&str; 5] = [
 const EXPECTED_SANDBOX_ENV_NAMES: [&str; 7] = [
     "MINIO_ROOT_PASSWORD",
     "MINIO_ROOT_USER",
-    "NPM_TOKEN",
     "NEURA_MODAL_DB",
     "NEURA_SANDBOX_DATA_MODE",
     "NEURA_SANDBOX_STACK",
+    "NPM_TOKEN",
     "WORKOS_API_KEY",
 ];
 
@@ -946,12 +946,7 @@ fn live_hosted_modal_up_launches_stub_without_compose() {
     assert!(record.get("dev_login_url").is_none());
     let record_text = serde_json::to_string(&record).unwrap();
     assert!(!record_text.contains('?'));
-    assert!(
-        !directory
-            .path()
-            .join(".modal-neura-sandbox.json")
-            .exists()
-    );
+    assert!(!directory.path().join(".modal-neura-sandbox.json").exists());
 }
 
 #[test]
@@ -981,12 +976,7 @@ fn live_hosted_modal_up_fails_when_start_script_is_missing() {
         repobox_core::stack_errors::StackErrorCode::HostedStartScriptMissing,
     );
     assert!(hosted_record_files(directory.path()).is_empty());
-    assert!(
-        !directory
-            .path()
-            .join(".modal-neura-sandbox.json")
-            .exists()
-    );
+    assert!(!directory.path().join(".modal-neura-sandbox.json").exists());
 }
 
 #[test]
@@ -1209,12 +1199,7 @@ fn live_hosted_modal_down_deletes_records() {
     let names = event_names(&events);
     assert!(names.contains(&"hosted_record_deleted"));
     assert!(hosted_record_files(directory.path()).is_empty());
-    assert!(
-        !directory
-            .path()
-            .join(".modal-neura-sandbox.json")
-            .exists()
-    );
+    assert!(!directory.path().join(".modal-neura-sandbox.json").exists());
 }
 
 #[test]

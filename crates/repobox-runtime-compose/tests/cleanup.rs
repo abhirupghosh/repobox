@@ -239,10 +239,7 @@ fn labels(identity: &RuntimeCleanupIdentity) -> BTreeMap<String, String> {
             "com.neura.repobox.instance".to_owned(),
             "rbx-test".to_owned(),
         ),
-        (
-            "com.neura.repobox.driver".to_owned(),
-            "compose".to_owned(),
-        ),
+        ("com.neura.repobox.driver".to_owned(), "compose".to_owned()),
         (
             "com.neura.repobox.driver-resource".to_owned(),
             "rbx-test".to_owned(),

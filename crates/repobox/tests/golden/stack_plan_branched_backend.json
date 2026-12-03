@@ -150,6 +150,48 @@
         "source": "manifest_override"
       },
       {
+        "build_arg": false,
+        "layer": "attachment",
+        "name": "NEURA_API_BASE_URL",
+        "secret": false,
+        "source": "attachment"
+      },
+      {
+        "build_arg": false,
+        "layer": "attachment",
+        "name": "NEURA_APP_BASE_URL",
+        "secret": false,
+        "source": "attachment"
+      },
+      {
+        "build_arg": false,
+        "layer": "attachment",
+        "name": "NEURA_DB_URL",
+        "secret": true,
+        "source": "state:postgres"
+      },
+      {
+        "build_arg": false,
+        "layer": "attachment",
+        "name": "NEURA_TEMPORAL_API_KEY",
+        "secret": false,
+        "source": "state:temporal"
+      },
+      {
+        "build_arg": false,
+        "layer": "attachment",
+        "name": "NEURA_TEMPORAL_HOST",
+        "secret": false,
+        "source": "state:temporal"
+      },
+      {
+        "build_arg": false,
+        "layer": "isolation",
+        "name": "NEURA_TEMPORAL_NAMESPACE",
+        "secret": false,
+        "source": "namespace_env"
+      },
+      {
         "build_arg": true,
         "layer": "attachment",
         "name": "NEXT_PUBLIC_WORKOS_REDIRECT_URI",
@@ -201,48 +243,6 @@
       {
         "build_arg": false,
         "layer": "attachment",
-        "name": "NEURA_API_BASE_URL",
-        "secret": false,
-        "source": "attachment"
-      },
-      {
-        "build_arg": false,
-        "layer": "attachment",
-        "name": "NEURA_APP_BASE_URL",
-        "secret": false,
-        "source": "attachment"
-      },
-      {
-        "build_arg": false,
-        "layer": "attachment",
-        "name": "NEURA_DB_URL",
-        "secret": true,
-        "source": "state:postgres"
-      },
-      {
-        "build_arg": false,
-        "layer": "attachment",
-        "name": "NEURA_TEMPORAL_API_KEY",
-        "secret": false,
-        "source": "state:temporal"
-      },
-      {
-        "build_arg": false,
-        "layer": "attachment",
-        "name": "NEURA_TEMPORAL_HOST",
-        "secret": false,
-        "source": "state:temporal"
-      },
-      {
-        "build_arg": false,
-        "layer": "isolation",
-        "name": "NEURA_TEMPORAL_NAMESPACE",
-        "secret": false,
-        "source": "namespace_env"
-      },
-      {
-        "build_arg": false,
-        "layer": "attachment",
         "name": "SESSION_COOKIE_PASSWORD",
         "secret": true,
         "source": "generated_stable"
@@ -252,8 +252,8 @@
     "isolation": {
       "namespace": "rbx-0a6d2cb9-golden-test-4105d69a",
       "namespace_env": {
-        "REDIS_KEY_PREFIX": "<namespace>",
-        "NEURA_TEMPORAL_NAMESPACE": "rbx-0a6d2cb9-golden-test-4105d69a"
+        "NEURA_TEMPORAL_NAMESPACE": "rbx-0a6d2cb9-golden-test-4105d69a",
+        "REDIS_KEY_PREFIX": "<namespace>"
       }
     },
     "operation": "up",
