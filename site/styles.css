@@ -175,19 +175,8 @@ pre {
   text-decoration: none;
 }
 
-.brand-lockup img {
-  display: block;
-  width: 93px;
-  height: 20px;
-}
-
-.brand-separator {
-  color: var(--border-strong);
-  font: 400 18px/1 var(--display);
-}
-
 .product-wordmark {
-  font: 500 17px/1 var(--display);
+  font: 500 20px/1 var(--display);
   letter-spacing: -0.025em;
 }
 
@@ -1063,13 +1052,8 @@ h1 span {
     display: none;
   }
 
-  .brand-lockup img {
-    width: 84px;
-    height: auto;
-  }
-
   .product-wordmark {
-    font-size: 16px;
+    font-size: 18px;
   }
 
   .hero {
